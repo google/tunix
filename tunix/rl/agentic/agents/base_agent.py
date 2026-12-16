@@ -225,3 +225,34 @@ class ConversationAgentBase(LLMBaseAgent):
     self._trajectory = agent_types.Trajectory()
     self._init_messages(self.system_prompt)
     self.step = 0
+
+  def hydrate_from_trajectory(
+      self,
+      resume: agent_types.Trajectory,
+      messages: list[Dict[str, Any]],
+  ) -> None:
+    """Hydrates agent state from a resumed prefix while preserving system msgs.
+
+    Subclasses with per-turn state populated by `update_from_env()` (such as a
+    pending `cur_step`) should override this hook to restore it before the
+    first resumed model turn.
+
+    Args:
+      resume: Resumed Tunix trajectory prefix.
+      messages: Reconstructed conversation messages (`user`/`assistant` turns)
+        to append after any leading `system` messages created by `reset()`.
+    """
+    self._trajectory.task = resume.task
+    self._trajectory.steps = list(resume.steps)
+    self._trajectory.step_idx = len(resume.steps) - 1
+    self._trajectory.prompt_tokens = resume.prompt_tokens
+    self._trajectory.prompt_length = resume.prompt_length
+    self._trajectory.prompt_routed_experts = resume.prompt_routed_experts
+    self.step = len(resume.steps)
+    leading_system = []
+    for msg in self._messages:
+      if msg.get("role") == "system":
+        leading_system.append(msg)
+      else:
+        break
+    self._messages[:] = [*leading_system, *messages]

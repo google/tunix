@@ -31,6 +31,7 @@ from tunix.rl.common import otel_registry
 from tunix.rl.common import timeouts as timeouts_lib
 from tunix.rl.infra.worker import staging_buffer as staging_buffer_lib
 from tunix.rl.infra.worker import traffic_controller as traffic_controller_lib
+from tunix.rl.rollout import attempt_recovery
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import episode_runner as episode_runner_lib
 from tunix.rl.rollout import sampler as sampler_lib
@@ -40,6 +41,7 @@ from tunix.trajectory import trajectory_types
 TrajectoryOrError = Union[
     datatypes.TrajectoryItem,
     trajectory_types.TrajectoryError,
+    datatypes.RolloutResponse,
 ]
 
 
@@ -69,7 +71,7 @@ class RolloutManager:
       agent_config: Mapping[str, Any] = types.MappingProxyType({}),
       max_concurrency: int = 64,
       drain_timeout_s: float = timeouts_lib.DEFAULT_DRAIN_TIMEOUT_S,
-      trajectory_store: Optional[store.TrajectoryWriter] = None,
+      trajectory_store: store.TrajectoryStore[Any] | None = None,
       staging_buffer: Optional[staging_buffer_lib.RolloutStagingBuffer] = None,
       event_logger: otel_events.OtelEventLogger | None = None,
   ):
@@ -105,6 +107,9 @@ class RolloutManager:
     )
     self._staging_bytes_per_token: int | None = None
     self._policy_version: int = 0
+    self._policy_version_synced: bool = False
+    self._min_policy_version: int | None = None
+    self._paused_for_sync: bool = False
     self.sampler = sampler
     self.env_factory = env_factory
     self.agent_factory = agent_factory
@@ -192,7 +197,6 @@ class RolloutManager:
   def _on_episode_task_done(
       self,
       slot_key: str,
-      collector: episode_runner_lib.EpisodeRunner,
       reservation: staging_buffer_lib.StagingReservation | None,
       future: asyncio.Future[TrajectoryOrError],
       done_task: asyncio.Task[Any],
@@ -202,8 +206,7 @@ class RolloutManager:
       reservation.cancel()
     if self._active_tasks.get(slot_key) is done_task:
       self._active_tasks.pop(slot_key, None)
-    with self._collectors_lock:
-      if self._active_collectors.get(slot_key) is collector:
+      with self._collectors_lock:
         self._active_collectors.pop(slot_key, None)
     if done_task.cancelled() and not future.done():
       future.cancel()
@@ -272,19 +275,34 @@ class RolloutManager:
     if effective_version > int(request.target_policy_version or 0):
       request.target_policy_version = effective_version
 
+  def _live_policy_version_bounds(
+      self, req_pv: int
+  ) -> tuple[int | None, int]:
+    """Returns live `(min_policy_version, max_policy_version)` for `req_pv`."""
+    max_pv = (
+        min(req_pv, self._policy_version)
+        if self._policy_version_synced
+        else req_pv
+    )
+    return self._min_policy_version, max_pv
+
   def _build_collector(
-      self, traj_id: str, request: datatypes.RolloutRequest
+      self,
+      traj_id: str,
+      request: datatypes.RolloutRequest,
+      *,
+      preflight: attempt_recovery.PreflightDecision | None = None,
   ) -> episode_runner_lib.EpisodeRunner:
     """Instantiates environment, agent, and `EpisodeRunner`."""
-    env_config = dict(self.env_config)
-    env_config.update(request.metadata.get("env_config", {}))
-    env_config.setdefault("group_index", request.group_index)
-    env_config.setdefault("policy_version", request.target_policy_version)
+    env_config = attempt_recovery.build_env_config(
+        self.env_config, self.env_factory, traj_id, request
+    )
     env_client = self.env_factory(**env_config)
     agent = self.agent_factory(
         **request.metadata.get("agent_config", self.agent_config)
     )
-    return episode_runner_lib.EpisodeRunner(
+    req_pv = int(request.target_policy_version)
+    collector = episode_runner_lib.EpisodeRunner(
         traj_id=traj_id,
         request=request,
         sampler=self.sampler,
@@ -296,10 +314,99 @@ class RolloutManager:
         policy_version_fn=lambda: self._policy_version,
         trajectory_store=self.trajectory_store,
         max_prompt_length=(
-            self.config.max_prompt_length if request.stage_routed_experts else None
+            self.config.max_prompt_length
+            if request.stage_routed_experts
+            else None
         ),
         event_logger=self._events,
+        preflight=preflight,
+        env_reset_factory=lambda: self.env_factory(**env_config),
+        policy_version_bounds_fn=lambda: self._live_policy_version_bounds(
+            req_pv
+        ),
     )
+    if self._paused_for_sync:
+      collector.pause()
+    return collector
+
+  def _emit_episode_start(self, request: datatypes.RolloutRequest) -> None:
+    """Emits the episode `start` OTel lineage event when enabled."""
+    if not self._events.enabled:
+      return
+    lineage_ctx = lineage.extract_lineage(request.metadata)
+    if lineage_ctx is not None:
+      self._events.emit(
+          episode_runner_lib.EPISODE_EVENT_COMPONENT,
+          "start",
+          lineage_ctx=lineage_ctx,
+          attributes={"policy_version": int(request.target_policy_version)},
+      )
+
+  async def _run_resume_preflight(
+      self, request: datatypes.RolloutRequest
+  ) -> tuple[
+      attempt_recovery.PreflightDecision,
+      datatypes.TrajectoryItem | datatypes.RolloutResponse | None,
+  ]:
+    """Runs Stage 1/3a preflight and optional rehydration with error fallback."""
+    if self.trajectory_store is None:
+      return attempt_recovery.PreflightDecision(), None
+    req_pv = int(request.target_policy_version)
+    min_pv, max_pv = self._live_policy_version_bounds(req_pv)
+    require_routed_experts = (
+        self.config.store_routed_experts
+        or request.stage_routed_experts
+        or self.sampler.routed_experts_shape() is not None
+    )
+    try:
+      preflight = await asyncio.to_thread(
+          attempt_recovery.evaluate_resume_preflight,
+          self.trajectory_store,
+          request,
+          overlong_filter=self.config.overlong_filter,
+          require_logprobs=self.config.return_logprobs,
+          require_routed_experts=require_routed_experts,
+          require_topk=self.config.num_logprobs > 1,
+          min_policy_version=min_pv,
+          max_policy_version=max_pv,
+      )
+    except (ValueError, TypeError) as exc:
+      logging.warning(
+          "[RolloutManager] Resume preflight failed for %s (%s); falling back"
+          " to clean reset.",
+          request.traj_id,
+          exc,
+      )
+      return attempt_recovery.PreflightDecision(), None
+    if preflight.fenced is not None:
+      return preflight, attempt_recovery.fenced_response(
+          request, preflight.fenced
+      )
+    if preflight.rehydrated_token_dict is None:
+      return preflight, None
+    live_min_pv, live_max_pv = self._live_policy_version_bounds(req_pv)
+    if not attempt_recovery.is_rehydrated_dict_fresh(
+        preflight.rehydrated_token_dict,
+        min_policy_version=live_min_pv,
+        max_policy_version=live_max_pv,
+    ):
+      return attempt_recovery.PreflightDecision(), None
+    try:
+      item = episode_runner_lib.convert_token_dict(
+          request,
+          preflight.rehydrated_token_dict,
+          return_logprobs=self.config.return_logprobs,
+          eos_ids=frozenset(int(t) for t in self.config.eos_tokens or ()),
+      )
+    except (ValueError, TypeError) as exc:
+      logging.warning(
+          "[RolloutManager] Rehydrated token conversion failed for %s (%s);"
+          " falling back to clean reset.",
+          request.traj_id,
+          exc,
+      )
+      return attempt_recovery.PreflightDecision(), None
+    return preflight, item
 
   async def _generate_one(
       self,
@@ -312,6 +419,9 @@ class RolloutManager:
           "rollout worker is stopped"
       )
     reservation = await self._reserve_for_request(request)
+    owned_reservation: staging_buffer_lib.StagingReservation | None = None
+    collector: episode_runner_lib.EpisodeRunner | None = None
+    slot_key = ""
     try:
       await self._traffic.wait_for_admission()
       if self._traffic.state == datatypes.WorkerState.STOPPED:
@@ -323,15 +433,6 @@ class RolloutManager:
             "rollout staging buffer is clearing or reservation was revoked"
         )
       self._stamp_target_policy_version(request)
-      if self._events.enabled:
-        lineage_ctx = lineage.extract_lineage(request.metadata)
-        if lineage_ctx is not None:
-          self._events.emit(
-              episode_runner_lib.EPISODE_EVENT_COMPONENT,
-              "start",
-              lineage_ctx=lineage_ctx,
-              attributes={"policy_version": int(request.target_policy_version)},
-          )
       loop = asyncio.get_running_loop()
       future: asyncio.Future[TrajectoryOrError] = loop.create_future()
 
@@ -343,15 +444,19 @@ class RolloutManager:
           on_complete(result)
         future.set_result(result)
 
-      traj_id = request.traj_id
-      collector = self._build_collector(traj_id, request)
-      slot_key = traj_id
-      if (
-          traj_id in self._active_tasks
-          or traj_id in self._active_collectors
-      ):
-        slot_key = f"{traj_id}#{id(collector):x}"
       owned_reservation, reservation = reservation, None
+      traj_id = request.traj_id
+      has_active = (
+          traj_id in self._active_tasks or traj_id in self._active_collectors
+      )
+      slot_key = f"{traj_id}#{id(future):x}" if has_active else traj_id
+      needs_preflight = request.resume and self.trajectory_store is not None
+      collector = (
+          None if needs_preflight else self._build_collector(traj_id, request)
+      )
+      if collector is not None:
+        with self._collectors_lock:
+          self._active_collectors[slot_key] = collector
       task = asyncio.create_task(
           self._run_and_enqueue(
               collector,
@@ -365,24 +470,20 @@ class RolloutManager:
           functools.partial(
               self._on_episode_task_done,
               slot_key,
-              collector,
               owned_reservation,
               future,
           )
       )
-      with self._collectors_lock:
-        self._active_collectors[slot_key] = collector
       self._active_tasks[slot_key] = task
       self._traffic.track(task)
     except BaseException:
-      if reservation is not None:
-        reservation.cancel()
+      self._abort_spawn(slot_key, collector, reservation, owned_reservation)
       raise
 
     try:
       return await future
     except BaseException:
-      collector.cancel()
+      self._cancel_active_slot(slot_key)
       task.cancel()
       try:
         await task
@@ -397,6 +498,30 @@ class RolloutManager:
       ):
         self._release_item_ref(future.result())
       raise
+
+  def _abort_spawn(
+      self,
+      slot_key: str,
+      collector: episode_runner_lib.EpisodeRunner | None,
+      reservation: staging_buffer_lib.StagingReservation | None,
+      owned_reservation: staging_buffer_lib.StagingReservation | None,
+  ) -> None:
+    """Cleans up collector and staging reservations on spawn failure."""
+    if collector is not None:
+      with self._collectors_lock:
+        if self._active_collectors.get(slot_key) is collector:
+          self._active_collectors.pop(slot_key, None)
+    if reservation is not None:
+      reservation.cancel()
+    if owned_reservation is not None:
+      owned_reservation.cancel()
+
+  def _cancel_active_slot(self, slot_key: str) -> None:
+    """Cancels any active collector currently registered for `slot_key`."""
+    with self._collectors_lock:
+      active_collector = self._active_collectors.get(slot_key)
+    if active_collector is not None:
+      active_collector.cancel()
 
   async def generate(
       self,
@@ -424,54 +549,61 @@ class RolloutManager:
 
   async def _run_and_enqueue(
       self,
-      collector: episode_runner_lib.EpisodeRunner,
+      collector: episode_runner_lib.EpisodeRunner | None,
       request: datatypes.RolloutRequest,
       reservation: staging_buffer_lib.StagingReservation | None,
       resolve_cb: Callable[[TrajectoryOrError], None],
       *,
       slot_key: str,
   ) -> None:
-    """Runs episode loop, removes active tracking, and resolves callbacks/streams."""
-    run_start = time.perf_counter()
+    """Runs preflight + episode loop inside tracked task and resolves callbacks."""
+    traj_id = request.traj_id
     trajectory: TrajectoryOrError
     try:
-      item = await collector.run_episode()
-      if isinstance(item.traj, dict):
-        item.traj["execution_time_s"] = time.perf_counter() - run_start
-      if reservation is not None:
+      early: datatypes.TrajectoryItem | datatypes.RolloutResponse | None = None
+      if collector is None:
+        preflight, early = await self._run_resume_preflight(request)
+        if early is None:
+          collector = self._build_collector(
+              traj_id, request, preflight=preflight
+          )
+          with self._collectors_lock:
+            self._active_collectors[slot_key] = collector
+      if early is not None:
+        item: TrajectoryOrError = early
+      else:
+        assert collector is not None
+        self._emit_episode_start(request)
+        run_start = asyncio.get_running_loop().time()
+        item = await collector.run_episode()
+        if isinstance(item, datatypes.TrajectoryItem) and isinstance(
+            item.traj, dict
+        ):
+          item.traj["execution_time_s"] = (
+              asyncio.get_running_loop().time() - run_start
+          )
+      if isinstance(item, datatypes.TrajectoryItem) and reservation is not None:
         assert self._staging_buffer is not None
         self._staging_buffer.stage_trajectory_item(
-            reservation, item, traj_id=collector.traj_id
+            reservation, item, traj_id=traj_id
         )
       trajectory = item
     except Exception as e:  # pylint: disable=broad-exception-caught
-      if reservation is not None:
-        reservation.cancel()
       logging.exception(
           "[RolloutManager] Episode failed for traj_id=%s prompt_id=%s"
           " group_index=%s",
-          collector.traj_id,
+          traj_id,
           request.prompt_id,
           request.group_index,
       )
-      error_metadata = dict(request.metadata or {})
-      error_metadata.pop("env_config", None)
-      error_metadata["prompt_id"] = request.prompt_id
-      error_metadata["group_index"] = request.group_index
-      error_metadata["policy_version"] = int(request.target_policy_version or 0)
-      trajectory = trajectory_types.TrajectoryError(
-          trajectory_id=collector.traj_id,
-          prompt_id=request.prompt_id,
-          error_message=str(e),
-          error_type=type(e).__name__,
-          metadata=error_metadata,
-      )
+      trajectory = attempt_recovery.build_trajectory_error(traj_id, request, e)
     finally:
       if reservation is not None:
         reservation.cancel()
-      with self._collectors_lock:
-        if self._active_collectors.get(slot_key) is collector:
-          self._active_collectors.pop(slot_key, None)
+      if collector is not None:
+        with self._collectors_lock:
+          if self._active_collectors.get(slot_key) is collector:
+            self._active_collectors.pop(slot_key, None)
       if self._active_tasks.get(slot_key) is asyncio.current_task():
         self._active_tasks.pop(slot_key, None)
 
@@ -501,10 +633,12 @@ class RolloutManager:
     )
 
   def pause_all(self) -> None:
+    self._paused_for_sync = True
     for collector in self._active_collectors.values():
       collector.pause()
 
   def resume_all(self) -> None:
+    self._paused_for_sync = False
     for collector in self._active_collectors.values():
       collector.resume()
 
@@ -574,6 +708,8 @@ class RolloutManager:
   ) -> Any:
     """Phase 3 Barrier 3: Finalizes policy weight update and resumes collectors."""
     self._policy_version = sync_request.policy_version
+    self._policy_version_synced = True
+    self._min_policy_version = sync_request.min_policy_version
 
     res = await self.sampler.post_weight_sync(sync_request, **kwargs)
     if self._staging_buffer is not None:

@@ -43,9 +43,11 @@ from tunix.rl.common import logging_utils
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import fault_tolerance_manager as fault_tolerance_manager_lib
 from tunix.rl.infra.orchestrator import rl_engine_interface
+from tunix.rl.infra.orchestrator import startup_recovery
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.infra.worker import task_session
+from tunix.trajectory import base_store as store_lib
 
 _summarize_list = logging_utils.summarize_list
 # Maximum number of contiguous trajectories per prompt stripe.
@@ -146,6 +148,15 @@ def _run_sync_rpc(fn: Callable[[], None]) -> None:
     fn()
 
 
+_ORCH_EPOCH_CHECK_RETRIES = 3
+_ORCH_EPOCH_CHECK_BACKOFF_S = 0.02
+_DEFAULT_MAX_COLLISION_RETRIES = 8
+
+
+class StaleOrchestratorError(RuntimeError):
+  """Raised fail-closed when a newer orchestrator epoch has superseded this run."""
+
+
 def _response_to_trajectory_item(resp: Any) -> datatypes.TrajectoryItem:
   """Converts a worker rollout response to a TrajectoryItem."""
   if not isinstance(resp, datatypes.RolloutResponse):
@@ -154,23 +165,13 @@ def _response_to_trajectory_item(resp: Any) -> datatypes.TrajectoryItem:
   if resp.payload is not None:
     return resp.payload
 
-  if resp.error is not None:
+  if resp.error is not None or resp.status == datatypes.RolloutStatus.ERROR:
     metadata = dict(resp.metadata) if resp.metadata else {}
     prompt_id = metadata.get("prompt_id", "")
     group_index = metadata.get("group_index", 0)
-    metadata["error"] = str(resp.error)
-    return datatypes.TrajectoryItem(
-        prompt_id=prompt_id,
-        group_index=group_index,
-        traj={
-            "prompt_tokens": np.zeros(0, dtype=np.int32),
-            "conversation_tokens": np.zeros(0, dtype=np.int32),
-            "conversation_masks": np.zeros(0, dtype=np.float32),
-            "old_logprobs": np.zeros(0, dtype=np.float32),
-            "status": datatypes.TrajectoryStatus.FAILED,
-            "trajectory_reward": 0.0,
-        },
-        metadata=metadata,
+    err_msg = str(resp.error) if resp.error is not None else "Rollout failed."
+    return startup_recovery.make_failed_tombstone(
+        prompt_id, group_index, metadata, error_message=err_msg
     )
 
   raise ValueError("RolloutResponse payload is None.")
@@ -439,6 +440,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
           ]
           | None
       ) = None,
+      trajectory_store: store_lib.TrajectoryStore[Any] | None = None,
+      run_id: str = "default",
+      max_total_attempts: int | None = None,
   ):
     """Initializes DistributedRLEngine."""
     self._registry = registry
@@ -455,6 +459,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         fault_tolerance_config=(
             self._fault_tolerance_manager.task_session_fault_tolerance_config()
         ),
+        prepare_retry=self._prepare_rollout_retry,
     )
     self._policy_version = 0
     self._last_routed_actor: remote_execution.ActorHandle | None = None
@@ -471,6 +476,47 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     self._staging_overcommit_factor: float = 1.0
     self._evicted_release_skips_total: int = 0
     self._rollout_epoch: int = 0
+    # Per-`traj_id` monotonic `rollout_attempt` counter. Lifetime matches
+    # `_rollout_session` and `_rollout_epoch` (preserved across
+    # `abandon_in_flight`); `traj_id` must be unique per `run_id` across
+    # program runs.
+    self._rollout_attempts: dict[str, int] = {}
+    self._dispatched_requests: dict[str, datatypes.RolloutRequest] = {}
+    self._submit_trackers: dict[str, list[str]] = {}
+    self._collision_retries: dict[str, int] = collections.defaultdict(int)
+    self._trajectory_store: store_lib.TrajectoryStore[Any] | None = (
+        trajectory_store
+    )
+    self._run_id: str = run_id
+    self._max_total_attempts: int | None = (
+        startup_recovery.validate_max_total_attempts(max_total_attempts)
+    )
+    self._orch_epoch: int = 0
+    self._epoch_fencing_active: bool = False
+    if self._trajectory_store is not None:
+      try:
+        allocated_epoch = self._trajectory_store.allocate_orch_epoch(
+            self._run_id
+        )
+        if (
+            isinstance(allocated_epoch, bool)
+            or not isinstance(allocated_epoch, int)
+            or allocated_epoch < 0
+        ):
+          raise ValueError(
+              "allocate_orch_epoch must return a non-negative int, got"
+              f" {allocated_epoch!r}."
+          )
+        self._orch_epoch = allocated_epoch
+        self._epoch_fencing_active = True
+      except NotImplementedError:
+        logging.warning(
+            "%s does not implement allocate_orch_epoch; orchestrator epoch"
+            " fencing is disabled for run_id=%r.",
+            type(self._trajectory_store).__name__,
+            self._run_id,
+        )
+        self._orch_epoch = 0
     self._configured_trainers: dict[
         remote_execution.ActorHandle, _TrainerConfigSnapshot
     ] = {}
@@ -516,6 +562,42 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     """Returns staged refs skipped during release due to worker eviction."""
     return self._evicted_release_skips_total
 
+  @property
+  def orch_epoch(self) -> int:
+    """Returns the run-level orchestrator epoch allocated at boot."""
+    return self._orch_epoch
+
+  @property
+  def run_id(self) -> str:
+    """Returns the run identifier used for trajectory-store scoping."""
+    return self._run_id
+
+  async def _verify_orch_epoch(self, context: str) -> None:
+    """Verifies this orchestrator's `orch_epoch` is still latest (fail-closed)."""
+    if self._trajectory_store is None or not self._epoch_fencing_active:
+      return
+    last_err: Exception | None = None
+    for attempt_idx in range(_ORCH_EPOCH_CHECK_RETRIES):
+      try:
+        latest = await asyncio.to_thread(
+            self._trajectory_store.get_latest_orch_epoch, self._run_id
+        )
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        last_err = exc
+        if attempt_idx + 1 < _ORCH_EPOCH_CHECK_RETRIES:
+          await asyncio.sleep(_ORCH_EPOCH_CHECK_BACKOFF_S * (attempt_idx + 1))
+        continue
+      if latest is None or int(latest) != self._orch_epoch:
+        raise StaleOrchestratorError(
+            f"Orchestrator epoch {self._orch_epoch} superseded by {latest}"
+            f" before {context}."
+        )
+      return
+    raise StaleOrchestratorError(
+        f"Failed to verify orch_epoch={self._orch_epoch} before {context}"
+        f" after {_ORCH_EPOCH_CHECK_RETRIES} attempt(s): {last_err}"
+    ) from last_err
+
   async def _maybe_configure_trainer_target_state(
       self,
       role: datatypes.Role,
@@ -559,6 +641,101 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       return await res
     return res
 
+  def _next_rollout_attempt(
+      self,
+      req: datatypes.RolloutRequest,
+      *,
+      resume: bool,
+      base_request_id: str | None = None,
+  ) -> datatypes.RolloutRequest:
+    """Bumps `rollout_attempt` for `req.traj_id` and rebuilds the request."""
+    effective_epoch = (
+        self._orch_epoch if self._epoch_fencing_active else req.orch_epoch
+    )
+    next_rollout_attempt = self._rollout_attempts.get(req.traj_id, -1) + 1
+    self._rollout_attempts[req.traj_id] = next_rollout_attempt
+    new_request_id = startup_recovery.format_attempt_request_id(
+        base_request_id or req.request_id,
+        req.orch_epoch,
+        req.rollout_attempt,
+        effective_epoch,
+        next_rollout_attempt,
+    )
+    return dataclasses.replace(
+        req,
+        request_id=new_request_id,
+        orch_epoch=effective_epoch,
+        rollout_attempt=next_rollout_attempt,
+        resume=resume,
+    )
+
+  def _assign_one_rollout_attempt(
+      self, req: datatypes.RolloutRequest
+  ) -> datatypes.RolloutRequest:
+    """Normalizes or advances `(orch_epoch, rollout_attempt)` for one request."""
+    effective_epoch = (
+        self._orch_epoch if self._epoch_fencing_active else req.orch_epoch
+    )
+    prev = self._rollout_attempts.get(req.traj_id, -1)
+    if req.orch_epoch != effective_epoch or req.rollout_attempt <= prev:
+      return self._next_rollout_attempt(req, resume=req.resume)
+    self._rollout_attempts[req.traj_id] = req.rollout_attempt
+    strip_attempt = req.rollout_attempt
+    prev_suffix = (
+        startup_recovery.attempt_suffix(effective_epoch, prev)
+        if prev >= 0
+        else ""
+    )
+    if prev_suffix and req.request_id.endswith(prev_suffix):
+      strip_attempt = prev
+    new_request_id = startup_recovery.format_attempt_request_id(
+        req.request_id,
+        effective_epoch,
+        strip_attempt,
+        effective_epoch,
+        req.rollout_attempt,
+    )
+    if new_request_id == req.request_id:
+      return req
+    return dataclasses.replace(req, request_id=new_request_id)
+
+  def _assign_rollout_attempts(
+      self, requests: Sequence[datatypes.RolloutRequest]
+  ) -> list[datatypes.RolloutRequest]:
+    """Ensures every dispatched `RolloutRequest` carries a strictly newer attempt."""
+    return [self._assign_one_rollout_attempt(req) for req in requests]
+
+  def _prepare_rollout_retry(
+      self,
+      request_id: str,
+      method_name: str | None,
+      args: tuple[Any, ...],
+      kwargs: dict[str, Any],
+      retries: int,
+  ) -> tuple[str, tuple[Any, ...], dict[str, Any]]:
+    """Bumps rollout_attempt and rebuilds RolloutRequest + request_id on failover."""
+    del method_name, retries
+    requests = kwargs["requests"]
+    if len(requests) != 1 or not isinstance(
+        requests[0], datatypes.RolloutRequest
+    ):
+      raise ValueError(
+          "Expected single RolloutRequest in rollout retry kwargs, got"
+          f" {requests!r}."
+      )
+    rebuilt_req = self._next_rollout_attempt(
+        requests[0], resume=True, base_request_id=request_id
+    )
+    self._dispatched_requests.pop(request_id, None)
+    self._dispatched_requests[rebuilt_req.request_id] = rebuilt_req
+    tracker = self._submit_trackers.pop(request_id, None)
+    if tracker is not None:
+      tracker[0] = rebuilt_req.request_id
+      self._submit_trackers[rebuilt_req.request_id] = tracker
+    new_kwargs = dict(kwargs)
+    new_kwargs["requests"] = [rebuilt_req]
+    return rebuilt_req.request_id, args, new_kwargs
+
   async def dispatch_rollout_requests(
       self,
       requests: Sequence[datatypes.RolloutRequest],
@@ -584,7 +761,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     Returns:
       The list of dispatched `request_id` strings.
     """
-    requests = self._build_rollout_requests(requests)
+    requests = self._assign_rollout_attempts(
+        self._build_rollout_requests(requests)
+    )
     targets = self._registry.targets(
         datatypes.Role.ROLLOUT,
         statuses=(worker_registry.AdmissionStatus.ACTIVE,),
@@ -635,18 +814,12 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         self._last_routed_actor,
     )
 
-    await asyncio.gather(*(
-        self._rollout_session.submit(
-            req.request_id,
-            "generate",
-            requests=[req],
-            route_key=req.traj_id,
-            preferred_actor=actor,
-        )
+    dispatched_ids = await asyncio.gather(*(
+        self._submit_tracked_rollout(req, preferred_actor=actor)
         for req, actor in zip(requests, target_actors, strict=True)
     ))
 
-    return [r.request_id for r in requests]
+    return list(dispatched_ids)
 
   def _build_rollout_requests(
       self,
@@ -671,7 +844,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
               " 'prompt_id'."
           )
         rollout_reqs.append(p)
-        req_task_names.append("")
+        req_task_names.append(str((p.metadata or {}).get("task_name", "")))
         continue
 
       if (
@@ -817,32 +990,137 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       )
     return await self.dispatch_rollout_requests(rollout_reqs)
 
+  async def _submit_tracked_rollout(
+      self,
+      req: datatypes.RolloutRequest,
+      *,
+      preferred_actor: remote_execution.ActorHandle | None = None,
+  ) -> str:
+    """Submits `req` while cleaning only its own (possibly retried) tracking ID."""
+    tracker = [req.request_id]
+    self._dispatched_requests[req.request_id] = req
+    self._submit_trackers[req.request_id] = tracker
+    try:
+      return await self._rollout_session.submit(
+          req.request_id,
+          "generate",
+          requests=[req],
+          route_key=req.traj_id,
+          preferred_actor=preferred_actor,
+      )
+    except BaseException:
+      self._dispatched_requests.pop(tracker[0], None)
+      raise
+    finally:
+      self._submit_trackers.pop(tracker[0], None)
+
+  async def _handle_attempt_collision(
+      self,
+      tracked_req: datatypes.RolloutRequest,
+      collision_resubmits: list[datatypes.RolloutRequest],
+  ) -> datatypes.TrajectoryItem | None:
+    """Enforces attempt/collision caps or queues a bumped retry."""
+    if (
+        self._max_total_attempts is not None
+        and self._trajectory_store is not None
+    ):
+      try:
+        attempt_ids = await asyncio.to_thread(
+            self._trajectory_store.get_attempt_ids, tracked_req.traj_id
+        )
+      except NotImplementedError:
+        attempt_ids = ()
+      if len(attempt_ids) >= self._max_total_attempts:
+        self._collision_retries.pop(tracked_req.traj_id, None)
+        return startup_recovery.make_failed_tombstone(
+            tracked_req.prompt_id,
+            tracked_req.group_index,
+            tracked_req.metadata,
+            error_message=(
+                f"Exceeded max_total_attempts={self._max_total_attempts}"
+            ),
+        )
+    max_collision_retries = (
+        self._max_total_attempts - 1
+        if self._max_total_attempts is not None
+        else _DEFAULT_MAX_COLLISION_RETRIES
+    )
+    self._collision_retries[tracked_req.traj_id] += 1
+    if self._collision_retries[tracked_req.traj_id] > max_collision_retries:
+      self._collision_retries.pop(tracked_req.traj_id, None)
+      return startup_recovery.make_failed_tombstone(
+          tracked_req.prompt_id,
+          tracked_req.group_index,
+          tracked_req.metadata,
+          error_message=(
+              f"Exceeded max collision retries ({max_collision_retries})"
+          ),
+      )
+    collision_resubmits.append(
+        self._next_rollout_attempt(tracked_req, resume=True)
+    )
+    return None
+
+  async def _process_polled_response(
+      self,
+      it: Any,
+      tracked_req: datatypes.RolloutRequest | None,
+      collision_resubmits: list[datatypes.RolloutRequest],
+  ) -> datatypes.TrajectoryItem | None:
+    """Converts one worker response, handling control statuses and staging refs."""
+    if isinstance(it, dict):
+      it = datatypes.RolloutResponse(**it)
+    if not isinstance(it, datatypes.RolloutResponse) or it.status not in (
+        datatypes.RolloutStatus.SUPERSEDED,
+        datatypes.RolloutStatus.ATTEMPT_COLLISION,
+    ):
+      traj_item = _response_to_trajectory_item(it)
+      if tracked_req is not None:
+        self._collision_retries.pop(tracked_req.traj_id, None)
+      ref = traj_item.routed_experts_ref
+      if ref is not None:
+        self._unreleased_staged_refs[(ref.worker_id, ref.instance_id)] += 1
+      return traj_item
+    if it.status == datatypes.RolloutStatus.SUPERSEDED:
+      await self._verify_orch_epoch("rollout_superseded")
+      raise StaleOrchestratorError(
+          f"Received unexpected SUPERSEDED for request {it.request_id!r}"
+          f" while orch_epoch={self._orch_epoch} is still current."
+      )
+    if tracked_req is None:
+      raise RuntimeError(
+          f"ATTEMPT_COLLISION for untracked request {it.request_id!r}."
+      )
+    return await self._handle_attempt_collision(
+        tracked_req, collision_resubmits
+    )
+
   async def poll_rollouts(
       self, timeout_s: float = remote_execution.LONG_POLL_TIMEOUT_S
   ) -> list[datatypes.TrajectoryItem]:
     """Concurrently long-polls completed rollout responses across all workers."""
     completed: list[datatypes.TrajectoryItem] = []
-    for res, exc in await self._rollout_session.poll_completed(
+    collision_resubmits: list[datatypes.RolloutRequest] = []
+    polled = await self._rollout_session.poll_completed_with_ids(
         timeout_s=timeout_s
-    ):
+    )
+    for request_id, res, exc in polled:
+      tracked_req = self._dispatched_requests.pop(request_id, None)
       if exc is not None:
+        logging.error(
+            "Rollout request %r failed terminally: %s", request_id, exc
+        )
         raise exc
       if res is None:
         continue
-      items = res if isinstance(res, list) else [res]
-      for it in items:
-        if isinstance(it, dict):
-          it = datatypes.RolloutResponse(**it)
-        traj_item = _response_to_trajectory_item(it)
-        ref = traj_item.routed_experts_ref
-        if ref is not None:
-          self._unreleased_staged_refs[(ref.worker_id, ref.instance_id)] += 1
-        logging.debug(
-            "Received rollout response (prompt_id=%s, group_index=%d).",
-            traj_item.prompt_id,
-            traj_item.group_index,
+      for it in res if isinstance(res, list) else [res]:
+        item = await self._process_polled_response(
+            it, tracked_req, collision_resubmits
         )
-        completed.append(traj_item)
+        if item is not None:
+          completed.append(item)
+    for rebuilt in collision_resubmits:
+      await self._submit_tracked_rollout(rebuilt)
     self._fault_tolerance_manager.check_rollout_capacity()
     return completed
 
@@ -870,15 +1148,13 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     if not requests:
       return []
 
-    results = await asyncio.gather(
-        *(
-            self._rollout_session.route(req.traj_id).asubmit(
-                "generate",
-                requests=[req],
-            )
-            for req in requests
+    results = await asyncio.gather(*(
+        self._rollout_session.route(req.traj_id).asubmit(
+            "generate",
+            requests=[req],
         )
-    )
+        for req in requests
+    ))
     raw_items = [
         item
         for sublist in results
@@ -944,6 +1220,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       apply_optimizer: bool = True,
   ) -> Any:
     """Executes atomic gradient accumulation / update on TrainerWorker."""
+    await self._verify_orch_epoch("train_step")
     worker = self._role_handle(role)
     if worker is None:
       raise ValueError(f"No trainer worker registered for role {role}")
@@ -997,6 +1274,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         await asyncio.shield(prior)
     finally:
       inflight_set.difference_update(prior_fwd_bwd)
+    await self._verify_orch_epoch("train_step_update")
     train_step, metrics = await self._invoke_worker(worker, "update")
     return {
         "fwd_bwd": fwd_bwd_result,
@@ -1152,10 +1430,13 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       role: datatypes.Role = datatypes.Role.ACTOR,
       sync_weights: bool = True,
       policy_version: int | None = None,
+      *,
+      min_policy_version: int | None = None,
       **kwargs: Any,
   ) -> int | None:
     """Bootstraps the rollout-visible policy state before step 0."""
     del kwargs
+    await self._verify_orch_epoch("prepare_rollout_policy")
     trainer = self._role_handle(role)
     if trainer is None:
       raise ValueError(f"No trainer worker registered for role {role}")
@@ -1164,11 +1445,19 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
 
     if not sync_weights:
       return None
+    if self._orch_epoch > 0:
+      # Restarted orchestrators abort stale pre-crash state on surviving
+      # workers before re-syncing restored checkpoint weights and dispatching
+      # Goal 2 recovery rollouts, while preserving Relay staging liveness
+      # bounds already configured by `bind_engine`.
+      await self.clear_all_staged_routed_experts(reset_liveness_config=False)
     target_policy_version = (
         self._policy_version if policy_version is None else policy_version
     )
     return await self.sync_weights(
-        role=role, policy_version=target_policy_version
+        role=role,
+        policy_version=target_policy_version,
+        min_policy_version=min_policy_version,
     )
 
   def routed_experts_spec(
@@ -1451,15 +1740,21 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         if not ok:
           self._evicted_release_skips_total += len(ref_ids)
 
-  async def clear_all_staged_routed_experts(self) -> None:
+  async def clear_all_staged_routed_experts(
+      self, *, reset_liveness_config: bool = True
+  ) -> None:
     """Abandons in-flight rollouts and clears staged routing on workers."""
     self._rollout_epoch += 1
+    self._dispatched_requests.clear()
+    self._submit_trackers.clear()
+    self._collision_retries.clear()
     await self._rollout_session.abandon_in_flight()
     self._unreleased_staged_refs.clear()
-    self._staging_worst_case_bytes = None
-    self._required_staging_slots = 0
-    self._staging_overcommit_factor = 1.0
-    self._fault_tolerance_manager.set_staging_slot_floor(None, 0)
+    if reset_liveness_config:
+      self._staging_worst_case_bytes = None
+      self._required_staging_slots = 0
+      self._staging_overcommit_factor = 1.0
+      self._fault_tolerance_manager.set_staging_slot_floor(None, 0)
     targets = self._registry.targets(
         datatypes.Role.ROLLOUT, statuses=_WEIGHT_SYNC_DESTINATION_STATUSES
     )
@@ -1483,10 +1778,12 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       policy_version: int | None = None,
       *,
       min_retained_policy_version: int | None = None,
+      min_policy_version: int | None = None,
       source_prepared: asyncio.Event | None = None,
   ) -> int:
     """Runs one weight sync round through the coordinator."""
     del role, target_roles
+    await self._verify_orch_epoch("sync_weights")
     if self._weight_sync_coordinator is None:
       raise RuntimeError(
           "sync_weights needs a coordinator; construct the engine with"
@@ -1506,6 +1803,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         policy_version=next_policy_version,
         destination_statuses=_WEIGHT_SYNC_DESTINATION_STATUSES,
         min_retained_policy_version=min_retained_policy_version,
+        min_policy_version=min_policy_version,
         source_prepared=source_prepared,
     )
     for r in result.workers:
@@ -1550,6 +1848,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       force: bool = False,
   ) -> Any:
     """Requests the trainer worker for `role` to save a checkpoint."""
+    await self._verify_orch_epoch("save_checkpoint")
     worker = self._role_handle(role)
     if worker is None:
       raise ValueError(f"No trainer worker registered for role {role}")
@@ -1615,8 +1914,14 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
 
     self._restored_checkpoint_metadata = dict(metadata)
     recorded_version = metadata.get("policy_version")
-    has_off_policy_state = (
-        "committed_prompt_ids" in metadata or "skipped_prompt_ids" in metadata
+    has_off_policy_state = any(
+        key in metadata
+        for key in (
+            "committed_prompt_ids",
+            "skipped_prompt_ids",
+            "committed_traj_ids",
+            "permanently_dropped_traj_ids",
+        )
     )
     if has_off_policy_state and recorded_version is not None:
       restored_policy_version = int(recorded_version)
@@ -1647,5 +1952,8 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
   async def close(self) -> None:
     """Closes the rollout execution session and cancels any pending polling tasks."""
     self._inflight_fwd_bwd.clear()
+    self._dispatched_requests.clear()
+    self._submit_trackers.clear()
+    self._collision_retries.clear()
     self._fault_tolerance_manager.set_staging_slot_floor(None, 0)
     await self._rollout_session.close()

@@ -61,6 +61,7 @@ from tunix.rl.infra.orchestrator import otel_events
 from tunix.rl.infra.orchestrator import payload_builder
 from tunix.rl.infra.orchestrator import relay_coordinator
 from tunix.rl.infra.orchestrator import rl_engine_interface
+from tunix.rl.infra.orchestrator import startup_recovery
 from tunix.rl.infra.orchestrator import step_telemetry
 from tunix.rl.infra.queue import trajectory_queue_manager
 from tunix.sft import metrics_logger as metrics_logger_lib
@@ -915,9 +916,8 @@ class StandardRLProgram(RLProgram):
     # per process), since a store's lifetime should span the whole
     # orchestrator process rather than just one program run. This program
     # only uses it; close() below does not close it.
-    # TODO(sizhi): Wire active trajectory store reads/writes in pipeline stages
-    # in follow-up CLs.
     self._trajectory_store = trajectory_store
+    self._startup_recovery_plan = startup_recovery.StartupRecoveryPlan()
     self.metrics_prefix = metrics_prefix
     self.mode = mode if isinstance(mode, Mode) else Mode(mode)
     self._otel_event_logs = otel_events.OrchestratorEventLogger(
@@ -980,6 +980,7 @@ class StandardRLProgram(RLProgram):
               ordered_q.next_batch_idx - int(self._inflight_sync is not None)
           ),
           full_batch_size=self.full_batch_size,
+          persist_checkpoint_state=self._trajectory_store is not None,
       )
     else:
       self.scored_q = FifoGroupQueue.create(
@@ -995,6 +996,7 @@ class StandardRLProgram(RLProgram):
           ),
           full_batch_size=self.full_batch_size,
           out_of_order_resume=True,
+          persist_checkpoint_state=self._trajectory_store is not None,
       )
       self.raw_q = TrajectoryQueueManager.create(
           num_generations=self.num_generations,
@@ -1257,6 +1259,283 @@ class StandardRLProgram(RLProgram):
           policy_version=batch_version,
       )
 
+  async def _plan_startup_recovery(self) -> None:
+    """Metadata-only startup scan for priority resume and completed short-circuit."""
+    if self._trajectory_store is None:
+      self._startup_recovery_plan = startup_recovery.StartupRecoveryPlan()
+      return
+    effective_run_id = (
+        self.engine.run_id if self.engine is not None else "default"
+    )
+    self._startup_recovery_plan = await asyncio.to_thread(
+        startup_recovery.plan_startup_recovery,
+        self._trajectory_store,
+        run_id=effective_run_id,
+        cur_policy_version=self.policy_version,
+        min_policy_version=self.policy_version - self.max_staleness,
+        num_generations=self.num_generations,
+        resume_skip_count=self.dispatch_window.resume_skip_count,
+        committed_prompt_ids=self.dispatch_window.committed_prompt_ids,
+        skipped_prompt_ids=self.dispatch_window.skipped_prompt_ids,
+        committed_traj_ids=self.dispatch_window.committed_traj_ids,
+        permanently_dropped_traj_ids=(
+            self.dispatch_window.permanently_dropped_traj_ids
+        ),
+    )
+    if self._startup_recovery_plan.has_work:
+      logging.info(
+          "Startup trajectory recovery planned: priority_prompts=%d"
+          " completed_prompts=%d other_incomplete_prompts=%d"
+          " complete_candidates=%d.",
+          len(self._startup_recovery_plan.priority_prompt_ids),
+          len(self._startup_recovery_plan.completed_prompt_ids),
+          len(self._startup_recovery_plan.other_incomplete_prompt_ids),
+          len(self._startup_recovery_plan.complete_traj_ids),
+      )
+
+  def _tag_recovery_item(
+      self,
+      dataset_item: _DispatchedPromptItem | None,
+      prompt_idx: int | None,
+      base_meta: dict[str, object] | None = None,
+  ) -> tuple[_DispatchedPromptItem | None, dict[str, int] | None]:
+    """Computes dataset coordinates and tags `dataset_item` / `base_meta`."""
+    if prompt_idx is None:
+      return dataset_item, None
+    coords = tagging.prompt_coordinates(prompt_idx, self.full_batch_size)
+    if base_meta is not None:
+      base_meta.update(coords)
+    tagged = (
+        tagging.tag_prompt(dataset_item, coords)
+        if dataset_item is not None
+        else None
+    )
+    return tagged, coords
+
+  async def _enqueue_rollout_item(
+      self,
+      item: datatypes.TrajectoryItem,
+      *,
+      coordinates: Mapping[str, int] | None = None,
+  ) -> None:
+    """Stamps coordinates, records failed tombstones, and enqueues `item`."""
+    if coordinates is not None:
+      item.metadata.update(coordinates)
+    if not item.is_valid and bool(item.metadata.get("failed_tombstone")):
+      self.dispatch_window.record_permanently_dropped_traj(item)
+    await self.raw_q.put(item)
+
+  async def _dispatch_recovered_prompt(
+      self,
+      prompt_id: str,
+      plan: startup_recovery.StartupRecoveryPlan,
+      *,
+      rehydrated: Mapping[str, datatypes.TrajectoryItem],
+      dataset_by_pid: Mapping[str, tuple[int, _DispatchedPromptItem]],
+      prompt_texts: dict[str, object],
+      defer_complete: set[str] | None = None,
+      deferred_siblings: (
+          list[tuple[str, int, str, dict[str, object], int | None]] | None
+      ) = None,
+  ) -> bool:
+    """Short-circuits completed/dropped trajs and dispatches incomplete ones."""
+    assert self.engine is not None
+    rep_meta = plan.prompt_meta[prompt_id]
+    prompt_idx, dataset_item = dataset_by_pid.get(
+        prompt_id, (startup_recovery.prompt_idx_from_meta(rep_meta), None)
+    )
+    if prompt_idx is None and self.on_prompt_finished is not None:
+      return False
+    base_meta = dict(rep_meta.extra) if rep_meta.extra else {}
+    deferred_set = defer_complete or set()
+    dropped = self.dispatch_window.permanently_dropped_traj_ids
+    skipped = (
+        set(rehydrated) | deferred_set | dropped | set(plan.timeout_traj_ids)
+    )
+    needs_dispatch = any(
+        datatypes.format_traj_id(prompt_id, g) not in skipped
+        for g in range(self.num_generations)
+    )
+    if (
+        needs_dispatch
+        and dataset_item is None
+        and prompt_id not in prompt_texts
+    ):
+      await startup_recovery.ensure_prompt_texts_async(
+          self._trajectory_store,
+          [prompt_id],
+          plan,
+          dataset_by_pid,
+          prompt_texts,
+      )
+      if prompt_id not in prompt_texts:
+        return False
+    if not await self.dispatch_window.admit(prompt_id, prompt_idx=prompt_idx):
+      return False
+    tagged, coordinates = self._tag_recovery_item(
+        dataset_item, prompt_idx, base_meta
+    )
+    live_min_pv = self.trainer_policy_version - self.max_staleness
+    live_max_pv = max(self.policy_version, self.trainer_policy_version)
+    to_enqueue, to_defer, reqs = startup_recovery.partition_prompt_generations(
+        prompt_id=prompt_id,
+        num_generations=self.num_generations,
+        policy_version=self.policy_version,
+        plan=plan,
+        base_meta=base_meta,
+        tagged_dataset_item=tagged,
+        prompt_idx=prompt_idx,
+        prompt_text=prompt_texts.get(prompt_id),
+        rehydrated=rehydrated,
+        dropped_tids=dropped,
+        deferred_set=deferred_set if deferred_siblings is not None else (),
+        default_max_response_length=self.max_response_length,
+        stage_routed_experts=self._relay is not None,
+        min_policy_version=live_min_pv,
+        max_policy_version=live_max_pv,
+    )
+    for item in to_enqueue:
+      await self._enqueue_rollout_item(item, coordinates=coordinates)
+    if deferred_siblings is not None:
+      deferred_siblings.extend(to_defer)
+    if reqs:
+      self._in_flight_rollouts += len(reqs)
+      await self.engine.dispatch_rollout_requests(reqs)
+    return True
+
+  async def _flush_deferred_siblings(
+      self,
+      plan: startup_recovery.StartupRecoveryPlan,
+      deferred_siblings: list[
+          tuple[str, int, str, dict[str, object], int | None]
+      ],
+      prompt_texts: dict[str, object],
+      *,
+      dataset_by_pid: Mapping[str, tuple[int, _DispatchedPromptItem]],
+      traj_ids: Sequence[str] | None = None,
+  ) -> dict[str, datatypes.TrajectoryItem]:
+    """Rehydrates completed candidates and flushes deferred Phase 1 siblings."""
+    assert self.engine is not None
+    rehydrated = await startup_recovery.rehydrate_completed_items_async(
+        self._trajectory_store,
+        plan.complete_traj_ids if traj_ids is None else traj_ids,
+        require_logprobs=bool(self.algo_config.use_rollout_logps),
+        require_routed_experts=self._rollout_returns_routed_experts,
+        require_topk=bool(self.algo_config.score_centering),
+    )
+    missing_pids = [
+        pid for pid, _, tid, _, _ in deferred_siblings if tid not in rehydrated
+    ]
+    if missing_pids:
+      await startup_recovery.ensure_prompt_texts_async(
+          self._trajectory_store,
+          missing_pids,
+          plan,
+          dataset_by_pid,
+          prompt_texts,
+      )
+    fallback_reqs: list[datatypes.RolloutRequest] = []
+    for prompt_id, g, tid, base_meta, prompt_idx in deferred_siblings:
+      ds_entry = dataset_by_pid.get(prompt_id)
+      ds_item = ds_entry[1] if ds_entry is not None else None
+      tagged, coords = self._tag_recovery_item(ds_item, prompt_idx)
+      if tid in rehydrated:
+        await self._enqueue_rollout_item(rehydrated[tid], coordinates=coords)
+        continue
+      if ds_item is None and prompt_id not in prompt_texts:
+        await self._enqueue_rollout_item(
+            startup_recovery.make_failed_tombstone(
+                prompt_id,
+                g,
+                base_meta,
+                error_message="Missing prompt payload during startup recovery",
+            ),
+            coordinates=coords,
+        )
+        continue
+      fallback_reqs.append(
+          startup_recovery.build_recovery_request(
+              prompt_id=prompt_id,
+              group_index=g,
+              num_generations=self.num_generations,
+              policy_version=self.policy_version,
+              prompt_text=prompt_texts.get(prompt_id),
+              base_meta=base_meta,
+              tagged_dataset_item=tagged,
+              default_max_response_length=self.max_response_length,
+              stage_routed_experts=self._relay is not None,
+              resume=True,
+          )
+      )
+    deferred_siblings.clear()
+    if fallback_reqs:
+      self._in_flight_rollouts += len(fallback_reqs)
+      await self.engine.dispatch_rollout_requests(fallback_reqs)
+    return rehydrated
+
+  async def _dispatch_buffered_prompt(
+      self,
+      prompt_idx: int,
+      prompt_id: Hashable,
+      normalized_item: _DispatchedPromptItem,
+  ) -> None:
+    """Admits and dispatches one buffered unwritten dataset item in order."""
+    if await self.dispatch_window.admit(prompt_id, prompt_idx=prompt_idx):
+      coordinates = tagging.prompt_coordinates(prompt_idx, self.full_batch_size)
+      await self._dispatch_wave([(
+          prompt_id,
+          coordinates,
+          tagging.tag_prompt(normalized_item, coordinates),
+      )])
+    else:
+      self._notify_prompt_finished(prompt_idx)
+
+  async def _maybe_handle_recovered_prompt(
+      self,
+      prompt_idx: int,
+      prompt_id: Hashable,
+      normalized_item: _DispatchedPromptItem,
+      plan: startup_recovery.StartupRecoveryPlan,
+      recovered_prompt_ids: set[str],
+      dataset_by_pid: dict[str, tuple[int, _DispatchedPromptItem]],
+      pending: list[_PendingPrompt],
+  ) -> bool:
+    """Handles already-recovered or lazily discovered prompts in main loop."""
+    pid_str = str(prompt_id)
+    if pid_str in recovered_prompt_ids:
+      self.dispatch_window.register_prompt_index(prompt_idx, prompt_id)
+      return True
+    if pid_str not in plan.prompt_meta:
+      return False
+    if pending:
+      await self._dispatch_wave(pending)
+      pending.clear()
+    dataset_by_pid[pid_str] = (prompt_idx, normalized_item)
+    prompt_texts = dict(plan.prompt_texts)
+    late_deferred: list[tuple[str, int, str, dict[str, object], int | None]] = (
+        []
+    )
+    if not await self._dispatch_recovered_prompt(
+        pid_str,
+        plan,
+        rehydrated={},
+        dataset_by_pid=dataset_by_pid,
+        prompt_texts=prompt_texts,
+        defer_complete=set(plan.complete_traj_ids),
+        deferred_siblings=late_deferred,
+    ):
+      self._notify_prompt_finished(prompt_idx)
+    elif late_deferred:
+      await self._flush_deferred_siblings(
+          plan,
+          late_deferred,
+          prompt_texts,
+          dataset_by_pid=dataset_by_pid,
+          traj_ids=[tid for _, _, tid, _, _ in late_deferred],
+      )
+    recovered_prompt_ids.add(pid_str)
+    return True
+
   async def rollout_dispatch_stage(self) -> None:
     """Stage 1A: Dispatches rollout requests across workers asynchronously.
 
@@ -1276,22 +1555,77 @@ class StandardRLProgram(RLProgram):
       )
 
     pending: list[_PendingPrompt] = []
+    normalize = functools.partial(
+        _normalize_prompt_item, max_response_length=self.max_response_length
+    )
     try:
-      async for prompt_idx, prompt_item in dataset_utils.iter_dataset_async(
+      dataset_iter = dataset_utils.iter_dataset_async(
           self.dataset,
           skip_count=self.dispatch_window.dataset_skip_count,
           prefetch_size=max(1, self.full_batch_size),
           on_skip=self.on_prompt_finished,
+      )
+      max_scan = (
+          max(
+              self.full_batch_size * (self.max_staleness + 2),
+              len(self._startup_recovery_plan.prompt_meta) * 2,
+          )
+          + len(self.dispatch_window.committed_prompt_ids)
+          + len(self.dispatch_window.skipped_prompt_ids)
+      )
+      dataset_by_pid, buffered_items = (
+          await startup_recovery.prefetch_recovery_dataset_items(
+              self._startup_recovery_plan,
+              dataset_iter,
+              normalize_fn=normalize,
+              max_scan=max_scan,
+              skip_count=self.dispatch_window.dataset_skip_count,
+          )
+      )
+      plan = self._startup_recovery_plan
+      recovered_prompt_ids, consumed_buffered = (
+          await startup_recovery.run_startup_recovery_phases(
+              plan=plan,
+              prompt_arrival=(self.group_order == GroupOrder.PROMPT_ARRIVAL),
+              full_batch_size=self.full_batch_size,
+              dataset_by_pid=dataset_by_pid,
+              can_admit_fn=lambda: self.dispatch_window.can_admit,
+              flush_deferred_fn=functools.partial(
+                  self._flush_deferred_siblings,
+                  plan,
+                  dataset_by_pid=dataset_by_pid,
+              ),
+              dispatch_prompt_fn=self._dispatch_recovered_prompt,
+              buffered_items=buffered_items,
+              dispatch_buffered_fn=self._dispatch_buffered_prompt,
+          )
+      )
+      async for (
+          prompt_idx,
+          prompt_id,
+          normalized_item,
+      ) in startup_recovery.iter_after_prefetch(
+          buffered_items,
+          dataset_iter,
+          normalize_fn=normalize,
+          skip_buffered_indices=consumed_buffered,
       ):
-        prompt_id, normalized_item = _normalize_prompt_item(
-            prompt_idx, prompt_item, self.max_response_length
-        )
+        if await self._maybe_handle_recovered_prompt(
+            prompt_idx,
+            prompt_id,
+            normalized_item,
+            plan,
+            recovered_prompt_ids,
+            dataset_by_pid,
+            pending,
+        ):
+          continue
         # The window can fill while this loop waits for the dataset (starting
         # a weight sync holds back one batch), so flush before `admit()` parks.
         if pending and not self.dispatch_window.can_admit:
           await self._dispatch_wave(pending)
           pending = []
-        if await self.dispatch_window.admit(prompt_id):
+        if await self.dispatch_window.admit(prompt_id, prompt_idx=prompt_idx):
           coordinates = tagging.prompt_coordinates(
               prompt_idx, self.full_batch_size
           )
@@ -1326,7 +1660,7 @@ class StandardRLProgram(RLProgram):
         if isinstance(completed, list) and completed:
           self._in_flight_rollouts -= len(completed)
           for item in completed:
-            await self.raw_q.put(item)
+            await self._enqueue_rollout_item(item)
     finally:
       # NB: We currently assume it's safe to silently drop partial groups upon EOF.
       await self.raw_q.close()
@@ -2371,10 +2705,11 @@ class StandardRLProgram(RLProgram):
     assert self.engine is not None
     # On-policy the trainer waits for the commit, so no early signal is needed.
     source_prepared = asyncio.Event() if self.max_staleness > 0 else None
+    next_version = self.policy_version + 1
     min_retained: int | None = None
     if self._relay is not None:
       min_retained = relay_coordinator.min_retained_policy_version(
-          self.policy_version + 1,
+          next_version,
           max_staleness=self.max_staleness,
           max_version_span=self.max_version_span,
       )
@@ -2382,6 +2717,7 @@ class StandardRLProgram(RLProgram):
         self.engine.sync_weights(
             role=datatypes.Role.ACTOR,
             min_retained_policy_version=min_retained,
+            min_policy_version=next_version - self.max_staleness,
             source_prepared=source_prepared,
         )
     )
@@ -2980,7 +3316,10 @@ class StandardRLProgram(RLProgram):
             role=datatypes.Role.ACTOR,
             sync_weights=True,
             policy_version=self.policy_version,
+            min_policy_version=self.policy_version - self.max_staleness,
         )
+
+      await self._plan_startup_recovery()
 
       train_task = asyncio.create_task(self.train_stage())
       tasks = [

@@ -18,16 +18,22 @@ Adapts `Sampler` + `RolloutRequest` + `RolloutConfig` to a
 `TrajectoryCollectEngine` call and returns a `TrajectoryItem`.
 """
 
+import asyncio
+from collections.abc import Awaitable
 import contextlib
 import time
 from typing import Any, Callable, Collection, List, Mapping, Optional, Sequence
 from absl import logging
 import numpy as np
 from tunix.rl.agentic.agents import agent_types
+from tunix.rl.agentic.environments import base_environment
+from tunix.rl.agentic.trajectory import rehydration
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.common import otel_events
 from tunix.rl.common import otel_registry
+from tunix.rl.common import timeouts as timeouts_lib
+from tunix.rl.rollout import attempt_recovery
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.rl.rollout import sampler_turn
@@ -85,6 +91,46 @@ def response_budget_facts(
   return min(raw_length, max_response_length), clipped
 
 
+def convert_token_dict(
+    request: datatypes.RolloutRequest,
+    rl_traj: dict[str, Any],
+    *,
+    return_logprobs: bool,
+    eos_ids: Collection[int] = (),
+    sampler_time_s: float | None = None,
+) -> agent_types.TrajectoryItem:
+  """Converts a Token-mode dict into a `TrajectoryItem`."""
+  if not isinstance(rl_traj, dict):
+    raise TypeError(
+        f"Expected rl_traj to be a dict, got {type(rl_traj).__name__}"
+    )
+  if sampler_time_s is not None:
+    rl_traj["sampler_time_s"] = sampler_time_s
+  # Without sampler logprobs the inner engine fills in zeros; drop them so
+  # payload building rejects them when `use_rollout_logps` is set.
+  if not return_logprobs:
+    rl_traj["old_logprobs"] = None
+  metadata = dict(request.metadata or {})
+  metadata.pop("env_config", None)
+  metadata["prompt_id"] = request.prompt_id
+  metadata["group_index"] = request.group_index
+  metadata["status"] = rl_traj.get("status", "")
+  EpisodeRunner._annotate_response_budget_metadata(  # pylint: disable=protected-access
+      request.traj_id,
+      request.max_response_length,
+      eos_ids,
+      rl_traj,
+      metadata,
+  )
+  return agent_types.TrajectoryItem(
+      prompt_id=request.prompt_id,
+      group_index=request.group_index,
+      start_step=0,
+      traj=rl_traj,
+      metadata=metadata,
+  )
+
+
 class EpisodeRunner:
   """Runs one rollout episode by wrapping a `TrajectoryCollectEngine`.
 
@@ -105,9 +151,17 @@ class EpisodeRunner:
       chat_parser: Any,
       config: base_rollout.RolloutConfig,
       policy_version_fn: Callable[[], int] | None = None,
-      trajectory_store: Optional[store.TrajectoryWriter] = None,
+      trajectory_store: Optional[store.TrajectoryStore[Any]] = None,
       max_prompt_length: int | None = None,
       event_logger: otel_events.OtelEventLogger | None = None,
+      preflight: attempt_recovery.PreflightDecision | None = None,
+      recover_timeout_s: float = 30.0,
+      env_reset_factory: Callable[[], base_environment.BaseTaskEnv] | None = (
+          None
+      ),
+      policy_version_bounds_fn: (
+          Callable[[], tuple[int | None, int | None]] | None
+      ) = None,
   ):
     if (
         sampler is None
@@ -128,6 +182,15 @@ class EpisodeRunner:
     self.tokenizer = tokenizer
     self.chat_parser = chat_parser
     self.trajectory_store = trajectory_store
+    self._preflight = preflight
+    self._policy_version_bounds_fn = policy_version_bounds_fn
+    self._recover_timeout_s = timeouts_lib.validate_positive_finite(
+        recover_timeout_s, name="recover_timeout_s"
+    )
+    self._env_reset_factory = env_reset_factory
+    self._own_attempt = store.encode_attempt(
+        request.orch_epoch, request.rollout_attempt
+    )
     self.config: base_rollout.RolloutConfig = config
     self.max_prompt_length: int | None = max_prompt_length
     self.is_cancelled: bool = False
@@ -175,6 +238,7 @@ class EpisodeRunner:
                 "top_k": config.top_k,
                 "max_tokens_to_generate": config.max_tokens_to_generate,
             },
+            attempt=self._own_attempt,
         )
       except Exception:  # pylint: disable=broad-exception-caught
         logging.warning(
@@ -302,6 +366,7 @@ class EpisodeRunner:
       res: sampler_lib.SamplingResponse,
       *,
       turn_idx: int,
+      is_turn0: bool,
   ) -> base_rollout.RolloutOutput:
     """Validates `SamplingResponse` and converts it to `RolloutOutput`."""
     err_msg = sampler_lib.sampling_response_error_message(res)
@@ -316,7 +381,7 @@ class EpisodeRunner:
       )
     if (
         self.max_prompt_length is not None
-        and turn_idx == 0
+        and is_turn0
         and prompt_len > self.max_prompt_length
     ):
       raise ValueError(
@@ -343,9 +408,161 @@ class EpisodeRunner:
         ),
     )
 
-  async def run_episode(self) -> agent_types.TrajectoryItem:
+  async def _resolve_recover_result(
+      self,
+      preflight: attempt_recovery.PreflightDecision,
+      *,
+      deferred_envs: list[object],
+  ) -> base_environment.RecoverResult:
+    """Runs `env.recover()` with timeout isolation and deferred env cleanup."""
+    old_env = self.env
+    recover_fut, abandon_env = attempt_recovery.start_guarded_recover(
+        asyncio.get_running_loop(), old_env, preflight, self._own_attempt
+    )
+    try:
+      done, _ = await asyncio.wait(
+          {recover_fut}, timeout=self._recover_timeout_s
+      )
+    except BaseException:
+      if not recover_fut.done():
+        abandon_env()
+        deferred_envs.append(old_env)
+      elif not recover_fut.cancelled():
+        _ = recover_fut.exception()
+      raise
+    if not done:
+      abandon_env()
+      deferred_envs.append(old_env)
+      logging.warning(
+          "[EpisodeRunner] env.recover() timed out after %.1fs for %s"
+          " (attempt=%d); discarding timed-out env.",
+          self._recover_timeout_s,
+          self.traj_id,
+          self._own_attempt,
+      )
+      if self._env_reset_factory is None:
+        raise TimeoutError(
+            f"env.recover() timed out after {self._recover_timeout_s:.1f}s for"
+            f" {self.traj_id} (attempt={self._own_attempt}) with no"
+            " env_reset_factory."
+        )
+      self.env = self._env_reset_factory()
+      return base_environment.RecoverResult(
+          outcome=base_environment.RecoveryOutcome.CLEAN_RESET,
+          keep_steps=0,
+          rung="recover_timeout_clean_reset",
+      )
+    return recover_fut.result()
+
+  async def _replace_rejected_env(self, deferred_envs: list[object]) -> None:
+    """Closes a dirty recovered env and replaces `self.env` before reset."""
+    old_env = self.env
+    deferred_envs.append(old_env)
+    await asyncio.to_thread(old_env.close)
+    if self._env_reset_factory is None:
+      raise RuntimeError(
+          f"Rejected recovered prefix for {self.traj_id} requires"
+          " env_reset_factory to create a clean environment."
+      )
+    self.env = self._env_reset_factory()
+
+  async def _prepare_resume_state(
+      self,
+  ) -> tuple[
+      agent_types.Trajectory | None,
+      tuple[Any, dict[str, Any], float] | None,
+      datatypes.RolloutResponse | None,
+  ]:
+    """Runs Stage 3a `env.recover()` and Stage 3b durable commit + sweep."""
+    if not self.request.resume or self.trajectory_store is None:
+      return None, None, None
+    preflight = self._preflight or attempt_recovery.PreflightDecision()
+    deferred_envs: list[object] = []
+    try:
+      recover_res = await self._resolve_recover_result(
+          preflight, deferred_envs=deferred_envs
+      )
+      if recover_res.outcome == base_environment.RecoveryOutcome.SUPERSEDED:
+        await asyncio.to_thread(self.env.close)
+        return (
+            None,
+            None,
+            attempt_recovery.fenced_response(
+                self.request, datatypes.RolloutStatus.SUPERSEDED
+            ),
+        )
+      min_pv, max_pv = (
+          self._policy_version_bounds_fn()
+          if self._policy_version_bounds_fn is not None
+          else (None, None)
+      )
+      resume_tunix_traj, parent_attempt, keep_steps, env_handle = (
+          attempt_recovery.resolve_recover_prefix(
+              recover_res,
+              preflight,
+              min_policy_version=min_pv,
+              max_policy_version=max_pv,
+          )
+      )
+      initial_reset = attempt_recovery.extract_clean_reset(
+          recover_res, resume_tunix_traj
+      )
+      if initial_reset is None and resume_tunix_traj is None:
+        if recover_res.outcome == base_environment.RecoveryOutcome.RECOVERED:
+          await self._replace_rejected_env(deferred_envs)
+        initial_reset, env_handle = await attempt_recovery.run_clean_reset_env(
+            self.env,
+            env_handle=env_handle,
+            reset_timeout_s=rl_collect_engine.DEFAULT_RESET_TIMEOUT_SECONDS,
+        )
+      elif initial_reset is not None:
+        env_handle = (
+            rehydration.extract_env_handle(self.env, initial_reset[1])
+            or env_handle
+        )
+      elif env_handle is None:
+        # On RECOVERED, an explicit recover() handle wins; fall back to
+        # env.env_handle only when recover() returned none.
+        env_handle = rehydration.extract_env_handle(self.env, None)
+
+      stage3b_fenced = await asyncio.to_thread(
+          attempt_recovery.commit_stage3b_and_sweep,
+          self.trajectory_store,
+          self.env,
+          self.metadata,
+          own_attempt=self._own_attempt,
+          parent_attempt=parent_attempt,
+          keep_steps=keep_steps,
+          env_handle=env_handle,
+      )
+      if stage3b_fenced is not None:
+        return (
+            None,
+            None,
+            attempt_recovery.fenced_response(self.request, stage3b_fenced),
+        )
+      return resume_tunix_traj, initial_reset, None
+    except BaseException:
+      if not any(e is self.env for e in deferred_envs):
+        await asyncio.to_thread(self.env.close)
+      raise
+
+  async def run_episode(
+      self,
+  ) -> agent_types.TrajectoryItem | datatypes.RolloutResponse:
     """Executes multi-turn agentic rollout episode and returns TrajectoryItem."""
+    if not self.agent or not self.env:
+      raise RuntimeError(
+          "EpisodeRunner requires valid registered agent and env instances"
+          " to run an episode."
+      )
     self._turn_executor.reset()
+    resume_traj, initial_reset, early_response = (
+        await self._prepare_resume_state()
+    )
+    if early_response is not None:
+      self.is_done = True
+      return early_response
     sample_turn = 0
     lineage_ctx = lineage.extract_lineage(self.request.metadata)
 
@@ -362,7 +579,20 @@ class EpisodeRunner:
       del env
       nonlocal sample_turn
       turn_idx = sample_turn
+      is_turn0 = turn_idx == 0 and resume_traj is None
       sample_turn += 1
+      if (
+          self.max_prompt_length is not None
+          and turn_idx == 0
+          and resume_traj is not None
+          and resume_traj.prompt_length is not None
+          and resume_traj.prompt_length > self.max_prompt_length
+      ):
+        raise ValueError(
+            f"Turn-0 prompt length ({resume_traj.prompt_length} tokens) for"
+            f" {self.traj_id} exceeds configured max_prompt_length"
+            f" ({self.max_prompt_length})."
+        )
       max_tokens = self.config.max_tokens_to_generate
       if max_generation_steps is not None:
         max_tokens = min(max_tokens, max_generation_steps)
@@ -381,17 +611,28 @@ class EpisodeRunner:
       )
       # Check after `_sample_with_events` returns so its `finally:` block has
       # already emitted `sample_done(ok=False)` before failing the episode.
-      return self._build_turn_output(res, turn_idx=turn_idx)
+      return self._build_turn_output(res, turn_idx=turn_idx, is_turn0=is_turn0)
 
-    if not self.agent or not self.env:
-      raise RuntimeError(
-          "EpisodeRunner requires valid registered agent and env instances"
-          " to run an episode."
-      )
+    return await self._execute_collect_loop(
+        model_call=model_call,
+        lineage_ctx=lineage_ctx,
+        resume_traj=resume_traj,
+        initial_reset=initial_reset,
+    )
+
+  async def _execute_collect_loop(
+      self,
+      *,
+      model_call: Callable[..., Awaitable[base_rollout.RolloutOutput]],
+      lineage_ctx: lineage.LineageContext | None,
+      resume_traj: agent_types.Trajectory | None,
+      initial_reset: tuple[Any, dict[str, Any], float] | None = None,
+  ) -> agent_types.TrajectoryItem:
+    """Runs `TrajectoryCollectEngine` and converts the Token-mode result."""
     inner_engine = rl_collect_engine.TrajectoryCollectEngine(
         agent=self.agent,
         env=self.env,
-        model_call=model_call,  # pyrefly: ignore[bad-argument-type]
+        model_call=model_call,
         tokenizer=self.tokenizer,
         chat_parser=self.chat_parser,
         max_response_length=self.max_response_length,
@@ -404,6 +645,8 @@ class EpisodeRunner:
         routed_experts_encode_mode=self.config.routed_experts_encode_mode,
         routed_experts_num_experts=self.config.routed_experts_num_experts,
         env_op_span=self._make_env_op_span(lineage_ctx),
+        resume_trajectory=resume_traj,
+        initial_reset=initial_reset,
     )
     self._inner_engine = inner_engine
     if self.is_paused:
@@ -419,67 +662,42 @@ class EpisodeRunner:
         rl_traj, sampler_time_s=self._turn_executor.sampler_time_s
     )
 
-  def _annotate_response_budget(
-      self, rl_traj: Mapping[str, Any], metadata: dict[str, Any]
+  @staticmethod
+  def _annotate_response_budget_metadata(
+      traj_id: str,
+      max_response_length: int | None,
+      eos_ids: Collection[int],
+      rl_traj: Mapping[str, Any],
+      metadata: dict[str, Any],
   ) -> None:
-    """Records whether this rollout was truncated by the response budget.
-
-    Written here rather than by the consumer because only the producer knows
-    the budget actually enforced: `max_response_length` is read per request,
-    and `DistributedRLEngine` lets a dataset item override the default.
-
-    Sets two keys in `metadata`, both computed by `response_budget_facts`:
-      * `clipped`: reached the budget without stopping on a configured EOS.
-      * `raw_length`: response tokens including env/tool turns, clamped to the
-        budget (the rLLM/VERL `response_length` convention).
-
-    Both are left unset when no budget was enforced, no EOS id is known, or
-    there is no token stream, so consumers can tell "not truncated" from
-    "unknown". Each of those skips warns once, because an absent metric is
-    otherwise indistinguishable from a zero one on a dashboard. An empty stream
-    is annotated rather than skipped: it is a rollout that produced nothing,
-    and keeps its place in the group denominator.
-
-    TODO(tunix-dev): Prefer `TrajectoryStatus.MAX_CONTEXT_LIMIT_REACHED`, which
-    already reaches the consumer via `traj["status"]`, over this last-token
-    heuristic. Deferred because that status is not EOS-aware and is evaluated
-    per turn, so adopting it would shift the reported metric. Note
-    `finish_reason` exists only on the sampler responses here; agentic has
-    never had such a field.
-
-    Args:
-      rl_traj: Token-mode trajectory mapping, read-only.
-      metadata: TrajectoryItem metadata dictionary to annotate in place.
-    """
+    """Records `clipped` and `raw_length` metadata (warning once on skip)."""
     skipped = "Not annotating clipped/raw_length for rollout %s: %s."
-    if self.max_response_length is None:
+    if max_response_length is None:
       logging.log_first_n(
           logging.WARNING,
           skipped,
           1,
-          self.traj_id,
+          traj_id,
           "the request carries no max_response_length, so no budget was"
           " enforced",
       )
       return
-    if self.max_response_length <= 0:
-      # A non-positive budget is a misconfiguration rather than "no budget":
-      # every rollout would score as having reached it.
+    if max_response_length <= 0:
       logging.log_first_n(
           logging.WARNING,
           skipped,
           1,
-          self.traj_id,
-          f"max_response_length is {self.max_response_length!r}, which is"
-          " not a usable budget",
+          traj_id,
+          f"max_response_length is {max_response_length!r}, which is not a"
+          " usable budget",
       )
       return
-    if not self.eos_ids:
+    if not eos_ids:
       logging.log_first_n(
           logging.WARNING,
           skipped,
           1,
-          self.traj_id,
+          traj_id,
           "no eos_tokens are configured in RolloutConfig, so termination"
           " cannot be detected",
       )
@@ -490,16 +708,27 @@ class EpisodeRunner:
           logging.WARNING,
           skipped,
           1,
-          self.traj_id,
+          traj_id,
           "the trajectory carries no conversation_tokens",
       )
       return
-
     raw_length, clipped = response_budget_facts(
-        tokens, self.max_response_length, self.eos_ids
+        tokens, max_response_length, eos_ids
     )
     metadata["raw_length"] = raw_length
     metadata["clipped"] = clipped
+
+  def _annotate_response_budget(
+      self, rl_traj: dict[str, Any], metadata: dict[str, Any]
+  ) -> None:
+    """Records `raw_length` and `clipped` for this runner's request."""
+    self._annotate_response_budget_metadata(
+        self.traj_id,
+        self.request.max_response_length,
+        self.eos_ids,
+        rl_traj,
+        metadata,
+    )
 
   def _convert_to_trajectory(
       self,
@@ -508,37 +737,12 @@ class EpisodeRunner:
       sampler_time_s: float | None = None,
   ) -> agent_types.TrajectoryItem:
     """Converts internal Token-mode rollout trajectory to agent_types.TrajectoryItem."""
-    if not isinstance(rl_traj, dict):
-      raise TypeError(
-          f"Expected rl_traj to be a dict, got {type(rl_traj).__name__}"
-      )
-    if sampler_time_s is not None:
-      rl_traj["sampler_time_s"] = sampler_time_s
-    # Without sampler logprobs the inner engine fills in zeros; drop them so
-    # payload building rejects them when `use_rollout_logps` is set.
-    if not self.config.return_logprobs:
-      rl_traj["old_logprobs"] = None
-
-    # Metadata carries only request-scoped context. Everything about the
-    # episode itself stays on `traj`, which is the single source of truth and
-    # matches how `agentic_grpo_learner` consumes rollouts. Mirroring episode
-    # fields here previously let the copy drift from the original: the mirrored
-    # reward was read instead of the real one, and the mirrored text held the
-    # whole conversation rather than the model's answer.
-    metadata = dict(self.request.metadata or {})
-    metadata.pop("env_config", None)
-    metadata["prompt_id"] = self.request.prompt_id
-    metadata["group_index"] = self.request.group_index
-    metadata["status"] = rl_traj.get("status", "")
-
-    self._annotate_response_budget(rl_traj, metadata)
-
-    return agent_types.TrajectoryItem(
-        prompt_id=self.request.prompt_id,
-        group_index=self.request.group_index,
-        start_step=0,
-        traj=rl_traj,
-        metadata=metadata,
+    return convert_token_dict(
+        self.request,
+        rl_traj,
+        return_logprobs=self.config.return_logprobs,
+        eos_ids=self.eos_ids,
+        sampler_time_s=sampler_time_s,
     )
 
   def pause(self) -> None:
