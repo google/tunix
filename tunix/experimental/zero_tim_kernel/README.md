@@ -177,10 +177,10 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     `(b.T @ a.T).T`, which are not bitwise equal on TPU MXU) depending on
     `M = B * T`.
 *   **Implementation (`pallas_matmul.py`, `padded_matmul.py`, `pallas_norm_matmul.py`, `model_contracts.py`, `canonical_vjp.py`)**:
-    *   `pallas_matmul.matmul`: fixes the contraction order to `BK = 256` blocks
-        accumulated left to right in `f32` with a single `bf16` store at the
-        final `K` step (default `BM = 128, BN = 256`; `block_m`, `block_n`, and
-        `k_steps` are bitwise neutral).
+    *   `pallas_matmul.matmul`: fixes the contraction sub-block width to
+        `dot_k` (default `BK = 256`) accumulated left to right in `f32` with a
+        single `bf16` store at the final `K` step (default `BM = 128, BN = 256`;
+        `block_m`, `block_n`, and `block_k` are bitwise neutral).
     *   `model_contracts.py` & `padded_matmul.matmul`: enforces per-model,
         per-TP tile contracts (`round_up(K, block_k)` zero-padding; an
         unaligned `N` runs a partial last `block_n` column block instead of a

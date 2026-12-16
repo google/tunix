@@ -79,7 +79,7 @@ class TilePolicyTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       pallas_matmul.adaptive_row_bucket(8, 0)
 
-  def test_block_k_is_never_changed(self):
+  def test_dot_k_is_never_changed(self):
     for tiles in pallas_matmul.CONTRACT_TILES:
       for m in (128, 256, 384, 512):
         for n in (256, 512, 640, 1024, 1280, 2560, 38144):
@@ -101,10 +101,18 @@ class TilePolicyTest(parameterized.TestCase):
     self.assertEqual(launches, [("canon_matmul_bm128_bn128_bk256", (2, 8, 2))])
     _, launches = _launches(
         lambda: pallas_matmul.matmul(
-            x[:8], y, interpret=True, block_m=8, block_n=256, block_k=256
+            x[:8], y, interpret=True, block_m=8, block_n=256, block_k=512
         )
     )
-    self.assertEqual(launches, [("canon_matmul_bm8_bn1024_bk256", (1, 1, 2))])
+    self.assertEqual(
+        launches, [("canon_matmul_bm8_bn1024_bk256_ks2", (1, 1, 1))]
+    )
+    _, launches = _launches(
+        lambda: pallas_matmul.matmul(x, y, interpret=True, block_k=512)
+    )
+    self.assertEqual(
+        launches, [("canon_matmul_bm256_bn1024_bk256_ks2", (1, 1, 1))]
+    )
 
 
 class MatmulNumericsTest(parameterized.TestCase):
@@ -191,32 +199,32 @@ class MatmulNumericsTest(parameterized.TestCase):
     )
     test_utils.assert_bitwise_equal(jitted, eager)
 
-  def test_block_k_controls_numerics_while_block_m_and_n_are_neutral(self):
+  def test_dot_k_controls_numerics_while_block_m_and_n_are_neutral(self):
     rng = np.random.default_rng(7)
     x = test_utils.random_bf16(rng, (256, 256))
     y = test_utils.random_bf16(rng, (256, 256))
     # Put canceling large terms at k=0 (first 128-slice) and k=128 (second
-    # 128-slice): with block_k=256 the single dot cancels k=0 and k=128 before
-    # k=129..255 are accumulated, whereas with block_k=128 the second slice
+    # 128-slice): with dot_k=256 the single dot cancels k=0 and k=128 before
+    # k=129..255 are accumulated, whereas with dot_k=128 the second slice
     # accumulates k=128..255 starting from -256 (swamping low mantissa bits)
     # before adding to the first slice.
     x = x.at[:, 0].set(jnp.bfloat16(16.0)).at[:, 128].set(jnp.bfloat16(16.0))
     y = y.at[0, :].set(jnp.bfloat16(16.0)).at[128, :].set(jnp.bfloat16(-16.0))
 
     ref_bm128_bn256_bk256 = pallas_matmul.matmul(
-        x, y, interpret=True, block_m=128, block_n=256, block_k=256
+        x, y, interpret=True, block_m=128, block_n=256, dot_k=256
     )
     bm256_bn128_bk256 = pallas_matmul.matmul(
-        x, y, interpret=True, block_m=256, block_n=128, block_k=256
+        x, y, interpret=True, block_m=256, block_n=128, dot_k=256
     )
     bk128 = pallas_matmul.matmul(
-        x, y, interpret=True, block_m=128, block_n=256, block_k=128
+        x, y, interpret=True, block_m=128, block_n=256, block_k=128, dot_k=128
     )
 
-    # Output tiles (BM, BN) only partition which tile writes which output
+    # Output blocks (BM, BN) only partition which block writes which output
     # submatrix: they are 100% bitwise neutral even on ill-conditioned inputs.
     test_utils.assert_bitwise_equal(bm256_bn128_bk256, ref_bm128_bn256_bk256)
-    # Contraction tile BK changes the K-reduction grouping and therefore drifts.
+    # Contraction sub-block dot_k changes the K-reduction grouping and drifts.
     self.assertFalse(
         np.array_equal(
             np.asarray(bk128.view(jnp.uint16)),
@@ -234,9 +242,27 @@ class MatmulValidationTest(parameterized.TestCase):
       ("k_not_tiled", (128, 200), (200, 256), {}),
       ("n_not_tiled", (128, 256), (256, 200), {}),
       ("non_positive_tile", (128, 256), (256, 256), {"block_m": 0}),
-      ("non_positive_k_steps", (128, 256), (256, 256), {"k_steps": 0}),
-      ("negative_k_steps", (128, 256), (256, 256), {"k_steps": -1}),
-      ("k_not_multiple_of_k_slab", (128, 512), (512, 256), {"k_steps": 4}),
+      ("non_positive_block_k", (128, 256), (256, 256), {"block_k": 0}),
+      ("non_positive_dot_k", (128, 256), (256, 256), {"dot_k": 0}),
+      ("negative_dot_k", (128, 256), (256, 256), {"dot_k": -1}),
+      (
+          "block_k_smaller_than_dot_k",
+          (128, 256),
+          (256, 256),
+          {"block_k": 128, "dot_k": 256},
+      ),
+      (
+          "k_not_multiple_of_block_k",
+          (128, 512),
+          (512, 256),
+          {"block_k": 1024, "dot_k": 256},
+      ),
+      (
+          "block_k_not_multiple_of_dot_k",
+          (128, 512),
+          (512, 256),
+          {"block_k": 512, "dot_k": 192},
+      ),
   )
   def test_rejects(self, x_shape, y_shape, kwargs):
     x = jnp.zeros(x_shape, jnp.bfloat16)
@@ -309,33 +335,37 @@ class MatmulValidationTest(parameterized.TestCase):
       self.assertGreater(grid[1], 1)
 
   @parameterized.named_parameters(
-      ("nn_ks2", 128, 1024, 2, False, False),
-      ("nn_ks4_ragged", 8, 1100, 4, True, False),
-      ("nt_ks4_ragged", 16, 1100, 4, True, True),
-      ("nt_ks8", 256, 2048, 8, False, True),
+      ("nn_bk512", 128, 1024, 2, False, False),
+      ("nn_bk1024_ragged", 8, 1100, 4, True, False),
+      ("nt_bk1024_ragged", 16, 1100, 4, True, True),
+      ("nt_bk2048", 256, 2048, 8, False, True),
   )
-  def test_k_steps_matches_one_block_per_step_bitwise(
+  def test_wide_block_k_matches_one_dot_per_block_bitwise(
       self, m, n, k_steps, ragged, transposed
   ):
     rng = np.random.default_rng(m + n + k_steps)
     x = test_utils.random_bf16(rng, (m, 2048))
     y = test_utils.random_bf16(rng, (2048, n), scale=0.05)
     rhs = y.T if transposed else y
-    tiles = dict(block_m=min(m, 128), block_n=1024, block_k=256)
     common = dict(
-        interpret=True, ragged_n=ragged, rhs_transposed=transposed, **tiles
+        interpret=True,
+        ragged_n=ragged,
+        rhs_transposed=transposed,
+        block_m=min(m, 128),
+        block_n=1024,
+        dot_k=256,
     )
-    base = pallas_matmul.matmul(x, rhs, **common)
+    base = pallas_matmul.matmul(x, rhs, block_k=256, **common)
     wide, launches = _launches(
-        lambda: pallas_matmul.matmul(x, rhs, k_steps=k_steps, **common)
+        lambda: pallas_matmul.matmul(x, rhs, block_k=256 * k_steps, **common)
     )
     test_utils.assert_bitwise_equal(wide, base)
     ((name, grid),) = launches
     self.assertTrue(name.endswith(f"_ks{k_steps}"), name)
     self.assertEqual(grid[2], 2048 // (256 * k_steps))
 
-  def test_k_steps_preserves_ascending_subblock_order(self):
-    """Canceling terms verify `k_steps` accumulates sub-blocks in order."""
+  def test_wide_block_k_preserves_ascending_dot_order(self):
+    """Canceling terms verify wide `block_k` accumulates `dot_k` slices in order."""
     # Sub-block 0 contributes +2^24, sub-block 1 contributes +0.5 (swamped in
     # f32 against 2^24), and sub-block 2 contributes -2^24: ascending order
     # gives ((2^24 + 0.5) - 2^24) == 0.0, whereas pairing sub-blocks 0 and 2
@@ -359,10 +389,10 @@ class MatmulValidationTest(parameterized.TestCase):
         .set(jnp.bfloat16(-4096.0))
     )
     ks1 = pallas_matmul.matmul(
-        x, y, interpret=True, block_m=128, block_n=256, block_k=256, k_steps=1
+        x, y, interpret=True, block_m=128, block_n=256, block_k=256, dot_k=256
     )
     ks4 = pallas_matmul.matmul(
-        x, y, interpret=True, block_m=128, block_n=256, block_k=256, k_steps=4
+        x, y, interpret=True, block_m=128, block_n=256, block_k=1024, dot_k=256
     )
     test_utils.assert_bitwise_equal(ks4, ks1)
     np.testing.assert_array_equal(np.asarray(ks4, np.float32), 0.0)

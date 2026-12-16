@@ -17,12 +17,12 @@ Why this kernel exists: XLA's `jnp.dot` picks a different tiling/reduction
 strategy per operand shape, so the value of one output row depends on `M` (the
 number of rows in the batch). Decode (`M=1..8`) and prefill/scoring (`M=bucket`)
 therefore disagree by a few ULPs. This kernel fixes the per-element contraction
-order: every output element is `sum_q x[i, q*BK:(q+1)*BK] @
-y[q*BK:(q+1)*BK, j]` accumulated left-to-right in `f32` over `q` and rounded to
-`bf16` exactly once, independently of `M`, of the row position, and of the
-contents of any other row. `block_m` / `block_n` only choose which output tile a
-program writes, so they are bitwise neutral; `block_k` is the only tile that
-enters the numerics and is never changed by `tile_policy`.
+order: every output element is `sum_q lhs[i, q*dot_k:(q+1)*dot_k] @
+rhs[q*dot_k:(q+1)*dot_k, j]` accumulated left-to-right in `f32` over `q` and
+rounded to `bf16` exactly once, independently of `M`, of the row position, and
+of the contents of any other row. `block_m`, `block_n`, and `block_k` are
+bitwise neutral; `dot_k` is the only parameter that enters the numerics and is
+never changed by `tile_policy`.
 """
 
 from __future__ import annotations
@@ -74,149 +74,143 @@ def adaptive_row_bucket(m: int, default_bm: int = BM) -> tuple[int, int]:
 def tile_policy(
     m: int, k: int, n: int, tiles: tuple[int, int, int] = (BM, BN, BK)
 ) -> tuple[int, int, int]:
-  """Returns `(block_m, block_n, block_k)` for an `[m, k] @ [k, n]` bf16 matmul.
+  """Returns `(block_m, block_n, dot_k)` for an `[m, k] @ [k, n]` bf16 matmul.
 
   `block_m` is promoted from `BM` (`128`) to `256` when `m % 256 == 0` (smaller
   adaptive decode `block_m` values are preserved); `block_n` is promoted to the
-  first candidate in `BLOCK_N_CANDIDATES` dividing `n`; `block_k` is kept
+  first candidate in `BLOCK_N_CANDIDATES` dividing `n`; `dot_k` is kept
   unchanged so the per-element accumulation order never changes.
 
   Args:
     m: Rows of the left operand.
     k: Contracted extent (unused; kept for signature parity).
     n: Columns of the right operand.
-    tiles: The caller's `(block_m, block_n, block_k)`.
+    tiles: The caller's `(block_m, block_n, dot_k)`.
 
   Returns:
-    The `(block_m, block_n, block_k)` the kernel runs with.
+    The `(block_m, block_n, dot_k)` the kernel runs with.
   """
   del k
-  block_m, block_n, block_k = tiles
+  block_m, block_n, dot_k = tiles
   if block_m == BM and m % 256 == 0:
     block_m = 256
   for candidate in BLOCK_N_CANDIDATES:
     if n % candidate == 0:
       block_n = candidate
       break
-  return block_m, block_n, block_k
+  return block_m, block_n, dot_k
 
 
 def matmul(
-    x,
-    y,
+    lhs: jax.Array,
+    rhs: jax.Array,
     *,
     interpret: bool = False,
     shape_invariant_numerics: bool = True,
     block_m: int = BM,
     block_n: int = BN,
     block_k: int = BK,
+    dot_k: int = BK,
     ragged_n: bool = False,
     rhs_transposed: bool = False,
-    k_steps: int = 1,
     vmem_limit_bytes: int | None = None,
-):
-  """Computes `bf16 [M, K] @ [K, N]` with fixed `BM/BN/BK` and `f32` accumulation.
+) -> jax.Array:
+  """Computes `bf16 [M, K] @ [K, N]` with fixed contraction width and `f32` acc.
 
   Args:
-    x: `bf16 [M, K]`; `M % block_m == 0` and `K % (block_k * k_steps) == 0`.
-    y: `bf16 [K, N]`, or `bf16 [N, K]` (`y.T` of the right operand) when
+    lhs: `bf16 [M, K]`; `M % block_m == 0` and `K % block_k == 0`.
+    rhs: `bf16 [K, N]`, or `bf16 [N, K]` (`rhs.T` of the right operand) when
       `rhs_transposed`.
     interpret: Run the kernel in Pallas interpret mode (CPU tests).
     shape_invariant_numerics: Mosaic shape-invariant numerics flag.
-    block_m: Row tile (bitwise neutral).
-    block_n: Column tile (bitwise neutral).
-    block_k: Contraction tile (fixes the accumulation order).
+    block_m: Block size along the M (token/row) dimension.
+    block_n: Block size along the N (output) dimension.
+    block_k: Block size along the K (contracting) dimension; must be a multiple
+      of `dot_k`.
+    dot_k: Contraction sub-block size along the K dimension (fixes the
+      accumulation granularity).
     ragged_n: Allow `N % block_n != 0`: the last column block is partial (Pallas
-      pads its out-of-bounds `y` lanes with unspecified values and discards its
-      out-of-bounds stores). Output column `j` only reads column `j` of `y`, so
-      the in-bounds columns are bitwise the result on `y` zero-padded to a
-      multiple of `block_n`, without materializing the pad. `K` is never ragged:
-      out-of-bounds contraction lanes would enter every sum.
-    rhs_transposed: `y` is `[N, K]`: each step reads a `[block_n, block_k]` tile
-      of it and contracts both minor dims, i.e. the same per-element products
-      and the same `block_k`-step f32 accumulation as the `[K, N]` form (bitwise
-      equal on TPU, asserted by the TPU model fingerprints; interpret-mode CPU
-      dots may reorder products within a tile, so CPU tests assert bitwise
-      equality on exact bf16 operands). Lets a caller whose weight is
-      column-major (for XLA's layout assignment) pass `w.T` as a free bitcast
-      instead of paying a row-major relayout copy of `w` per call.
-    k_steps: Contraction sub-blocks per grid step. A step loads a `k_steps *
-      block_k` slab of `x` / `y` and adds its `block_k` sub-block products to
-      the f32 accumulator one by one in ascending order, i.e. the exact
-      `k_steps=1` chain `((acc + p_0) + p_1) + ...` with `k_steps` times fewer
-      grid steps (and DMA descriptors) per output tile. `block_k`, the only tile
-      that enters the numerics, is unchanged.
-    vmem_limit_bytes: Optional Mosaic scoped-VMEM limit for wide tiles.
+      pads its out-of-bounds `rhs` lanes with unspecified values and discards its
+      out-of-bounds stores). `K` is never ragged.
+    rhs_transposed: `rhs` is `[N, K]`: reads `[block_n, block_k]` blocks and
+      contracts both minor dims, avoiding an HBM relayout copy of `rhs.T`.
+    vmem_limit_bytes: Optional Mosaic scoped-VMEM limit for wide blocks.
 
   Returns:
     `bf16 [M, N]`.
   """
-  if x.ndim != 2 or y.ndim != 2:
+  if lhs.ndim != 2 or rhs.ndim != 2:
     raise ValueError(
-        f"pallas_matmul expects rank-2 inputs, got {x.shape}, {y.shape} "
+        f"pallas_matmul expects rank-2 inputs, got {lhs.shape}, {rhs.shape}"
     )
-  m, k = map(int, x.shape)
+  m, k = map(int, lhs.shape)
   if rhs_transposed:
-    n, ky = map(int, y.shape)
+    n, k_rhs = map(int, rhs.shape)
   else:
-    ky, n = map(int, y.shape)
-  if k != ky:
-    raise ValueError(f"pallas_matmul contracted dimensions differ: {k} vs {ky}")
-  if x.dtype != jnp.bfloat16 or y.dtype != jnp.bfloat16:
+    k_rhs, n = map(int, rhs.shape)
+  if k != k_rhs:
     raise ValueError(
-        f"pallas_matmul requires bf16 inputs, got {x.dtype}, {y.dtype} "
+        f"pallas_matmul contracted dimensions differ: {k} vs {k_rhs}"
     )
+  if lhs.dtype != jnp.bfloat16 or rhs.dtype != jnp.bfloat16:
+    raise ValueError(
+        f"pallas_matmul requires bf16 inputs, got {lhs.dtype}, {rhs.dtype}"
+    )
+
   is_adaptive_small_m = (
       MIN_BLOCK_M <= block_m < BM
       and block_m % MIN_BLOCK_M == 0
       and block_m == m
-      and (block_n, block_k) in CONTRACT_NK_TILES
+      and (block_n, dot_k) in CONTRACT_NK_TILES
   )
-  if (block_m, block_n, block_k) in CONTRACT_TILES or is_adaptive_small_m:
+  if (block_m, block_n, dot_k) in CONTRACT_TILES or is_adaptive_small_m:
     # A ragged `N` picks its tiles like the zero-padded `N` it replaces.
     n_tiled = pl.cdiv(n, block_n) * block_n if ragged_n else n
-    block_m, block_n, block_k = tile_policy(
-        m, k, n_tiled, (block_m, block_n, block_k)
-    )
-  if min(block_m, block_n, block_k, k_steps) <= 0:
-    raise ValueError("pallas_matmul block sizes must be positive")
-  k_slab = block_k * k_steps
-  if m % block_m or (n % block_n and not ragged_n) or k % k_slab:
-    raise ValueError(
-        "pallas_matmul shape must divide BM/BN/BK*k_steps="
-        f"{block_m}/{block_n}/{block_k}*{k_steps}, got {(m, k, n)}"
+    block_m, block_n, dot_k = tile_policy(
+        m, k, n_tiled, (block_m, block_n, dot_k)
     )
 
-  def _step(x_blk, y_blk):
+  if min(block_m, block_n, block_k, dot_k) <= 0:
+    raise ValueError("pallas_matmul block sizes must be positive")
+  if block_k % dot_k:
+    raise ValueError(
+        f"pallas_matmul block_k ({block_k}) must divide evenly by dot_k"
+        f" ({dot_k})"
+    )
+  if m % block_m or (n % block_n and not ragged_n) or k % block_k:
+    raise ValueError(
+        "pallas_matmul shape must divide block_m/block_n/block_k="
+        f"{block_m}/{block_n}/{block_k}, got {(m, k, n)}"
+    )
+
+  k_steps = block_k // dot_k
+
+  def _dot(lhs_blk, rhs_blk):
     if rhs_transposed:
       return jax.lax.dot_general(
-          x_blk,
-          y_blk,
+          lhs_blk,
+          rhs_blk,
           (((1,), (1,)), ((), ())),
           precision=jax.lax.Precision.DEFAULT,
           preferred_element_type=jnp.float32,
       )
     return jnp.dot(
-        x_blk,
-        y_blk,
+        lhs_blk,
+        rhs_blk,
         precision=jax.lax.Precision.DEFAULT,
         preferred_element_type=jnp.float32,
     )
 
-  def _kernel(x_ref, y_ref, out_ref, acc_ref):
+  def _kernel(lhs_ref, rhs_ref, out_ref, acc_ref):
     @pl.when(pl.program_id(2) == 0)
     def _init():
       acc_ref[...] = jnp.zeros_like(acc_ref)
 
-    if k_steps == 1:
-      acc_ref[...] = acc_ref[...] + _step(x_ref[...], y_ref[...])
-    else:
-      # Ascending `block_k` sub-blocks, one f32 add each (the `k_steps=1`
-      # chain).
-      for s in range(k_steps):
-        cols = pl.ds(s * block_k, block_k)
-        y_blk = y_ref[:, cols] if rhs_transposed else y_ref[cols, :]
-        acc_ref[...] = acc_ref[...] + _step(x_ref[:, cols], y_blk)
+    # Ascending `dot_k` sub-blocks, one f32 add each (the `k_steps=1` chain).
+    for s in range(k_steps):
+      k_slice = pl.ds(s * dot_k, dot_k)
+      rhs_blk = rhs_ref[:, k_slice] if rhs_transposed else rhs_ref[k_slice, :]
+      acc_ref[...] = acc_ref[...] + _dot(lhs_ref[:, k_slice], rhs_blk)
 
     @pl.when(pl.program_id(2) == pl.num_programs(2) - 1)
     def _finalize():
@@ -228,13 +222,13 @@ def matmul(
       grid_spec=pltpu.PrefetchScalarGridSpec(
           num_scalar_prefetch=0,
           in_specs=[
-              pl.BlockSpec((block_m, k_slab), lambda i, _j, q: (i, q)),
-              pl.BlockSpec((block_n, k_slab), lambda _i, j, q: (j, q))
+              pl.BlockSpec((block_m, block_k), lambda i, _j, q: (i, q)),
+              pl.BlockSpec((block_n, block_k), lambda _i, j, q: (j, q))
               if rhs_transposed
-              else pl.BlockSpec((k_slab, block_n), lambda _i, j, q: (q, j)),
+              else pl.BlockSpec((block_k, block_n), lambda _i, j, q: (q, j)),
           ],
           out_specs=pl.BlockSpec((block_m, block_n), lambda i, j, _q: (i, j)),
-          grid=(m // block_m, pl.cdiv(n, block_n), k // k_slab),
+          grid=(m // block_m, pl.cdiv(n, block_n), k // block_k),
           scratch_shapes=[pltpu.VMEM((block_m, block_n), jnp.float32)],
       ),
       compiler_params=pltpu.CompilerParams(
@@ -246,7 +240,7 @@ def matmul(
       interpret=interpret,
       name=(
           f"canon_matmul{'_nt' if rhs_transposed else ''}"
-          f"_bm{block_m}_bn{block_n}_bk{block_k}"
+          f"_bm{block_m}_bn{block_n}_bk{dot_k}"
           + (f"_ks{k_steps}" if k_steps != 1 else "")
       ),
-  )(x, y)
+  )(lhs, rhs)
