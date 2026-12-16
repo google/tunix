@@ -121,6 +121,76 @@ class PackItemInvariantTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "routed_experts"):
       _item([1], [2], routed=np.zeros((2, 4), dtype=np.int16))
 
+  def test_rejects_unpaired_or_invalid_topk(self):
+    with self.assertRaisesRegex(ValueError, "set together"):
+      packing.PackItem(
+          prompt_ids=np.array([1], dtype=np.int32),
+          completion_ids=np.array([2], dtype=np.int32),
+          completion_mask=np.array([1.0], dtype=np.float32),
+          advantages=np.array([1.0], dtype=np.float32),
+          old_topk_token_ids=np.array([[2, 3]], dtype=np.int32),
+      )
+    with self.assertRaisesRegex(ValueError, "set together"):
+      packing.PackItem(
+          prompt_ids=np.array([1], dtype=np.int32),
+          completion_ids=np.array([2], dtype=np.int32),
+          completion_mask=np.array([1.0], dtype=np.float32),
+          advantages=np.array([1.0], dtype=np.float32),
+          old_topk_logps=np.array([[-0.5, -1.0]], dtype=np.float32),
+      )
+    for ids, logps, msg in (
+        (
+            np.array([2, 3], dtype=np.int32),
+            np.array([[-0.5, -1.0]], dtype=np.float32),
+            "2D numpy array",
+        ),
+        (
+            np.zeros((2, 2), dtype=np.int32),
+            np.zeros((2, 2), dtype=np.float32),
+            "2D numpy array",
+        ),
+        (
+            np.zeros((1, 0), dtype=np.int32),
+            np.zeros((1, 0), dtype=np.float32),
+            "2D numpy array",
+        ),
+        (
+            np.zeros((1, 2), dtype=np.int32),
+            np.zeros((1, 3), dtype=np.float32),
+            "does not match",
+        ),
+    ):
+      with self.subTest(msg=msg, ids_shape=ids.shape, logps_shape=logps.shape):
+        with self.assertRaisesRegex(ValueError, msg):
+          packing.PackItem(
+              prompt_ids=np.array([1], dtype=np.int32),
+              completion_ids=np.array([2], dtype=np.int32),
+              completion_mask=np.array([1.0], dtype=np.float32),
+              advantages=np.array([1.0], dtype=np.float32),
+              old_topk_token_ids=ids,
+              old_topk_logps=logps,
+          )
+
+  def test_normalizes_topk_dtype_and_contiguity(self):
+    ids_f = np.asfortranarray(np.array([[2, 3], [4, 5]], dtype=np.int64))
+    logps_f = np.asfortranarray(
+        np.array([[-0.1, -1.0], [-0.2, -1.5]], dtype=np.float64)
+    )
+    item = packing.PackItem(
+        prompt_ids=np.array([1], dtype=np.int32),
+        completion_ids=np.array([2, 4], dtype=np.int32),
+        completion_mask=np.array([1.0, 1.0], dtype=np.float32),
+        advantages=np.array([0.5, 0.5], dtype=np.float32),
+        old_topk_token_ids=ids_f,
+        old_topk_logps=logps_f,
+    )
+    assert item.old_topk_token_ids is not None
+    assert item.old_topk_logps is not None
+    self.assertEqual(item.old_topk_token_ids.dtype, np.int32)
+    self.assertEqual(item.old_topk_logps.dtype, np.float32)
+    self.assertTrue(item.old_topk_token_ids.flags.c_contiguous)
+    self.assertTrue(item.old_topk_logps.flags.c_contiguous)
+
 
 class PackCarriedFieldsTest(absltest.TestCase):
 
@@ -1468,6 +1538,275 @@ class PadTopKTest(absltest.TestCase):
     self.assertTrue(np.isneginf(logps[1]).all())
     with self.assertRaisesRegex(ValueError, "top-k logprobs"):
       packing.pad_topk([None], [None], [2], max_length=4, k=2)
+
+  def test_pack_core_preserves_topk_and_validates(self):
+    item_a = packing.PackItem(
+        prompt_ids=np.array([1], dtype=np.int32),
+        completion_ids=np.array([3, 4], dtype=np.int32),
+        completion_mask=np.array([1.0, 1.0], dtype=np.float32),
+        advantages=np.array([0.5, 0.5], dtype=np.float32),
+        old_topk_token_ids=np.array([[3, 9], [4, 8]], dtype=np.int32),
+        old_topk_logps=np.array([[-0.1, -2.0], [-0.2, -1.5]], dtype=np.float32),
+    )
+    item_b = packing.PackItem(
+        prompt_ids=np.array([5], dtype=np.int32),
+        completion_ids=np.array([6], dtype=np.int32),
+        completion_mask=np.array([1.0], dtype=np.float32),
+        advantages=np.array([-0.5], dtype=np.float32),
+        old_topk_token_ids=np.array([[6, 7]], dtype=np.int32),
+        old_topk_logps=np.array([[-0.3, -1.2]], dtype=np.float32),
+    )
+    # item_a (len 3) sits at [0:3] with completion at [1:3]; index 3 is a
+    # 1-token alignment gap; item_b (len 2) sits at [4:6] with completion at
+    # [5:6].
+    for use_cpp in (True, False):
+      with self.subTest(use_cpp=use_cpp), _packing_backend(use_cpp):
+        (chunk,) = packing.pack_core(
+            [item_a, item_b],
+            budget=10,
+            pack_size=1,
+            segment_alignment_boundary=4,
+        )
+        row = chunk[0]
+        assert (
+            row.old_topk_token_ids is not None
+            and row.old_topk_logps is not None
+        )
+        np.testing.assert_array_equal(row.old_topk_token_ids[:1], 0)
+        np.testing.assert_array_equal(
+            row.old_topk_token_ids[1:3], [[3, 9], [4, 8]]
+        )
+        np.testing.assert_array_equal(row.old_topk_token_ids[3:5], 0)
+        np.testing.assert_array_equal(row.old_topk_token_ids[5:6], [[6, 7]])
+        np.testing.assert_array_equal(row.old_topk_token_ids[6:], 0)
+        self.assertTrue(np.isneginf(row.old_topk_logps[:1]).all())
+        np.testing.assert_allclose(
+            row.old_topk_logps[1:3], [[-0.1, -2.0], [-0.2, -1.5]]
+        )
+        self.assertTrue(np.isneginf(row.old_topk_logps[3:5]).all())
+        np.testing.assert_allclose(row.old_topk_logps[5:6], [[-0.3, -1.2]])
+        self.assertTrue(np.isneginf(row.old_topk_logps[6:]).all())
+
+        # With pad_position="start", shift=4 moves [0:6] -> [4:10], leaving
+        # [0:4] and the alignment gap at [7:8] padded with 0 / -inf.
+        (start_chunk,) = packing.pack_core(
+            [item_a, item_b],
+            budget=10,
+            pack_size=1,
+            segment_alignment_boundary=4,
+            pad_position="start",
+            pad_align=4,
+        )
+        start_row = start_chunk[0]
+        assert (
+            start_row.old_topk_token_ids is not None
+            and start_row.old_topk_logps is not None
+        )
+        np.testing.assert_array_equal(start_row.old_topk_token_ids[:5], 0)
+        np.testing.assert_array_equal(
+            start_row.old_topk_token_ids[5:7], [[3, 9], [4, 8]]
+        )
+        np.testing.assert_array_equal(start_row.old_topk_token_ids[7:9], 0)
+        np.testing.assert_array_equal(
+            start_row.old_topk_token_ids[9:10], [[6, 7]]
+        )
+        self.assertTrue(np.isneginf(start_row.old_topk_logps[:5]).all())
+        np.testing.assert_allclose(
+            start_row.old_topk_logps[5:7], [[-0.1, -2.0], [-0.2, -1.5]]
+        )
+        self.assertTrue(np.isneginf(start_row.old_topk_logps[7:9]).all())
+        np.testing.assert_allclose(
+            start_row.old_topk_logps[9:10], [[-0.3, -1.2]]
+        )
+
+    assert packing._packing_ext is not None
+    chunks_with_bins, leftovers = packing.pack_chunks_with_bins_fast(
+        [item_a, item_b],
+        carried=(),
+        budget=10,
+        pack_size=1,
+        max_segments=4,
+        pad_id=0,
+        segment_alignment_boundary=4,
+    )
+    self.assertEqual(leftovers, [])
+    self.assertLen(chunks_with_bins, 1)
+    fast_chunk, _ = chunks_with_bins[0]
+    with _packing_backend(False):
+      (py_chunk,) = packing.pack_core(
+          [item_a, item_b],
+          budget=10,
+          pack_size=1,
+          segment_alignment_boundary=4,
+      )
+    np.testing.assert_array_equal(
+        fast_chunk.old_topk_token_ids, py_chunk.old_topk_token_ids
+    )
+    np.testing.assert_array_equal(
+        fast_chunk.old_topk_logps, py_chunk.old_topk_logps
+    )
+
+  def test_cpp_topk_parity_edge_cases_and_validation(self):
+    self.assertIsNotNone(packing._packing_ext)
+    empty_comp = packing.PackItem(
+        prompt_ids=np.array([1, 2], dtype=np.int32),
+        completion_ids=np.zeros(0, dtype=np.int32),
+        completion_mask=np.zeros(0, dtype=np.float32),
+        advantages=np.zeros(0, dtype=np.float32),
+        old_topk_token_ids=np.zeros((0, 2), dtype=np.int32),
+        old_topk_logps=np.zeros((0, 2), dtype=np.float32),
+    )
+    with_routed = packing.PackItem(
+        prompt_ids=np.array([7], dtype=np.int32),
+        completion_ids=np.array([8, 9], dtype=np.int32),
+        completion_mask=np.array([1.0, 1.0], dtype=np.float32),
+        advantages=np.array([1.0, -1.0], dtype=np.float32),
+        routed_experts=np.arange(3 * 2 * 2, dtype=np.int16).reshape(3, 2, 2),
+        old_topk_token_ids=np.array([[8, 1], [9, 2]], dtype=np.int32),
+        old_topk_logps=np.array([[-0.2, -1.1], [-0.4, -0.9]], dtype=np.float32),
+    )
+    # Empty bin + zero-completion item + routed_experts + alignment + start pad.
+    bins = [[], [empty_comp, with_routed]]
+    with _packing_backend(True):
+      cpp_chunk = packing.pack_chunk(
+          bins,
+          budget=12,
+          pad_id=0,
+          carried=(),
+          segment_alignment_boundary=4,
+          pad_position="start",
+          pad_align=4,
+      )
+      cpp_empty = packing.pack_chunk([[]], budget=4, pad_id=0, carried=())
+    with _packing_backend(False):
+      py_chunk = packing.pack_chunk(
+          bins,
+          budget=12,
+          pad_id=0,
+          carried=(),
+          segment_alignment_boundary=4,
+          pad_position="start",
+          pad_align=4,
+      )
+    self.assertIsNone(cpp_empty.old_topk_token_ids)
+    self.assertIsNone(cpp_empty.old_topk_logps)
+    np.testing.assert_array_equal(
+        cpp_chunk.old_topk_token_ids, py_chunk.old_topk_token_ids
+    )
+    np.testing.assert_array_equal(
+        cpp_chunk.old_topk_logps, py_chunk.old_topk_logps
+    )
+    np.testing.assert_array_equal(
+        cpp_chunk.routed_experts, py_chunk.routed_experts
+    )
+
+    # Multi-row chunk >= MIN_PARALLEL_BYTES (4 MiB) exercises ParallelFor.
+    rng = np.random.default_rng(0)
+    big_items = []
+    for _ in range(8):
+      c_len = 32768
+      p_len = 8192
+      big_items.append(
+          packing.PackItem(
+              prompt_ids=rng.integers(1, 100, size=p_len, dtype=np.int32),
+              completion_ids=rng.integers(1, 100, size=c_len, dtype=np.int32),
+              completion_mask=np.ones(c_len, dtype=np.float32),
+              advantages=np.ones(c_len, dtype=np.float32),
+              old_topk_token_ids=rng.integers(
+                  0, 100, size=(c_len, 4), dtype=np.int32
+              ),
+              old_topk_logps=-rng.random(size=(c_len, 4)).astype(np.float32),
+          )
+      )
+    with _packing_backend(True):
+      (cpp_big,) = packing.pack_core(big_items, budget=49152, pack_size=8)
+    with _packing_backend(False):
+      (py_big,) = packing.pack_core(big_items, budget=49152, pack_size=8)
+    np.testing.assert_array_equal(
+        cpp_big.old_topk_token_ids, py_big.old_topk_token_ids
+    )
+    np.testing.assert_array_equal(cpp_big.old_topk_logps, py_big.old_topk_logps)
+
+    # C++ rejects mixed present/absent and width mismatch (including leftovers).
+    no_topk = packing.PackItem(
+        prompt_ids=np.array([1], dtype=np.int32),
+        completion_ids=np.array([2, 3], dtype=np.int32),
+        completion_mask=np.ones(2, dtype=np.float32),
+        advantages=np.ones(2, dtype=np.float32),
+    )
+    wide = packing.PackItem(
+        prompt_ids=np.array([1], dtype=np.int32),
+        completion_ids=np.array([2, 3], dtype=np.int32),
+        completion_mask=np.ones(2, dtype=np.float32),
+        advantages=np.ones(2, dtype=np.float32),
+        old_topk_token_ids=np.zeros((2, 3), dtype=np.int32),
+        old_topk_logps=np.zeros((2, 3), dtype=np.float32),
+    )
+    with self.assertRaisesRegex(ValueError, "missing at indices"):
+      packing.pack_chunks_with_bins_fast(
+          [with_routed, no_topk],
+          carried=(),
+          budget=4,
+          pack_size=1,
+          max_segments=2,
+          pad_id=0,
+          segment_alignment_boundary=1,
+      )
+    with self.assertRaisesRegex(ValueError, "width"):
+      packing.pack_chunks_with_bins_fast(
+          [with_routed, wide],
+          carried=(),
+          budget=4,
+          pack_size=1,
+          max_segments=2,
+          pad_id=0,
+          segment_alignment_boundary=1,
+      )
+    # Leftover-only mismatch (min_buffered_tokens keeps both unplaced).
+    with self.assertRaisesRegex(ValueError, "width"):
+      packing.pack_chunks_with_bins_fast(
+          [with_routed, wide],
+          carried=(),
+          budget=10,
+          pack_size=1,
+          max_segments=2,
+          pad_id=0,
+          segment_alignment_boundary=1,
+          min_buffered_tokens=100,
+      )
+
+    # Direct C++ pack_chunk_fast rejects malformed top-k on mutated PackItem.
+    def _bad_item(bad_ids, bad_logps):
+      it = packing.PackItem(
+          prompt_ids=np.array([1], dtype=np.int32),
+          completion_ids=np.array([2, 3], dtype=np.int32),
+          completion_mask=np.ones(2, dtype=np.float32),
+          advantages=np.ones(2, dtype=np.float32),
+      )
+      object.__setattr__(it, "old_topk_token_ids", bad_ids)
+      object.__setattr__(it, "old_topk_logps", bad_logps)
+      return it
+
+    valid_ids = np.zeros((2, 2), dtype=np.int32)
+    valid_lp = np.zeros((2, 2), dtype=np.float32)
+    for bad_ids, bad_lp, err_pat in (
+        (valid_ids, None, "set together"),
+        (None, valid_lp, "set together"),
+        (np.zeros((2,), dtype=np.int32), valid_lp, "2D"),
+        (np.zeros((3, 2), dtype=np.int32), valid_lp, "shape"),
+        (
+            np.zeros((2, 0), dtype=np.int32),
+            np.zeros((2, 0), dtype=np.float32),
+            "k >= 1",
+        ),
+        (np.zeros((2, 3), dtype=np.int32), valid_lp, "does not match"),
+        (np.zeros((2, 2), dtype=np.int64), valid_lp, "int32"),
+        (valid_ids, np.zeros((2, 2), dtype=np.float64), "float32"),
+    ):
+      with self.assertRaisesRegex(ValueError, err_pat):
+        packing._packing_ext.pack_chunk_fast(
+            [[_bad_item(bad_ids, bad_lp)]], [], 4, 0, 1, None, False, 1
+        )
 
 
 def _random_bins(rng, *, budget, segment_alignment_boundary, pack_size):

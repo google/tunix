@@ -1901,6 +1901,82 @@ class ShardedLogpsHeadTest(parameterized.TestCase):
       self.assertNotEqual(entropy_np[row, shift + 1], 0.0)
       self.assertTrue(np.any(dh_np[row, shift] != 0.0))
 
+  @parameterized.parameters(
+      dict(return_entropy=False, chunk_size=5, diff_entropy=False),
+      dict(return_entropy=True, chunk_size=5, diff_entropy=False),
+      dict(return_entropy=True, chunk_size=8, diff_entropy=True),
+  )
+  def test_packed_topk_matches_chunked_head_with_context_parallel(
+      self, return_entropy, chunk_size, diff_entropy
+  ):
+    rng = np.random.default_rng(123)
+    tokens = jnp.asarray(rng.integers(0, _V, size=(_B, _T)), dtype=jnp.int32)
+    # Include the sampled token and a duplicate candidate to exercise
+    # scatter-add accumulation across axis -1.
+    other = jnp.asarray(rng.integers(0, _V, size=(_B, _T, 2)), dtype=jnp.int32)
+    topk_ids = jnp.concatenate(
+        [tokens[..., None], other, other[..., :1]], axis=-1
+    )
+    seg_ids = jnp.ones((_B, _T), dtype=jnp.int32)
+    seg_pos = jnp.broadcast_to(jnp.arange(_T, dtype=jnp.int32), (_B, _T))
+    w_tok = jnp.asarray(rng.normal(size=(_B, _T)), dtype=jnp.float32)
+    w_topk = jnp.asarray(rng.normal(size=(_B, _T, 4)), dtype=jnp.float32)
+    w_ent = jnp.asarray(rng.normal(size=(_B, _T)), dtype=jnp.float32)
+
+    model = _HeadOnly(jnp.float32)
+    graphdef, state = nnx.split(model)
+    batch_axes = ('data', 'fsdp', 'expert')
+    token_sharding = NamedSharding(self.mesh, P(batch_axes, 'context'))
+    topk_sharding = NamedSharding(self.mesh, P(batch_axes, 'context', None))
+    tokens_s = jax.device_put(tokens, token_sharding)
+    topk_s = jax.device_put(topk_ids, topk_sharding)
+    seg_ids_s = jax.device_put(seg_ids, token_sharding)
+    seg_pos_s = jax.device_put(seg_pos, token_sharding)
+
+    def eval_fn(s):
+      out, topk_lp = common.compute_per_token_logps(
+          graphdef,
+          s,
+          jnp.zeros((_B, 0), dtype=jnp.int32),
+          tokens_s,
+          pad_id=0,
+          eos_id=-1,
+          stop_gradient=False,
+          return_entropy=return_entropy,
+          segment_ids=seg_ids_s,
+          segment_positions=seg_pos_s,
+          temperature=0.7,
+          chunk_size=chunk_size,
+          topk_token_ids=topk_s,
+      )
+      lp, ent = out if return_entropy else (out, None)
+      return lp, ent, topk_lp
+
+    def scalar_loss(s):
+      lp, ent, topk_lp = eval_fn(s)
+      loss = jnp.sum(lp * w_tok) + jnp.sum(topk_lp * w_topk)
+      if diff_entropy:
+        loss = loss + jnp.sum(ent * w_ent)
+      return loss
+
+    with self._head_switch(sharded=True, rules=_RULES, expect=[True]):
+      with self.assertLogs(level='INFO') as logs:
+        got_lp, got_ent, got_topk = eval_fn(state)
+      self.assertTrue(any('sharded fused head' in msg for msg in logs.output))
+      got_grads = jax.grad(scalar_loss)(state)
+    with self._head_switch(sharded=False, rules=_RULES):
+      want_lp, want_ent, want_topk = eval_fn(state)
+      want_grads = jax.grad(scalar_loss)(state)
+
+    self.assertEqual(got_topk.shape, (_B, _T, 4))
+    np.testing.assert_array_equal(np.asarray(got_topk)[:, 0, :], 0.0)
+    np.testing.assert_allclose(got_lp, want_lp, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(got_topk, want_topk, rtol=1e-5, atol=1e-5)
+    if return_entropy:
+      np.testing.assert_allclose(got_ent, want_ent, rtol=1e-5, atol=1e-5)
+    for gg, wg in zip(jax.tree.leaves(got_grads), jax.tree.leaves(want_grads)):
+      np.testing.assert_allclose(gg, wg, rtol=1e-4, atol=1e-4)
+
 
 class FusedScoringTest(parameterized.TestCase):
   """The fused head's chunk scoring against what it replaces.
@@ -2082,6 +2158,35 @@ class FusedScoringTest(parameterized.TestCase):
     self.assertTrue(np.any(nan_mask))
     np.testing.assert_array_equal(want[nan_mask], 0.0)
     np.testing.assert_array_equal(got[nan_mask], want[nan_mask])
+
+  def test_topk_cotangent_duplicates_bounds_and_nonfinite_zeroing(self):
+    logits, ids_2d, g_2d = self._inputs()
+    ids_3d = jnp.stack([ids_2d, ids_2d, -ids_2d - 1], axis=-1)
+    g_3d = jnp.stack([g_2d, -0.25 * g_2d, 0.5 * g_2d], axis=-1)
+    got_lp, _, m, s = sharded_logps_head._head_logps_stats(logits, ids_3d, False)  # pylint: disable=protected-access
+    want_lp, vjp = jax.vjp(
+        lambda x: common.selective_log_softmax(x, ids_3d), logits
+    )
+    np.testing.assert_allclose(
+        got_lp, want_lp, rtol=1e-5, atol=1e-5, equal_nan=True
+    )
+    got_dx = np.asarray(
+        jax.jit(sharded_logps_head._head_logps_cotangent)(  # pylint: disable=protected-access
+            logits, ids_3d, g_3d, m, s
+        )
+    )
+    want_dx = np.asarray(vjp(g_3d)[0])
+    np.testing.assert_allclose(got_dx, want_dx, rtol=1e-5, atol=1e-5)
+
+    bad_g = g_3d.at[0, 0, :].set(jnp.array([np.nan, np.inf, -np.inf]))
+    got_bad = np.asarray(
+        jax.jit(sharded_logps_head._head_logps_cotangent)(  # pylint: disable=protected-access
+            logits, ids_3d, bad_g, m, s
+        )
+    )
+    logits_np = np.asarray(logits)
+    zero_mask = (~np.isfinite(logits_np)) | (np.abs(logits_np) > 1e9)
+    np.testing.assert_array_equal(got_bad[zero_mask], 0.0)
 
 
 if __name__ == '__main__':

@@ -4994,18 +4994,180 @@ class ScoreCenteringTopKTest(absltest.TestCase):
           )
       )
 
-  def test_sequence_packing_rejects_topk(self):
-    asm = batch_assembly.SequencePackedBatchAssembler(
-        batch_size=1, num_generations=2, mini_batch_size=1, max_packed_len=16
+  def test_sequence_packing_packs_topk_and_matches_dummy(self):
+    make_asm = lambda: batch_assembly.SequencePackedBatchAssembler(
+        batch_size=2,
+        num_generations=2,
+        mini_batch_size=1,
+        max_packed_len=12,
+        segment_alignment_boundary=4,
     )
-    with self.assertRaisesRegex(ValueError, "sequence packing"):
-      asm.feed([_with_topk(_make_payload(2, 2), 5)])
-    with self.assertRaisesRegex(ValueError, "sequence packing"):
-      asm.build_dummy_payload(
-          with_old_per_token_logps=True,
-          with_ref_per_token_logps=False,
-          score_centering_top_k=2,
+    item_a = _with_topk(
+        _make_payload(1, 2, old_logps=np.full(2, -0.5, dtype=np.float32)), 5
+    )
+    item_b = _with_topk(
+        _make_payload(1, 2, old_logps=np.full(2, -0.4, dtype=np.float32)), 6
+    )
+    (batch,) = list(make_asm().feed([item_a, item_b]))
+    ids, logps = batch.payload.old_topk_token_ids, batch.payload.old_topk_logps
+    assert ids is not None and logps is not None
+    self.assertEqual(ids.shape, (2, 12, 2))
+    self.assertEqual(logps.shape, (2, 12, 2))
+    # item_a (len 3) sits at [0:3] with completion at [1:3]; index 3 is a
+    # 1-token alignment gap; item_b (len 3) sits at [4:7] (aligned to 4) with
+    # completion at [5:7].
+    np.testing.assert_array_equal(ids[0, :1], 0)
+    np.testing.assert_array_equal(ids[0, 1:3], [[5, 5], [5, 5]])
+    np.testing.assert_array_equal(ids[0, 3:5], 0)
+    np.testing.assert_array_equal(ids[0, 5:7], [[6, 6], [6, 6]])
+    np.testing.assert_array_equal(ids[0, 7:], 0)
+    np.testing.assert_array_equal(ids[1], 0)
+    np.testing.assert_array_equal(logps[0, :1], -np.inf)
+    np.testing.assert_array_equal(logps[0, 1:3], [[-5.0, -5.0], [-5.0, -5.0]])
+    np.testing.assert_array_equal(logps[0, 3:5], -np.inf)
+    np.testing.assert_array_equal(logps[0, 5:7], [[-6.0, -6.0], [-6.0, -6.0]])
+    np.testing.assert_array_equal(logps[0, 7:], -np.inf)
+    np.testing.assert_array_equal(logps[1], -np.inf)
+
+    dummy = make_asm().build_dummy_payload(
+        with_old_per_token_logps=True,
+        with_ref_per_token_logps=False,
+        score_centering_top_k=2,
+    )
+    BuildDummyPayloadTest()._assert_same_jit_signature(dummy, batch.payload)
+
+    with self.assertRaisesRegex(ValueError, "top-k logprobs"):
+      list(
+          make_asm().feed([
+              item_a,
+              _make_payload(2, 2, old_logps=np.full(2, -0.5, dtype=np.float32)),
+          ])
       )
+    wide_b = dataclasses.replace(
+        _make_payload(1, 2, old_logps=np.full(2, -0.4, dtype=np.float32)),
+        old_topk_token_ids=np.zeros((2, 3), dtype=np.int32),
+        old_topk_logps=np.full((2, 3), -1.0, dtype=np.float32),
+    )
+    with self.assertRaisesRegex(ValueError, "width"):
+      list(make_asm().feed([item_a, wide_b]))
+
+    # Cross-chunk mismatch: second item spills into leftover, so plan_next_batch
+    # must reject before popping/packing the first chunk.
+    spill_asm = batch_assembly.SequencePackedBatchAssembler(
+        batch_size=1,
+        num_generations=2,
+        mini_batch_size=1,
+        max_packed_len=8,
+        segment_alignment_boundary=4,
+    )
+    spill_a = _with_topk(
+        _make_payload(2, 3, old_logps=np.full(3, -0.5, dtype=np.float32)), 5
+    )
+    spill_b = dataclasses.replace(
+        _make_payload(2, 3, old_logps=np.full(3, -0.4, dtype=np.float32)),
+        old_topk_token_ids=np.zeros((3, 3), dtype=np.int32),
+        old_topk_logps=np.full((3, 3), -1.0, dtype=np.float32),
+    )
+    spill_asm.ingest([spill_a, spill_b])
+    with self.assertRaisesRegex(ValueError, "width"):
+      spill_asm.plan_next_batch(drain_all=False)
+
+    half_ids = dataclasses.replace(
+        _make_payload(1, 2),
+        old_topk_token_ids=np.zeros((2, 2), dtype=np.int32),
+    )
+    with self.assertRaisesRegex(ValueError, "set together"):
+      list(make_asm().feed([half_ids]))
+    half_logps = dataclasses.replace(
+        _make_payload(1, 2),
+        old_topk_logps=np.full((2, 2), -1.0, dtype=np.float32),
+    )
+    with self.assertRaisesRegex(ValueError, "set together"):
+      list(make_asm().feed([half_logps]))
+
+  def test_to_pack_item_and_ingest_topk_cpp_parity(self):
+    self.assertIsNotNone(packing._packing_ext)
+    raw_ids = np.asfortranarray(np.array([[1, 2], [3, 4]], dtype=np.int64))
+    raw_lp = np.array([[-0.1, -0.2], [-0.3, -0.4]], dtype=np.float64)[:, ::-1]
+    self.assertFalse(raw_ids.flags.c_contiguous)
+    self.assertFalse(raw_lp.flags.c_contiguous)
+    payload = dataclasses.replace(
+        _make_payload(1, 2, old_logps=np.full(2, -0.5, dtype=np.float32)),
+        old_topk_token_ids=raw_ids,
+        old_topk_logps=raw_lp,
+    )
+    empty_payload = dataclasses.replace(
+        _make_payload(2, 0, old_logps=np.zeros(0, dtype=np.float32)),
+        old_topk_token_ids=np.zeros((0, 2), dtype=np.int32),
+        old_topk_logps=np.zeros((0, 2), dtype=np.float32),
+    )
+
+    results = {}
+    for use_cpp in (True, False):
+      ctx = (
+          contextlib.nullcontext()
+          if use_cpp
+          else mock.patch.object(packing, "_packing_ext", None)
+      )
+      with ctx:
+        pi = batch_assembly.to_pack_item(payload)
+        assert (
+            pi.old_topk_token_ids is not None and pi.old_topk_logps is not None
+        )
+        self.assertEqual(pi.old_topk_token_ids.dtype, np.int32)
+        self.assertEqual(pi.old_topk_logps.dtype, np.float32)
+        self.assertTrue(pi.old_topk_token_ids.flags.c_contiguous)
+        self.assertTrue(pi.old_topk_logps.flags.c_contiguous)
+
+        asm = batch_assembly.SequencePackedBatchAssembler(
+            batch_size=1,
+            num_generations=1,
+            mini_batch_size=1,
+            max_packed_len=8,
+            segment_alignment_boundary=4,
+        )
+        asm.ingest([payload, empty_payload])
+        plan = asm.plan_next_batch(drain_all=True)
+        assert plan is not None
+        batch = asm.pack_planned_batch(plan, {})
+        results[use_cpp] = (
+            pi.old_topk_token_ids,
+            pi.old_topk_logps,
+            batch.payload.old_topk_token_ids,
+            batch.payload.old_topk_logps,
+        )
+
+    for cpp_arr, py_arr in zip(results[True], results[False]):
+      np.testing.assert_array_equal(cpp_arr, py_arr)
+
+    valid_ids = np.zeros((2, 2), dtype=np.int32)
+    valid_lp = np.zeros((2, 2), dtype=np.float32)
+    for use_cpp in (True, False):
+      ctx = (
+          contextlib.nullcontext()
+          if use_cpp
+          else mock.patch.object(packing, "_packing_ext", None)
+      )
+      with ctx:
+        for bad_ids, bad_lp, err_pat in (
+            (valid_ids, None, "set together"),
+            (None, valid_lp, "set together"),
+            (np.zeros((2,), dtype=np.int32), valid_lp, "2D"),
+            (np.zeros((3, 2), dtype=np.int32), valid_lp, "shape"),
+            (
+                np.zeros((2, 0), dtype=np.int32),
+                np.zeros((2, 0), dtype=np.float32),
+                "k >= 1",
+            ),
+            (np.zeros((2, 3), dtype=np.int32), valid_lp, "does not match"),
+        ):
+          bad = dataclasses.replace(
+              _make_payload(1, 2),
+              old_topk_token_ids=bad_ids,
+              old_topk_logps=bad_lp,
+          )
+          with self.assertRaisesRegex(ValueError, err_pat):
+            batch_assembly.to_pack_item(bad)
 
 
 if __name__ == "__main__":
