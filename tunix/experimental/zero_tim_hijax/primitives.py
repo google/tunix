@@ -202,6 +202,9 @@ def canon_sum(
     *,
     axes: Sequence[int] | None = None,
     x_spec: common.Spec | None = None,
+    out_sharding: (
+        jax.sharding.Sharding | jax.sharding.PartitionSpec | None
+    ) = None,
     **params: Any,
 ) -> jax.Array:
   """Returns the canonical sum of ``x`` over ``axes``."""
@@ -212,12 +215,20 @@ def canon_sum(
   else:
     norm_axes = common.normalize_axes(axes, x.ndim)
 
+  if (
+      isinstance(out_sharding, jax.sharding.NamedSharding)
+      and out_sharding.mesh.empty
+  ):
+    out_sharding = None
+
   if not jnp.issubdtype(x.dtype, jnp.inexact):
-    return lax.reduce_sum_p.bind(x, axes=norm_axes, **params)
+    # `zero_tim_hijax` only supports `Auto` meshes, where `reduce_sum_p` ignores
+    # `out_sharding` during lowering; bind with `None` and apply any constraint
+    # via `with_sharding_constraint` below to match the inexact path.
+    out = lax.reduce_sum_p.bind(x, axes=norm_axes, out_sharding=None, **params)
+  else:
+    out = _CanonSum(jax.typeof(x), axes=norm_axes, x_spec=x_spec)(x)
 
-  out = _CanonSum(jax.typeof(x), axes=norm_axes, x_spec=x_spec)(x)
-
-  out_sharding = params.get('out_sharding')
   if out_sharding is not None:
     out = lax.with_sharding_constraint(out, out_sharding)
   return out
