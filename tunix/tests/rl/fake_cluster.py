@@ -393,6 +393,7 @@ class FakeClusterHarness:
           handle=remote_execution.ActorHandle.from_address(
               f"grpc://localhost:{port}",
               rpc_timeout_s=self.rpc_timeout_s,
+              expected_instance_id=instance_id or None,
           ),
           instance_id=instance_id,
           resources=resources,
