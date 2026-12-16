@@ -2205,6 +2205,10 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
                 "hyperparams": {"temperature": 0.7},
                 "env_time": {"step_0": 0.05},
                 "reward_time": {"step_1": 0.02},
+                "final_reward": None,
+                "step_min_policy_version": None,
+                "step_max_policy_version": None,
+                "env_handle": None,
             },
         },
     )
@@ -2303,6 +2307,10 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
                 "hyperparams": {"temperature": 0.7},
                 "env_time": {"step_0": 0.05},
                 "reward_time": {"step_1": 0.02},
+                "final_reward": None,
+                "step_min_policy_version": None,
+                "step_max_policy_version": None,
+                "env_handle": None,
             },
         },
     )
@@ -2327,6 +2335,10 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
             "hyperparams": {"temperature": 0.7},
             "env_time": {"step_0": 0.05},
             "reward_time": {"step_1": 0.02},
+            "final_reward": None,
+            "step_min_policy_version": None,
+            "step_max_policy_version": None,
+            "env_handle": None,
         },
     )
 
@@ -2617,6 +2629,10 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
             "hyperparams",
             "env_time",
             "reward_time",
+            "final_reward",
+            "step_min_policy_version",
+            "step_max_policy_version",
+            "env_handle",
         }),
     )
     self.assertNotIn(
@@ -2645,6 +2661,27 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     self.assertNotIn(
         _CustomTrajectorySubclass,
         trajectory.TrajectoryMetadata._SUBCLASS_FIELDS,
+    )
+
+  def test_tunix_metadata_recovery_fields_round_trip_through_atif(self):
+    meta = trajectory_types.TunixTrajectoryMetadata(
+        trajectory_id="t_recovery_rt",
+        agent=trajectory.Agent(name="agent", version="1.0"),
+        step_min_policy_version=2,
+        step_max_policy_version=5,
+        env_handle={"claim_uid": "sb-42", "lease_expires_at": 1700000000.0},
+    )
+    atif_meta = meta.to_atif_metadata()
+    restored = trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
+        trajectory.TrajectoryMetadata.model_validate_json(
+            atif_meta.model_dump_json(exclude_none=True)
+        )
+    )
+    self.assertEqual(restored.step_min_policy_version, 2)
+    self.assertEqual(restored.step_max_policy_version, 5)
+    self.assertEqual(
+        restored.env_handle,
+        {"claim_uid": "sb-42", "lease_expires_at": 1700000000.0},
     )
 
   def test_resolve_subclass_with_overlapping_fields(self):

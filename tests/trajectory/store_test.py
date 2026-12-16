@@ -123,6 +123,16 @@ class FromConfigTest(absltest.TestCase):
     self.assertEqual(store.run_id, "run_1")
     store.close()
 
+  def test_file_and_sql_backends_reject_explicit_attempt_reads(self):
+    for config in (self._file_config(), self._sql_config()):
+      with self.subTest(backend=config["backend"]):
+        store = store_lib.TrajectoryStore.from_config(config)
+        self.addCleanup(store.close)
+        with self.assertRaisesRegex(
+            NotImplementedError, "does not yet support explicit attempt reads"
+        ):
+          store.get_trajectories(["t_1"], attempt=1)
+
   def test_unknown_backend_raises(self):
     with self.assertRaisesRegex(ValueError, "Unknown Trajectory Store"):
       store_lib.TrajectoryStore.from_config({"backend": "sqlite"})
@@ -185,8 +195,14 @@ class FromConfigTest(absltest.TestCase):
         return {}
 
       def get_trajectories(
-          self, trajectory_ids, *, ignore_missing=False, strict=True
+          self,
+          trajectory_ids,
+          *,
+          ignore_missing=False,
+          strict=True,
+          attempt=None,
       ):
+        del trajectory_ids, ignore_missing, strict, attempt
         return {}
 
       def add_step(self, step, metadata):
@@ -216,6 +232,36 @@ class FromConfigTest(absltest.TestCase):
           "CustomStore does not implement update_metrics.",
       ):
         store.update_metrics("t_1", trajectory_lib.TrajectoryMetrics())
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "CustomStore does not implement allocate_orch_epoch.",
+      ):
+        store.allocate_orch_epoch()
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "CustomStore does not implement get_latest_orch_epoch.",
+      ):
+        store.get_latest_orch_epoch()
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "CustomStore does not implement resume_attempt.",
+      ):
+        store.resume_attempt(
+            trajectory_lib.TrajectoryMetadata(
+                trajectory_id="t_1",
+                agent=trajectory_lib.Agent(name="a", version="1.0"),
+            )
+        )
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "CustomStore does not implement get_attempt_ids.",
+      ):
+        store.get_attempt_ids("t_1")
+      with self.assertRaisesRegex(
+          NotImplementedError,
+          "CustomStore does not implement get_active_written_trajectories.",
+      ):
+        store.get_active_written_trajectories()
     finally:
       store_lib.TrajectoryStore._REGISTRY.pop("custom_test_backend", None)
 
@@ -441,8 +487,14 @@ class GenericTypeParametersTest(absltest.TestCase):
         return {}
 
       def get_trajectories(
-          self, trajectory_ids, *, ignore_missing=False, strict=True
+          self,
+          trajectory_ids,
+          *,
+          ignore_missing=False,
+          strict=True,
+          attempt=None,
       ):
+        del trajectory_ids, ignore_missing, strict, attempt
         return {}
 
       def add_step(self, step, metadata):

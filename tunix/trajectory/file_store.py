@@ -1501,6 +1501,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
       *,
       ignore_missing: bool = False,
       strict: bool = True,
+      attempt: int | None = None,
   ) -> dict[str, trajectory_lib.Trajectory[Any]]:
     """Retrieves full trajectories for a sequence of trajectory IDs.
 
@@ -1517,6 +1518,8 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         instead of raising ValidationError, and resets completion fields
         (`status = None`, `total_reward = None`) and sets `is_incomplete` on the
         returned Trajectory while preserving lineage metadata.
+      attempt: Optional exact integer attempt ID to load. Not yet supported on
+        `FileTrajectoryStore`.
 
     Returns:
       A dictionary mapping trajectory IDs to full Trajectory objects for the
@@ -1529,7 +1532,12 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         fail model validation.
       RuntimeError: If the reader threads cannot be started, e.g. during
         interpreter shutdown.
+      NotImplementedError: If `attempt` is not None.
     """
+    if attempt is not None:
+      raise NotImplementedError(
+          f"{type(self).__name__} does not yet support explicit attempt reads."
+      )
     executor = futures.ThreadPoolExecutor(
         max_workers=_MAX_READ_WORKERS,
         thread_name_prefix=_READ_THREAD_NAME_PREFIX,

@@ -83,8 +83,9 @@ class MixedSchemaReader(
       *,
       ignore_missing: bool = False,
       strict: bool = True,
+      attempt: int | None = None,
   ) -> dict[str, trajectory_lib.Trajectory[Any]]:
-    del ignore_missing, strict  # Unused: the trajectories are all complete.
+    del ignore_missing, strict, attempt  # Unused: all trajectories complete.
     return {i: self._trajectories[i] for i in trajectory_ids}
 
   def get_trajectories_metrics(

@@ -29,6 +29,11 @@ _BUILTIN_BACKENDS = (
 )
 
 MetadataT = base_store.MetadataT
+ATTEMPT_EPOCH_RADIX = base_store.ATTEMPT_EPOCH_RADIX
+ORCH_EPOCH_LIMIT = base_store.ORCH_EPOCH_LIMIT
+encode_attempt = base_store.encode_attempt
+decode_attempt = base_store.decode_attempt
+AttemptCollisionError = base_store.AttemptCollisionError
 TrajectoryNotFoundError = base_store.TrajectoryNotFoundError
 TrajectoryMetadataNotFoundError = base_store.TrajectoryMetadataNotFoundError
 TrajectoryMetricsNotFoundError = base_store.TrajectoryMetricsNotFoundError

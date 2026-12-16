@@ -28,6 +28,7 @@ import types
 from typing import Any, TYPE_CHECKING
 
 from absl import logging
+from tunix.rl import rl_program
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_metrics
 from tunix.rl.common import timeouts
@@ -38,13 +39,70 @@ from tunix.rl.infra.orchestrator import lifecycle
 from tunix.rl.infra.orchestrator import rl_engine_interface
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
-from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.trajectory import store as trajectory_store_lib
 
 if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
+
+
+def _safe_store_config(
+    store: trajectory_store_lib.TrajectoryStore[Any],
+    *,
+    redacted: bool = False,
+) -> dict[str, Any] | None:
+  """Returns store config (redacted or raw), or None if unserializable."""
+  try:
+    return store.to_redacted_config() if redacted else store.to_config()
+  except (ValueError, NotImplementedError):
+    return None
+
+
+def _resolve_trajectory_store_and_run_id(
+    trajectory_store: trajectory_store_lib.TrajectoryStore[Any] | None,
+    trajectory_store_config: Mapping[str, Any] | None,
+    run_id: str | None,
+) -> tuple[trajectory_store_lib.TrajectoryStore[Any] | None, str]:
+  """Validates store DI vs config and resolves the single canonical `run_id`."""
+  if trajectory_store is not None and trajectory_store_config is not None:
+    raise ValueError(
+        "Pass either trajectory_store or trajectory_store_config, not both."
+    )
+  raw_store_run_id: Any = None
+  if trajectory_store_config is not None:
+    raw_store_run_id = trajectory_store_config.get("run_id")
+  elif trajectory_store is not None:
+    cfg = _safe_store_config(trajectory_store)
+    if cfg is not None:
+      raw_store_run_id = cfg.get("run_id")
+    else:
+      raw_store_run_id = getattr(
+          trajectory_store,
+          "run_id",
+          getattr(trajectory_store, "_run_id", None),
+      )
+  configured_run_id: str | None = None
+  if isinstance(raw_store_run_id, str) and raw_store_run_id:
+    configured_run_id = raw_store_run_id
+  if (
+      run_id is not None
+      and configured_run_id is not None
+      and run_id != configured_run_id
+  ):
+    raise ValueError(
+        f"Conflicting run_id={run_id!r} and store run_id={configured_run_id!r}."
+    )
+  resolved_run_id = (
+      run_id if run_id is not None else (configured_run_id or "default")
+  )
+  if trajectory_store is not None:
+    resolved_store = trajectory_store
+  else:
+    resolved_store = trajectory_store_lib.TunixTrajectoryStore.from_config(
+        trajectory_store_config
+    )
+  return resolved_store, resolved_run_id
 
 
 class ClusterOrchestrator:
@@ -66,6 +124,9 @@ class ClusterOrchestrator:
       weight_sync_align_trainer_sharding: bool = False,
       weight_sync_replicate_max_bytes: int | None = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
+      trajectory_store: trajectory_store_lib.TrajectoryStore[Any] | None = None,
+      run_id: str | None = None,
+      max_total_attempts: int | None = None,
   ):
     """Initializes ClusterOrchestrator.
 
@@ -102,6 +163,10 @@ class ClusterOrchestrator:
       otel_meter_provider: Optional OpenTelemetry `MeterProvider` override for
         testing; forwarded to `ClusterOtelMetrics` and `WeightSyncCoordinator`,
         defaulting to the global `MeterProvider` when None.
+      trajectory_store: Optional explicit `TrajectoryStore` instance for DI;
+        when None, built from `trajectory_store_config`.
+      run_id: Run identifier used for run-level `orch_epoch` allocation.
+      max_total_attempts: Optional cross-restart attempt cap per trajectory.
     """
     if weight_sync_delta_full_round_interval is not None and (
         isinstance(weight_sync_delta_full_round_interval, bool)
@@ -173,17 +238,19 @@ class ClusterOrchestrator:
     # `trajectory_store` argument.
     # TODO(sizhi): Wire active trajectory reads/writes between
     # orchestrator/program and rollout workers in follow-up CLs.
-    self.trajectory_store = (
-        trajectory_store_lib.TunixTrajectoryStore.from_config(
-            trajectory_store_config
-        )
+    self.trajectory_store, self._run_id = _resolve_trajectory_store_and_run_id(
+        trajectory_store, trajectory_store_config, run_id
     )
+    self._max_total_attempts = max_total_attempts
     if self.trajectory_store is not None:
+      redacted_cfg = _safe_store_config(self.trajectory_store, redacted=True)
       # Logged so a config mismatch between this process and its workers is one
       # grep away.
       logging.info(
           "[trajectory-store] orchestrator built %s",
-          self.trajectory_store.to_redacted_config(),
+          redacted_cfg
+          if redacted_cfg is not None
+          else f"<unserializable {type(self.trajectory_store).__name__}>",
       )
     # Register OTel observable gauges last so an earlier __init__ failure
     # (for example, invalid trajectory_store_config) never leaks a callback
@@ -295,9 +362,7 @@ class ClusterOrchestrator:
         for info, handle in targets:
           if datatypes.Role.ACTOR.value not in info.roles:
             continue
-          distributed_rl_engine.configure_trainer_handle(
-              handle, trainer_setup
-          )
+          distributed_rl_engine.configure_trainer_handle(handle, trainer_setup)
           configured_trainers[handle] = trainer_setup
           if trainer_setup.compile_dummy is not None:
             precompiled_handles.add(handle)
@@ -312,9 +377,7 @@ class ClusterOrchestrator:
         require_weight_sync=self._weight_sync_enabled
     )
     if self.engine is None:
-      self.engine = self._create_engine(
-          configured_trainers=configured_trainers
-      )
+      self.engine = self._create_engine(configured_trainers=configured_trainers)
     elif configured_trainers:
       self.engine.record_configured_trainers(configured_trainers)
     logging.info("All workers brought up successfully.")
@@ -334,7 +397,7 @@ class ClusterOrchestrator:
   ) -> None:
     """Verifies that rollout workers match the orchestrator's TrajectoryStore config."""
     expected_config = (
-        self.trajectory_store.to_config()
+        _safe_store_config(self.trajectory_store)
         if self.trajectory_store is not None
         else None
     )
@@ -446,6 +509,9 @@ class ClusterOrchestrator:
         weight_sync_coordinator=coordinator,
         fault_tolerance_manager=self.fault_tolerance_manager,
         configured_trainers=configured_trainers,
+        trajectory_store=self.trajectory_store,
+        run_id=self._run_id,
+        max_total_attempts=self._max_total_attempts,
     )
 
   def run(

@@ -424,7 +424,7 @@ class RolloutWorker(abstract_worker.Worker):
       self._otel.record_trajectory_error(metadata)
       return datatypes.RolloutResponse(
           request_id=request_id or item.trajectory_id or item.prompt_id,
-          status="ERROR",
+          status=datatypes.RolloutStatus.ERROR,
           error=datatypes.ErrorInfo(
               error_type="TrajectoryError",
               message=str(item.error_message),
@@ -449,7 +449,7 @@ class RolloutWorker(abstract_worker.Worker):
       self._otel.record_trajectory_item(item)
       return datatypes.RolloutResponse(
           request_id=req_id,
-          status="COMPLETED",
+          status=datatypes.RolloutStatus.COMPLETED,
           payload=item,
           metadata=item.metadata,
       )
