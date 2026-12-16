@@ -34,10 +34,9 @@ from typing import Any, TYPE_CHECKING
 
 import numpy as np
 from tunix.common import configs
-from tunix.generate import utils as generate_utils
+from tunix.generate import vllm_utils
 from tunix.rl.common import datatypes
 from tunix.rl.rollout import sampler as base_sampler_lib
-from tunix.rl.weight_sync import raiden_weight_sync_delegate
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 
@@ -344,7 +343,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     if config.seed is not None:
       engine_kwargs["seed"] = config.seed
     extra_kwargs = dict(config.rollout_vllm_kwargs)
-    additional_config = generate_utils.merge_additional_config(
+    additional_config = vllm_utils.merge_additional_config(
         config.rollout_vllm_additional_config,
         extra_kwargs.pop("additional_config", None),
     )
@@ -400,8 +399,28 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     self._sync_lock = asyncio.Lock()
     self._policy_version: int = 0
     self._kv_cache_freed: bool = False
+    self._uncommitted_mutation: bool = False
+    self._serving_corrupted: bool = False
     self._log_stats_task: asyncio.Task[None] | None = None
     self._routed_experts_shape: tuple[int, int] | None = None
+
+  @property
+  def serving_corrupted(self) -> bool:
+    """Whether serving weights were corrupted by a failed or aborted sync."""
+    return self._serving_corrupted
+
+  @property
+  def has_uncommitted_mutation(self) -> bool:
+    """Whether an in-place weight update has started and not yet committed."""
+    return self._uncommitted_mutation
+
+  def _check_serving_healthy(self, action: str) -> None:
+    """Raises RuntimeError if serving weights are corrupted."""
+    if self._serving_corrupted:
+      raise RuntimeError(
+          f"VllmSampler [{self.server_id}] serving weights are corrupted from a"
+          f" previous failed or aborted weight install; cannot {action}."
+      )
 
   def initialize(self) -> None:
     """Builds the vLLM `AsyncEngineArgs` from the rollout configuration."""
@@ -418,6 +437,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   async def start(self, **kwargs: Any) -> None:
     """Initializes the vLLM engine and execution environment."""
     del kwargs
+    self._check_serving_healthy("start sampler")
     if self._is_running:
       logger.warning("VllmSampler is already running.")
       return
@@ -448,11 +468,65 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       routable_dp = parallel_config.data_parallel_size
     self._data_parallel_size = max(1, int(routable_dp))
     self._route_to_dp_rank.clear()
+    self._is_paused = False
+    self._paused_generation = False
+    self._kv_cache_freed = False
     self._is_running = True
     self._log_stats_task = asyncio.create_task(
         _flush_engine_stats_periodically(engine, log_stats_interval_s)
     )
+    try:
+      await self._validate_processed_logprobs_support()
+    except BaseException:
+      await self.stop()
+      raise
     logger.info("VllmSampler started successfully.")
+
+  def _needs_processed_logprobs(self) -> bool:
+    """Returns whether active sampling transforms require processed logprobs."""
+    if not (self.config.return_logprobs or self.config.num_logprobs > 1):
+      return False
+    logprobs_mode = str(
+        self._engine_kwargs.get("logprobs_mode") or "processed_logprobs"
+    ).lower()
+    if not logprobs_mode.startswith("processed"):
+      return False
+    sampling_overrides = self.config.rollout_vllm_sampling_kwargs
+    raw_temp = sampling_overrides.get("temperature", self.config.temperature)
+    raw_top_k = sampling_overrides.get("top_k", self.config.top_k)
+    raw_top_p = sampling_overrides.get("top_p", self.config.top_p)
+    temp = 1.0 if raw_temp is None else float(raw_temp)
+    top_k = -1 if raw_top_k is None else int(raw_top_k)
+    top_p = 0.95 if raw_top_p is None else float(raw_top_p)
+    return (
+        not math.isclose(temp, 1.0, rel_tol=0.0, abs_tol=1e-6)
+        or top_k > 0
+        or top_p < 1.0 - 1e-6
+    )
+
+  async def _validate_processed_logprobs_support(self) -> None:
+    """Verifies TPU workers support processed logprobs when transforms apply."""
+    if not self._needs_processed_logprobs():
+      return
+    try:
+      results = await self._call_worker_method("supports_processed_logprobs")
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if _is_missing_worker_method_error(exc, "supports_processed_logprobs"):
+        logger.info(
+            "VllmSampler [%s] TPU worker does not implement"
+            " supports_processed_logprobs; skipping startup probe: %s",
+            self.server_id,
+            exc,
+        )
+        return
+      raise
+    if results and not all(bool(r) for r in results):
+      raise RuntimeError(
+          f"VllmSampler [{self.server_id}] worker(s) reported"
+          f" supports_processed_logprobs=False ({results!r}) while"
+          " processed_logprobs is required under active sampling transforms"
+          " (temperature, top_k, or top_p)."
+      )
 
   async def _ensure_started(self) -> None:
     """Brings the engine up if nothing has needed it yet.
@@ -471,6 +545,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     lifecycle and can guarantee the engine is up before it issues any phase
     call; the ordering belongs there, not in a guard on each entry point.
     """
+    self._check_serving_healthy("ensure sampler is started")
     if not self._is_running:
       logger.info(
           "VllmSampler [%s] starting engine for weight sync (no sample has"
@@ -518,6 +593,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   async def resume(self, **kwargs: Any) -> None:
     """Resumes inference processing after weight sync completion."""
     del kwargs
+    self._check_serving_healthy("resume")
     if not self._is_paused:
       return
     if self._paused_generation and self._engine is not None:
@@ -682,7 +758,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         # Off the event loop. `SamplingResponse` rejects top-k that does not
         # cover every token.
         topk_ids, topk_logps = await asyncio.to_thread(
-            generate_utils.get_topk_logprobs_from_vllm_output,
+            vllm_utils.get_topk_logprobs_from_vllm_output,
             output_choice.logprobs,
             self.config.num_logprobs,
         )
@@ -744,8 +820,10 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       | Sequence[base_sampler_lib.SamplingResponse]
   ):
     """Generates completions for a single SamplingRequest or a batch."""
+    self._check_serving_healthy("sample")
     while self._is_paused:
       await asyncio.sleep(0.05)
+      self._check_serving_healthy("sample")
 
     if not self._is_running or self._engine is None:
       await self.start()
@@ -768,7 +846,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       cache_salt = req.cache_salt
       engine_prompt: TextPrompt | TokensPrompt | str
       expected_prompt_ids: list[int] | None
-      if generate_utils.is_token_id_sequence(prompt_val):
+      if vllm_utils.is_token_id_sequence(prompt_val):
         token_ids: list[int] = [
             int(x)
             for x in np.asarray(prompt_val, dtype=np.int32).reshape(-1).tolist()
@@ -857,7 +935,12 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     # re-spread evenly across DP ranks on their next turn.
     self._route_to_dp_rank.clear()
     if self._engine is not None:
-      await self._engine.reset_prefix_cache()
+      reset_ok = await self._engine.reset_prefix_cache()
+      if isinstance(reset_ok, bool) and not reset_ok:
+        raise RuntimeError(
+            f"VllmSampler [{self.server_id}] reset_prefix_cache() returned"
+            " False; active KV blocks prevented prefix cache invalidation."
+        )
 
   # ---------------------------------------------------------------------------
   # Weight Synchronization (Integrated with TPUWorker)
@@ -1022,7 +1105,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     meta = await self.get_raiden_metadata()
     parsed = [
         weight_sync.WorkUnitMetadata.from_dict(
-            raiden_weight_sync_delegate.canonicalize_variable_names(m)
+            weight_sync.canonicalize_variable_names(m)
         )
         for m in meta or []
     ]
@@ -1061,6 +1144,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     if not self.enable_raiden:
       return True
     async with self._sync_lock:
+      self._check_serving_healthy("admit new weight sync round")
       if not self._tracker.admit(sync_request, "prepared"):
         return True
 
@@ -1109,22 +1193,29 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
           f" (weight_sync_mode={self.config.weight_sync_mode})."
       )
     async with self._sync_lock:
+      self._check_serving_healthy("admit weight_sync")
       if not self._tracker.admit(sync_request, "h2d_done"):
         return None
 
+      transfer_uuid = weight_sync.round_uuid(sync_request)
       logger.info("Executing weight_sync barrier on Raiden synchronizers...")
-      h2d_results = await self.raiden_h2d(
-          uuid=raiden_weight_sync_delegate.round_uuid(sync_request)
-      )
-      checksums, weight_sync_metrics = _extract_raiden_h2d_payload(h2d_results)
-      if checksums:
-        logger.info("Destination weights checksums: %s", checksums)
+      self._uncommitted_mutation = True
+      try:
+        h2d_results = await self.raiden_h2d(uuid=transfer_uuid)
+        checksums, weight_sync_metrics = _extract_raiden_h2d_payload(
+            h2d_results
+        )
+        if checksums:
+          logger.info("Destination weights checksums: %s", checksums)
 
-      # Never silently skip this: the sampler's runner dispatches through a
-      # `state_leaves` view derived from `state` at load time, so without the
-      # refresh it keeps serving pre-sync weights and the only symptom is
-      # garbage completions.
-      await self.refresh_model_state_leaves()
+        # Never silently skip this: the sampler's runner dispatches through a
+        # `state_leaves` view derived from `state` at load time, so without the
+        # refresh it keeps serving pre-sync weights and the only symptom is
+        # garbage completions.
+        await self.refresh_model_state_leaves()
+      except BaseException:
+        self._serving_corrupted = True
+        raise
 
       self._tracker.complete(sync_request, "h2d_done")
       if weight_sync_metrics:
@@ -1141,25 +1232,32 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     if not self.enable_raiden:
       return True
     async with self._sync_lock:
+      self._check_serving_healthy("commit weight sync round")
       if not self._tracker.admit(sync_request, "committed"):
         return True
 
       rid = _sync_request_id(sync_request)
       logger.info("Executing post_weight_sync (req_id=%s)...", rid)
-      if self._kv_cache_freed:
-        await self._call_worker_method("finish_weight_update")
-        self._kv_cache_freed = False
+      try:
+        if self._kv_cache_freed:
+          await self._call_worker_method("finish_weight_update")
+          self._kv_cache_freed = False
+        await self.resume()
+      except BaseException:
+        if self._uncommitted_mutation:
+          self._serving_corrupted = True
+        raise
+
+      self._uncommitted_mutation = False
       self._cache_valid = True
       if rid:
         self._transfer_statuses[str(rid)] = "SUCCESS"
-      await self.resume()
-
       self._policy_version = sync_request.policy_version
+      self._tracker.complete(sync_request, "committed")
 
       if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
         logger.info("Raiden transfer metrics: %s", await self.raiden_metrics())
 
-      self._tracker.complete(sync_request, "committed")
       return self._policy_version
 
   async def abort_weight_sync(
@@ -1172,8 +1270,17 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
     if not self.enable_raiden:
       return True
     async with self._sync_lock:
+      self._check_serving_healthy(
+          "abort weight sync after partial weight install failure"
+      )
       if not self._tracker.admit(sync_request, "aborted"):
         return False
+      if self._uncommitted_mutation:
+        self._serving_corrupted = True
+        raise RuntimeError(
+            "Cannot roll back uncommitted weight update when aborting round;"
+            " serving weights may be partially overwritten."
+        )
 
       logger.warning(
           "Aborting weight sync round: rolling back to policy_version=%d",
