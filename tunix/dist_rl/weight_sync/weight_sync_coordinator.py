@@ -133,6 +133,7 @@ weight sync begins once workers are up and serving.
 from __future__ import annotations
 
 import asyncio
+import collections
 from collections.abc import Collection
 import dataclasses
 import enum
@@ -333,6 +334,65 @@ def _manifest_mismatches(
           f" destination {dst_item}"
       )
   return problems
+
+
+def _filter_complete_ici_slices(
+    targets: Sequence[tuple[datatypes.WorkerInfo, Any]],
+) -> list[tuple[datatypes.WorkerInfo, Any]]:
+  """Drops incomplete multi-host ICI slices so collectives never deadlock.
+
+  Workers participating in a multi-host McJAX intra-slice ICI broadcast
+  advertise `ici_slice_id` and `ici_slice_size` (> 1) in `WorkerInfo.resources`.
+  A slice is included in a weight sync round only when all `ici_slice_size` of
+  its hosts are present in `targets`. Incomplete slices (e.g., a newly joining
+  or recovering slice still arriving in `PENDING_WEIGHT_SYNC`, or a slice that
+  lost one host mid-run) are deferred/excluded so healthy slices continue
+  syncing without hanging in the slice collective. Workers without
+  `ici_slice_id` (single-host, Pathways, or non-ICI) pass through untouched.
+  """
+  slice_counts: dict[str, int] = collections.Counter()
+  slice_expected: dict[str, int] = {}
+  for info, _ in targets:
+    res = info.resources or {}
+    sid = res.get("ici_slice_id")
+    ssize = res.get("ici_slice_size")
+    if (
+        sid
+        and isinstance(ssize, int)
+        and not isinstance(ssize, bool)
+        and ssize > 1
+    ):
+      key = str(sid)
+      slice_counts[key] += 1
+      slice_expected[key] = max(slice_expected.get(key, 0), ssize)
+  if not slice_counts:
+    return list(targets)
+  kept: list[tuple[datatypes.WorkerInfo, Any]] = []
+  dropped: dict[str, tuple[int, int]] = {}
+  for info, handle in targets:
+    res = info.resources or {}
+    sid = res.get("ici_slice_id")
+    ssize = res.get("ici_slice_size")
+    if (
+        sid
+        and isinstance(ssize, int)
+        and not isinstance(ssize, bool)
+        and ssize > 1
+    ):
+      key = str(sid)
+      expected = slice_expected[key]
+      if slice_counts[key] < expected:
+        dropped[key] = (slice_counts[key], expected)
+        continue
+    kept.append((info, handle))
+  if dropped:
+    logging.warning(
+        "Excluding %d incomplete ICI rollout slice(s) from weight sync round"
+        " (present/expected hosts): %s",
+        len(dropped),
+        ", ".join(f"{k}={c}/{e}" for k, (c, e) in sorted(dropped.items())),
+    )
+  return kept
 
 
 def _auto_h2d_mismatches(
@@ -798,7 +858,14 @@ class WeightSyncCoordinator:
   def _destinations(
       self, statuses: Collection[datatypes.AdmissionStatus]
   ) -> list[_Participant]:
-    return self._members(self._destination_role, statuses=statuses)
+    targets = self._registry.targets(self._destination_role, statuses=statuses)
+    targets = _filter_complete_ici_slices(targets)
+    if not targets:
+      raise ValueError(
+          f"no workers registered for role {self._destination_role!r} with"
+          f" status in {[s.value for s in statuses]}"
+      )
+    return [(info.worker_id, handle) for info, handle in targets]
 
   # ---------------------------------------------------------------- request
 

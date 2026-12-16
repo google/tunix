@@ -1007,10 +1007,14 @@ def main(
       or mcjax_local
   ):
     process_context.initialize_runtime(rollout_target)
+  mcjax_ici_slice_id: str | None = None
+  mcjax_ici_slice_size: int = 1
   if mcjax_local:
     import jax  # pylint: disable=g-import-not-at-top
 
     if jax.process_count() > 1:
+      mcjax_ici_slice_id = worker_id
+      mcjax_ici_slice_size = jax.process_count()
       worker_id = f"{worker_id}-p{jax.process_index()}"
 
   tokenizer = node_utils.load_hf_tokenizer(hp)
@@ -1018,6 +1022,13 @@ def main(
   async def grpc_server_main() -> None:
     logging.info("Creating rollout worker service...")
     worker_service = _create_rollout_worker(hp, worker_id, tokenizer)
+
+    if mcjax_local and mcjax_ici_slice_size > 1:
+      from jax.experimental import multihost_utils  # pylint: disable=g-import-not-at-top
+
+      # Gang-sync all hosts in the McJAX slice before discovery registration so
+      # a newly starting or recovering slice registers together.
+      multihost_utils.sync_global_devices("rollout_ready")
 
     async def _drain() -> None:
       # Cancel in-flight trajectory collections, then shut down the engine. The
@@ -1028,6 +1039,25 @@ def main(
       finally:
         await worker_service.sampler.stop()
 
+    extra_metadata: dict[str, object] = {
+        "trajectory_store_config": (
+            worker_service.trajectory_store.to_config()
+            if worker_service.trajectory_store is not None
+            else None
+        ),
+    }
+    if (
+        mcjax_ici_slice_id is not None
+        and mcjax_ici_slice_size > 1
+        and bool(
+            hp.config_mapping("weight_sync_config")["raiden"][
+                "intra_slice_ici_broadcast"
+            ]
+        )
+    ):
+      extra_metadata["ici_slice_id"] = mcjax_ici_slice_id
+      extra_metadata["ici_slice_size"] = mcjax_ici_slice_size
+
     await node_utils.serve_worker(
         worker_service,
         process_context=process_context,
@@ -1035,13 +1065,7 @@ def main(
         worker_id_str=worker_id,
         port=port,
         config_sha256=config_sha256,
-        extra_metadata={
-            "trajectory_store_config": (
-                worker_service.trajectory_store.to_config()
-                if worker_service.trajectory_store is not None
-                else None
-            ),
-        },
+        extra_metadata=extra_metadata,
         drain_fn=_drain,
     )
 

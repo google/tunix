@@ -30,6 +30,7 @@ from tunix.common import configs
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.weight_sync import ici_broadcast_synchronizer
 from tunix.dist_rl.weight_sync import raiden_weight_sync_delegate
+from tunix.dist_rl.weight_sync import weight_sync_coordinator
 from tunix.dist_rl.weight_sync import weight_utils
 
 
@@ -923,6 +924,83 @@ class IciBroadcastSynchronizerTest(unittest.IsolatedAsyncioTestCase):
       self.assertEqual(inner.bind_calls, 1)
       self.assertIs(sampler.transformer_state["w"], w_arr)
       self.assertFalse(w_arr.is_deleted())
+
+  def test_complete_ici_slice_gating_defers_partial_joining_slice_and_promotes(
+      self,
+  ):
+    def _entry(wid: str, slice_id: str | None = None, slice_size: int | None = None):
+      res = {}
+      if slice_id is not None:
+        res["ici_slice_id"] = slice_id
+        res["ici_slice_size"] = slice_size
+      info = datatypes.WorkerInfo(
+          worker_id=wid,
+          roles=frozenset({datatypes.Role.ROLLOUT.value}),
+          resources=res,
+      )
+      return (info, mock.MagicMock(name=wid))
+
+    # Slice 0 is complete (4/4 ACTIVE); Slice 1 is partially joining (2/4).
+    slice0 = [_entry(f"roll-0-p{i}", "roll-0", 4) for i in range(4)]
+    slice1_partial = [_entry(f"roll-1-p{i}", "roll-1", 4) for i in range(2)]
+    filtered = weight_sync_coordinator._filter_complete_ici_slices(
+        slice0 + slice1_partial
+    )
+    self.assertEqual(
+        [info.worker_id for info, _ in filtered],
+        [f"roll-0-p{i}" for i in range(4)],
+    )
+
+    # Once p2 and p3 join, Slice 1 is complete (4/4) and joins the sync round.
+    slice1_rest = [_entry(f"roll-1-p{i}", "roll-1", 4) for i in range(2, 4)]
+    filtered_full = weight_sync_coordinator._filter_complete_ici_slices(
+        slice0 + slice1_partial + slice1_rest
+    )
+    self.assertEqual(
+        [info.worker_id for info, _ in filtered_full],
+        [f"roll-0-p{i}" for i in range(4)] + [f"roll-1-p{i}" for i in range(4)],
+    )
+
+  def test_complete_ici_slice_gating_excludes_degraded_slice_on_single_pod_failure(
+      self,
+  ):
+    def _entry(wid: str, slice_id: str, slice_size: int):
+      info = datatypes.WorkerInfo(
+          worker_id=wid,
+          roles=frozenset({datatypes.Role.ROLLOUT.value}),
+          resources={"ici_slice_id": slice_id, "ici_slice_size": slice_size},
+      )
+      return (info, mock.MagicMock(name=wid))
+
+    # Slice 0 healthy (4/4), Slice 1 lost p2 mid-run (3/4).
+    targets = [
+        *(_entry(f"roll-0-p{i}", "roll-0", 4) for i in range(4)),
+        *(_entry(f"roll-1-p{i}", "roll-1", 4) for i in (0, 1, 3)),
+    ]
+    filtered = weight_sync_coordinator._filter_complete_ici_slices(targets)
+    self.assertEqual(
+        [info.worker_id for info, _ in filtered],
+        [f"roll-0-p{i}" for i in range(4)],
+    )
+
+  def test_complete_ici_slice_gating_passthrough_for_single_host_and_pathways(
+      self,
+  ):
+    targets = [
+        (
+            datatypes.WorkerInfo(
+                worker_id=f"roll-{i}",
+                roles=frozenset({datatypes.Role.ROLLOUT.value}),
+                resources={},
+            ),
+            mock.MagicMock(name=f"roll-{i}"),
+        )
+        for i in range(3)
+    ]
+    filtered = weight_sync_coordinator._filter_complete_ici_slices(targets)
+    self.assertEqual(
+        [info.worker_id for info, _ in filtered], ["roll-0", "roll-1", "roll-2"]
+    )
 
 
 if __name__ == "__main__":
