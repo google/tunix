@@ -26,6 +26,7 @@ from tunix.models import automodel
 from tunix.rl.common import otel_setup
 from tunix.rl.inference import inference_worker as rl_inference_worker
 from tunix.rl.infra.worker import inference_worker as exp_inference_worker
+from tunix.utils import mesh as mesh_lib
 
 
 class InferenceMainTest(absltest.TestCase):
@@ -53,7 +54,7 @@ class InferenceMainTest(absltest.TestCase):
     )
     self.enter_context(
         mock.patch.object(
-            node_utils, "create_mesh", return_value=self.mock_mesh
+            mesh_lib, "create_mesh", return_value=self.mock_mesh
         )
     )
     self.mock_from_pretrained = self.enter_context(

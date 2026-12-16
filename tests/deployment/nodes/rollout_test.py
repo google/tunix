@@ -40,6 +40,7 @@ from tunix.rl.rollout import vanilla_sampler
 from tunix.rl.rollout import vllm_sampler
 from tunix.rl.weight_sync import weight_sync as weight_sync_lib
 from tunix.utils import maxtext_utils
+from tunix.utils import mesh as mesh_lib
 
 # A MaxText rollout gets real weights only from a MaxText trainer over Raiden.
 _MAXTEXT_ROLLOUT_ARGV = (
@@ -627,7 +628,7 @@ class CreateRolloutWorkerTest(absltest.TestCase):
         mock.patch.object(
             node_utils, "ensure_local_safetensors", return_value="/models/q"
         ) as mock_ensure,
-        mock.patch.object(node_utils, "create_mesh", return_value=mesh),
+        mock.patch.object(mesh_lib, "create_mesh", return_value=mesh),
         mock.patch.object(
             automodel.AutoModel,
             "from_pretrained",
@@ -708,7 +709,7 @@ class CreateRolloutWorkerTest(absltest.TestCase):
         mock.patch.object(
             rollout, "_import_vllm_sampler", return_value=mock.Mock()
         ),
-        mock.patch.object(node_utils, "create_mesh"),
+        mock.patch.object(mesh_lib, "create_mesh"),
         mock.patch.object(
             inprocess_vllm_sampler, "InprocessVllmSampler"
         ) as sampler_cls,
@@ -1012,7 +1013,7 @@ class SamplerTest(absltest.TestCase):
             ),
             mock.patch.object(rollout, "_import_vllm_sampler"),
             mock.patch.object(
-                rollout.node_utils, "create_mesh", return_value=mock.sentinel.m
+                mesh_lib, "create_mesh", return_value=mock.sentinel.m
             ),
             mock.patch(
                 "tunix.rl.rollout.inprocess_vllm_sampler."
@@ -1370,7 +1371,7 @@ class EvalCheckpointConfigTest(absltest.TestCase):
       with (
           mock.patch.object(rollout, "_import_vllm_sampler"),
           mock.patch.object(
-              rollout.node_utils, "create_mesh"
+              mesh_lib, "create_mesh"
           ) as mock_create_mesh,
           mock.patch(
               "tunix.rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler"
