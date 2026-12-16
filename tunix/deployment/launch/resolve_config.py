@@ -2253,16 +2253,15 @@ def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
 
 
 def _reject_ray_multihost_rollout(
-    hp: cli_config.HyperParameters, setting: str
+    hp: cli_config.HyperParameters, setting: str, *, reason: str
 ) -> None:
   """Rejects a Ray multi-host rollout for `setting`.
 
-  `setting` needs the rollout's live model weights in the rollout process,
-  which an `inprocess_vllm` rollout behind an external executor does not have.
-
   Args:
     hp: Loaded configuration.
-    setting: The setting that needs the weights in-process, for the error.
+    setting: The setting that cannot run on a Ray multi-host rollout.
+    reason: Why `setting` is rejected, appended to the `TPU_MULTIHOST_BACKEND`
+      error.
 
   Raises:
     ValueError: If the rollout runs on a Ray multi-host backend.
@@ -2274,8 +2273,7 @@ def _reject_ray_multihost_rollout(
     raise ValueError(
         f"{setting} does not support"
         " cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND="
-        f"{multihost_env!r}: inprocess_vllm cannot bind live local model"
-        " weights through an external executor."
+        f"{multihost_env!r}: {reason}"
     )
   cluster = hp.config_mapping("cluster_config")
   rollout_yaml = str(cluster["k8s"]["rollout"]["jobset_yaml"])
@@ -2284,7 +2282,8 @@ def _reject_ray_multihost_rollout(
         f"{setting} does not support Ray rollout"
         f" template cluster_config.k8s.rollout.jobset_yaml={rollout_yaml!r}"
         " (which sets TPU_MULTIHOST_BACKEND=ray); use a non-Ray template such"
-        " as 'jobset.mcjax.yaml' or 'jobset.pathways.yaml'."
+        " as 'jobset.tpu.yaml', 'jobset.mcjax.yaml', or"
+        " 'jobset.pathways.yaml'."
     )
 
 
@@ -2300,7 +2299,14 @@ def _validate_fs_rollout_deployment(
         " actor_model_config.model_name and rollout_model_config.model_name;"
         f" got {actor_name!r} and {rollout_name!r}."
     )
-  _reject_ray_multihost_rollout(hp, f"weight_sync_config.mode={mode!r}")
+  _reject_ray_multihost_rollout(
+      hp,
+      f"weight_sync_config.mode={mode!r}",
+      reason=(
+          "inprocess_vllm cannot bind live local model weights through an"
+          " external executor."
+      ),
+  )
 
 
 _FS_VALID_VLLM_DTYPES: Final[frozenset[str]] = frozenset({
@@ -2435,11 +2441,9 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
       `rollout_model_config.model_source: maxtext` without `raiden`,
       `mode: none` + `load_parameters_path`, or `run_mode: eval` + `mode: none`
       + `eval_config.checkpoint_step`, or `rollout_engine` is `"inprocess_vllm"`
-      with `vllm_config.init_with_random_weights` true and
+      with `vllm_config.init_with_random_weights` true in a non-eval run and
       `weight_sync_config.mode` is not one of `"raiden"`, `"fs"`, or `"basic"`
-      (except `run_mode: eval` + `mode: none` + MaxText
-      `eval_config.checkpoint_step`, which replaces the random weights at
-      startup).
+      (`_resolve_eval_run` validates `run_mode: eval`).
   """
   load_parameters_path = _rollout_maxtext_load_parameters_path(hp)
   random_init = rollout_init_with_random_weights(hp)
@@ -2489,15 +2493,7 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
       common_datatypes.WeightSyncMode.BASIC.value,
   ):
     return
-  if (
-      random_init
-      and rollout_engine == "inprocess_vllm"
-      and not (
-          has_eval_checkpoint
-          and rollout_source == "maxtext"
-          and mode == common_datatypes.WeightSyncMode.NONE.value
-      )
-  ):
+  if not is_eval and random_init and rollout_engine == "inprocess_vllm":
     raise ValueError(
         "vllm_config.init_with_random_weights=true starts the inprocess_vllm"
         f" rollout from random weights, and weight_sync_config.mode={mode!r}"
@@ -2899,6 +2895,14 @@ def eval_checkpoint_path(hp: cli_config.HyperParameters) -> str | None:
   )
 
 
+# vLLM and tpu_inference `load_format` values that initialize random weights.
+_DUMMY_VLLM_LOAD_FORMATS: Final[frozenset[str]] = frozenset({
+    "dummy",
+    "jax_dummy",
+    "pathways_dummy",
+})
+
+
 def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   """Turns a training config into the config of its evaluation run.
 
@@ -2919,7 +2923,10 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
       workers cannot load.
     ValueError: If both `eval_config.checkpoint_step` and
       `maxtext_config.load_parameters_path` are set, or if the rollout workers
-      would evaluate random weights.
+      would evaluate random weights (including
+      `vllm_config.init_with_random_weights=true` or, for vLLM rollouts, a
+      dummy `vllm_config.engine_kwargs.load_format` such as `"dummy"`,
+      `"jax_dummy"`, or `"pathways_dummy"`).
   """
   eval_config = hp.config_mapping("eval_config")
   rollout_model = hp.config_mapping("rollout_model_config")
@@ -2936,33 +2943,33 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
           "load_parameters_path; set only one checkpoint source."
       )
     # TODO(noghabi): Load checkpoints into the other rollouts:
-    # - `rollout_engine: vllm`, which the MaxText recipes train with. Its
-    #   weights live in the vLLM engine process, so the TPU worker there has
-    #   to load the checkpoint.
     # - Checkpoints of the Tunix trainer. A vLLM rollout cannot read its Orbax
     #   parameter tree; evaluate the Hugging Face safetensors that
     #   `CheckpointManager.export_safetensors` writes.
     # - LoRA checkpoints.
     if (
         not maxtext_rollout
-        or rollout_engine != "inprocess_vllm"
+        or rollout_engine not in ("inprocess_vllm", "vllm")
         or rollout_model["lora_config"]
     ):
       raise NotImplementedError(
           "run_mode=eval can only load a MaxText training checkpoint into a"
-          " MaxText inprocess_vllm rollout without LoRA"
+          " MaxText inprocess_vllm or vllm rollout without LoRA"
           " (rollout_model_config.model_source='maxtext',"
-          " rollout_engine='inprocess_vllm'); got model_source="
+          " rollout_engine in ('inprocess_vllm', 'vllm')); got model_source="
           f"{rollout_model['model_source']!r}, rollout_engine="
           f"{rollout_engine!r}, lora_config={rollout_model['lora_config']!r}."
           " Leave eval_config.checkpoint_dir and eval_config.checkpoint_step"
           " unset to evaluate the weights the rollout workers start with."
       )
-    # Each rollout worker loads the checkpoint into its in-process weights.
-    _reject_ray_multihost_rollout(hp, "eval_config.checkpoint_step")
-    # The rollout starts from random weights, which the checkpoint replaces
-    # before the worker registers.
-    vllm["init_with_random_weights"] = True
+    # Ray multi-host scanned checkpoint loading is not yet validated.
+    _reject_ray_multihost_rollout(
+        hp,
+        "eval_config.checkpoint_step",
+        reason=(
+            "Ray multi-host scanned checkpoint loading is not yet validated."
+        ),
+    )
   elif (
       maxtext_rollout
       and rollout_engine != "vanilla"
@@ -2975,12 +2982,31 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
         " vllm_config.engine_kwargs.additional_config.maxtext_config."
         "load_parameters_path."
     )
-  elif vllm["init_with_random_weights"]:
+  if vllm["init_with_random_weights"]:
     raise ValueError(
         "run_mode=eval with vllm_config.init_with_random_weights=true would"
-        " evaluate random weights: no trainer runs to sync any. Set it to"
-        " false or null."
+        " evaluate random weights (on inprocess_vllm it sets"
+        " load_format='dummy' and skips loading weights): no trainer runs to"
+        " sync any. Set it to false or null."
     )
+  engine_kwargs = vllm["engine_kwargs"]
+  if rollout_engine != "vanilla" and isinstance(engine_kwargs, Mapping):
+    load_format = engine_kwargs.get("load_format")
+    if (
+        isinstance(load_format, str)
+        and load_format.lower() in _DUMMY_VLLM_LOAD_FORMATS
+    ):
+      raise ValueError(
+          "run_mode=eval with"
+          f" vllm_config.engine_kwargs.load_format={load_format!r} would"
+          " evaluate random weights: no trainer runs to sync any. Remove"
+          " load_format or use a non-dummy load format."
+      )
+  if eval_config["checkpoint_step"] is not None:
+    # Materialize an implicit null as explicit False in the resolved config; on
+    # `inprocess_vllm`, True sets `load_format="dummy"` and skips
+    # `MaxTextForCausalLM.load_weights`.
+    vllm["init_with_random_weights"] = False
   _mutable_section(hp, "rollout_config")["temperature"] = float(
       eval_config["temperature"]
   )
@@ -3013,8 +3039,9 @@ def _finalize_eval_config(hp: cli_config.HyperParameters) -> None:
   config plus `run_mode=eval`, so that config must be valid for training too,
   except where `_validate_rollout_weights` accepts eval-only checkpoint configs
   (`mode: none` with `eval_config.checkpoint_step`, or `mode: raiden` with
-  `maxtext_config.load_parameters_path`) and `_validate_opd_config` does not
-  ask for `opd_config.teacher_url`.
+  `maxtext_config.load_parameters_path`) and defers random-weight checks to
+  `_resolve_eval_run`, and where `_validate_opd_config` does not ask for
+  `opd_config.teacher_url`.
 
   Args:
     hp: Loaded configuration; updated in place.

@@ -122,8 +122,8 @@ eval_config:
   # loads `<checkpoint_dir>/<checkpoint_step>` when it starts, and the result
   # is logged at step `checkpoint_step`. Set both or neither. With neither,
   # the run evaluates the weights the rollout workers start with (the base
-  # model) and logs the result at step 0. Only a MaxText `inprocess_vllm`
-  # rollout (`rollout_model_config.model_source: maxtext`) can load a
+  # model) and logs the result at step 0. Only a MaxText `inprocess_vllm` or
+  # `vllm` rollout (`rollout_model_config.model_source: maxtext`) can load a
   # checkpoint, and only a MaxText trainer's.
   checkpoint_dir: ""
   checkpoint_step: null

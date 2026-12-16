@@ -4706,7 +4706,7 @@ class EvalRunTest(parameterized.TestCase):
       (
           "multihost_env",
           ["cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND=ray"],
-          "TPU_MULTIHOST_BACKEND",
+          "TPU_MULTIHOST_BACKEND.*not yet validated",
       ),
       (
           "ray_template",
@@ -4714,6 +4714,26 @@ class EvalRunTest(parameterized.TestCase):
               "cluster_config.target=k8s",
               "cluster_config.k8s.rollout.jobset_yaml="
               "leaderworkerset.mcjax.ray.yaml",
+          ],
+          "Ray rollout template",
+      ),
+      (
+          "vllm_multihost_env",
+          [
+              "rollout_engine=vllm",
+              "cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND=ray",
+          ],
+          "TPU_MULTIHOST_BACKEND.*not yet validated",
+      ),
+      (
+          "vllm_ray_template",
+          [
+              "rollout_engine=vllm",
+              "cluster_config.target=k8s",
+              (
+                  "cluster_config.k8s.rollout.jobset_yaml="
+                  "leaderworkerset.mcjax.ray.yaml"
+              ),
           ],
           "Ray rollout template",
       ),
@@ -4779,25 +4799,33 @@ class EvalRunTest(parameterized.TestCase):
         resolve_config.eval_checkpoint_path(hp), "/runs/1/checkpoints/20"
     )
     self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
-    # The rollout starts from random weights; the checkpoint replaces them.
-    self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
+    # `MaxTextForCausalLM.load_weights` loads the checkpoint during startup.
+    self.assertIs(hp.config["vllm_config"]["init_with_random_weights"], False)
 
   @parameterized.named_parameters(
-      ("step_20", 20, []),
-      ("step_0", 0, []),
+      ("step_20", "inprocess_vllm", 20, []),
+      ("step_0", "inprocess_vllm", 0, []),
+      ("vllm_step_20", "vllm", 20, []),
       (
-          "re_resolved_random_init_true",
+          "re_resolved_random_init_false",
+          "inprocess_vllm",
           20,
-          ["vllm_config.init_with_random_weights=true"],
+          ["vllm_config.init_with_random_weights=false"],
+      ),
+      (
+          "vllm_re_resolved_random_init_false",
+          "vllm",
+          20,
+          ["vllm_config.init_with_random_weights=false"],
       ),
   )
   def test_eval_accepts_scanned_checkpoint_with_mode_none_rollout_only_maxtext(
-      self, step, extra_overrides
+      self, rollout_engine, step, extra_overrides
   ):
     hp = resolve_config.initialize([
         "run_mode=eval",
         "weight_sync_config.mode=none",
-        "rollout_engine=inprocess_vllm",
+        f"rollout_engine={rollout_engine}",
         "rollout_model_config.model_source=maxtext",
         "rollout_model_config.kwargs.maxtext_model_name=qwen3-1.7b",
         "eval_config.checkpoint_dir=/runs/1/checkpoints",
@@ -4813,7 +4841,7 @@ class EvalRunTest(parameterized.TestCase):
         hp.config["actor_model_config"]["model_source"], "huggingface"
     )
     self.assertEqual(hp.config["actor_model_config"]["model_path"], "")
-    self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
+    self.assertIs(hp.config["vllm_config"]["init_with_random_weights"], False)
 
   @parameterized.named_parameters(
       (
@@ -4835,10 +4863,10 @@ class EvalRunTest(parameterized.TestCase):
           "must be set together",
       ),
       (
-          "eval_mode_vllm_engine",
-          ["run_mode=eval", "rollout_engine=vllm", *_CHECKPOINT],
+          "eval_mode_vanilla_engine",
+          ["run_mode=eval", "rollout_engine=vanilla", *_CHECKPOINT],
           NotImplementedError,
-          "inprocess_vllm",
+          "inprocess_vllm or vllm",
       ),
       (
           "eval_mode_noop_weight_sync",
@@ -4858,7 +4886,7 @@ class EvalRunTest(parameterized.TestCase):
               ),
           ],
           ValueError,
-          "mode='none' never loads",
+          "would evaluate random weights",
       ),
       (
           "train_mode_random_init_unscanned_checkpoint",
@@ -4925,18 +4953,85 @@ class EvalRunTest(parameterized.TestCase):
           ),
       ])
 
-  def test_eval_rejects_unscanned_checkpoint_with_random_init(self):
-    with self.assertRaisesRegex(ValueError, "would evaluate random weights"):
-      resolve_config.initialize([
-          *_MAXTEXT_TRAINING_OVERRIDES,
-          "run_mode=eval",
-          "vllm_config.init_with_random_weights=true",
-          (
-              "vllm_config.engine_kwargs={'additional_config':"
-              " {'maxtext_config':"
-              " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+  @parameterized.product(
+      (
+          dict(
+              bad_override="vllm_config.init_with_random_weights=true",
+              pattern="would evaluate random weights",
           ),
+          dict(
+              bad_override="vllm_config.engine_kwargs.load_format=dummy",
+              pattern=r"load_format='dummy' would evaluate random weights",
+          ),
+          dict(
+              bad_override="vllm_config.engine_kwargs.load_format=DUMMY",
+              pattern=r"load_format='DUMMY' would evaluate random weights",
+          ),
+          dict(
+              bad_override="vllm_config.engine_kwargs.load_format=jax_dummy",
+              pattern=r"load_format='jax_dummy' would evaluate random weights",
+          ),
+          dict(
+              bad_override=(
+                  "vllm_config.engine_kwargs.load_format=pathways_dummy"
+              ),
+              pattern=(
+                  r"load_format='pathways_dummy' would evaluate random weights"
+              ),
+          ),
+      ),
+      base_overrides=(
+          (*_MAXTEXT_TRAINING_OVERRIDES, *_CHECKPOINT),
+          (
+              "weight_sync_config.mode=none",
+              "rollout_model_config.model_source=maxtext",
+              "rollout_model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              *_CHECKPOINT,
+          ),
+          (
+              *_MAXTEXT_TRAINING_OVERRIDES,
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config':"
+                  " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+              ),
+          ),
+          (
+              "weight_sync_config.mode=none",
+              "rollout_model_config.model_source=maxtext",
+              "rollout_model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config':"
+                  " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+              ),
+          ),
+          ("weight_sync_config.mode=none",),
+      ),
+      rollout_engine=("inprocess_vllm", "vllm"),
+  )
+  def test_eval_rejects_random_init_and_dummy_load_format(
+      self, base_overrides, rollout_engine, bad_override, pattern
+  ):
+    with self.assertRaisesRegex(ValueError, pattern):
+      resolve_config.initialize([
+          *base_overrides,
+          f"rollout_engine={rollout_engine}",
+          "run_mode=eval",
+          bad_override,
       ])
+
+  def test_eval_allows_non_dummy_load_format_with_scanned_checkpoint(self):
+    hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "rollout_engine=vllm",
+        "run_mode=eval",
+        *_CHECKPOINT,
+        "vllm_config.engine_kwargs.load_format=auto",
+    ])
+    self.assertEqual(
+        hp.config["vllm_config"]["engine_kwargs"]["load_format"], "auto"
+    )
 
   @parameterized.named_parameters(
       (
@@ -4986,16 +5081,35 @@ class EvalRunTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, message):
       resolve_config.initialize(overrides)
 
+  def test_eval_accepts_vllm_scanned_checkpoint(self):
+    hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "rollout_engine=vllm",
+        "run_mode=eval",
+        *_CHECKPOINT,
+    ])
+    self.assertEqual(hp.config["rollout_engine"], "vllm")
+    self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
+    self.assertIs(hp.config["vllm_config"]["init_with_random_weights"], False)
+
   @parameterized.named_parameters(
       ("tunix_trainer_checkpoint", []),
       (
-          "vllm_rollout_engine",
+          "vanilla_rollout_engine",
           [
               "model_config.model_source=maxtext",
               "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
               "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
-              "rollout_engine=vllm",
+              "rollout_engine=vanilla",
               "weight_sync_config.mode=raiden",
+          ],
+      ),
+      (
+          "lora_rollout",
+          [
+              *_MAXTEXT_TRAINING_OVERRIDES,
+              "rollout_engine=vllm",
+              "rollout_model_config.lora_config={'rank': 8, 'alpha': 8.0}",
           ],
       ),
   )
@@ -5003,7 +5117,7 @@ class EvalRunTest(parameterized.TestCase):
     with self.assertRaisesRegex(
         NotImplementedError,
         "can only load a MaxText training checkpoint into a MaxText"
-        " inprocess_vllm rollout",
+        " inprocess_vllm or vllm rollout",
     ):
       resolve_config.initialize([*training, "run_mode=eval", *_CHECKPOINT])
 

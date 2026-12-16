@@ -883,6 +883,23 @@ class MaxTextUtilsTest(absltest.TestCase):
     )
     self.assertIs(enabled["maxtext_config"]["return_routed_experts"], True)
 
+  def test_vllm_additional_config_sets_scanned_checkpoint_path_only_when_set(
+      self,
+  ):
+    default = maxtext_utils.build_vllm_maxtext_additional_config(
+        "qwen3-30b-a3b"
+    )
+    self.assertNotIn("load_scanned_parameters_path", default["maxtext_config"])
+
+    enabled = maxtext_utils.build_vllm_maxtext_additional_config(
+        "qwen3-30b-a3b",
+        load_scanned_parameters_path="/runs/1/checkpoints/20",
+    )
+    self.assertEqual(
+        enabled["maxtext_config"]["load_scanned_parameters_path"],
+        "/runs/1/checkpoints/20",
+    )
+
   def test_weight_dtype_override_and_rollout_weight_dtype_parity(self):
     argv = self._build_config_argv(weight_dtype="bfloat16")
     self.assertIn("weight_dtype=bfloat16", argv)

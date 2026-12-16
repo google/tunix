@@ -167,6 +167,7 @@ def build_vllm_maxtext_additional_config(
     return_routed_experts: bool = False,
     float32_gate_logits: bool | None = None,
     float32_logits: bool | None = None,
+    load_scanned_parameters_path: str = "",
 ) -> dict[str, Any]:
   """Builds the vLLM `additional_config` a MaxText rollout model reads.
 
@@ -188,6 +189,10 @@ def build_vllm_maxtext_additional_config(
       None leaves the model YAML default in place.
     float32_logits: Whether dot-product attention casts its softmax inputs to
       float32. None leaves the model YAML default in place.
+    load_scanned_parameters_path: Scanned MaxText checkpoint step or param item
+      directory loaded by `MaxTextForCausalLM.load_weights`. Only written when
+      non-empty, so MaxText versions that predate this key keep working when
+      unset.
 
   Returns:
     The `additional_config` mapping to hand to the vLLM engine.
@@ -211,6 +216,8 @@ def build_vllm_maxtext_additional_config(
     overrides["attention"] = attention
   if return_routed_experts:
     overrides["return_routed_experts"] = True
+  if load_scanned_parameters_path:
+    overrides["load_scanned_parameters_path"] = load_scanned_parameters_path
   return {"maxtext_config": overrides}
 
 
