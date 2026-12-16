@@ -121,8 +121,7 @@ _RETIRED_KEYS: Final[Mapping[str, str]] = types.MappingProxyType({
         )
     },
     "training_config": (
-        "the distributed RL nodes never read it; set rl_training_config"
-        " instead"
+        "the distributed RL nodes never read it; set rl_training_config instead"
     ),
     "optimizer_config": (
         "the distributed RL nodes never read it; set"
@@ -206,6 +205,15 @@ _RETIRED_KEYS: Final[Mapping[str, str]] = types.MappingProxyType({
     "weight_sync_config.raiden_data_nics": (
         "moved to weight_sync_config.raiden.data_nics"
     ),
+    "cluster_config.min_active_rollout_ratio": (
+        "removed; use cluster_config.fault_tolerance.min_active_rollout_workers"
+    ),
+    "cluster_config.fault_tolerance.min_active_rollout_ratio": (
+        "removed; use cluster_config.fault_tolerance.min_active_rollout_workers"
+    ),
+    "cluster_config.min_rollout_replicas": (
+        "renamed to cluster_config.startup_min_rollout_replicas"
+    ),
     **{
         f"cluster_config.{key}": (
             f"moved to cluster_config.fault_tolerance.{key}"
@@ -213,7 +221,6 @@ _RETIRED_KEYS: Final[Mapping[str, str]] = types.MappingProxyType({
         for key in (
             "max_task_retries",
             "poll_retry_budget_s",
-            "min_active_rollout_ratio",
             "min_active_rollout_grace_s",
         )
     },
@@ -1070,16 +1077,22 @@ def _validate_k8s_worker_jobsets(
     )
 
 
+def startup_rollout_replicas(cluster: Mapping[str, Any]) -> int:
+  """Returns `startup_min_rollout_replicas` if set, else `rollout_replicas`."""
+  startup_min = cluster["startup_min_rollout_replicas"]
+  return cluster["rollout_replicas"] if startup_min is None else startup_min
+
+
 def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
-  """Checks `cluster_config.{rollout_replicas,min_rollout_replicas}`.
+  """Checks `cluster_config.{rollout_replicas,startup_min_rollout_replicas}`.
 
   Args:
     hp: Loaded configuration.
 
   Raises:
     ValueError: If `rollout_replicas` is not an int >= 1 (or != 1 on
-      `cluster_config.target: local`), or `min_rollout_replicas` is neither
-      null nor an int in `1..rollout_replicas`.
+      `cluster_config.target: local`), or `startup_min_rollout_replicas` is
+      neither null nor an int in `1..rollout_replicas`.
   """
   cluster = hp.config_mapping("cluster_config")
   replicas = cluster["rollout_replicas"]
@@ -1097,7 +1110,7 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
         "cluster_config.target=local runs one rollout (local.sh starts one), so"
         f" cluster_config.rollout_replicas must be 1, got {replicas}."
     )
-  min_replicas = cluster["min_rollout_replicas"]
+  min_replicas = cluster["startup_min_rollout_replicas"]
   if min_replicas is None:
     return
   if (
@@ -1106,13 +1119,13 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
       or min_replicas < 1
   ):
     raise ValueError(
-        "cluster_config.min_rollout_replicas must be null or an int >= 1, got"
-        f" {min_replicas!r}."
+        "cluster_config.startup_min_rollout_replicas must be null or an int"
+        f" >= 1, got {min_replicas!r}."
     )
   if min_replicas > replicas:
     raise ValueError(
-        f"cluster_config.min_rollout_replicas ({min_replicas}) must be <="
-        f" cluster_config.rollout_replicas ({replicas})."
+        f"cluster_config.startup_min_rollout_replicas ({min_replicas}) must be"
+        f" <= cluster_config.rollout_replicas ({replicas})."
     )
 
 
@@ -1232,18 +1245,28 @@ def _validate_rollout_logps_settings(hp: cli_config.HyperParameters) -> None:
 
 
 def _validate_fault_tolerance(hp: cli_config.HyperParameters) -> None:
-  """Checks the `cluster_config.fault_tolerance` settings.
+  """Checks and resolves the `cluster_config.fault_tolerance` settings.
+
+  When `min_active_rollout_workers` is null, auto-derives it to
+  `min(math.ceil(0.5 * rollout_replicas), startup_limit)` where `startup_limit`
+  is `startup_min_rollout_replicas` if set, else `rollout_replicas`. Setting
+  `0` disables the capacity-floor abort (`FaultToleranceConfig` receives
+  `None`).
 
   Args:
-    hp: Loaded configuration.
+    hp: Loaded configuration; `min_active_rollout_workers` is resolved in place
+      when null.
 
   Raises:
-    TypeError: If `enabled` is not a bool, `max_task_retries` is not an int, or
-      `poll_retry_budget_s`, `min_active_rollout_ratio`, or
-      `min_active_rollout_grace_s` is not a number (the first two may be null).
-    ValueError: If a setting is non-finite or out of range.
+    TypeError: If `enabled` is not a bool, `max_task_retries` is not an int,
+      `min_active_rollout_workers` is not an int or null, or
+      `poll_retry_budget_s` / `min_active_rollout_grace_s` is not a number
+      (`poll_retry_budget_s` may be null).
+    ValueError: If a setting is non-finite or out of range, or
+      `min_active_rollout_workers` exceeds `rollout_replicas`.
   """
-  ft = hp.config_mapping("cluster_config")["fault_tolerance"]
+  cluster = _mutable_section(hp, "cluster_config")
+  ft = cluster["fault_tolerance"]
   enabled = ft["enabled"]
   if not isinstance(enabled, bool):
     raise TypeError(
@@ -1254,7 +1277,7 @@ def _validate_fault_tolerance(hp: cli_config.HyperParameters) -> None:
   for key, allowed, type_desc in (
       ("max_task_retries", int, "an int"),
       ("poll_retry_budget_s", nullable_number, "a number or null"),
-      ("min_active_rollout_ratio", nullable_number, "a number or null"),
+      ("min_active_rollout_workers", (int, type(None)), "an int or null"),
       ("min_active_rollout_grace_s", (int, float), "a number"),
   ):
     value = ft[key]
@@ -1275,11 +1298,29 @@ def _validate_fault_tolerance(hp: cli_config.HyperParameters) -> None:
         "cluster_config.fault_tolerance.poll_retry_budget_s must be finite and"
         f" >= 0, got {budget}."
     )
-  ratio = ft["min_active_rollout_ratio"]
-  if ratio is not None and not (0.0 < ratio <= 1.0):
+  replicas = cluster["rollout_replicas"]
+  startup_limit = startup_rollout_replicas(cluster)
+  min_workers = ft["min_active_rollout_workers"]
+  # Null preserves the retired 50% static default (for integer active counts,
+  # active < ceil(N / 2) iff active / N < 0.5) and caps the auto-derived default
+  # at startup_limit so low startup_min_rollout_replicas runs do not abort if
+  # late replicas take longer than min_active_rollout_grace_s. Explicit values
+  # are allowed up to rollout_replicas so callers can opt into a higher fleet
+  # floor (e.g. startup_min_rollout_replicas=1, min_active_rollout_workers=16).
+  if min_workers is None:
+    ft["min_active_rollout_workers"] = min(
+        math.ceil(0.5 * replicas), startup_limit
+    )
+  elif min_workers < 0:
     raise ValueError(
-        "cluster_config.fault_tolerance.min_active_rollout_ratio must be in"
-        f" (0.0, 1.0], got {ratio}."
+        "cluster_config.fault_tolerance.min_active_rollout_workers must be"
+        f" >= 0 (0 disables), got {min_workers}."
+    )
+  elif min_workers > replicas:
+    raise ValueError(
+        "cluster_config.fault_tolerance.min_active_rollout_workers"
+        f" ({min_workers}) must be <= cluster_config.rollout_replicas"
+        f" ({replicas})."
     )
   grace = ft["min_active_rollout_grace_s"]
   if not (0.0 <= grace < math.inf):

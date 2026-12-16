@@ -51,29 +51,6 @@ def _advance_grace_timer(
   return since, None, now - since
 
 
-def _log_min_workers_transition(
-    event: _GraceTransition | None,
-    active: int,
-    threshold: int | None,
-    grace_s: float,
-) -> None:
-  """Logs recovery or drop transitions for the absolute worker-count floor."""
-  if event == "recovered":
-    logging.info(
-        "Rollout active worker count recovered to %d >= %d.",
-        active,
-        threshold,
-    )
-  elif event == "dropped":
-    logging.warning(
-        "Rollout active worker count dropped below minimum: %d < %d; will"
-        " abort if not recovered within %.1fs.",
-        active,
-        threshold,
-        grace_s,
-    )
-
-
 class RolloutCapacityError(RuntimeError):
   """Raised when active rollout capacity stays below the configured floor."""
 
@@ -112,7 +89,6 @@ class FaultToleranceManager:
     self._task_session_evictions_total = 0
     self._promoted_total = 0
     self._peak_active_rollout_workers = 0
-    self._below_min_active_since: float | None = None
     self._below_min_workers_since: float | None = None
     self._staging_slots_fn: StagingSlotsFn | None = None
     self._required_staging_slots: int = 0
@@ -198,7 +174,6 @@ class FaultToleranceManager:
       task_session_evictions = self._task_session_evictions_total
       promoted = self._promoted_total
       peak_active = max(self._peak_active_rollout_workers, active)
-      below_min_active_since = self._below_min_active_since
       below_min_workers_since = self._below_min_workers_since
       below_staging_slots_since = self._below_staging_slots_since
     active_ratio = (
@@ -206,8 +181,7 @@ class FaultToleranceManager:
     )
     now = 0.0
     if (
-        below_min_active_since is not None
-        or below_min_workers_since is not None
+        below_min_workers_since is not None
         or below_staging_slots_since is not None
     ):
       now = _monotonic()
@@ -217,11 +191,6 @@ class FaultToleranceManager:
             for status in worker_registry.AdmissionStatus
         },
         "ft/fleet/rollout_active_ratio": active_ratio,
-        "ft/fleet/degraded_sec/active_ratio": (
-            0.0
-            if below_min_active_since is None
-            else now - below_min_active_since
-        ),
         "ft/fleet/degraded_sec/min_workers": (
             0.0
             if below_min_workers_since is None
@@ -255,37 +224,6 @@ class FaultToleranceManager:
             else 0.0
         ),
     }
-
-  def _evaluate_ratio_floor_locked(
-      self,
-      active: int,
-      peak: int,
-      now_fn: Callable[[], float],
-  ) -> tuple[
-      float,
-      float | None,
-      _GraceTransition | None,
-      RolloutCapacityError | None,
-  ]:
-    """Evaluates the active-worker ratio floor under `self._lock`."""
-    threshold = (
-        self._config.min_active_rollout_ratio if self._config.enabled else None
-    )
-    if threshold is None or peak == 0:
-      return 1.0, threshold, None, None
-    ratio = active / peak
-    grace_s = self._config.min_active_rollout_grace_s
-    self._below_min_active_since, event, elapsed_s = _advance_grace_timer(
-        ratio < threshold, self._below_min_active_since, now_fn
-    )
-    error = None
-    if elapsed_s is not None and elapsed_s >= grace_s:
-      error = RolloutCapacityError(
-          "Active rollout workers remained below minimum ratio for"
-          f" {elapsed_s:.1f}s (grace {grace_s:.1f}s):"
-          f" {active}/{peak} active ({ratio:.3f} < {threshold:.3f})."
-      )
-    return ratio, threshold, event, error
 
   def _evaluate_min_workers_floor_locked(
       self,
@@ -386,10 +324,7 @@ class FaultToleranceManager:
       if active > self._peak_active_rollout_workers:
         self._peak_active_rollout_workers = active
       peak = self._peak_active_rollout_workers
-      # Evaluate every floor before combining so each grace timer advances.
-      ratio, threshold, ratio_event, ratio_err = (
-          self._evaluate_ratio_floor_locked(active, peak, _now)
-      )
+      # Evaluate both floors before combining so each grace timer advances.
       min_workers_event, min_workers_err = (
           self._evaluate_min_workers_floor_locked(active, peak, _now)
       )
@@ -402,34 +337,22 @@ class FaultToleranceManager:
         slots_event, slots_err = self._evaluate_staging_floor_locked(
             active, total_slots, required_slots, slots_exc, _now
         )
-      error: Exception | None = ratio_err or min_workers_err or slots_err
+      error: Exception | None = min_workers_err or slots_err
 
-    if ratio_event == "recovered":
-      assert threshold is not None
+    if min_workers_event == "recovered":
       logging.info(
-          "Rollout active capacity recovered to %d/%d (%.1f%% >= %.1f%%).",
+          "Rollout active worker count recovered to %d >= %d.",
           active,
-          peak,
-          ratio * 100.0,
-          threshold * 100.0,
+          self._config.min_active_rollout_workers,
       )
-    elif ratio_event == "dropped":
-      assert threshold is not None
+    elif min_workers_event == "dropped":
       logging.warning(
-          "Rollout active capacity dropped below minimum: %d/%d (%.1f%% <"
-          " %.1f%%); will abort if not recovered within %.1fs.",
+          "Rollout active worker count dropped below minimum: %d < %d; will"
+          " abort if not recovered within %.1fs.",
           active,
-          peak,
-          ratio * 100.0,
-          threshold * 100.0,
+          self._config.min_active_rollout_workers,
           grace_s,
       )
-    _log_min_workers_transition(
-        min_workers_event,
-        active,
-        self._config.min_active_rollout_workers,
-        grace_s,
-    )
     if slots_event == "recovered":
       logging.info(
           "Active rollout staging slots recovered to %d >= %d across %d"
@@ -452,17 +375,17 @@ class FaultToleranceManager:
   def check_rollout_capacity(self) -> None:
     """Updates the peak active rollout count and enforces capacity floors.
 
-    Enforces the active-worker ratio floor and absolute active-worker count
-    floor (both armed once at least one rollout worker has reached
-    `AdmissionStatus.ACTIVE`) as well as any Relay staging-slot floor installed
-    via `set_staging_slot_floor`. Under `config.enabled=True`, starts monotonic
-    grace timers on shortfall (including at worker eviction via
-    `on_worker_unreachable()`), resets them on recovery, and raises
-    `RolloutCapacityError` once `config.min_active_rollout_grace_s` elapses.
+    Enforces the absolute active-worker count floor (armed once at least one
+    rollout worker has reached `AdmissionStatus.ACTIVE`) and any Relay
+    staging-slot floor installed via `set_staging_slot_floor`. Under
+    `config.enabled=True`, starts monotonic grace timers on shortfall
+    (including at worker eviction via `on_worker_unreachable()`), resets them on
+    recovery, and raises `RolloutCapacityError` once
+    `config.min_active_rollout_grace_s` elapses.
 
     Raises:
-      RolloutCapacityError: If the active rollout ratio, active rollout worker
-        count, or staging-slot count remains below its floor for at least
+      RolloutCapacityError: If the active rollout worker count or staging-slot
+        count remains below its floor for at least
         `config.min_active_rollout_grace_s` seconds (or immediately when
         `config.enabled=False` for staging slots).
       ValueError: If an active worker is missing required staging metadata.

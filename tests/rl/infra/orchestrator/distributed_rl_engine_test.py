@@ -2571,8 +2571,8 @@ class DistributedRLEngineTest(absltest.TestCase):
       )
       self.assertIsNotNone(engine._fault_tolerance_manager)
       self.assertTrue(engine._fault_tolerance_manager.config.enabled)
-      self.assertEqual(
-          engine._fault_tolerance_manager.config.min_active_rollout_ratio, 0.5
+      self.assertIsNone(
+          engine._fault_tolerance_manager.config.min_active_rollout_workers
       )
       self.assertEqual(engine._rollout_session._poll_retry_budget_s, 60.0)
       self.assertEqual(engine._rollout_session._max_task_retries, 1)
@@ -2921,7 +2921,6 @@ class DistributedRLEngineTest(absltest.TestCase):
               "ft/rejoin/promoted_total": 4.0,
               "ft/fleet/rollout_active": 5.0,
               "ft/fleet/rollout_active_ratio": 1.0,
-              "ft/fleet/degraded_sec/active_ratio": 0.0,
               "ft/fleet/degraded_sec/min_workers": 0.0,
               "ft/fleet/degraded_sec/staging_slots": 0.0,
               "ft/rejoin/bring_up_failures_total": 6.0,
@@ -2941,7 +2940,6 @@ class DistributedRLEngineTest(absltest.TestCase):
               "ft/fleet/rollout_pending_weight_sync": 0.0,
               "ft/fleet/rollout_active": 0.0,
               "ft/fleet/rollout_active_ratio": 1.0,
-              "ft/fleet/degraded_sec/active_ratio": 0.0,
               "ft/fleet/degraded_sec/min_workers": 0.0,
               "ft/fleet/degraded_sec/staging_slots": 0.0,
               "ft/evictions_total/task_session": 0.0,
@@ -3008,7 +3006,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           config=datatypes.FaultToleranceConfig(
               enabled=True,
               max_task_retries=1,
-              min_active_rollout_ratio=1.0,
+              min_active_rollout_workers=2,
               min_active_rollout_grace_s=10.0,
           ),
       )
@@ -3023,8 +3021,9 @@ class DistributedRLEngineTest(absltest.TestCase):
         )
 
         # Dispatch 2 requests (1 to w0, 1 to w1). w0 is evicted during the first
-        # poll_rollouts() call; because __init__ seeded peak=2, poll_rollouts()
-        # observes 1/2 < 1.0 and starts the grace timer at t=0.0.
+        # poll_rollouts() call; because __init__ armed the floor (peak=2),
+        # poll_rollouts() observes 1 < 2 active and starts the grace timer at
+        # t=0.0.
         await engine.dispatch_rollout_requests([
             datatypes.RolloutRequest(
                 request_id=f"req_{g}",
@@ -3048,7 +3047,7 @@ class DistributedRLEngineTest(absltest.TestCase):
         now[0] = 10.0
         with self.assertRaisesRegex(
             fault_tolerance_manager_lib.RolloutCapacityError,
-            r"for 10\.0s \(grace 10\.0s\): 1/2 active \(0\.500 < 1\.000\)",
+            r"for 10\.0s \(grace 10\.0s\): 1 < 2 active",
         ):
           await engine.sync_weights(policy_version=1)
         await engine.close()
@@ -3629,7 +3628,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           registry=registry,
           fault_tolerance_config=datatypes.FaultToleranceConfig(
               enabled=True,
-              min_active_rollout_ratio=0.5,
+              min_active_rollout_workers=1,
               min_active_rollout_grace_s=30.0,
           ),
       )
@@ -3646,20 +3645,19 @@ class DistributedRLEngineTest(absltest.TestCase):
           )
       )
 
-      # Verify k_min under min_active_rollout_workers (capped at n_workers=2)
-      # and ratio=1.0: (None, 2) and (None, 5) -> k_min=2 (8 slots, no warning),
-      # (None, 1) -> k_min=1 (4 slots, warns), (1.0, None) -> k_min=2.
-      for ratio, min_workers, expect_warning in (
-          (None, 2, False),
-          (None, 5, False),
-          (None, 1, True),
-          (1.0, None, False),
+      # Verify k_min under min_active_rollout_workers (capped at n_workers=2):
+      # 2 and 5 -> k_min=2 (8 slots, no warning); 1 and None -> k_min=1 (4
+      # slots, warns).
+      for min_workers, expect_warning in (
+          (2, False),
+          (5, False),
+          (1, True),
+          (None, True),
       ):
         min_workers_engine = _make_engine(
             registry=registry,
             fault_tolerance_config=datatypes.FaultToleranceConfig(
                 enabled=True,
-                min_active_rollout_ratio=ratio,
                 min_active_rollout_workers=min_workers,
                 min_active_rollout_grace_s=30.0,
             ),
@@ -3848,7 +3846,7 @@ class DistributedRLEngineTest(absltest.TestCase):
       engine = _make_engine(
           registry=registry,
           fault_tolerance_config=datatypes.FaultToleranceConfig(
-              enabled=True, min_active_rollout_ratio=0.5
+              enabled=True, min_active_rollout_workers=1
           ),
       )
 
@@ -4055,7 +4053,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           registry,
           config=datatypes.FaultToleranceConfig(
               enabled=True,
-              min_active_rollout_ratio=None,
+              min_active_rollout_workers=None,
               min_active_rollout_grace_s=10.0,
           ),
       )

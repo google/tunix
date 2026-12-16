@@ -790,7 +790,7 @@ class BuildersTest(parameterized.TestCase):
             {role.ACTOR: 1, role.ROLLOUT: 3, role.REFERENCE: 0},
         )
 
-  def test_required_workers_uses_min_rollout_replicas_when_set(self):
+  def test_required_workers_uses_startup_min_rollout_replicas_when_set(self):
     role = datatypes.Role
     for target_overrides in (
         ("cluster_config.target=k8s",),
@@ -804,7 +804,7 @@ class BuildersTest(parameterized.TestCase):
             *target_overrides,
             "agentic_grpo_config.beta=0.0",
             "cluster_config.rollout_replicas=4",
-            "cluster_config.min_rollout_replicas=2",
+            "cluster_config.startup_min_rollout_replicas=2",
         )
         self.assertEqual(
             orchestrator.required_workers(hp),
@@ -1252,7 +1252,9 @@ class ClusterTest(parameterized.TestCase):
         weight_sync_mode="in_memory",
         trajectory_store_config=None,
         weight_sync_timeouts=phase_timeouts,
-        fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=True),
+        fault_tolerance_config=datatypes.FaultToleranceConfig(
+            enabled=True, min_active_rollout_workers=1
+        ),
         weight_sync_auto_h2d=True,
         weight_sync_delta_full_round_interval=None,
         weight_sync_align_trainer_sharding=False,
@@ -1278,7 +1280,9 @@ class ClusterTest(parameterized.TestCase):
         weight_sync_mode="raiden",
         trajectory_store_config=None,
         weight_sync_timeouts=phase_timeouts,
-        fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=True),
+        fault_tolerance_config=datatypes.FaultToleranceConfig(
+            enabled=True, min_active_rollout_workers=1
+        ),
         weight_sync_auto_h2d=False,
         weight_sync_delta_full_round_interval=None,
         weight_sync_align_trainer_sharding=False,
@@ -1286,10 +1290,13 @@ class ClusterTest(parameterized.TestCase):
 
     disabled_cluster = self._cluster(
         _config(
+            "cluster_config.target=k8s",
+            "agentic_grpo_config.beta=0.0",
+            "cluster_config.rollout_replicas=4",
             "cluster_config.fault_tolerance.enabled=false",
             "cluster_config.fault_tolerance.max_task_retries=3",
             "cluster_config.fault_tolerance.poll_retry_budget_s=42.5",
-            "cluster_config.fault_tolerance.min_active_rollout_ratio=0.75",
+            "cluster_config.fault_tolerance.min_active_rollout_workers=3",
             "cluster_config.fault_tolerance.min_active_rollout_grace_s=120",
         )
     )
@@ -1299,16 +1306,16 @@ class ClusterTest(parameterized.TestCase):
             enabled=False,
             max_task_retries=3,
             poll_retry_budget_s=42.5,
-            min_active_rollout_ratio=0.75,
+            min_active_rollout_workers=3,
             min_active_rollout_grace_s=120.0,
         ),
     )
 
     unguarded_cluster = self._cluster(
-        _config("cluster_config.fault_tolerance.min_active_rollout_ratio=null")
+        _config("cluster_config.fault_tolerance.min_active_rollout_workers=0")
     )
     self.assertIsNone(
-        unguarded_cluster.fault_tolerance_manager.config.min_active_rollout_ratio
+        unguarded_cluster.fault_tolerance_manager.config.min_active_rollout_workers
     )
 
   @parameterized.named_parameters(
@@ -1431,12 +1438,12 @@ class ClusterTest(parameterized.TestCase):
         cluster.registry.handles(datatypes.Role.ROLLOUT, statuses=None), 2
     )
 
-  def test_wait_for_workers_unblocks_at_min_rollout_replicas(self):
+  def test_wait_for_workers_unblocks_at_startup_min_rollout_replicas(self):
     hp = _config(
         "cluster_config.target=k8s",
         "agentic_grpo_config.beta=0.0",
         "cluster_config.rollout_replicas=3",
-        "cluster_config.min_rollout_replicas=1",
+        "cluster_config.startup_min_rollout_replicas=1",
         "cluster_config.init_timeout_s=0.5",
     )
     sha = resolve_config.config_fingerprint(hp)
