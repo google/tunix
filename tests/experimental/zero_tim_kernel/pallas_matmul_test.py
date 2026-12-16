@@ -263,6 +263,15 @@ class MatmulValidationTest(parameterized.TestCase):
           (512, 256),
           {"block_k": 512, "dot_k": 192},
       ),
+      ("non_power_of_two_k_groups", (128, 768), (768, 256), {"k_groups": 3}),
+      ("zero_k_groups", (128, 256), (256, 256), {"k_groups": 0}),
+      ("k_not_multiple_of_k_groups", (128, 256), (256, 256), {"k_groups": 512}),
+      (
+          "group_k_not_multiple_of_block_k",
+          (128, 1024),
+          (1024, 256),
+          {"block_k": 512, "dot_k": 256, "k_groups": 4},
+      ),
   )
   def test_rejects(self, x_shape, y_shape, kwargs):
     x = jnp.zeros(x_shape, jnp.bfloat16)
@@ -397,6 +406,126 @@ class MatmulValidationTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(ks4, ks1)
     np.testing.assert_array_equal(np.asarray(ks4, np.float32), 0.0)
 
+  @parameterized.named_parameters(
+      ("kg2_multi_block", 16, 256, 1024, 256, 256, 2, False, False, jnp.bfloat16, jnp.bfloat16),
+      ("kg4_multi_block", 16, 256, 2048, 256, 256, 4, False, False, jnp.bfloat16, jnp.bfloat16),
+      ("kg4_multi_block_nt", 16, 256, 2048, 256, 256, 4, True, False, jnp.bfloat16, jnp.bfloat16),
+      ("kg4_wide_block_k", 16, 256, 2048, 512, 256, 4, False, False, jnp.bfloat16, jnp.bfloat16),
+      ("kg8_single_block", 16, 256, 2048, 256, 256, 8, False, False, jnp.bfloat16, jnp.bfloat16),
+      ("kg8_multi_dot", 16, 256, 2048, 256, 128, 8, False, False, jnp.bfloat16, jnp.bfloat16),
+      ("kg4_f32_out", 16, 256, 2048, 256, 256, 4, False, False, jnp.bfloat16, jnp.float32),
+      ("kg4_f32_in_out", 16, 256, 2048, 256, 256, 4, False, False, jnp.float32, jnp.float32),
+      ("kg4_multi_tile_ragged", 32, 300, 2048, 256, 256, 4, False, True, jnp.bfloat16, jnp.bfloat16),
+  )
+  def test_k_groups_matches_balanced_tree_of_leaves_bitwise(
+      self, m, n, k, block_k, dot_k, k_groups, transposed, ragged_n, in_dtype, out_dtype
+  ):
+    rng = np.random.default_rng(
+        m + n + k + block_k + dot_k + k_groups + int(transposed) + int(ragged_n)
+    )
+    if in_dtype == jnp.bfloat16:
+      lhs = test_utils.random_bf16(rng, (m, k))
+      rhs_kn = test_utils.random_bf16(rng, (k, n), scale=0.05)
+    else:
+      lhs = jnp.asarray(rng.standard_normal((m, k)), in_dtype)
+      rhs_kn = jnp.asarray(rng.standard_normal((k, n)) * 0.05, in_dtype)
+    rhs = rhs_kn.T if transposed else rhs_kn
+
+    got, launches = _launches(
+        lambda: pallas_matmul.matmul(
+            lhs,
+            rhs,
+            interpret=True,
+            block_m=16,
+            block_n=256,
+            block_k=block_k,
+            dot_k=dot_k,
+            k_groups=k_groups,
+            out_dtype=out_dtype,
+            ragged_n=ragged_n,
+            rhs_transposed=transposed,
+        )
+    )
+    self.assertEqual(got.dtype, jnp.dtype(out_dtype))
+    ((name, grid),) = launches
+    self.assertTrue(name.endswith(f"_kg{k_groups}"), name)
+    if ragged_n:
+      self.assertGreater(grid[0], 1)
+      self.assertGreater(grid[1], 1)
+
+    group_k = k // k_groups
+    leaves = []
+    for g in range(k_groups):
+      lo, hi = g * group_k, (g + 1) * group_k
+      rhs_slice = rhs[:, lo:hi] if transposed else rhs[lo:hi, :]
+      leaves.append(
+          pallas_matmul.matmul(
+              lhs[:, lo:hi],
+              rhs_slice,
+              interpret=True,
+              block_m=16,
+              block_n=256,
+              block_k=dot_k,
+              dot_k=dot_k,
+              k_groups=1,
+              out_dtype=out_dtype,
+              ragged_n=ragged_n,
+              rhs_transposed=transposed,
+          )
+      )
+    want = jax.tree.reduce_associative(
+        lambda a, b: (a.astype(jnp.float32) + b.astype(jnp.float32)).astype(
+            out_dtype
+        ),
+        leaves,
+    )
+    test_utils.assert_bitwise_equal(got, want)
+
+  def test_k_groups_is_invariant_across_block_k(self):
+    rng = np.random.default_rng(99)
+    lhs = test_utils.random_bf16(rng, (16, 4096))
+    rhs = test_utils.random_bf16(rng, (4096, 256), scale=0.05)
+    ref = pallas_matmul.matmul(
+        lhs,
+        rhs,
+        interpret=True,
+        block_m=16,
+        block_n=256,
+        block_k=256,
+        dot_k=256,
+        k_groups=4,
+    )
+    for block_k in (512, 1024):
+      got = pallas_matmul.matmul(
+          lhs,
+          rhs,
+          interpret=True,
+          block_m=16,
+          block_n=256,
+          block_k=block_k,
+          dot_k=256,
+          k_groups=4,
+      )
+      test_utils.assert_bitwise_equal(got, ref)
+
+  def test_f32_operands_and_out_dtype(self):
+    rng = np.random.default_rng(123)
+    lhs = jnp.asarray(rng.standard_normal((16, 512)), jnp.float32)
+    rhs = jnp.asarray(rng.standard_normal((512, 256)) * 0.05, jnp.float32)
+    out = pallas_matmul.matmul(
+        lhs,
+        rhs,
+        interpret=True,
+        block_m=16,
+        block_n=256,
+        block_k=256,
+        out_dtype=jnp.float32,
+    )
+    self.assertEqual(out.dtype, jnp.float32)
+    np.testing.assert_allclose(
+        np.asarray(out), np.asarray(lhs) @ np.asarray(rhs), rtol=1e-4, atol=1e-4
+    )
+
   def test_ragged_n_is_opt_in(self):
     x = jnp.zeros((128, 256), jnp.bfloat16)
     y = jnp.zeros((256, 200), jnp.bfloat16)
@@ -411,12 +540,25 @@ class MatmulValidationTest(parameterized.TestCase):
           ragged_n=True,
       )
 
-  def test_rejects_non_bf16(self):
-    with self.assertRaisesRegex(ValueError, "bf16"):
+  def test_rejects_mismatched_or_unsupported_dtypes(self):
+    with self.assertRaisesRegex(ValueError, "matching bf16 or f32"):
       pallas_matmul.matmul(
-          jnp.zeros((128, 256), jnp.float32),
+          jnp.zeros((128, 256), jnp.bfloat16),
           jnp.zeros((256, 256), jnp.float32),
           interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "matching bf16 or f32"):
+      pallas_matmul.matmul(
+          jnp.zeros((128, 256), jnp.float16),
+          jnp.zeros((256, 256), jnp.float16),
+          interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "out_dtype"):
+      pallas_matmul.matmul(
+          jnp.zeros((128, 256), jnp.bfloat16),
+          jnp.zeros((256, 256), jnp.bfloat16),
+          interpret=True,
+          out_dtype=jnp.float16,
       )
 
 
