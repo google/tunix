@@ -78,13 +78,34 @@ class _FakeRuntime:
     self.setup_env_calls += 1
 
 
+class _FakeWorkspace:
+
+  def __init__(self, result: object = None, exc: BaseException | None = None):
+    self._result = result
+    self._exc = exc
+
+  def execute_command(self, cmd: str, timeout: float = 60.0) -> object:
+    del cmd, timeout
+    if self._exc is not None:
+      raise self._exc
+    return self._result
+
+
 class _FakeEvalEnv:
 
   def __init__(self, runtime: _FakeRuntime):
     self.runtime = runtime
 
 
-class OpenhandsUtilsTest(absltest.TestCase):
+class _FakeSandboxLostError(RuntimeError):
+  pass
+
+
+class _FakeApiError(RuntimeError):
+  pass
+
+
+class OpenhandsUtilsTest(parameterized.TestCase):
 
   def test_new_file_paths_in_patch_standard_empty_and_escaped(self):
     patch = "\n".join([
@@ -222,14 +243,568 @@ class OpenhandsUtilsTest(absltest.TestCase):
         "+new\n"
     )
 
-    def _boom():
+    def _raise_error():
       raise FakeSandboxLostError("pod preempted")
 
     with mock.patch.dict("sys.modules", {"agent_sandbox_rl": fake_sdk}):
       with self.assertRaisesRegex(FakeSandboxLostError, "pod preempted"):
         openhands_utils.evaluate_patch_in_fresh_container(
-            env, patch, orig_compute_reward=_boom
+            env, patch, orig_compute_reward=_raise_error
         )
+
+  def test_evaluate_patch_reraises_k8s_api_exception(self):
+    class FakeApiError(RuntimeError):
+      pass
+
+    k8s_pkg = types.ModuleType("kubernetes")
+    k8s_client = types.ModuleType("kubernetes.client")
+    k8s_exc = types.ModuleType("kubernetes.client.exceptions")
+    setattr(k8s_exc, "ApiException", FakeApiError)
+
+    runtime = _FakeRuntime()
+    env = _FakeEvalEnv(runtime)
+    patch = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+
+    def _raise_error():
+      raise FakeApiError("k8s exec failed")
+
+    with mock.patch.dict(
+        "sys.modules",
+        {
+            "kubernetes": k8s_pkg,
+            "kubernetes.client": k8s_client,
+            "kubernetes.client.exceptions": k8s_exc,
+        },
+    ):
+      with self.assertRaisesRegex(FakeApiError, "k8s exec failed"):
+        openhands_utils.evaluate_patch_in_fresh_container(
+            env, patch, orig_compute_reward=_raise_error
+        )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="timeout_error",
+          exc=TimeoutError("exec timed out"),
+          expected_cls=TimeoutError,
+          expected_msg="exec timed out",
+      ),
+      dict(
+          testcase_name="connection_error",
+          exc=ConnectionError("connection reset"),
+          expected_cls=ConnectionError,
+          expected_msg="connection reset",
+      ),
+      dict(
+          testcase_name="os_error",
+          exc=OSError("socket closed"),
+          expected_cls=OSError,
+          expected_msg="socket closed",
+      ),
+      dict(
+          testcase_name="sandbox_lost_error",
+          exc=_FakeSandboxLostError("pod gone"),
+          expected_cls=_FakeSandboxLostError,
+          expected_msg="pod gone",
+      ),
+      dict(
+          testcase_name="k8s_api_error",
+          exc=_FakeApiError("k8s 500"),
+          expected_cls=_FakeApiError,
+          expected_msg="k8s 500",
+      ),
+  )
+  def test_extract_agent_patch_propagates_infra_exceptions(
+      self,
+      exc: BaseException,
+      expected_cls: type[BaseException],
+      expected_msg: str,
+  ):
+    ws = _FakeWorkspace(exc=exc)
+    with self.assertRaisesRegex(expected_cls, expected_msg):
+      openhands_utils.extract_agent_patch(ws, base_commit="HEAD")
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="workspace_none_result",
+          target_factory=lambda: _FakeWorkspace(result=None),
+          expected_cls=openhands_utils.SandboxInfraError,
+          expected_msg="returned no result",
+      ),
+      dict(
+          testcase_name="workspace_transport_minus_one",
+          target_factory=lambda: _FakeWorkspace(
+              result=types.SimpleNamespace(
+                  exit_code=-1,
+                  stdout="",
+                  stderr="connection lost",
+                  timeout_occurred=False,
+              )
+          ),
+          expected_cls=openhands_utils.SandboxInfraError,
+          expected_msg="connection lost",
+      ),
+      dict(
+          testcase_name="workspace_timeout_occurred",
+          target_factory=lambda: _FakeWorkspace(
+              result=types.SimpleNamespace(
+                  exit_code=-1,
+                  stdout="partial",
+                  stderr="",
+                  timeout_occurred=True,
+              )
+          ),
+          expected_cls=TimeoutError,
+          expected_msg="timed out",
+      ),
+      dict(
+          testcase_name="runtime_run_timeout_tuple",
+          target_factory=lambda: _FakeEvalEnv(
+              type(
+                  "_TimeoutRuntime",
+                  (),
+                  {
+                      "run": lambda self, cmd, timeout=30: (
+                          "The command took too long to execute (>300s)",
+                          "-1",
+                      )
+                  },
+              )()
+          ),
+          expected_cls=TimeoutError,
+          expected_msg="took too long",
+      ),
+      dict(
+          testcase_name="runtime_run_k8s_error_tuple",
+          target_factory=lambda: _FakeEvalEnv(
+              type(
+                  "_ErrorRuntime",
+                  (),
+                  {
+                      "run": lambda self, cmd, timeout=30: (
+                          "Error executing command in pod: ApiException(500)",
+                          "-1",
+                      )
+                  },
+              )()
+          ),
+          expected_cls=openhands_utils.SandboxInfraError,
+          expected_msg="ApiException",
+      ),
+      dict(
+          testcase_name="workspace_malformed_string",
+          target_factory=lambda: _FakeWorkspace(result="unexpected string"),
+          expected_cls=openhands_utils.SandboxInfraError,
+          expected_msg="malformed result",
+      ),
+      dict(
+          testcase_name="workspace_malformed_three_tuple",
+          target_factory=lambda: _FakeWorkspace(result=("out", 0, "extra")),
+          expected_cls=openhands_utils.SandboxInfraError,
+          expected_msg="malformed result",
+      ),
+      dict(
+          testcase_name="workspace_missing_exit_code",
+          target_factory=lambda: _FakeWorkspace(
+              result=types.SimpleNamespace(stdout="ok")
+          ),
+          expected_cls=openhands_utils.SandboxInfraError,
+          expected_msg="malformed result",
+      ),
+      dict(
+          testcase_name="runtime_tuple_none_output",
+          target_factory=lambda: _FakeEvalEnv(
+              type(
+                  "_NoneOutRuntime",
+                  (),
+                  {"run": lambda self, cmd, timeout=30: (None, -1)},
+              )()
+          ),
+          expected_cls=openhands_utils.SandboxInfraError,
+          expected_msg=r"\(exit=-1\):\s*$",
+      ),
+      dict(
+          testcase_name="workspace_none_stderr",
+          target_factory=lambda: _FakeWorkspace(
+              result=types.SimpleNamespace(exit_code=-1, stdout="", stderr=None)
+          ),
+          expected_cls=openhands_utils.SandboxInfraError,
+          expected_msg=r"\(exit=-1\):\s*$",
+      ),
+  )
+  def test_extract_agent_patch_raises_on_transport_or_timeout_result(
+      self,
+      target_factory,
+      expected_cls: type[BaseException],
+      expected_msg: str,
+  ):
+    with self.assertRaisesRegex(expected_cls, expected_msg):
+      openhands_utils.extract_agent_patch(target_factory(), base_commit="HEAD")
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="workspace_git_exit_128",
+          target_factory=lambda: _FakeWorkspace(
+              result=types.SimpleNamespace(
+                  exit_code=128,
+                  stdout="",
+                  stderr="fatal: not a git repository",
+              )
+          ),
+      ),
+      dict(
+          testcase_name="runtime_git_exit_128_string",
+          target_factory=lambda: _FakeEvalEnv(
+              type(
+                  "_GitErrRuntime",
+                  (),
+                  {
+                      "run": lambda self, cmd, timeout=30: (
+                          "fatal: bad object HEAD",
+                          "Error: Exit code 128",
+                      )
+                  },
+              )()
+          ),
+      ),
+  )
+  def test_extract_agent_patch_returns_empty_on_git_error_exit(
+      self, target_factory
+  ):
+    with self.assertLogs(level="WARNING") as logs:
+      patch = openhands_utils.extract_agent_patch(
+          target_factory(), base_commit="HEAD"
+      )
+    self.assertEqual(patch, "")
+    self.assertIn("exit=128", "\n".join(logs.output))
+
+  def test_extract_agent_patch_returns_empty_when_target_is_none(self):
+    self.assertEqual(openhands_utils.extract_agent_patch(None), "")
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="adds_missing_trailing_newline",
+          stdout=(
+              "diff --git a/app.py b/app.py\n"
+              "--- a/app.py\n"
+              "+++ b/app.py\n"
+              "@@ -1 +1 @@\n"
+              "-old\n"
+              "+new"
+          ),
+          expected=(
+              "diff --git a/app.py b/app.py\n"
+              "--- a/app.py\n"
+              "+++ b/app.py\n"
+              "@@ -1 +1 @@\n"
+              "-old\n"
+              "+new\n"
+          ),
+      ),
+      dict(
+          testcase_name="preserves_single_trailing_newline",
+          stdout=(
+              "diff --git a/app.py b/app.py\n"
+              "--- a/app.py\n"
+              "+++ b/app.py\n"
+              "@@ -1 +1 @@\n"
+              "-old\n"
+              "+new\n"
+          ),
+          expected=(
+              "diff --git a/app.py b/app.py\n"
+              "--- a/app.py\n"
+              "+++ b/app.py\n"
+              "@@ -1 +1 @@\n"
+              "-old\n"
+              "+new\n"
+          ),
+      ),
+      dict(
+          testcase_name="whitespace_only_returns_empty",
+          stdout="   \n  \n",
+          expected="",
+      ),
+  )
+  def test_extract_agent_patch_normalizes_output(
+      self, stdout: str, expected: str
+  ):
+    ws = _FakeWorkspace(
+        result=types.SimpleNamespace(exit_code=0, stdout=stdout, stderr="")
+    )
+    self.assertEqual(
+        openhands_utils.extract_agent_patch(ws, base_commit="HEAD"), expected
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="timeout_error",
+          exc=TimeoutError("grading timed out"),
+          expected_cls=TimeoutError,
+          expected_msg="grading timed out",
+      ),
+      dict(
+          testcase_name="connection_error",
+          exc=ConnectionError("k8s stream dropped"),
+          expected_cls=ConnectionError,
+          expected_msg="k8s stream dropped",
+      ),
+  )
+  def test_evaluate_patch_reraises_timeout_and_connection_errors(
+      self,
+      exc: BaseException,
+      expected_cls: type[BaseException],
+      expected_msg: str,
+  ):
+    runtime = _FakeRuntime()
+    env = _FakeEvalEnv(runtime)
+    patch = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+
+    def _raise_error():
+      raise exc
+
+    with self.assertRaisesRegex(expected_cls, expected_msg):
+      openhands_utils.evaluate_patch_in_fresh_container(
+          env, patch, orig_compute_reward=_raise_error
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="transport_error",
+          probe_result=("transport failure", -1),
+          expected_msg="transport/infra failure",
+      ),
+      dict(
+          testcase_name="nonzero_exit",
+          probe_result=("find failed", 1),
+          expected_msg="check existing patch paths.*find failed",
+      ),
+  )
+  def test_evaluate_patch_propagates_find_existing_paths_failure(
+      self, probe_result: tuple[str, int], expected_msg: str
+  ):
+    class _FailingFindRuntime(_FakeRuntime):
+
+      def run(self, cmd: str, timeout: int = 30):
+        if "for p in " in cmd:
+          return probe_result
+        return super().run(cmd, timeout=timeout)
+
+    patch = (
+        "diff --git a/added.py b/added.py\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/added.py\n"
+        "@@ -0,0 +1 @@\n"
+        "+x = 1\n"
+    )
+    env = _FakeEvalEnv(_FailingFindRuntime())
+    with self.assertRaisesRegex(
+        openhands_utils.SandboxInfraError, expected_msg
+    ):
+      openhands_utils.evaluate_patch_in_fresh_container(
+          env, patch, orig_compute_reward=lambda: 1.0
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="chunk_write_fails_with_cleanup_error",
+          fail_on="printf ",
+          expected_msg=r"Failed to write /tmp/model\.patch.*disk write error",
+      ),
+      dict(
+          testcase_name="chunk_decode_fails_with_cleanup_error",
+          fail_on="base64 -d",
+          expected_msg=r"Failed to write /tmp/model\.patch.*decode error",
+      ),
+  )
+  def test_evaluate_patch_propagates_write_file_in_chunks_failure(
+      self, fail_on: str, expected_msg: str
+  ):
+    class _FailingChunkRuntime(_FakeRuntime):
+
+      def run(self, cmd: str, timeout: int = 30):
+        if cmd.startswith("rm -f"):
+          raise RuntimeError("cleanup failed")
+        if "model.patch.b64" in cmd and fail_on in cmd:
+          err_msg = (
+              "disk write error" if fail_on == "printf " else "decode error"
+          )
+          return err_msg, 1
+        return super().run(cmd, timeout=timeout)
+
+    large_body = "\n".join(f"+line_{i:05d}" for i in range(6000))
+    patch = (
+        "diff --git a/big.py b/big.py\n"
+        "--- a/big.py\n"
+        "+++ b/big.py\n"
+        "@@ -1 +1,6000 @@\n"
+        "-old\n"
+        f"{large_body}\n"
+    )
+    env = _FakeEvalEnv(_FailingChunkRuntime())
+    with self.assertRaisesRegex(
+        openhands_utils.SandboxInfraError, expected_msg
+    ):
+      openhands_utils.evaluate_patch_in_fresh_container(
+          env, patch, orig_compute_reward=lambda: 1.0
+      )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="missing_repo_dir", fail_write=False),
+      dict(testcase_name="patch_write_error", fail_write=True),
+  )
+  def test_evaluate_patch_propagates_small_patch_staging_failure(
+      self, fail_write: bool
+  ):
+    tmpdir = self.create_tempdir().full_path
+    repo_dir = (
+        tmpdir if fail_write else os.path.join(tmpdir, "missing_repo_dir")
+    )
+    local_patch_path = (
+        os.path.join(tmpdir, "missing_parent", "model.patch")
+        if fail_write
+        else os.path.join(tmpdir, "model.patch")
+    )
+    patch = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+
+    class _FailingStageRuntime(_FakeRuntime):
+
+      def __init__(self):
+        super().__init__()
+        self.repo_path = repo_dir
+
+      def run(self, cmd: str, timeout: int = 30):
+        if "git apply" in cmd:
+          inner = shlex.split(cmd)[2].replace(
+              "/tmp/model.patch", shlex.quote(local_patch_path)
+          )
+          proc = subprocess.run(
+              ["/bin/sh", "-c", inner],
+              capture_output=True,
+              text=True,
+              timeout=timeout,
+              check=False,
+          )
+          return proc.stdout + proc.stderr, proc.returncode
+        return super().run(cmd, timeout=timeout)
+
+    with self.assertRaisesRegex(
+        openhands_utils.SandboxInfraError, "Failed to stage /tmp/model.patch"
+    ):
+      openhands_utils.evaluate_patch_in_fresh_container(
+          _FakeEvalEnv(_FailingStageRuntime()),
+          patch,
+          orig_compute_reward=lambda: 1.0,
+      )
+
+  def test_evaluate_patch_apply_conflict_returns_zero(self):
+    patch = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+
+    class _ConflictRuntime(_FakeRuntime):
+
+      def run(self, cmd: str, timeout: int = 30):
+        if "git apply" in cmd:
+          return "error: patch failed: app.py:1", "Error: Exit code 1"
+        return super().run(cmd, timeout=timeout)
+
+    with self.assertLogs(level="WARNING") as logs:
+      reward = openhands_utils.evaluate_patch_in_fresh_container(
+          _FakeEvalEnv(_ConflictRuntime()),
+          patch,
+          orig_compute_reward=lambda: 1.0,
+      )
+    self.assertEqual(reward, 0.0)
+    self.assertIn("Failed to apply patch", "\n".join(logs.output))
+
+  def test_evaluate_patch_apply_timeout_raises(self):
+    patch = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+
+    class _TransportFailRuntime(_FakeRuntime):
+
+      def run(self, cmd: str, timeout: int = 30):
+        if "git apply" in cmd:
+          return "The command took too long to execute (>60s)", "-1"
+        return super().run(cmd, timeout=timeout)
+
+    with self.assertRaisesRegex(TimeoutError, "took too long"):
+      openhands_utils.evaluate_patch_in_fresh_container(
+          _FakeEvalEnv(_TransportFailRuntime()),
+          patch,
+          orig_compute_reward=lambda: 1.0,
+      )
+
+  def test_evaluate_patch_empty_returns_zero(self):
+    self.assertEqual(
+        openhands_utils.evaluate_patch_in_fresh_container(
+            _FakeEvalEnv(_FakeRuntime()), "", orig_compute_reward=lambda: 1.0
+        ),
+        0.0,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="missing_eval_env",
+          eval_env=None,
+          expected_msg="Missing eval environment",
+      ),
+      dict(
+          testcase_name="missing_runtime",
+          eval_env=types.SimpleNamespace(runtime=None),
+          expected_msg="Missing runtime",
+      ),
+  )
+  def test_evaluate_patch_raises_on_missing_env_or_runtime(
+      self, eval_env: object, expected_msg: str
+  ):
+    patch = (
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    with self.assertRaisesRegex(
+        openhands_utils.SandboxInfraError, expected_msg
+    ):
+      openhands_utils.evaluate_patch_in_fresh_container(
+          eval_env, patch, orig_compute_reward=lambda: 1.0
+      )
 
 
 @dataclasses.dataclass

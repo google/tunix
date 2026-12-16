@@ -730,23 +730,73 @@ def _exec_in_sandbox(target: Any, cmd: str, timeout: float = 60.0) -> Any:
   return None
 
 
+class SandboxInfraError(RuntimeError):
+  """Sandbox command failed due to infrastructure or transport error."""
+
+
+_EXIT_CODE_MSG_RE = re.compile(r"^Error:\s*Exit code\s+(-?\d+)$")
+
+
+def _parse_exit_code(code: Any) -> int:
+  """Parses integer or `r2egym`-style `'Error: Exit code N'` exit codes."""
+  if code is None or isinstance(code, bool):
+    return -1
+  if isinstance(code, int):
+    return code
+  code_str = str(code).strip()
+  try:
+    return int(code_str)
+  except ValueError:
+    pass
+  if m := _EXIT_CODE_MSG_RE.match(code_str):
+    return int(m.group(1))
+  return -1
+
+
 def _unpack_exec_output(res: Any) -> tuple[str, int]:
   """Normalizes output and exit code from workspace.execute_command or runtime.run."""
   if res is None:
     return "", -1
   if isinstance(res, tuple) and len(res) == 2:
     out, code = res
-    code_str = str(code).strip()
-    return str(out or ""), (0 if code_str == "0" else -1)
+    return str(out or ""), _parse_exit_code(code)
   exit_code = getattr(res, "exit_code", 0)
-  try:
-    exit_code_int = int(exit_code)
-  except (TypeError, ValueError):
-    exit_code_int = 0 if str(exit_code).strip() == "0" else -1
+  exit_code_int = _parse_exit_code(exit_code)
   stdout = getattr(res, "stdout", None)
   if stdout is None:
     stdout = ""
   return str(stdout), exit_code_int
+
+
+def _unpack_checked_exec_output(res: Any, *, context: str) -> tuple[str, int]:
+  """Unpacks exec output and raises on transport or timeout failures."""
+  if res is None:
+    raise SandboxInfraError(f"{context}: sandbox returned no result")
+  if not (isinstance(res, tuple) and len(res) == 2) and not hasattr(
+      res, "exit_code"
+  ):
+    raise SandboxInfraError(
+        f"{context}: sandbox returned malformed result {type(res).__name__}"
+    )
+  stdout, exit_code = _unpack_exec_output(res)
+  stderr = getattr(res, "stderr", None) or ""
+  detail = f"{stdout}\n{stderr}".strip() if stderr else stdout
+  timeout_occurred = getattr(res, "timeout_occurred", False)
+  if isinstance(timeout_occurred, bool) and timeout_occurred:
+    raise TimeoutError(
+        f"{context}: sandbox command timed out (exit={exit_code}): {detail}"
+    )
+  if exit_code < 0:
+    lowered = detail.lower()
+    if "timed out" in lowered or "took too long" in lowered:
+      raise TimeoutError(
+          f"{context}: sandbox command timed out (exit={exit_code}): {detail}"
+      )
+    raise SandboxInfraError(
+        f"{context}: sandbox transport/infra failure (exit={exit_code}):"
+        f" {detail}"
+    )
+  return stdout, exit_code
 
 
 _GIT_EXCLUDE_R2E_AND_OH_CMD = (
@@ -1006,25 +1056,22 @@ def extract_agent_patch(
       f" {REMOVE_BINARY_FILES_CMD}; }} >/dev/null 2>&1 && git diff --no-color"
       f" --cached {quoted_commit_ref} 2>/dev/null"
   )
-  try:
-    res = _exec_in_sandbox(target, extract_cmd, timeout=timeout)
-    raw_patch, exit_code = _unpack_exec_output(res)
-    if exit_code != 0:
-      logging.warning(
-          "[SWEEnv] Failed to extract git patch from rollout container"
-          " (exit=%s)",
-          exit_code,
-      )
-      return ""
-    cleaned = remove_binary_diffs(raw_patch)
-    if not cleaned or not cleaned.strip():
-      return ""
-    if not cleaned.endswith("\n"):
-      cleaned += "\n"
-    return cleaned
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logging.warning("[SWEEnv] Exception extracting agent patch: %s", e)
+  res = _exec_in_sandbox(target, extract_cmd, timeout=timeout)
+  raw_patch, exit_code = _unpack_checked_exec_output(
+      res, context="[SWEEnv] extract_agent_patch"
+  )
+  if exit_code != 0:
+    logging.warning(
+        "[SWEEnv] Failed to extract git patch from rollout container (exit=%s)",
+        exit_code,
+    )
     return ""
+  cleaned = remove_binary_diffs(raw_patch)
+  if not cleaned or not cleaned.strip():
+    return ""
+  if not cleaned.endswith("\n"):
+    cleaned += "\n"
+  return cleaned
 
 
 def cleanup_rollout_container_processes(
@@ -1109,7 +1156,7 @@ def _find_existing_paths_in_container(
     repo_path: str,
     paths: list[str],
     chunk_max_bytes: int = 49152,
-) -> Optional[list[str]]:
+) -> list[str]:
   """Returns sorted subset of `paths` that already exist in `runtime`."""
   if not paths:
     return []
@@ -1134,17 +1181,39 @@ def _find_existing_paths_in_container(
         "done"
     )
     check_res = runtime.run(f"/bin/sh -c {shlex.quote(check_cmd)}", timeout=30)
-    check_output, check_exit = _unpack_exec_output(check_res)
+    check_output, check_exit = _unpack_checked_exec_output(
+        check_res, context="[SWEEnv] _find_existing_paths_in_container"
+    )
     if check_exit != 0:
       logging.warning(
-          "[SWEEnv] Failed to check existing patch paths in eval container: %s",
+          "[SWEEnv] Failed to check existing patch paths in eval container"
+          " (exit=%s): %s",
+          check_exit,
           check_output,
       )
-      return None
+      raise SandboxInfraError(
+          "[SWEEnv] Failed to check existing patch paths in eval container"
+          f" (exit={check_exit}): {check_output}"
+      )
     excluded_set.update(
         f.strip() for f in check_output.splitlines() if f.strip()
     )
   return sorted(excluded_set)
+
+
+def _cleanup_eval_temp_files(runtime: Any, *paths: str) -> None:
+  """Best-effort removal of temporary files in the eval container."""
+  if not paths:
+    return
+  quoted_paths = " ".join(shlex.quote(p) for p in paths)
+  try:
+    runtime.run(f"rm -f {quoted_paths}", timeout=15)
+  except Exception as cleanup_err:  # pylint: disable=broad-exception-caught
+    logging.debug(
+        "[SWEEnv] Best-effort cleanup of %s failed: %s",
+        quoted_paths,
+        cleanup_err,
+    )
 
 
 def _write_file_in_chunks(
@@ -1152,7 +1221,7 @@ def _write_file_in_chunks(
     dest_path: str,
     content: str,
     chunk_size: int = 49152,
-) -> bool:
+) -> None:
   """Writes `content` to `dest_path` in `runtime` via chunked base64 writes."""
   b64_content = base64.b64encode(content.encode("utf-8")).decode("ascii")
   b64_tmp_path = f"{dest_path}.b64"
@@ -1165,38 +1234,50 @@ def _write_file_in_chunks(
     chunk_res = runtime.run(
         f"/bin/sh -c {shlex.quote(inner_chunk)}", timeout=30
     )
-    chunk_out, chunk_exit = _unpack_exec_output(chunk_res)
+    chunk_out, chunk_exit = _unpack_checked_exec_output(
+        chunk_res, context="[SWEEnv] _write_file_in_chunks(write)"
+    )
     if chunk_exit != 0:
       logging.warning(
-          "[SWEEnv] Failed to write %s chunk in eval container: %s",
+          "[SWEEnv] Failed to write %s chunk in eval container (exit=%s): %s",
           dest_path,
+          chunk_exit,
           chunk_out,
       )
-      runtime.run(f"rm -f {shlex.quote(b64_tmp_path)}", timeout=15)
-      return False
+      _cleanup_eval_temp_files(runtime, b64_tmp_path)
+      raise SandboxInfraError(
+          f"[SWEEnv] Failed to write {dest_path} in eval container"
+          f" (exit={chunk_exit}): {chunk_out}"
+      )
   decode_cmd = (
       f"base64 -d {shlex.quote(b64_tmp_path)} > {shlex.quote(dest_path)} && "
       f"rm -f {shlex.quote(b64_tmp_path)}"
   )
   decode_res = runtime.run(f"/bin/sh -c {shlex.quote(decode_cmd)}", timeout=30)
-  decode_out, decode_exit = _unpack_exec_output(decode_res)
+  decode_out, decode_exit = _unpack_checked_exec_output(
+      decode_res, context="[SWEEnv] _write_file_in_chunks(decode)"
+  )
   if decode_exit != 0:
     logging.warning(
-        "[SWEEnv] Failed to decode %s in eval container: %s",
+        "[SWEEnv] Failed to decode %s in eval container (exit=%s): %s",
         dest_path,
+        decode_exit,
         decode_out,
     )
-    runtime.run(
-        f"rm -f {shlex.quote(b64_tmp_path)} {shlex.quote(dest_path)}",
-        timeout=15,
+    _cleanup_eval_temp_files(runtime, b64_tmp_path, dest_path)
+    raise SandboxInfraError(
+        f"[SWEEnv] Failed to write {dest_path} in eval container"
+        f" (decode exit={decode_exit}): {decode_out}"
     )
-    return False
-  return True
 
 
 def _sandbox_infra_error_types() -> tuple[type[BaseException], ...]:
   """Returns infrastructure error types that must propagate out of grading."""
-  error_types: list[type[BaseException]] = []
+  error_types: list[type[BaseException]] = [
+      SandboxInfraError,
+      TimeoutError,
+      ConnectionError,
+  ]
   try:
     from agent_sandbox_rl import SandboxLostError  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
 
@@ -1218,6 +1299,9 @@ def _sandbox_infra_error_types() -> tuple[type[BaseException], ...]:
   return tuple(error_types)
 
 
+_STAGE_FAILURE_EXIT_CODE = 250
+
+
 def evaluate_patch_in_fresh_container(
     eval_env: Any,
     patch: str,
@@ -1231,7 +1315,9 @@ def evaluate_patch_in_fresh_container(
     return 0.0
 
   if eval_env is None:
-    return 0.0
+    raise SandboxInfraError(
+        "[SWEEnv] Missing eval environment for fresh container evaluation."
+    )
 
   from tunix.experimental.examples.deepswe_dist import sandbox_utils  # pylint: disable=g-import-not-at-top
 
@@ -1254,9 +1340,9 @@ def evaluate_patch_in_fresh_container(
   try:
     runtime = getattr(eval_env, "runtime", None)
     if runtime is None or not hasattr(runtime, "run"):
-      if orig_compute_reward is not None:
-        return float(orig_compute_reward(*args, **kwargs))
-      return 0.0
+      raise SandboxInfraError(
+          "[SWEEnv] Missing runtime for fresh container evaluation."
+      )
 
     repo_path = getattr(runtime, "repo_path", "/testbed") or "/testbed"
     sections = _parse_patch_sections(patch)
@@ -1267,8 +1353,6 @@ def evaluate_patch_in_fresh_container(
     excluded_files = _find_existing_paths_in_container(
         runtime, repo_path, new_file_paths
     )
-    if excluded_files is None:
-      return 0.0
     if excluded_files:
       excluded_set = set(excluded_files)
       patch = "".join(
@@ -1279,24 +1363,31 @@ def evaluate_patch_in_fresh_container(
       patch_path = "/tmp/model.patch"
       b64_patch = base64.b64encode(patch.encode("utf-8")).decode("ascii")
       if len(b64_patch) <= 65536:
-        inner_apply = (
-            f"printf '%s' {shlex.quote(b64_patch)} | base64 -d > {patch_path}"
-            f" && cd {shlex.quote(repo_path)} && "
-            f"git apply --whitespace=fix {patch_path}; "
-            f"_rc=$?; rm -f {patch_path}; exit $_rc"
+        stage_cmd = (
+            f"printf '%s' {shlex.quote(b64_patch)}"
+            f" | base64 -d > {patch_path}"
+            f" && cd {shlex.quote(repo_path)}"
         )
       else:
-        if not _write_file_in_chunks(runtime, patch_path, patch):
-          return 0.0
-        inner_apply = (
-            f"cd {shlex.quote(repo_path)} && "
-            f"git apply --whitespace=fix {patch_path}; "
-            f"_rc=$?; rm -f {patch_path}; exit $_rc"
-        )
+        _write_file_in_chunks(runtime, patch_path, patch)
+        stage_cmd = f"cd {shlex.quote(repo_path)}"
+      inner_apply = (
+          f"if ! {{ {stage_cmd}; }}; then"
+          f" rm -f {patch_path}; exit {_STAGE_FAILURE_EXIT_CODE}; fi; "
+          f"git apply --whitespace=fix {patch_path}; "
+          f"_rc=$?; rm -f {patch_path}; exit $_rc"
+      )
       apply_cmd = f"/bin/sh -c {shlex.quote(inner_apply)}"
 
       apply_res = runtime.run(apply_cmd, timeout=60)
-      apply_output, apply_exit = _unpack_exec_output(apply_res)
+      apply_output, apply_exit = _unpack_checked_exec_output(
+          apply_res, context="[SWEEnv] evaluate_patch_in_fresh_container(apply)"
+      )
+      if apply_exit == _STAGE_FAILURE_EXIT_CODE:
+        raise SandboxInfraError(
+            f"[SWEEnv] Failed to stage {patch_path} or enter {repo_path} in"
+            f" eval container: {apply_output}"
+        )
       if apply_exit != 0:
         logging.warning(
             "[SWEEnv] Failed to apply patch in eval container: %s",

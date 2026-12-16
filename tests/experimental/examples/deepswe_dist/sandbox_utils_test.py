@@ -1583,6 +1583,58 @@ class SandboxUtilsTest(parameterized.TestCase):
       self.assertEqual(init_calls, [sandbox_utils.RUNTIME_CONTAINER_NAME])
       env.close()
 
+  @absltest.skipIf(deepswe is None, "r2egym is not installed")
+  def test_deepswe_env_propagates_extract_patch_infra_error(self):
+    fleet = FakeSandboxFleet(FakeFleetConfig(max_warmpool_size=2))
+
+    def _make_env(handle, *, container: str | None = None, **kwargs):
+      del kwargs
+      rt = _FakeFleetRuntime(container=container or "agent-runtime")
+      rt._handle = handle
+      return FakeRepoEnv(runtime=rt)
+
+    class _FailingWorkspace:
+
+      def execute_command(self, cmd: str, timeout: float = 60.0):
+        del timeout
+        if "git diff --no-color --cached" in cmd:
+          raise TimeoutError("sandbox exec timed out")
+        return types.SimpleNamespace(
+            exit_code=0, stdout="deadbeef1234567\n", stderr=""
+        )
+
+    r2egym_adapter = types.ModuleType("agent_sandbox_rl.adapters.r2egym")
+    r2egym_adapter.make_fleet_repo_env = _make_env
+    r2egym_adapter.r2egym_command_files = lambda: []
+    oh_adapter = types.ModuleType("agent_sandbox_rl.adapters.openhands")
+    oh_adapter.make_handle_workspace = lambda handle, **kw: _FailingWorkspace()
+    adapters_pkg = types.ModuleType("agent_sandbox_rl.adapters")
+    adapters_pkg.r2egym = r2egym_adapter
+    adapters_pkg.openhands = oh_adapter
+
+    with mock.patch.dict(
+        "sys.modules",
+        {
+            "agent_sandbox_rl.adapters": adapters_pkg,
+            "agent_sandbox_rl.adapters.r2egym": r2egym_adapter,
+            "agent_sandbox_rl.adapters.openhands": oh_adapter,
+        },
+    ):
+      env = deepswe.DeepSWEEnv(
+          entry={
+              "instance_id": "inst-infra-err",
+              "docker_image": "repo-img:v1",
+              "problem_statement": "Fix bug",
+          },
+          scaffold="openhands",
+          use_agent_sandbox=True,
+          fleet=fleet,
+      )
+      env.reset()
+      with self.assertRaisesRegex(TimeoutError, "sandbox exec timed out"):
+        env.env.compute_reward()
+      env.close()
+
 
 class SetRuntimeContainerTest(absltest.TestCase):
 
