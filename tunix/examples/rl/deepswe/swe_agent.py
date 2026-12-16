@@ -156,6 +156,16 @@ class SWEAgent(ConversationAgentBase):
     super().update_from_env(observation, reward, done, info)
     self.cur_step = Step(observation=observation)
 
+  def hydrate_from_trajectory(
+      self,
+      resume: Trajectory,
+      messages: list[dict[str, Any]],
+  ) -> None:
+    super().hydrate_from_trajectory(resume, messages)
+    self.cur_step = Step(
+        observation=resume.steps[-1].observation if resume.steps else None
+    )
+
   def _observation_to_messages(
       self, observation: Any, reward: float, done: bool, info: dict[str, Any]
   ) -> None:

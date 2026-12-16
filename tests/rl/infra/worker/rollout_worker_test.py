@@ -45,6 +45,7 @@ from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import file_store
+from tunix.trajectory import in_memory_store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_types
 from tunix.trajectory import trajectory_types_testing
@@ -216,6 +217,7 @@ class RolloutWorkerTest(parameterized.TestCase):
         },
     )
     resp = self.worker._to_rollout_response(err)
+    self.assertIs(resp.status, datatypes.RolloutStatus.ERROR)
     self.assertEqual(resp.status, "ERROR")
     self.assertEqual(resp.request_id, "err_traj_1")
     self.assertIsNone(resp.payload)
@@ -751,7 +753,10 @@ class RolloutWorkerTest(parameterized.TestCase):
     self.assertEqual(status["phase"], "prepared")
 
 
-def _worker(config: rollout_worker.RolloutConfig | None = None):
+def _worker(
+    config: rollout_worker.RolloutConfig | None = None,
+    trajectory_store=None,
+):
   return rollout_worker.RolloutWorker(
       worker_id="w0",
       config=config if config is not None else rollout_worker.RolloutConfig(),
@@ -760,6 +765,7 @@ def _worker(config: rollout_worker.RolloutConfig | None = None):
       agent_name="mock_agent",
       tokenizer="mock",
       chat_parser="mock",
+      trajectory_store=trajectory_store,
   )
 
 
@@ -840,6 +846,12 @@ class RolloutWorkerTrajectoryStoreTest(absltest.TestCase):
   def test_stop_without_a_store_does_not_raise(self):
     worker = _worker()
     worker.stop()
+
+  def test_stop_does_not_close_caller_owned_injected_store(self):
+    injected = mock.MagicMock()
+    worker = _worker(trajectory_store=injected)
+    worker.stop()
+    injected.close.assert_not_called()
 
   def test_stop_is_idempotent_and_invokes_on_stop_callback(self):
     worker = _worker()
@@ -2375,6 +2387,74 @@ class RolloutWorkerStagingRpcTest(absltest.TestCase):
         restarted.fetch_staged([1], expected_instance_id="stale-instance")
     )
     self.assertEqual(restarted.state, datatypes.WorkerState.PENDING)
+
+  def test_generate_passes_through_fenced_responses_with_lineage_and_callback(
+      self,
+  ):
+    store = in_memory_store.InMemoryTrajectoryStore()
+    worker = rollout_worker.RolloutWorker(
+        worker_id="rollout_fence_0",
+        sampler=mocks.MockBaseSamplerImpl(
+            sampler_name="fence_sampler", default_delay=0.0
+        ),
+        env_name="mock_env",
+        agent_name="mock_agent",
+        tokenizer=mocks.MockTokenizer(),
+        chat_parser=mocks.MockChatParser(),
+        config=rollout_worker.RolloutConfig(),
+        trajectory_store=store,
+    )
+    worker.initialize()
+    self.addCleanup(worker.stop)
+
+    # Seed attempt 2 for p_sup (so attempt 1 is SUPERSEDED) and attempt 1 for
+    # p_col (so attempt 1 is ATTEMPT_COLLISION).
+    for tid, att in (("traj_p_sup_g0", 2), ("traj_p_col_g0", 1)):
+      store.update_metadata(
+          trajectory_types.TunixTrajectoryMetadata(
+              trajectory_id=tid,
+              attempt=att,
+              agent=trajectory_lib.Agent(name="a", version="1"),
+              status="RUNNING",
+          )
+      )
+
+    for pid, expected_status in (
+        ("p_sup", datatypes.RolloutStatus.SUPERSEDED),
+        ("p_col", datatypes.RolloutStatus.ATTEMPT_COLLISION),
+    ):
+      with self.subTest(status=expected_status):
+        ctx = lineage.LineageContext(
+            tracking_id=f"traj_{pid}_g0", parent_tracking_ids=[pid]
+        )
+        req = datatypes.RolloutRequest(
+            request_id=f"req_{pid}",
+            prompt="hi",
+            prompt_id=pid,
+            group_index=0,
+            orch_epoch=0,
+            rollout_attempt=0,
+            resume=True,
+            metadata={"lineage": ctx},
+        )
+        cb_resps: list[datatypes.RolloutResponse] = []
+        resp = asyncio.run(
+            worker.generate(requests=req, on_complete=cb_resps.append)
+        )
+        self.assertIsInstance(resp, datatypes.RolloutResponse)
+        assert isinstance(resp, datatypes.RolloutResponse)
+        self.assertIs(resp.status, expected_status)
+        self.assertIsNone(resp.payload)
+        self.assertLen(cb_resps, 1)
+        self.assertIs(cb_resps[0], resp)
+        self.assertIn("lineage", resp.metadata)
+        events = [
+            (e.component, e.operation) for e in resp.metadata["lineage"].events
+        ]
+        self.assertEqual(
+            events,
+            [("worker.received", "generate"), ("worker.rollout", "generate")],
+        )
 
 
 if __name__ == "__main__":

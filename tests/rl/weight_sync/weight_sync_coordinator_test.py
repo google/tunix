@@ -3446,6 +3446,31 @@ class RolloutMeshShapesAlignmentTest(CoordinatorTestBase):
               align_trainer_replicate_max_bytes=bad_bytes,
           )
 
+  def test_sync_forwards_min_policy_version_to_destination(self):
+    src = FakeSource("trainer", Wire(), [])
+    dst = FakeDestination("sampler", [])
+    seen_post: list[datatypes.WeightSyncRequest] = []
+    orig_post = dst.post_weight_sync
+
+    async def _capture_post(sync_request=None, **kwargs):
+      seen_post.append(sync_request)
+      return await orig_post(sync_request, **kwargs)
+
+    dst.post_weight_sync = _capture_post
+    self.make(dst, sources=[src])
+    result = asyncio.run(
+        self.coordinator.sync(
+            policy_version=5,
+            min_retained_policy_version=1,
+            min_policy_version=3,
+        )
+    )
+    self.assertTrue(result.success)
+    self.assertLen(seen_post, 1)
+    self.assertEqual(seen_post[0].policy_version, 5)
+    self.assertEqual(seen_post[0].min_retained_policy_version, 1)
+    self.assertEqual(seen_post[0].min_policy_version, 3)
+
 
 class PreTransferDestinationEvictionTest(
     CoordinatorTestBase, parameterized.TestCase

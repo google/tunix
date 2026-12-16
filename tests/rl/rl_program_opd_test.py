@@ -672,6 +672,7 @@ class _CpuEngine:
     self.before_updates = []
     self.after_updates = []
     self.restored_checkpoint_metadata = None
+    self.run_id = "default"
 
   async def resume_from_checkpoint(self, **kwargs):
     del kwargs

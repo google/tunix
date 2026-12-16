@@ -24,16 +24,18 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_v2
+from tunix.rl.agentic import utils
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
+from tunix.rl.agentic.trajectory import rehydration
 from tunix.rl.agentic.trajectory import router_replay_assembler
-from tunix.rl.agentic import utils
 from tunix.rl.common import packing
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import trajectory_collect_engine
 from tunix.trajectory import converter as converter_lib
 from tunix.trajectory import in_memory_store
+from tunix.trajectory import trajectory as trajectory_lib
 
 RolloutOutput = base_rollout.RolloutOutput
 
@@ -2801,11 +2803,13 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         policy_version=42,
     )
     step_meta_jsons: list[str] = []
+    step_env_times: list[object] = []
+    step_reward_times: list[object] = []
     orig_add_step = store.add_step
 
     def _recording_add_step(step, meta):
-      self.assertEqual(meta.env_time, {})
-      self.assertEqual(meta.reward_time, {})
+      step_env_times.append(meta.env_time)
+      step_reward_times.append(meta.reward_time)
       step_meta_jsons.append(
           meta.to_atif_metadata().model_dump_json(exclude_none=True)
       )
@@ -2822,10 +2826,13 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         mock.patch.object(store, 'close', wraps=store.close) as mock_close,
     ):
       traj = asyncio.run(self._run_collect(engine, mode='Trajectory'))
-      # Task step written at reset and upserted once Turn 0 yields prompt IDs,
-      # plus one agent and one env step per turn, plus one upsert of the
-      # terminal env step when _append_final_reward folds in final_reward.
-      self.assertEqual(mock_add_step.call_count, 7)
+      # Task step emitted once after Turn 0 yields prompt IDs, plus one agent
+      # and one env step per turn (zero step upserts; final_reward is persisted
+      # on typed metadata.final_reward under `_tunix_extensions`).
+      self.assertEqual(mock_add_step.call_count, 5)
+      self.assertLen(step_meta_jsons, 5)
+      self.assertTrue(all(not t for t in step_env_times))
+      self.assertTrue(all(not t for t in step_reward_times))
       # Metadata must remain unchanged across all add_step calls so
       # FileTrajectoryStore only writes metadata.json once at episode start and
       # once on update_metadata at episode end.
@@ -2857,8 +2864,9 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     self.assertEqual(stored_traj.steps[2].reward, 1.0)
     self.assertIsNotNone(stored_traj.steps[2].env_tokens)
     self.assertIsNotNone(stored_traj.steps[2].env_masks)
-    # Turn 1 agent step (step_id=3) and env step (step_id=4, with final_reward)
-    self.assertEqual(stored_traj.steps[4].reward, 2.5)
+    # Turn 1 agent step (step_id=3) and env step (step_id=4, immediate reward
+    # preserved without upsert; final_reward lives in metadata.final_reward).
+    self.assertEqual(stored_traj.steps[4].reward, 2.0)
     self.assertTrue(stored_traj.steps[4].done)
     metas = store.get_trajectories_metadata()
     self.assertLen(metas, 1)
@@ -2866,6 +2874,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     self.assertEqual(meta.trajectory_id, 'traj_test_123')
     self.assertEqual(meta.status, 'SUCCEEDED')
     self.assertEqual(meta.total_reward, 3.5)
+    self.assertEqual(meta.final_reward, 0.5)
     self.assertFalse(meta.masked_out)
     self.assertEqual(meta.target_policy_versions, [42])
     self.assertLen(meta.env_time['step_latency'], 2)
@@ -2939,15 +2948,17 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
       with self.assertRaisesRegex(RuntimeError, 'mid-episode env failure'):
         asyncio.run(self._run_collect(engine, mode='Trajectory'))
 
+    # Mid-episode metadata stays unchanged across all step writes (<= 2
+    # metadata writes per attempt); per-turn policy versions are stored on
+    # each TunixAgentStep and rolled up into target_policy_versions at episode
+    # end. On env.step failure, no partial env step 4 is emitted.
     self.assertEqual(
         recorded_versions_per_step,
         [
-            (0, [42]),  # task step at reset
-            (0, [42]),  # task step upserted with Turn 0 prompt IDs
-            (1, [42]),  # turn 0 agent step
-            (2, [42]),  # turn 0 env step
-            (3, [42, 43]),  # turn 1 agent step (policy_version advanced to 43)
-            (4, [42, 43]),  # turn 1 env step (written in finally block)
+            (0, []),  # task step once Turn 0 yields prompt IDs
+            (1, []),  # turn 0 agent step
+            (2, []),  # turn 0 env step
+            (3, []),  # turn 1 agent step (policy_version=43 on step)
         ],
     )
     stored_traj = store.get_trajectories(['traj_policy_advance'])[
@@ -3068,8 +3079,8 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     metas = store.get_trajectories_metadata(['traj_err_close'])
     self.assertEqual(metas['traj_err_close'].status, 'FAILED')
     trajs = store.get_trajectories(['traj_err_close'])
-    self.assertLen(trajs['traj_err_close'].steps, 3)
-    self.assertTrue(trajs['traj_err_close'].steps[2].done)
+    self.assertLen(trajs['traj_err_close'].steps, 2)
+    self.assertEqual(trajs['traj_err_close'].steps[1].step_id, 1)
 
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_close_called_when_collect_cancelled_sets_cancelled_status(
@@ -3700,16 +3711,326 @@ class ExactTokenContinuityCollectTest(absltest.TestCase):
         for c in mock_add_step.call_args_list
         if c.args[0].step_id == 0
     ]
-    # Written once at reset (ids unknown), then upserted after the first call.
-    self.assertLen(step_zero_writes, 2)
-    self.assertIsNone(step_zero_writes[0].env_tokens)
+    # Written once after the first model_call when prompt token IDs are known.
+    self.assertLen(step_zero_writes, 1)
     stored = store.get_trajectories(['traj_exact_prompt'])['traj_exact_prompt']
     expected = result['prompt_tokens'][-result['prompt_length'] :]
+    np.testing.assert_array_equal(step_zero_writes[0].env_tokens, expected)
     np.testing.assert_array_equal(stored.steps[0].env_tokens, expected)
     self.assertIsNone(stored.steps[0].env_masks)
     rehydrated = converter_lib.to_tunix_trajectory(stored)
     np.testing.assert_array_equal(rehydrated.prompt_tokens, expected)
     self.assertEqual(rehydrated.prompt_length, result['prompt_length'])
+
+  def test_rehydrate_token_dict_matches_live_collect_with_final_reward(self):
+    agent, env = self._frozenlake()
+    env.final_reward_fn = lambda: 0.75
+    engine, _, _ = self._collector(agent, env)
+    store = in_memory_store.InMemoryTrajectoryStore()
+    engine.trajectory_store = store
+    engine.metadata = converter_lib.create_trajectory_metadata(
+        traj_id='traj_rehydrate_parity'
+    )
+    engine.policy_version = 9
+    with mock.patch.object(
+        store, 'add_step', wraps=store.add_step
+    ) as mock_add_step:
+      live_dict = asyncio.run(engine.collect(mode='Token'))
+
+    # Strictly 1 write per step_id (zero step upserts).
+    written_step_ids = [c.args[0].step_id for c in mock_add_step.call_args_list]
+    self.assertEqual(written_step_ids, sorted(set(written_step_ids)))
+
+    stored = store.get_trajectories(['traj_rehydrate_parity'])[
+        'traj_rehydrate_parity'
+    ]
+    rehydrated_dict = rehydration.rehydrate_token_dict(
+        stored, group_id=live_dict['group_id']
+    )
+    expected_prompt = live_dict['prompt_tokens'][-live_dict['prompt_length'] :]
+    np.testing.assert_array_equal(
+        rehydrated_dict['prompt_tokens'], expected_prompt
+    )
+    self.assertEqual(
+        rehydrated_dict['prompt_length'], live_dict['prompt_length']
+    )
+    np.testing.assert_array_equal(
+        rehydrated_dict['conversation_tokens'], live_dict['conversation_tokens']
+    )
+    np.testing.assert_array_equal(
+        rehydrated_dict['conversation_masks'], live_dict['conversation_masks']
+    )
+    np.testing.assert_allclose(
+        rehydrated_dict['old_logprobs'], live_dict['old_logprobs']
+    )
+    self.assertEqual(
+        rehydrated_dict['assistant_turn_lengths'],
+        live_dict['assistant_turn_lengths'],
+    )
+    self.assertEqual(rehydrated_dict['status'], live_dict['status'])
+    self.assertEqual(
+        rehydrated_dict['trajectory_reward'], live_dict['trajectory_reward']
+    )
+    self.assertEqual(
+        rehydrated_dict['policy_versions'], live_dict['policy_versions']
+    )
+    rehydrated_traj = converter_lib.to_tunix_trajectory(stored)
+    self.assertEqual(
+        [s.reward for s in rehydrated_traj.steps],
+        [s.reward for s in agent.trajectory.steps],
+    )
+    self.assertEqual(
+        [s.mc_return for s in rehydrated_traj.steps],
+        [s.mc_return for s in agent.trajectory.steps],
+    )
+    self.assertEqual(rehydrated_traj.steps[-1].reward, 1.75)
+
+  def test_pre_turn0_failure_records_tokenless_step_zero(self):
+    agent, env = self._frozenlake()
+    engine, _, _ = self._collector(agent, env)
+    store = in_memory_store.InMemoryTrajectoryStore()
+    engine.trajectory_store = store
+    engine.metadata = converter_lib.create_trajectory_metadata(
+        traj_id='traj_pre_turn0_fail'
+    )
+
+    def _boom(*args, **kwargs):
+      del args, kwargs
+      raise RuntimeError('turn0 model boom')
+
+    engine.model_call = _boom
+    with self.assertRaisesRegex(RuntimeError, 'turn0 model boom'):
+      asyncio.run(engine.collect(mode='Token'))
+
+    stored = store.get_trajectories(['traj_pre_turn0_fail'])[
+        'traj_pre_turn0_fail'
+    ]
+    self.assertLen(stored.steps, 1)
+    self.assertEqual(stored.steps[0].step_id, 0)
+    self.assertIsNone(stored.steps[0].env_tokens)
+    rehydrated = converter_lib.to_tunix_trajectory(stored)
+    self.assertIsNotNone(rehydrated.task)
+
+  def test_rehydrate_routed_experts_uint8_matches_live_collect(self):
+    agent, env = self._frozenlake()
+    env.max_steps = 2
+    tokenizer = _FreshTextTokenizer([[40, 41, 42]])
+    parser = _FreshTextParser([91, 92])
+    padded_prompt = np.array([[0, 0, 10, 11, 12]], dtype=np.int32)
+    init_routed = np.arange(5 * 2 * 2, dtype=np.uint8).reshape(5, 2, 2)
+    delta_routed = np.arange(100, 100 + 7 * 2 * 2, dtype=np.uint8).reshape(
+        7, 2, 2
+    )
+    outputs = [
+        RolloutOutput(
+            text=['```Right```'],
+            logits=None,
+            tokens=[np.array([30, 31], dtype=np.int32)],
+            left_padded_prompt_tokens=padded_prompt,
+            prompt_lengths=np.array([3], dtype=np.int32),
+            logprobs=[np.array([-0.1, -0.2], dtype=np.float32)],
+            routed_experts=[init_routed],
+        ),
+        RolloutOutput(
+            text=['```Right```'],
+            logits=None,
+            tokens=[np.array([32, 33], dtype=np.int32)],
+            left_padded_prompt_tokens=np.array(
+                [[10, 11, 12, 30, 31, 91, 92, 40, 41, 42]], dtype=np.int32
+            ),
+            prompt_lengths=np.array([10], dtype=np.int32),
+            logprobs=[np.array([-0.3, -0.4], dtype=np.float32)],
+            routed_experts=[delta_routed],
+        ),
+    ]
+    call_idx = 0
+
+    def _model_call(chat_input, env_arg, **kwargs):
+      nonlocal call_idx
+      del chat_input, env_arg, kwargs
+      out = outputs[call_idx]
+      call_idx += 1
+      return out
+
+    store = in_memory_store.InMemoryTrajectoryStore()
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=agent,
+        env=env,
+        model_call=_model_call,
+        tokenizer=tokenizer,
+        chat_parser=parser,
+        trajectory_store=store,
+        store_routed_experts=True,
+        routed_experts_encode_mode='uint8',
+        metadata=converter_lib.create_trajectory_metadata(
+            traj_id='traj_uint8_routing'
+        ),
+    )
+    live_dict = asyncio.run(engine.collect(mode='Token'))
+    stored = store.get_trajectories(['traj_uint8_routing'])[
+        'traj_uint8_routing'
+    ]
+    rehydrated_dict = rehydration.rehydrate_token_dict(stored)
+    self.assertEqual(live_dict['routed_experts'].dtype, np.uint8)
+    self.assertEqual(rehydrated_dict['routed_experts'].dtype, np.uint8)
+    np.testing.assert_array_equal(
+        rehydrated_dict['routed_experts'], live_dict['routed_experts']
+    )
+    # Terminal unprefilled suffix rows are padded with 0 in uint8 wire tier.
+    self.assertTrue(np.all(rehydrated_dict['routed_experts'][-2:] == 0))
+
+  def test_init_rejects_base_trajectory_metadata(self):
+    agent, env = self._frozenlake()
+    base_meta = trajectory_lib.TrajectoryMetadata(
+        trajectory_id='traj_base_only',
+        agent=trajectory_lib.Agent(name='a', version='1'),
+    )
+    with self.assertRaisesRegex(TypeError, 'TunixTrajectoryMetadata'):
+      trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=agent,
+          env=env,
+          model_call=lambda *a, **kw: None,  # pyrefly: ignore[bad-argument-type]
+          metadata=base_meta,  # pyrefly: ignore[bad-argument-type]
+      )
+
+  def test_failed_turn0_step_zero_is_not_retried_out_of_order_at_teardown(self):
+    agent, env = self._frozenlake()
+    engine, _, _ = self._collector(agent, env)
+    store = in_memory_store.InMemoryTrajectoryStore()
+    engine.trajectory_store = store
+    engine.metadata = converter_lib.create_trajectory_metadata(
+        traj_id='traj_step0_fail_once'
+    )
+    seen_step_ids: list[int] = []
+    orig_add_step = store.add_step
+
+    def _fail_step0(step, metadata):
+      seen_step_ids.append(step.step_id)
+      if step.step_id == 0:
+        raise RuntimeError('transient step 0 failure')
+      return orig_add_step(step, metadata)
+
+    with mock.patch.object(store, 'add_step', side_effect=_fail_step0):
+      asyncio.run(engine.collect(mode='Token'))
+
+    # Step 0 must be attempted once at Turn 0, never retried after steps 1..N.
+    self.assertEqual(seen_step_ids.count(0), 1)
+    self.assertEqual(seen_step_ids[0], 0)
+
+  def test_turn0_failure_after_agent_update_still_records_step_zero(self):
+    agent, env = self._frozenlake()
+    engine, _, _ = self._collector(agent, env)
+    store = in_memory_store.InMemoryTrajectoryStore()
+    engine.trajectory_store = store
+    engine.metadata = converter_lib.create_trajectory_metadata(
+        traj_id='traj_turn0_mid_fail'
+    )
+    orig_update = agent.update_from_model
+
+    def _append_then_raise(response):
+      orig_update(response)
+      raise RuntimeError('failure after agent step append before step 0')
+
+    with mock.patch.object(
+        agent, 'update_from_model', side_effect=_append_then_raise
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'before step 0'):
+        asyncio.run(engine.collect(mode='Token'))
+
+    stored = store.get_trajectories(['traj_turn0_mid_fail'])[
+        'traj_turn0_mid_fail'
+    ]
+    self.assertLen(stored.steps, 1)
+    self.assertEqual(stored.steps[0].step_id, 0)
+
+  def test_zero_turn_tracked_token_mode_falls_back_to_empty_prompt_tokens(self):
+    agent, env = self._frozenlake()
+    engine, calls, _ = self._collector(agent, env)
+    engine.max_response_length = 0
+    result = asyncio.run(engine.collect(mode='Token'))
+    self.assertEmpty(calls)
+    self.assertEqual(result['prompt_tokens'], [])
+    self.assertEqual(result['status'], 'MAX_CONTEXT_LIMIT_REACHED')
+
+  def test_base_task_env_default_recover_and_sweep(self):
+    class _StatefulDefaultEnv(base_environment.BaseTaskEnv):
+
+      def _initial_observation(self):
+        return 'init'
+
+      def _step_impl(self, action):
+        del action
+        return base_environment.EnvStepResult(
+            observation='obs', reward=0.0, done=True, info={}
+        )
+
+    class _StatelessEnv(_StatefulDefaultEnv):
+      is_stateless = True
+
+    # Default BaseTaskEnv.recover() is fail-safe CLEAN_RESET even with prefix.
+    default_env = _StatefulDefaultEnv()
+    default_res = default_env.recover(
+        env_handle=None, steps_prefix=['s0', 's1', 's2'], own_attempt=2
+    )
+    self.assertEqual(
+        default_res.outcome, base_environment.RecoveryOutcome.CLEAN_RESET
+    )
+    self.assertEqual(default_res.keep_steps, 0)
+    self.assertEqual(default_res.rung, 'clean_reset')
+
+    # Opt-in stateless subclass retains non-empty prefix.
+    env = _StatelessEnv()
+    empty_res = env.recover(env_handle=None, steps_prefix=[], own_attempt=2)
+    self.assertEqual(
+        empty_res.outcome, base_environment.RecoveryOutcome.CLEAN_RESET
+    )
+    self.assertEqual(empty_res.keep_steps, 0)
+
+    res = env.recover(
+        env_handle=None, steps_prefix=['s0', 's1', 's2'], own_attempt=2
+    )
+    self.assertEqual(res.outcome, base_environment.RecoveryOutcome.RECOVERED)
+    self.assertEqual(res.keep_steps, 3)
+    self.assertEqual(res.rung, 'stateless')
+    self.assertEqual(
+        env.sweep_stale_sandboxes(own_attempt=2, own_env_handle=None), 0
+    )
+
+    # RecoverResult defaults `rung` from `outcome` and enforces invariants.
+    self.assertEqual(
+        base_environment.RecoverResult(
+            outcome=base_environment.RecoveryOutcome.RECOVERED, keep_steps=3
+        ).rung,
+        'recovered',
+    )
+    self.assertEqual(
+        base_environment.RecoverResult(
+            outcome=base_environment.RecoveryOutcome.SUPERSEDED
+        ).rung,
+        'superseded',
+    )
+    self.assertEqual(
+        base_environment.RecoverResult(
+            outcome=base_environment.RecoveryOutcome.CLEAN_RESET
+        ).rung,
+        'clean_reset',
+    )
+    with self.assertRaises(ValueError):
+      base_environment.RecoverResult(
+          outcome=base_environment.RecoveryOutcome.RECOVERED, keep_steps=-1
+      )
+    with self.assertRaises(ValueError):
+      base_environment.RecoverResult(
+          outcome=base_environment.RecoveryOutcome.RECOVERED, keep_steps=True
+      )
+    with self.assertRaises(ValueError):
+      base_environment.RecoverResult(
+          outcome=base_environment.RecoveryOutcome.CLEAN_RESET, keep_steps=3
+      )
+    with self.assertRaises(ValueError):
+      base_environment.RecoverResult(
+          outcome=base_environment.RecoveryOutcome.SUPERSEDED, keep_steps=2
+      )
 
   def test_first_turn_terminal_keeps_suffix_without_env_encoding(self):
     agent, env = self._frozenlake()

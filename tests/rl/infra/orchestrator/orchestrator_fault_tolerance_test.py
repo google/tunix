@@ -1100,10 +1100,8 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
       with self.assertRaisesRegex(RuntimeError, "raw_q get_group error"):
         future.result(timeout=1.5)
 
-  # TODO: b/577214994 - Detect in-place worker restarts and lift expectedFailure.
-  @unittest.expectedFailure
   def test_bug_pin_same_port_worker_restart_loses_in_flight_task(self) -> None:
-    """Pins task_session.py:486: in-place same-port restart loses in-flight task id."""
+    """Verifies in-place same-port restart triggers WorkerUnreachableError."""
     with fake_cluster.FakeClusterHarness(
         num_rollout_workers=1,
         poll_retry_budget_s=2.0,
