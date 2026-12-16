@@ -45,7 +45,9 @@ class PingCommand(base.BaseCommand):
       Process exit code (0 for success).
     """
     del diagnostics  # Unused.
-    metas = reader.get_trajectories_metadata()
+    # A store may hold steps of a trajectory whose metadata is not written yet;
+    # such a trajectory is not counted.
+    metas = reader.get_trajectories_metadata(ignore_missing=True)
     if output_json:
       print(json.dumps({"status": "ok", "trajectories_count": len(metas)}))
       return 0

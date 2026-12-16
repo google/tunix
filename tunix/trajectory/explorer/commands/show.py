@@ -150,7 +150,8 @@ def _group_summaries(
   Only if a trajectory is in a group (see `stats.group_key`), it lists the
   run's metadata, once, to find the members of the groups, then loads the
   members that are not shown, with the same strict read as `summary`, and the
-  metrics of each shown trajectory in a group.
+  metrics of each shown trajectory in a group. A trajectory whose metadata is
+  not written yet is left out of its group.
 
   Args:
     reader: The trajectory store reader backend.
@@ -173,7 +174,8 @@ def _group_summaries(
       key: [] for key in keys.values() if key is not None
   }
   if members:
-    for metadata in reader.get_trajectories_metadata().values():
+    listing = reader.get_trajectories_metadata(ignore_missing=True)
+    for metadata in listing.values():
       key = stats.group_key(metadata, diagnostics)
       if key in members and metadata.trajectory_id is not None:
         members[key].append(metadata.trajectory_id)

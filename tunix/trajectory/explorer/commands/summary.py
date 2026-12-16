@@ -55,7 +55,7 @@ class SummaryCommand(base.BaseCommand):
       *,
       diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics] = (),
   ) -> int:
-    """Summarizes all trajectories the reader can see.
+    """Summarizes all trajectories with metadata that the reader can see.
 
     Args:
       reader: The trajectory store reader backend.
@@ -75,7 +75,7 @@ class SummaryCommand(base.BaseCommand):
 
     listing = [
         (m.trajectory_id, stats.group_key(m, diagnostics))
-        for m in reader.get_trajectories_metadata().values()
+        for m in reader.get_trajectories_metadata(ignore_missing=True).values()
         if m.trajectory_id is not None
     ]
     total_count = len(listing)

@@ -17,7 +17,9 @@
 import contextlib
 import io
 import json
+import warnings
 from absl.testing import absltest
+from absl.testing import parameterized
 from etils import epath
 from tunix.trajectory import file_store
 from tunix.trajectory import in_memory_store
@@ -341,6 +343,68 @@ class RunCliTest(absltest.TestCase):
         [(3, "recorded"), (3, "grpo_preview")],
     )
     self.assertEqual(groups[0]["advantage"], 0.5)
+
+
+class DamagedRunTest(parameterized.TestCase):
+  """Tests the CLI on a file store run whose last rollout is damaged."""
+
+  def setUp(self) -> None:
+    super().setUp()
+    self.root_dir = self.create_tempdir().full_path
+    _write_run(
+        self.root_dir, *trajectory_testing.make_prompt_group([1.0, 0.0, 1.0])
+    )
+    run = file_store.FileTrajectoryStore(self.root_dir, run_id="my_run")
+    self.addCleanup(run.close)
+    self.metadata_path = run.get_trajectory_metadata_path("traj_p1_g2")
+
+  def _run_cli(self, *args: str) -> tuple[int, str, str]:
+    """Runs the CLI on the run; returns its exit code, stdout and stderr."""
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with (
+        warnings.catch_warnings(),
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+      # Under test, Python prints to stderr the deprecation warnings that the
+      # argument parser triggers in the standard library.
+      warnings.simplefilter("ignore", DeprecationWarning)
+      exit_code = run_explorer.run_cli(
+          [
+              "--store",
+              "file",
+              "--root_dir",
+              self.root_dir,
+              "--run_id",
+              "my_run",
+              *args,
+          ],
+          diagnostics=(tunix_diagnostics.TunixDiagnostics(),),
+      )
+    return exit_code, stdout.getvalue(), stderr.getvalue()
+
+  @parameterized.named_parameters(
+      ("ping", ["ping"], "(2 trajectories accessible)"),
+      ("summary", ["summary"], "Trajectories: 2\n"),
+      ("find", ["find"], "Matched: 2 of 2 trajectories\n"),
+      (
+          "show_group",
+          ["show", "--trajectory_id", "traj_p1_g0", "--show_group"],
+          ", valid 2/2)\n",
+      ),
+  )
+  def test_a_trajectory_without_metadata_is_not_listed(
+      self, args: list[str], expected: str
+  ) -> None:
+    # The file store writes the steps of a trajectory before its metadata.
+    self.metadata_path.unlink()
+
+    exit_code, stdout, stderr = self._run_cli(*args)
+
+    self.assertEqual(exit_code, 0)
+    self.assertIn(expected, stdout)
+    self.assertEmpty(stderr)
 
 
 class MainTest(absltest.TestCase):

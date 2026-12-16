@@ -67,6 +67,8 @@ class FindCommand(base.BaseCommand):
     run, a trajectory that starts to match afterwards is missed. Every
     condition then applies to the rows of the loaded trajectories.
 
+    A trajectory whose metadata is not written yet is not listed.
+
     Args:
       reader: The trajectory store reader backend.
       output_json: Whether to format output as machine-readable JSON.
@@ -85,7 +87,9 @@ class FindCommand(base.BaseCommand):
     # As in `summary`, a record without an ID is not counted.
     metadata = {
         trajectory_id: record
-        for trajectory_id, record in reader.get_trajectories_metadata().items()
+        for trajectory_id, record in reader.get_trajectories_metadata(
+            ignore_missing=True
+        ).items()
         if record.trajectory_id is not None
     }
     if not metadata:
