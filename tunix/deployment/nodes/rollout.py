@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+import contextlib
 import dataclasses
 import functools
 import importlib
 import logging
 import os
+import signal
 import sys
 import types
 from typing import Any, cast
@@ -47,6 +49,7 @@ from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import timeouts
 from tunix.rl.infra.worker import rollout_worker
+from tunix.rl.rollout import openai_wire
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.rl.rollout import vllm_from_hf_manifest
 from tunix.rl.weight_sync import fs_synchronizer
@@ -504,6 +507,12 @@ def _rollout_config(
   seed = common_configs.replica_seed(
       int(rollout["seed"]), node_utils.rollout_replica_index(hp)
   )
+  openai_cfg = resolve_config.build_openai_server_config(hp)
+  openai_server_config = (
+      openai_cfg
+      if openai_cfg.mode != openai_wire.OpenAIServerMode.DISABLED
+      else None
+  )
   config = rollout_worker.RolloutConfig(
       weight_sync_mode=weight_sync_lib.WeightSyncMode(str(ws["mode"])),
       weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
@@ -533,6 +542,7 @@ def _rollout_config(
       routed_experts_num_experts=(
           None if num_experts is None else int(num_experts)
       ),
+      openai_server_config=openai_server_config,
   )
   if sampler_type == "vanilla":
     return config
@@ -960,17 +970,106 @@ def _load_eval_checkpoint(
   logging.info("Rollout worker serves checkpoint %s.", checkpoint_path)
 
 
+async def _wait_for_shutdown_signal() -> None:
+  """Waits until SIGINT, SIGTERM, or cancellation, then restores handlers."""
+  stop_event = asyncio.Event()
+  loop = asyncio.get_running_loop()
+  installed: list[signal.Signals] = []
+  try:
+    for sig in (signal.SIGINT, signal.SIGTERM):
+      with contextlib.suppress(NotImplementedError):
+        loop.add_signal_handler(sig, stop_event.set)
+        installed.append(sig)
+    with contextlib.suppress(asyncio.CancelledError):
+      await stop_event.wait()
+  finally:
+    for sig in installed:
+      loop.remove_signal_handler(sig)
+
+
+async def _serve_rollout_worker(
+    hp: resolve_config.DistHyperParameters,
+    *,
+    process_context: context_lib.ProcessContext,
+    worker_id: str,
+    tokenizer: Tokenizer,
+    port: int,
+    config_sha256: str,
+    openai_mode: openai_wire.OpenAIServerMode,
+) -> None:
+  """Builds the rollout worker and serves gRPC or standalone OpenAI HTTP."""
+  logging.info("Creating rollout worker service...")
+  worker_service = _create_rollout_worker(hp, worker_id, tokenizer)
+  openai_enabled = openai_mode != openai_wire.OpenAIServerMode.DISABLED
+
+  async def _drain() -> None:
+    # Cancel in-flight trajectory collections, stop any OpenAI HTTP server,
+    # then shut down the engine. AsyncExitStack guarantees later callbacks
+    # still run if `stop()` raises (e.g. re-raising an earlier failed stop).
+    async with contextlib.AsyncExitStack() as stack:
+      stack.push_async_callback(worker_service.sampler.stop)
+      if openai_enabled:
+        stack.push_async_callback(worker_service.stop_openai_server)
+      worker_service.stop()
+
+  eval_checkpoint_path = resolve_config.eval_checkpoint_path(hp)
+  if openai_mode == openai_wire.OpenAIServerMode.STATELESS_EVAL:
+    try:
+      if eval_checkpoint_path is not None:
+        _load_eval_checkpoint(hp, worker_service, eval_checkpoint_path)
+      # Standalone `STATELESS_EVAL` serves HTTP without an orchestrator or
+      # discovery server; `start()` brings up the sampler and HTTP server.
+      await worker_service.start()
+      logging.info(
+          "Serving standalone OpenAI stateless_eval HTTP server at %s.",
+          worker_service.openai_base_url,
+      )
+      await _wait_for_shutdown_signal()
+    finally:
+      await _drain()
+    return
+
+  extra_metadata: dict[str, object] = {
+      "trajectory_store_config": (
+          worker_service.trajectory_store.to_config()
+          if worker_service.trajectory_store is not None
+          else None
+      ),
+  }
+  try:
+    if eval_checkpoint_path is not None:
+      _load_eval_checkpoint(hp, worker_service, eval_checkpoint_path)
+    if openai_enabled:
+      extra_metadata["openai_base_url"] = (
+          await worker_service.start_openai_server()
+      )
+  except BaseException:
+    # The vLLM engine or OpenAI HTTP server may already run; stop cleanly.
+    await _drain()
+    raise
+
+  await node_utils.serve_worker(
+      worker_service,
+      process_context=process_context,
+      role="rollout",
+      worker_id_str=worker_id,
+      port=port,
+      config_sha256=config_sha256,
+      extra_metadata=extra_metadata,
+      drain_fn=_drain,
+  )
+
+
 @node_utils.flush_otel_on_exit
 def main(
     argv: list[str], context: context_lib.ProcessContext | None = None
 ) -> None:
-  """Serves a RolloutWorker over gRPC until SIGINT/SIGTERM.
+  """Serves a RolloutWorker over gRPC (or standalone HTTP) until SIGINT/SIGTERM.
 
   Args:
     argv: `override_config_file=...` and `section.key=value` overrides.
     context: Runtime process context providing JAX init and discovery.
   """
-  process_context = node_utils.require_discovery_context(context)
   logging.basicConfig(
       level=logging.INFO,
       format="%(asctime)s - [RolloutNode] %(message)s",
@@ -978,11 +1077,24 @@ def main(
   )
 
   hp = resolve_config.initialize(argv)
-  resolve_config.validate_task(hp)
+  openai_mode = openai_wire.OpenAIServerMode(
+      str(hp.config_mapping("openai_server_config")["mode"])
+  )
+  if openai_mode == openai_wire.OpenAIServerMode.STATELESS_EVAL:
+    process_context = (
+        context if context is not None else context_lib.ProcessContext()
+    )
+  else:
+    process_context = node_utils.require_discovery_context(context)
+    resolve_config.validate_task(hp)
   node_utils.apply_library_env(hp, "rollout")
   _validate_rollout_config(hp)
   worker_id = node_utils.worker_id(hp, "rollout", LOCAL_WORKER_ID)
-  port = node_utils.service_port(hp, "rollout")
+  port = (
+      0
+      if openai_mode == openai_wire.OpenAIServerMode.STATELESS_EVAL
+      else node_utils.service_port(hp, "rollout")
+  )
   # Before the slow startup below (registry import, JAX cache restore, JAX
   # initialization), so a malformed port or OpenTelemetry setting fails fast.
   node_utils.setup_otel_metrics(hp, "rollout", worker_id)
@@ -994,8 +1106,9 @@ def main(
   node_utils.ensure_repo_root_on_path()
 
   registry_module = str(hp.config["registry_module"])
-  logging.info("Importing rollout registry module: %s", registry_module)
-  importlib.import_module(registry_module)
+  if registry_module:
+    logging.info("Importing rollout registry module: %s", registry_module)
+    importlib.import_module(registry_module)
 
   rollout_target = hp.cluster_targets.rollout
   if rollout_target.framework == execution_target.Framework.JAX:
@@ -1027,47 +1140,17 @@ def main(
     process_context.initialize_runtime(rollout_target)
 
   tokenizer = node_utils.load_hf_tokenizer(hp)
-
-  async def grpc_server_main() -> None:
-    logging.info("Creating rollout worker service...")
-    worker_service = _create_rollout_worker(hp, worker_id, tokenizer)
-
-    async def _drain() -> None:
-      # Cancel in-flight trajectory collections, then shut down the engine. The
-      # engine is shut down even if `stop()` raises (e.g. it re-raises an
-      # earlier failed stop), so the vLLM engine and its tasks do not leak.
-      try:
-        worker_service.stop()
-      finally:
-        await worker_service.sampler.stop()
-
-    eval_checkpoint_path = resolve_config.eval_checkpoint_path(hp)
-    if eval_checkpoint_path is not None:
-      try:
-        _load_eval_checkpoint(hp, worker_service, eval_checkpoint_path)
-      except BaseException:
-        # The vLLM engine may already run; stop it before failing.
-        await _drain()
-        raise
-
-    await node_utils.serve_worker(
-        worker_service,
-        process_context=process_context,
-        role="rollout",
-        worker_id_str=worker_id,
-        port=port,
-        config_sha256=config_sha256,
-        extra_metadata={
-            "trajectory_store_config": (
-                worker_service.trajectory_store.to_config()
-                if worker_service.trajectory_store is not None
-                else None
-            ),
-        },
-        drain_fn=_drain,
-    )
-
-  asyncio.run(grpc_server_main())
+  asyncio.run(
+      _serve_rollout_worker(
+          hp,
+          process_context=process_context,
+          worker_id=worker_id,
+          tokenizer=tokenizer,
+          port=port,
+          config_sha256=config_sha256,
+          openai_mode=openai_mode,
+      )
+  )
 
 
 if __name__ == "__main__":

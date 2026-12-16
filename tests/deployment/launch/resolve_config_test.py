@@ -30,6 +30,7 @@ from tunix.common import datatypes as common_datatypes
 from tunix.deployment.launch import resolve_config
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
+from tunix.rl.rollout import openai_wire
 
 
 class ResolveConfigTest(parameterized.TestCase):
@@ -5249,6 +5250,149 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
               "opd_config.coefficient=0.0",
               override,
           ])
+
+
+class OpenAIServerConfigTest(parameterized.TestCase):
+
+  def test_defaults_to_disabled_and_builds_dataclass(self):
+    hp = resolve_config.initialize([])
+    self.assertEqual(
+        resolve_config.build_openai_server_config(hp),
+        openai_wire.OpenAIServerConfig(),
+    )
+
+  def test_rl_session_parses_overrides_and_infers_model_profile(self):
+    hp = resolve_config.initialize([
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=my_runner",
+        "openai_server_config.bind_host=0.0.0.0",
+        "openai_server_config.max_turns=12",
+        "weight_sync_config.in_flight_weight_updates=true",
+        "data_module=my_task.data",
+        "registry_module=my_task.registry",
+    ])
+    cfg = resolve_config.build_openai_server_config(hp)
+    self.assertEqual(
+        cfg,
+        openai_wire.OpenAIServerConfig(
+            mode=openai_wire.OpenAIServerMode.RL_SESSION,
+            bind_host="0.0.0.0",
+            runner_name="my_runner",
+            max_turns=12,
+            model_profile="qwen3",
+        ),
+    )
+    self.assertEqual(resolve_config.task_config_error(hp), "")
+
+    # MaxText rollout with empty `model_id` still resolves from `model_name`.
+    maxtext_hp = resolve_config.initialize([
+        "model_config.model_source=maxtext",
+        "model_config.model_name=qwen3.5-35b-a3b",
+        "model_config.model_id=",
+        "model_config.model_path=/ckpt/qwen3.5/0/items",
+        "model_config.kwargs.maxtext_model_name=qwen3.5-35b-a3b",
+        "weight_sync_config.mode=raiden",
+        "openai_server_config.mode=stateless_eval",
+    ])
+    self.assertEqual(
+        resolve_config.build_openai_server_config(maxtext_hp).model_profile,
+        "qwen3.5",
+    )
+
+  def test_rl_session_task_config_error_requires_data_and_registry(self):
+    hp = resolve_config.initialize([
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=my_runner",
+        "weight_sync_config.in_flight_weight_updates=true",
+    ])
+    err = resolve_config.task_config_error(hp)
+    self.assertIn("data_module, registry_module", err)
+    self.assertNotIn("env_class_path", err)
+    self.assertNotIn("agent_class_path", err)
+
+  def test_rl_session_eval_run_mode_preserves_in_flight_and_rejects_ckpt(self):
+    hp = resolve_config.initialize([
+        "run_mode=eval",
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=my_runner",
+        "weight_sync_config.in_flight_weight_updates=true",
+    ])
+    self.assertTrue(
+        hp.config_mapping("weight_sync_config")["in_flight_weight_updates"]
+    )
+    with self.assertRaisesRegex(ValueError, "checkpoint_step.*rl_session"):
+      resolve_config.initialize([
+          *_MAXTEXT_TRAINING_OVERRIDES,
+          "run_mode=eval",
+          *_CHECKPOINT,
+          "openai_server_config.mode=rl_session",
+          "openai_server_config.runner_name=my_runner",
+          "weight_sync_config.in_flight_weight_updates=true",
+      ])
+
+  def test_stateless_eval_rejects_task_driven_runs(self):
+    hp = resolve_config.initialize([
+        "openai_server_config.mode=stateless_eval",
+        "openai_server_config.eval_route_ttl_s=120.0",
+    ])
+    cfg = resolve_config.build_openai_server_config(hp)
+    self.assertEqual(cfg.mode, openai_wire.OpenAIServerMode.STATELESS_EVAL)
+    self.assertEqual(cfg.eval_route_ttl_s, 120.0)
+    self.assertEqual(cfg.model_profile, "qwen3")
+    self.assertIn("stateless_eval", resolve_config.task_config_error(hp))
+
+  @parameterized.named_parameters(
+      (
+          "invalid_mode",
+          ["openai_server_config.mode=bogus"],
+          ValueError,
+          "openai_server_config.mode must be one of",
+      ),
+      (
+          "non_str_mode",
+          ["openai_server_config.mode=123"],
+          TypeError,
+          "openai_server_config.mode must be a str",
+      ),
+      (
+          "rl_session_missing_runner_name",
+          [
+              "openai_server_config.mode=rl_session",
+              "weight_sync_config.in_flight_weight_updates=true",
+          ],
+          ValueError,
+          "runner_name is required",
+      ),
+      (
+          "rl_session_requires_in_flight_weight_updates",
+          [
+              "openai_server_config.mode=rl_session",
+              "openai_server_config.runner_name=my_runner",
+          ],
+          ValueError,
+          "in_flight_weight_updates=true",
+      ),
+      (
+          "unknown_model_profile",
+          [
+              "openai_server_config.mode=stateless_eval",
+              "openai_server_config.model_profile=nonexistent_family",
+          ],
+          ValueError,
+          "Unknown OpenAI model profile",
+      ),
+      (
+          "invalid_bind_port",
+          ["openai_server_config.bind_port=70000"],
+          ValueError,
+          "bind_port must be <= 65535",
+      ),
+  )
+  def test_rejects_invalid_openai_server_config(
+      self, overrides, exc_type, regex
+  ):
+    with self.assertRaisesRegex(exc_type, regex):
+      resolve_config.initialize(overrides)
 
 
 if __name__ == "__main__":

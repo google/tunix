@@ -21,6 +21,7 @@ import dataclasses
 import functools
 import json
 import os
+import signal
 import types
 from typing import Any
 from unittest import mock
@@ -2091,6 +2092,170 @@ class TorchTpuVllmRolloutTest(absltest.TestCase):
         NotImplementedError, "Qwen3.8 vLLM rollout weight sync without MaxText"
     ):
       rollout._validate_rollout_config(hp)
+
+
+class OpenAIServerRolloutNodeTest(absltest.TestCase):
+  """Tests OpenAI server config wiring and lifecycle in `rollout.py`."""
+
+  def _run_main(
+      self,
+      argv: list[str],
+      worker_service: mock.MagicMock,
+      *,
+      context: Any = ...,
+      serve_side_effect: Any = None,
+  ) -> tuple[mock.MagicMock, mock.AsyncMock]:
+    effective_context = mock.Mock() if context is ... else context
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(mock.patch.dict(os.environ))
+      mock_import = stack.enter_context(
+          mock.patch.object(rollout.importlib, "import_module")
+      )
+      stack.enter_context(mock.patch.object(gcs_cache, "restore_jax_cache"))
+      stack.enter_context(mock.patch.object(node_utils, "load_hf_tokenizer"))
+      stack.enter_context(
+          mock.patch.object(
+              rollout, "_create_rollout_worker", return_value=worker_service
+          )
+      )
+      serve_worker = stack.enter_context(
+          mock.patch.object(
+              node_utils,
+              "serve_worker",
+              new_callable=mock.AsyncMock,
+              side_effect=serve_side_effect,
+          )
+      )
+      rollout.main(argv, context=effective_context)
+    return mock_import, serve_worker
+
+  def test_rollout_config_plumbs_rl_session_and_stateless_eval(self):
+    for overrides in (
+        (
+            "openai_server_config.mode=rl_session",
+            "openai_server_config.runner_name=my_runner",
+            "openai_server_config.bind_host=127.0.0.1",
+            "openai_server_config.max_turns=16",
+            "weight_sync_config.in_flight_weight_updates=true",
+        ),
+        (
+            "openai_server_config.mode=stateless_eval",
+            "openai_server_config.served_model_name=eval-model",
+        ),
+    ):
+      with self.subTest(overrides=overrides):
+        hp = _hp(*overrides)
+        cfg = rollout._rollout_config(
+            hp, mock.Mock(), sampler_type="inprocess_vllm"
+        )
+        self.assertEqual(
+            cfg.openai_server_config,
+            resolve_config.build_openai_server_config(hp),
+        )
+
+  def _run_stateless_eval_until_sigterm(
+      self, context: Any
+  ) -> tuple[list[str], mock.MagicMock, mock.AsyncMock]:
+    events: list[str] = []
+    worker_service = mock.MagicMock(
+        trajectory_store=None, openai_base_url="http://127.0.0.1:41234"
+    )
+    worker_service.start = mock.AsyncMock(
+        side_effect=lambda: events.append("start")
+    )
+    worker_service.stop.side_effect = lambda: events.append("stop")
+    worker_service.stop_openai_server = mock.AsyncMock(
+        side_effect=lambda: events.append("stop_openai_server")
+    )
+    worker_service.sampler.stop = mock.AsyncMock(
+        side_effect=lambda: events.append("sampler_stop")
+    )
+    orig_wait = asyncio.Event.wait
+    signaled = False
+
+    async def _raise_sigterm_on_wait(event: asyncio.Event) -> bool:
+      nonlocal signaled
+      if not signaled:
+        signaled = True
+        signal.raise_signal(signal.SIGTERM)
+      return await orig_wait(event)
+
+    with mock.patch.object(asyncio.Event, "wait", new=_raise_sigterm_on_wait):
+      mock_import, serve_worker = self._run_main(
+          [
+              "openai_server_config.mode=stateless_eval",
+              "cluster_config.run_id=eval_run",
+          ],
+          worker_service,
+          context=context,
+      )
+    return events, mock_import, serve_worker
+
+  def test_main_stateless_eval_serves_without_discovery_and_drains_on_signal(
+      self,
+  ):
+    failing_context = mock.Mock()
+    failing_context.ipc.discovery.register.side_effect = AssertionError(
+        "discovery.register must not be called in stateless_eval"
+    )
+    for label, ctx in (
+        ("failing_discovery", failing_context),
+        ("no_context", None),
+    ):
+      with self.subTest(context=label):
+        events, mock_import, serve_worker = (
+            self._run_stateless_eval_until_sigterm(ctx)
+        )
+        mock_import.assert_not_called()
+        serve_worker.assert_not_awaited()
+        self.assertEqual(
+            events, ["start", "stop", "stop_openai_server", "sampler_stop"]
+        )
+    failing_context.ipc.discovery.register.assert_not_called()
+
+  def test_main_rl_session_publishes_url_keeps_start_lazy_and_drains_on_error(
+      self,
+  ):
+    rl_argv = [
+        "openai_server_config.mode=rl_session",
+        "openai_server_config.runner_name=my_runner",
+        "weight_sync_config.in_flight_weight_updates=true",
+        "data_module=my_task.data",
+        "registry_module=my_task.registry",
+    ]
+    worker_service = mock.MagicMock(trajectory_store=None)
+    worker_service.start = mock.AsyncMock()
+    worker_service.start_openai_server = mock.AsyncMock(
+        return_value="http://127.0.0.1:41235"
+    )
+    worker_service.stop_openai_server = mock.AsyncMock()
+    worker_service.sampler.stop = mock.AsyncMock()
+    _, serve_worker = self._run_main(rl_argv, worker_service)
+
+    worker_service.start.assert_not_awaited()
+    serve_worker.assert_awaited_once()
+    self.assertEqual(
+        serve_worker.call_args.kwargs["extra_metadata"],
+        {
+            "trajectory_store_config": None,
+            "openai_base_url": "http://127.0.0.1:41235",
+        },
+    )
+
+    failing_worker = mock.MagicMock(trajectory_store=None)
+    failing_worker.start = mock.AsyncMock()
+    failing_worker.start_openai_server = mock.AsyncMock(
+        side_effect=OSError("port in use")
+    )
+    failing_worker.stop_openai_server = mock.AsyncMock()
+    failing_worker.sampler.stop = mock.AsyncMock()
+    with self.assertRaisesRegex(OSError, "port in use"):
+      self._run_main(rl_argv, failing_worker)
+
+    failing_worker.start.assert_not_awaited()
+    failing_worker.stop.assert_called_once_with()
+    failing_worker.stop_openai_server.assert_awaited_once_with()
+    failing_worker.sampler.stop.assert_awaited_once_with()
 
 
 if __name__ == "__main__":

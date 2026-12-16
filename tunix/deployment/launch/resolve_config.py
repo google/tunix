@@ -57,6 +57,8 @@ from tunix.rl.common import otel_setup
 from tunix.rl.distillation import on_policy
 from tunix.rl.distillation import teacher
 from tunix.rl.distillation import teacher_engines
+from tunix.rl.rollout import openai_types
+from tunix.rl.rollout import openai_wire
 
 LAUNCH_DIR = pathlib.Path(__file__).parent
 REPO_ROOT = LAUNCH_DIR.parents[2]
@@ -1977,6 +1979,7 @@ def _validate_dist_invariants(
   _validate_library_settings(hp)
   _validate_score_centering_settings(hp)
   _validate_opd_config(hp)
+  _validate_openai_server_config(hp)
   if grpo["reward_mode"] == "reward_fn" and not hp.config["reward_functions"]:
     raise ValueError(
         "agentic_grpo_config.reward_mode='reward_fn' needs at least one entry"
@@ -2993,8 +2996,21 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   weight_sync = _mutable_section(hp, "weight_sync_config")
   weight_sync["mode"] = common_datatypes.WeightSyncMode.NONE.value
   # No weight updates run in eval; keep `partial_rollout` off so eval checkpoint
-  # loads reallocate the KV cache.
-  weight_sync["in_flight_weight_updates"] = False
+  # loads reallocate the KV cache (`rl_session` requires `partial_rollout=True`
+  # and forbids offline `eval_config.checkpoint_step`).
+  openai_mode = hp.config_mapping("openai_server_config")["mode"]
+  if (
+      openai_mode == openai_wire.OpenAIServerMode.RL_SESSION.value
+      and eval_config["checkpoint_step"] is not None
+  ):
+    raise ValueError(
+        "run_mode=eval with eval_config.checkpoint_step does not support"
+        " openai_server_config.mode='rl_session'; use"
+        " openai_server_config.mode='stateless_eval' for offline checkpoint"
+        " evaluation."
+    )
+  if openai_mode != openai_wire.OpenAIServerMode.RL_SESSION.value:
+    weight_sync["in_flight_weight_updates"] = False
   # `auto_h2d=false`, `align_trainer_sharding_to_rollout=true`, and delta sync
   # are Raiden-only settings; reset them when eval turns weight sync off so
   # rollout/orchestrator nodes stay inert and the resolved config stays valid.
@@ -3429,6 +3445,56 @@ def _validate_raiden_delta_settings(hp: cli_config.HyperParameters) -> None:
     _validate_raiden_delta_launcher_env(hp, use_ffi=use_ffi)
 
 
+def build_openai_server_config(
+    hp: cli_config.HyperParameters,
+) -> openai_wire.OpenAIServerConfig:
+  """Builds and validates `OpenAIServerConfig` from `openai_server_config`."""
+  raw = hp.config_mapping("openai_server_config")
+  mode_raw = raw["mode"]
+  if not isinstance(mode_raw, str):
+    raise TypeError(
+        f"openai_server_config.mode must be a str, got {mode_raw!r}."
+    )
+  _check_choice(
+      "openai_server_config.mode",
+      mode_raw,
+      tuple(mode.value for mode in openai_wire.OpenAIServerMode),
+  )
+  mode = openai_wire.OpenAIServerMode(mode_raw)
+  raw["mode"] = mode
+  if mode != openai_wire.OpenAIServerMode.DISABLED:
+    if raw["model_profile"] is None:
+      profile = openai_types.resolve_model_profile(
+          rollout_model_family_name(hp)
+      )
+      raw["model_profile"] = next(
+          key
+          for key, candidate in (
+              openai_types.MODEL_FAMILY_OPENAI_PROFILES.items()
+          )
+          if candidate is profile
+      )
+    else:
+      openai_types.resolve_model_profile(profile_name=raw["model_profile"])
+  return openai_wire.OpenAIServerConfig(**raw)
+
+
+def _validate_openai_server_config(hp: cli_config.HyperParameters) -> None:
+  """Validates `openai_server_config` fields and rollout cross-invariants."""
+  cfg = build_openai_server_config(hp)
+  if (
+      cfg.mode == openai_wire.OpenAIServerMode.RL_SESSION
+      and not hp.config_mapping("weight_sync_config")[
+          "in_flight_weight_updates"
+      ]
+  ):
+    raise ValueError(
+        "openai_server_config.mode='rl_session' requires"
+        " weight_sync_config.in_flight_weight_updates=true"
+        " (RolloutConfig.partial_rollout=True)."
+    )
+
+
 def initialize(overrides: Sequence[str]) -> DistHyperParameters:
   """Initializes `DistHyperParameters` from overrides only (no program name)."""
   return DistHyperParameters(overrides)
@@ -3449,14 +3515,28 @@ def task_config_error(hp: cli_config.HyperParameters) -> str:
 
   A run needs the task's dataset (`data_module`), the registered names of its
   environment and agent (`env_class_path`, `agent_class_path`), and the module
-  that registers them (`registry_module`). `initialize` does not
-  check this: some callers resolve a config without starting a run, e.g.
-  `launch.sh stop`.
+  that registers them (`registry_module`). `rl_session` replaces
+  `env_class_path`/`agent_class_path` with `openai_server_config.runner_name`,
+  and `stateless_eval` is rejected for task-driven orchestrator/training runs.
+  `initialize` does not check this: some callers resolve a config without
+  starting a run, e.g. `launch.sh stop`.
 
   Args:
     hp: Resolved configuration.
   """
-  missing = [key for key in _TASK_KEYS if not hp.config[key]]
+  openai_mode = hp.config_mapping("openai_server_config")["mode"]
+  if openai_mode == openai_wire.OpenAIServerMode.STATELESS_EVAL.value:
+    return (
+        "openai_server_config.mode='stateless_eval' serves standalone rollout"
+        " HTTP endpoints without an orchestrator or task; launch the rollout"
+        " node directly instead."
+    )
+  required_keys = (
+      ("data_module", "registry_module")
+      if openai_mode == openai_wire.OpenAIServerMode.RL_SESSION.value
+      else _TASK_KEYS
+  )
+  missing = [key for key in required_keys if not hp.config[key]]
   if not missing:
     return ""
   return (
@@ -3473,7 +3553,9 @@ def validate_task(hp: cli_config.HyperParameters) -> None:
     hp: Resolved configuration.
 
   Raises:
-    ValueError: If a task key is empty.
+    ValueError: If a required task key is empty or
+      `openai_server_config.mode='stateless_eval'` is used for a task-driven
+      run.
   """
   error = task_config_error(hp)
   if error:
@@ -3682,6 +3764,7 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
       "RUN_MODE": hp.config["run_mode"],
       # Empty when the config names a task (`task_config_error`).
       "TASK_CONFIG_ERROR": task_config_error(hp),
+      "OPENAI_SERVER_MODE": hp.config_mapping("openai_server_config")["mode"],
       "EXECUTION_PLACEMENT": cluster_targets.placement.value,
       "TRAINER_FRAMEWORK": cluster_targets.trainer.framework.value,
       "TRAINER_ACCELERATOR": cluster_targets.trainer.accelerator.value,

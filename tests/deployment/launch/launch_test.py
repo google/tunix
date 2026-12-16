@@ -728,6 +728,38 @@ class LaunchScriptsTest(absltest.TestCase):
         self.assertNotIn("command:", res.stdout)
         self.assertNotIn("apiVersion:", res.stdout)
 
+  def test_stateless_eval_allows_k8s_rollout_and_rejects_other_node_commands(
+      self,
+  ):
+    k8s = [
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=img",
+        "openai_server_config.mode=stateless_eval",
+    ]
+    rollout_res = self._run_launch(["--dry-run", "rollout", *k8s], task=False)
+    self.assertEqual(rollout_res.returncode, 0, msg=rollout_res.stderr)
+    self.assertIn("apiVersion:", rollout_res.stdout)
+    self.assertIn(
+        "openai_server_config.mode=stateless_eval", rollout_res.stdout
+    )
+
+    for args in (
+        [
+            "start",
+            "cluster_config.target=local",
+            "openai_server_config.mode=stateless_eval",
+        ],
+        ["start", *k8s],
+        ["orchestrator", *k8s],
+        ["trainer", *k8s],
+    ):
+      with self.subTest(args=args[:2]):
+        res = self._run_launch(["--dry-run", *args], task=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("stateless_eval", res.stderr)
+        self.assertNotIn("command:", res.stdout)
+        self.assertNotIn("apiVersion:", res.stdout)
+
   def test_unsupported_target_or_command_is_reported_before_the_task(self):
     for args, error in (
         (

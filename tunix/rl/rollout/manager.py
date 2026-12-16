@@ -21,7 +21,7 @@ import logging
 import threading
 import time
 import types
-from typing import Any, Callable, Dict, Optional, Sequence, TypedDict, Union
+from typing import Any, Callable, Dict, Optional, Protocol, Sequence, TypedDict, Union
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.common import datatypes
@@ -34,6 +34,7 @@ from tunix.rl.infra.worker import traffic_controller as traffic_controller_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import episode_runner as episode_runner_lib
 from tunix.rl.rollout import sampler as sampler_lib
+from tunix.rl.rollout import session_runner
 from tunix.trajectory import base_store as store
 from tunix.trajectory import trajectory as trajectory_lib
 
@@ -50,11 +51,58 @@ class RolloutWeightSyncResult(TypedDict):
   weight_sync_metrics: Mapping[str, float]
 
 
+class EpisodeDriverFactory(Protocol):
+  """Factory constructing a `RolloutEpisodeDriver` for one admitted rollout."""
+
+  def __call__(
+      self,
+      *,
+      traj_id: str,
+      request: datatypes.RolloutRequest,
+      on_generation_ended: Callable[[], None],
+  ) -> session_runner.RolloutEpisodeDriver:
+    ...
+
+
+class _InferenceSlot:
+  """Idempotent, loop-safe single-use inference concurrency permit."""
+
+  def __init__(
+      self,
+      semaphore: asyncio.Semaphore | None,
+      loop: asyncio.AbstractEventLoop | None,
+  ) -> None:
+    self._semaphore = semaphore
+    self._loop = loop
+    self._lock = threading.Lock()
+    self._released = semaphore is None
+
+  def release(self) -> None:
+    """Releases the underlying semaphore permit at most once."""
+    with self._lock:
+      if self._released:
+        return
+      self._released = True
+    assert self._semaphore is not None and self._loop is not None
+    try:
+      running = asyncio.get_running_loop()
+    except RuntimeError:
+      running = None
+    if running is self._loop:
+      self._semaphore.release()
+    elif not self._loop.is_closed():
+      self._loop.call_soon_threadsafe(self._semaphore.release)
+
+
+_NOOP_SLOT = _InferenceSlot(None, None)
+
+
 class RolloutManager:
   """Internal trajectory and concurrency control core of RolloutWorker.
 
-  Manages active EpisodeRunner tasks, out-of-order completion streaming, and
-  straggler KV-cache migration across SamplerServer slices.
+  Manages active `RolloutEpisodeDriver` tasks, out-of-order completion
+  streaming, two-stage inference slot release, and straggler KV-cache migration
+  across SamplerServer slices.
   """
 
   def __init__(
@@ -62,8 +110,8 @@ class RolloutManager:
       sampler: sampler_lib.Sampler,
       tokenizer: Any,
       chat_parser: Any,
-      env_factory: Callable[..., base_environment.BaseTaskEnv],
-      agent_factory: Callable[..., base_agent.ConversationAgentBase],
+      env_factory: Callable[..., base_environment.BaseTaskEnv] | None,
+      agent_factory: Callable[..., base_agent.ConversationAgentBase] | None,
       config: base_rollout.RolloutConfig,
       env_config: Mapping[str, Any] = types.MappingProxyType({}),
       agent_config: Mapping[str, Any] = types.MappingProxyType({}),
@@ -72,6 +120,7 @@ class RolloutManager:
       trajectory_store: Optional[store.TrajectoryWriter] = None,
       staging_buffer: Optional[staging_buffer_lib.RolloutStagingBuffer] = None,
       event_logger: otel_events.OtelEventLogger | None = None,
+      driver_factory: EpisodeDriverFactory | None = None,
   ):
     """Initializes the RolloutManager.
 
@@ -79,14 +128,18 @@ class RolloutManager:
       sampler: Pre-constructed Sampler instance.
       tokenizer: Tokenizer for prompt/response encoding.
       chat_parser: Chat parser for conversation templating.
-      env_factory: Factory callable producing environment instances.
-      agent_factory: Factory callable producing agent instances.
+      env_factory: Factory callable producing environment instances (required
+        when `driver_factory` is None).
+      agent_factory: Factory callable producing agent instances (required when
+        `driver_factory` is None).
       config: RolloutConfig configuration options.
       env_config: Default environment constructor kwargs. A request's
         `metadata["env_config"]` entries are shallow-merged on top of these.
       agent_config: Default agent constructor kwargs. A request's
         `metadata["agent_config"]` replaces these entirely when present.
-      max_concurrency: Maximum number of concurrent episodes.
+      max_concurrency: Maximum number of concurrent generating episodes.
+        Enforced only when `driver_factory` is provided (for example OpenAI
+        `RL_SESSION` mode) and not applied on the default Gym path.
       drain_timeout_s: Soft drain window (seconds) in `pre_weight_sync` when
         `partial_rollout` is False. Waits up to `drain_timeout_s` for in-flight
         trajectories to finish naturally before `pause_all()` pauses remaining
@@ -95,10 +148,24 @@ class RolloutManager:
         and episode metadata.
       staging_buffer: Optional bounded staging buffer for MoE `routed_experts`.
       event_logger: Optional OtelEventLogger for emitting episode OTel logs.
+      driver_factory: Optional `EpisodeDriverFactory` producing a custom
+        `RolloutEpisodeDriver` (for example `OpenAISessionDriver`). When None,
+        uses the default `TrajectoryCollectorEngine` Gym path.
     """
     self._drain_timeout_s = timeouts_lib.validate_positive_finite(
         drain_timeout_s, "drain_timeout_s"
     )
+    self._semaphore: asyncio.Semaphore | None = None
+    if driver_factory is not None:
+      if (
+          isinstance(max_concurrency, bool)
+          or not isinstance(max_concurrency, int)
+          or max_concurrency < 1
+      ):
+        raise ValueError(
+            f"max_concurrency must be a positive int, got {max_concurrency!r}."
+        )
+      self._semaphore = asyncio.Semaphore(max_concurrency)
     self.config: base_rollout.RolloutConfig = config
     self._staging_buffer: staging_buffer_lib.RolloutStagingBuffer | None = (
         staging_buffer
@@ -108,6 +175,7 @@ class RolloutManager:
     self.sampler = sampler
     self.env_factory = env_factory
     self.agent_factory = agent_factory
+    self._driver_factory: EpisodeDriverFactory | None = driver_factory
     self.env_config: Mapping[str, Any] = types.MappingProxyType(
         dict(env_config)
     )
@@ -115,6 +183,7 @@ class RolloutManager:
         dict(agent_config)
     )
     self.max_concurrency = max_concurrency
+    self._cancel_epoch: int = 0
     self.tokenizer = tokenizer
     self.chat_parser = chat_parser
     self.trajectory_store = trajectory_store
@@ -125,9 +194,13 @@ class RolloutManager:
     # snapshots (`inflight_phase_counts`) keeps background OpenTelemetry gauge
     # scrapes safe without locking same-thread read-only checks.
     self._collectors_lock = threading.Lock()
-    self._active_collectors: Dict[str, episode_runner_lib.EpisodeRunner] = {}
+    self._active_collectors: Dict[str, session_runner.RolloutEpisodeDriver] = {}
     self._active_tasks: Dict[str, asyncio.Task[Any]] = {}
     self._traffic_inst = None
+
+  @property
+  def policy_version(self) -> int:
+    return self._policy_version
 
   @property
   def drain_timeout_s(self) -> float:
@@ -192,12 +265,14 @@ class RolloutManager:
   def _on_episode_task_done(
       self,
       slot_key: str,
-      collector: episode_runner_lib.EpisodeRunner,
+      collector: session_runner.RolloutEpisodeDriver,
       reservation: staging_buffer_lib.StagingReservation | None,
+      slot: _InferenceSlot,
       future: asyncio.Future[TrajectoryOrError],
       done_task: asyncio.Task[Any],
   ) -> None:
-    """Reclaims uncommitted staging quota and active tracking on task exit."""
+    """Reclaims uncommitted staging quota, permit, and tracking on task exit."""
+    slot.release()
     if reservation is not None:
       reservation.cancel()
     if self._active_tasks.get(slot_key) is done_task:
@@ -272,10 +347,25 @@ class RolloutManager:
     if effective_version > int(request.target_policy_version or 0):
       request.target_policy_version = effective_version
 
-  def _build_collector(
-      self, traj_id: str, request: datatypes.RolloutRequest
-  ) -> episode_runner_lib.EpisodeRunner:
-    """Instantiates environment, agent, and `EpisodeRunner`."""
+  def _build_driver(
+      self,
+      traj_id: str,
+      request: datatypes.RolloutRequest,
+      *,
+      on_generation_ended: Callable[[], None],
+  ) -> session_runner.RolloutEpisodeDriver:
+    """Instantiates an episode driver via `driver_factory` or default Gym path."""
+    if self._driver_factory is not None:
+      return self._driver_factory(
+          traj_id=traj_id,
+          request=request,
+          on_generation_ended=on_generation_ended,
+      )
+    if self.env_factory is None or self.agent_factory is None:
+      raise ValueError(
+          "RolloutManager requires env_factory and agent_factory when"
+          " driver_factory is None."
+      )
     env_config = dict(self.env_config)
     env_config.update(request.metadata.get("env_config", {}))
     env_config.setdefault("group_index", request.group_index)
@@ -296,7 +386,9 @@ class RolloutManager:
         policy_version_fn=lambda: self._policy_version,
         trajectory_store=self.trajectory_store,
         max_prompt_length=(
-            self.config.max_prompt_length if request.stage_routed_experts else None
+            self.config.max_prompt_length
+            if request.stage_routed_experts
+            else None
         ),
         event_logger=self._events,
     )
@@ -311,8 +403,20 @@ class RolloutManager:
       raise traffic_controller_lib.AdmissionClosedError(
           "rollout worker is stopped"
       )
-    reservation = await self._reserve_for_request(request)
+    loop = asyncio.get_running_loop()
+    slot = _NOOP_SLOT
+    if self._semaphore is not None:
+      cancel_epoch = self._cancel_epoch
+      await self._semaphore.acquire()
+      slot = _InferenceSlot(self._semaphore, loop)
+      if self._cancel_epoch != cancel_epoch:
+        slot.release()
+        raise traffic_controller_lib.AdmissionClosedError(
+            "rollout cancelled while queued for inference slot"
+        )
+    reservation: staging_buffer_lib.StagingReservation | None = None
     try:
+      reservation = await self._reserve_for_request(request)
       await self._traffic.wait_for_admission()
       if self._traffic.state == datatypes.WorkerState.STOPPED:
         raise traffic_controller_lib.AdmissionClosedError(
@@ -332,7 +436,6 @@ class RolloutManager:
               lineage_ctx=lineage_ctx,
               attributes={"policy_version": int(request.target_policy_version)},
           )
-      loop = asyncio.get_running_loop()
       future: asyncio.Future[TrajectoryOrError] = loop.create_future()
 
       def _resolve(result: TrajectoryOrError) -> None:
@@ -344,19 +447,24 @@ class RolloutManager:
         future.set_result(result)
 
       traj_id = request.traj_id
-      collector = self._build_collector(traj_id, request)
+      collector = self._build_driver(
+          traj_id,
+          request,
+          on_generation_ended=slot.release,
+      )
       slot_key = traj_id
       if (
           traj_id in self._active_tasks
           or traj_id in self._active_collectors
       ):
         slot_key = f"{traj_id}#{id(collector):x}"
-      owned_reservation, reservation = reservation, None
+      owned_reservation = reservation
       task = asyncio.create_task(
           self._run_and_enqueue(
               collector,
               request,
               owned_reservation,
+              slot,
               _resolve,
               slot_key=slot_key,
           )
@@ -367,9 +475,11 @@ class RolloutManager:
               slot_key,
               collector,
               owned_reservation,
+              slot,
               future,
           )
       )
+      reservation = None
       with self._collectors_lock:
         self._active_collectors[slot_key] = collector
       self._active_tasks[slot_key] = task
@@ -377,6 +487,7 @@ class RolloutManager:
     except BaseException:
       if reservation is not None:
         reservation.cancel()
+      slot.release()
       raise
 
     try:
@@ -384,12 +495,13 @@ class RolloutManager:
     except BaseException:
       collector.cancel()
       task.cancel()
+      if owned_reservation is not None:
+        owned_reservation.cancel()
       try:
         await task
       except BaseException:  # pylint: disable=broad-exception-caught
         pass
-      if owned_reservation is not None:
-        owned_reservation.cancel()
+      slot.release()
       if (
           future.done()
           and not future.cancelled()
@@ -422,11 +534,37 @@ class RolloutManager:
           self._release_item_ref(res)
       raise
 
+  def _finalize_episode_result(
+      self,
+      item: TrajectoryOrError,
+      *,
+      traj_id: str,
+      run_start: float,
+      reservation: staging_buffer_lib.StagingReservation | None,
+  ) -> TrajectoryOrError:
+    """Finalizes a driver result and commits any owned staging reservation."""
+    if isinstance(item, trajectory_lib.TrajectoryError):
+      return item
+    if not isinstance(item, datatypes.TrajectoryItem):
+      raise TypeError(
+          "RolloutEpisodeDriver.run_episode() must return TrajectoryItem or"
+          f" TrajectoryError, got {type(item).__name__}."
+      )
+    if isinstance(item.traj, dict):
+      item.traj["execution_time_s"] = time.perf_counter() - run_start
+    if reservation is not None:
+      assert self._staging_buffer is not None
+      self._staging_buffer.stage_trajectory_item(
+          reservation, item, traj_id=traj_id
+      )
+    return item
+
   async def _run_and_enqueue(
       self,
-      collector: episode_runner_lib.EpisodeRunner,
+      collector: session_runner.RolloutEpisodeDriver,
       request: datatypes.RolloutRequest,
       reservation: staging_buffer_lib.StagingReservation | None,
+      slot: _InferenceSlot,
       resolve_cb: Callable[[TrajectoryOrError], None],
       *,
       slot_key: str,
@@ -436,17 +574,13 @@ class RolloutManager:
     trajectory: TrajectoryOrError
     try:
       item = await collector.run_episode()
-      if isinstance(item.traj, dict):
-        item.traj["execution_time_s"] = time.perf_counter() - run_start
-      if reservation is not None:
-        assert self._staging_buffer is not None
-        self._staging_buffer.stage_trajectory_item(
-            reservation, item, traj_id=collector.traj_id
-        )
-      trajectory = item
+      trajectory = self._finalize_episode_result(
+          item,
+          traj_id=collector.traj_id,
+          run_start=run_start,
+          reservation=reservation,
+      )
     except Exception as e:  # pylint: disable=broad-exception-caught
-      if reservation is not None:
-        reservation.cancel()
       logging.exception(
           "[RolloutManager] Episode failed for traj_id=%s prompt_id=%s"
           " group_index=%s",
@@ -469,6 +603,7 @@ class RolloutManager:
     finally:
       if reservation is not None:
         reservation.cancel()
+      slot.release()
       with self._collectors_lock:
         if self._active_collectors.get(slot_key) is collector:
           self._active_collectors.pop(slot_key, None)
@@ -493,8 +628,14 @@ class RolloutManager:
       )
 
     token_ids = collector.get_accumulated_token_ids()
+    session_id = getattr(collector, "session_id", None)
+    route_key = (
+        session_id
+        if isinstance(session_id, str) and session_id
+        else trajectory_id
+    )
     return await self.sampler.migrate_kv_cache(
-        route_key=trajectory_id,
+        route_key=route_key,
         source_server_id=source_server_id,
         target_server_id=target_server_id,
         token_ids=token_ids,
@@ -509,6 +650,7 @@ class RolloutManager:
       collector.resume()
 
   def cancel_all(self) -> None:
+    self._cancel_epoch += 1
     for collector in self._active_collectors.values():
       collector.cancel()
     for task in self._active_tasks.values():
