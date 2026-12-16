@@ -596,6 +596,10 @@ class TunixAtifProjectionTest(trajectory_testing.TrajectoryTestCase):
                 "hyperparams": {"temperature": 0.7},
                 "env_time": {"step_0": 0.05},
                 "reward_time": {"step_1": 0.02},
+                "final_reward": None,
+                "step_min_policy_version": None,
+                "step_max_policy_version": None,
+                "env_handle": None,
             },
         },
     )
@@ -819,11 +823,36 @@ class TunixAtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
             "hyperparams",
             "env_time",
             "reward_time",
+            "final_reward",
+            "step_min_policy_version",
+            "step_max_policy_version",
+            "env_handle",
         }),
     )
     self.assertNotIn(
         trajectory_types.TunixTrajectory,
         trajectory.TrajectoryMetadata._SUBCLASS_FIELDS,
+    )
+
+  def test_tunix_metadata_recovery_fields_round_trip_through_atif(self):
+    meta = trajectory_types.TunixTrajectoryMetadata(
+        trajectory_id="t_recovery_rt",
+        agent=trajectory.Agent(name="agent", version="1.0"),
+        step_min_policy_version=2,
+        step_max_policy_version=5,
+        env_handle={"claim_uid": "sb-42", "lease_expires_at": 1700000000.0},
+    )
+    atif_meta = meta.to_atif_metadata()
+    restored = trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
+        trajectory.TrajectoryMetadata.model_validate_json(
+            atif_meta.model_dump_json(exclude_none=True)
+        )
+    )
+    self.assertEqual(restored.step_min_policy_version, 2)
+    self.assertEqual(restored.step_max_policy_version, 5)
+    self.assertEqual(
+        restored.env_handle,
+        {"claim_uid": "sb-42", "lease_expires_at": 1700000000.0},
     )
 
   def test_tunix_subclasses_define_extensions_key(self):
@@ -1311,6 +1340,132 @@ class TunixTolerantCreateTrajectoryTest(absltest.TestCase):
     self.assertEqual(env_step.step_id, 0)
     self.assertEqual(agent_step.step_id, 1)
     self.assertEqual([s.step_id for s in traj.steps], [0, 1])
+
+
+class TunixTrajectoryMetadataStoreHooksTest(parameterized.TestCase):
+  """Direct unit tests for `TunixTrajectoryMetadata` store-summary hooks."""
+
+  def _make_meta(
+      self, *, prompt_id: str | None = None
+  ) -> trajectory_types.TunixTrajectoryMetadata:
+    return trajectory_types.TunixTrajectoryMetadata(
+        trajectory_id="t_hooks",
+        agent=trajectory.Agent(name="test", version="1.0"),
+        prompt_id=prompt_id,
+    )
+
+  @parameterized.named_parameters(
+      ("unset", None, None),
+      ("set", "p_tunix", "p_tunix"),
+  )
+  def test_get_prompt_id(
+      self, prompt_id: str | None, expected: str | None
+  ) -> None:
+    self.assertEqual(
+        self._make_meta(prompt_id=prompt_id).get_prompt_id(), expected
+    )
+
+  def test_step_ordinal_for_tunix_and_atif_steps(self) -> None:
+    env_step = trajectory_types.TunixEnvStep(
+        step_id=0, source=trajectory.Source.USER, message="u0"
+    )
+    agent_step = trajectory_types.TunixAgentStep(
+        step_id=1, source=trajectory.Source.AGENT, message="a1"
+    )
+    atif_step = trajectory.Step(
+        step_id=1, source=trajectory.Source.USER, message="u1"
+    )
+    self.assertEqual(
+        trajectory_types.TunixTrajectoryMetadata.step_ordinal(env_step), 1
+    )
+    self.assertEqual(
+        trajectory_types.TunixTrajectoryMetadata.step_ordinal(agent_step), 2
+    )
+    self.assertEqual(
+        trajectory_types.TunixTrajectoryMetadata.step_ordinal(atif_step), 1
+    )
+
+  def test_record_and_recompute_step_summaries(self) -> None:
+    meta = self._make_meta()
+    env_step = trajectory_types.TunixEnvStep(
+        step_id=0, source=trajectory.Source.USER, message="u0"
+    )
+    agent_none = trajectory_types.TunixAgentStep(
+        step_id=1,
+        source=trajectory.Source.AGENT,
+        message="a_none",
+        policy_version=None,
+    )
+    agent_zero = trajectory_types.TunixAgentStep(
+        step_id=2,
+        source=trajectory.Source.AGENT,
+        message="a_zero",
+        policy_version=0,
+    )
+    agent_five = trajectory_types.TunixAgentStep(
+        step_id=3,
+        source=trajectory.Source.AGENT,
+        message="a_five",
+        policy_version=5,
+    )
+
+    # Non-agent steps and policy_version=None leave bounds untouched.
+    meta._record_step_summary(env_step)
+    meta._record_step_summary(agent_none)
+    self.assertEqual(
+        (meta.step_min_policy_version, meta.step_max_policy_version),
+        (None, None),
+    )
+
+    # Falsy policy_version=0 is recorded accurately and expands on larger
+    # values.
+    meta._record_step_summary(agent_zero)
+    self.assertEqual(
+        (meta.step_min_policy_version, meta.step_max_policy_version), (0, 0)
+    )
+    meta._record_step_summary(agent_five)
+    self.assertEqual(
+        (meta.step_min_policy_version, meta.step_max_policy_version), (0, 5)
+    )
+
+    # Recompute narrows bounds to the supplied steps; recording a lower
+    # policy_version subsequently lowers `step_min_policy_version`.
+    meta._recompute_step_summaries([env_step, agent_five])
+    self.assertEqual(
+        (meta.step_min_policy_version, meta.step_max_policy_version), (5, 5)
+    )
+    meta._record_step_summary(agent_zero)
+    self.assertEqual(
+        (meta.step_min_policy_version, meta.step_max_policy_version), (0, 5)
+    )
+    meta._recompute_step_summaries(())
+    self.assertEqual(
+        (meta.step_min_policy_version, meta.step_max_policy_version),
+        (None, None),
+    )
+
+  def test_preserve_store_derived_fields_tunix_and_non_tunix_existing(
+      self,
+  ) -> None:
+    existing = self._make_meta()
+    existing.step_min_policy_version = 2
+    existing.step_max_policy_version = 7
+
+    target = self._make_meta()
+    target._preserve_store_derived_fields(existing)
+    self.assertEqual(
+        (target.step_min_policy_version, target.step_max_policy_version), (2, 7)
+    )
+
+    # Non-Tunix existing metadata is a safe no-op leaving target bounds intact.
+    base_existing = trajectory.TrajectoryMetadata(
+        trajectory_id="t_hooks",
+        agent=trajectory.Agent(name="test", version="1.0"),
+    )
+    target._preserve_store_derived_fields(base_existing)
+    self.assertEqual(
+        (target.step_min_policy_version, target.step_max_policy_version), (2, 7)
+    )
 
 
 if __name__ == "__main__":

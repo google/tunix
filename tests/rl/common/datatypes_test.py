@@ -20,6 +20,7 @@ import time
 from typing import Any
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import cloudpickle
 import numpy as np
 from tunix.common import datatypes as common_datatypes
@@ -92,6 +93,9 @@ def _rollout_request_dto() -> datatypes.RolloutRequest:
       group_index=1,
       max_turns=5,
       target_policy_version=3,
+      orch_epoch=1,
+      rollout_attempt=2,
+      resume=True,
       metadata={"env": "math"},
   )
 
@@ -111,7 +115,11 @@ class WireSerializationTest(absltest.TestCase):
     self.assertEqual(
         restored.target_policy_version, original.target_policy_version
     )
+    self.assertEqual(restored.orch_epoch, original.orch_epoch)
+    self.assertEqual(restored.rollout_attempt, original.rollout_attempt)
+    self.assertEqual(restored.resume, original.resume)
     self.assertEqual(restored.metadata, original.metadata)
+    rpc_utils.validate_wire_safe(restored)
 
   def test_train_request_round_trips_through_cloudpickle(self):
     payload = datatypes.RLTrainerPayload(
@@ -772,6 +780,171 @@ class AllocatedChipsTest(absltest.TestCase):
       with self.subTest(bad=bad):
         with self.assertRaises(TypeError):
           datatypes.validate_allocated_chips(bad)
+
+
+class RolloutAttemptAndOutcomeTest(parameterized.TestCase):
+
+  def test_rollout_request_attempt_defaults(self):
+    default_req = datatypes.RolloutRequest(prompt_id="p0")
+    self.assertEqual(default_req.orch_epoch, 0)
+    self.assertEqual(default_req.rollout_attempt, 0)
+    self.assertFalse(default_req.resume)
+
+  def test_rollout_request_custom_attempt_and_resume(self):
+    req_custom = datatypes.RolloutRequest(
+        prompt_id="p1",
+        orch_epoch=2,
+        rollout_attempt=3,
+        resume=True,
+    )
+    self.assertEqual(req_custom.orch_epoch, 2)
+    self.assertEqual(req_custom.rollout_attempt, 3)
+    self.assertTrue(req_custom.resume)
+
+  @parameterized.named_parameters(
+      ("epoch_bool_true", "orch_epoch", True),
+      ("epoch_bool_false", "orch_epoch", False),
+      ("epoch_float", "orch_epoch", 1.0),
+      ("epoch_str", "orch_epoch", "0"),
+      ("epoch_none", "orch_epoch", None),
+      ("attempt_bool_true", "rollout_attempt", True),
+      ("attempt_bool_false", "rollout_attempt", False),
+      ("attempt_float", "rollout_attempt", 1.0),
+      ("attempt_str", "rollout_attempt", "0"),
+      ("attempt_none", "rollout_attempt", None),
+  )
+  def test_rollout_request_rejects_non_int_attempt_fields(
+      self, field_name: str, bad_value: Any
+  ):
+    with self.assertRaisesRegex(TypeError, f"RolloutRequest.{field_name}"):
+      datatypes.RolloutRequest(prompt_id="p0", **{field_name: bad_value})
+
+  @parameterized.named_parameters(
+      ("epoch_neg_one", "orch_epoch", -1),
+      ("attempt_neg_one", "rollout_attempt", -1),
+  )
+  def test_rollout_request_rejects_negative_attempt_fields(
+      self, field_name: str, bad_value: Any
+  ):
+    with self.assertRaisesRegex(ValueError, f"RolloutRequest.{field_name}"):
+      datatypes.RolloutRequest(prompt_id="p0", **{field_name: bad_value})
+
+  @parameterized.named_parameters(
+      ("int_zero", 0),
+      ("int_one", 1),
+      ("str_true", "true"),
+      ("none_val", None),
+  )
+  def test_rollout_request_rejects_invalid_resume(self, bad_resume: Any):
+    with self.assertRaisesRegex(TypeError, "RolloutRequest.resume"):
+      datatypes.RolloutRequest(prompt_id="p0", resume=bad_resume)
+
+  def test_weight_sync_request_min_policy_version_default_and_round_trip(self):
+    default_sync = datatypes.WeightSyncRequest(policy_version=0)
+    self.assertIsNone(default_sync.min_policy_version)
+
+    # Negative min_policy_version is valid (e.g. step 0 minus max_staleness).
+    sync_req = datatypes.WeightSyncRequest(
+        policy_version=0, min_policy_version=-2
+    )
+    self.assertEqual(sync_req.min_policy_version, -2)
+    rpc_utils.validate_wire_safe(sync_req)
+    restored = cloudpickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        cloudpickle.dumps(sync_req)
+    )
+    self.assertEqual(restored.min_policy_version, -2)
+
+  @parameterized.named_parameters(
+      ("bool_true", True),
+      ("bool_false", False),
+      ("float_val", 1.5),
+      ("str_val", "0"),
+  )
+  def test_weight_sync_request_rejects_invalid_min_policy_version(
+      self, bad_min_pv: Any
+  ):
+    with self.assertRaisesRegex(
+        TypeError, "WeightSyncRequest.min_policy_version"
+    ):
+      datatypes.WeightSyncRequest(
+          policy_version=0, min_policy_version=bad_min_pv
+      )
+
+  def test_rollout_status_enum_values_and_default(self):
+    self.assertEqual(
+        [m.value for m in datatypes.RolloutStatus],
+        ["COMPLETED", "SUPERSEDED", "ATTEMPT_COLLISION", "ERROR"],
+    )
+    for status in datatypes.RolloutStatus:
+      self.assertEqual(str(status), status.value)
+      self.assertEqual(f"{status}", status.value)
+    default_resp = datatypes.RolloutResponse(request_id="r0")
+    self.assertIs(default_resp.status, datatypes.RolloutStatus.COMPLETED)
+    self.assertEqual(default_resp.status, "COMPLETED")
+    # Known raw string statuses normalize to the matching enum member.
+    str_resp = datatypes.RolloutResponse(request_id="r0s", status="SUPERSEDED")
+    self.assertIs(str_resp.status, datatypes.RolloutStatus.SUPERSEDED)
+    # Legacy string statuses outside the enum remain accepted.
+    legacy_resp = datatypes.RolloutResponse(request_id="r0l", status="TIMEOUT")
+    self.assertEqual(legacy_resp.status, "TIMEOUT")
+
+  @parameterized.named_parameters(
+      ("completed", datatypes.RolloutStatus.COMPLETED),
+      ("superseded", datatypes.RolloutStatus.SUPERSEDED),
+      ("attempt_collision", datatypes.RolloutStatus.ATTEMPT_COLLISION),
+      ("error", datatypes.RolloutStatus.ERROR),
+  )
+  def test_rollout_response_status_wire_safe_round_trip(
+      self, status: datatypes.RolloutStatus
+  ):
+    resp = datatypes.RolloutResponse(request_id="r1", status=status)
+    rpc_utils.validate_wire_safe(resp)
+    restored = cloudpickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        cloudpickle.dumps(resp)
+    )
+    self.assertIs(restored.status, status)
+
+  @parameterized.named_parameters(
+      ("empty_str", ""),
+      ("none_val", None),
+      ("int_val", 1),
+  )
+  def test_rollout_response_rejects_invalid_status_type(self, bad_status: Any):
+    with self.assertRaisesRegex(TypeError, "RolloutResponse.status"):
+      datatypes.RolloutResponse(request_id="r2", status=bad_status)
+
+  def test_rollout_response_error_defaults_status_to_error_and_round_trips(
+      self,
+  ):
+    err = datatypes.ErrorInfo(error_type="RuntimeError", message="boom")
+    resp = datatypes.RolloutResponse(request_id="r3", error=err)
+    self.assertIs(resp.status, datatypes.RolloutStatus.ERROR)
+    rpc_utils.validate_wire_safe(resp)
+    restored = cloudpickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        cloudpickle.dumps(resp)
+    )
+    self.assertIs(restored.status, datatypes.RolloutStatus.ERROR)
+    # Legacy string statuses with an error payload remain backward-compatible.
+    legacy = datatypes.RolloutResponse(
+        request_id="r3_timeout", status="TIMEOUT", error=err
+    )
+    self.assertEqual(legacy.status, "TIMEOUT")
+
+  def test_rollout_response_rejects_explicit_completed_status_with_error(self):
+    err = datatypes.ErrorInfo(error_type="RuntimeError", message="boom")
+    for bad_status in (datatypes.RolloutStatus.COMPLETED, "COMPLETED"):
+      with self.assertRaisesRegex(ValueError, "status=RolloutStatus.COMPLETED"):
+        datatypes.RolloutResponse(
+            request_id="r3",
+            status=bad_status,
+            error=err,
+        )
+    failed = datatypes.RolloutResponse(
+        request_id="r3",
+        status=datatypes.RolloutStatus.ERROR,
+        error=err,
+    )
+    self.assertIs(failed.status, datatypes.RolloutStatus.ERROR)
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@ from tunix.rl.infra.worker import remote_execution
 
 ActorHandle = remote_execution.ActorHandle
 ExecutionResponse = remote_execution.ExecutionResponse
+InstanceMismatchError = remote_execution.InstanceMismatchError
 LONG_POLL_TIMEOUT_S = remote_execution.LONG_POLL_TIMEOUT_S
 TransientTransportError = remote_execution.TransientTransportError
 
@@ -50,6 +51,10 @@ _monotonic: Callable[[], float] = time.monotonic
 
 RouteFn = Callable[[Sequence[ActorHandle], Optional[Any]], ActorHandle]
 OnWorkerUnreachableFn = Callable[[ActorHandle, Exception], None]
+PrepareRetryFn = Callable[
+    [str, Optional[str], Tuple[Any, ...], Dict[str, Any], int],
+    Tuple[str, Tuple[Any, ...], Dict[str, Any]],
+]
 
 _CALLER_ERRORS = (TypeError, ValueError, pickle.PickleError)
 
@@ -187,6 +192,7 @@ class TaskSession:
       poll_retry_initial_backoff_s: float = DEFAULT_POLL_RETRY_INITIAL_BACKOFF_S,
       poll_retry_max_backoff_s: float = DEFAULT_POLL_RETRY_MAX_BACKOFF_S,
       fault_tolerance_config: Optional[TaskSessionFaultToleranceConfig] = None,
+      prepare_retry: Optional[PrepareRetryFn] = None,
   ):
     """Initializes the task execution session.
 
@@ -209,6 +215,10 @@ class TaskSession:
         eviction notification (`on_worker_unreachable`). Defaults to
         `TaskSessionFaultToleranceConfig()` (`max_task_retries=0`,
         `on_worker_unreachable=None`).
+      prepare_retry: Optional callback `(request_id, method_name, args, kwargs,
+        retries) -> (new_request_id, new_args, new_kwargs)` invoked before
+        cross-worker re-dispatch after eviction to rebuild payloads and request
+        IDs.
 
     Raises:
       TypeError: If any item in a static `actors` sequence is not an
@@ -254,6 +264,7 @@ class TaskSession:
     self._route_fn: RouteFn = (
         route_fn if route_fn is not None else DefaultRouter()
     )
+    self._prepare_retry: Optional[PrepareRetryFn] = prepare_retry
     self._poll_retry_budget_s = float(poll_retry_budget_s)
     self._poll_retry_initial_backoff_s = float(poll_retry_initial_backoff_s)
     self._poll_retry_max_backoff_s = float(poll_retry_max_backoff_s)
@@ -402,13 +413,45 @@ class TaskSession:
         self._in_flight = max(0, self._in_flight - 1)
         self._notify_if_zero_flight()
       raise
-    return request_id
+    return task.request_id
 
-  def _fail_task_to_queue(self, exc: Exception) -> None:
-    """Delivers a terminal `(None, exc)` outcome and releases its slot."""
+  def _prepare_task_for_retry(self, task: _InFlightTask) -> None:
+    """Advances retry count and rebuilds payload/request_id via `prepare_retry`."""
+    task.retries += 1
+    if self._prepare_retry is not None:
+      new_request_id, new_args, new_kwargs = self._prepare_retry(
+          task.request_id,
+          task.method_name,
+          task.args,
+          task.kwargs,
+          task.retries,
+      )
+      if not isinstance(new_request_id, str) or not new_request_id:
+        raise ValueError(
+            "prepare_retry must return a non-empty string request_id, got"
+            f" {new_request_id!r}."
+        )
+      task.request_id = new_request_id
+      task.args = tuple(new_args)
+      task.kwargs = dict(new_kwargs)
+
+  def _normalize_worker_error(
+      self, actor: ActorHandle, exc: BaseException, op: str
+  ) -> BaseException:
+    """Wraps `InstanceMismatchError` as `WorkerUnreachableError` for eviction."""
+    if not isinstance(exc, InstanceMismatchError):
+      return exc
+    err = WorkerUnreachableError(
+        f"Worker {actor!r} restarted (instance mismatch) while {op}: {exc}"
+    )
+    err.__cause__ = exc
+    return err
+
+  def _fail_task_to_queue(self, request_id: str, exc: Exception) -> None:
+    """Delivers a terminal `(request_id, None, exc)` outcome and releases its slot."""
     if not self._closed:
       self._task_unrecovered_total += 1
-    self._response_queue.put_nowait((None, exc))
+    self._response_queue.put_nowait((request_id, None, exc))
     self._in_flight = max(0, self._in_flight - 1)
     self._notify_if_zero_flight()
 
@@ -692,6 +735,9 @@ class TaskSession:
           self._ensure_worker_polling(actor)
       except BaseException as exc:  # pylint: disable=broad-exception-caught
         current = asyncio.current_task()
+        exc = self._normalize_worker_error(
+            actor, exc, f"dispatching request_id={task.request_id!r}"
+        )
         if (
             isinstance(exc, asyncio.CancelledError)
             and self._fault_tolerance_enabled
@@ -734,7 +780,7 @@ class TaskSession:
           if poller_alive or not dedup_eviction:
             self._handle_worker_failure(actor, exc)
           if self._can_retry(task, actor):
-            task.retries += 1
+            self._prepare_task_for_retry(task)
             continue
         raise exc
       else:
@@ -774,25 +820,25 @@ class TaskSession:
     for task in orphaned_tasks:
       dispatched_map.pop(task.request_id, None)
       if self._can_retry(task, actor):
-        task.retries += 1
         retry_task = asyncio.create_task(self._retry_or_fail_task(task, exc))
         self._retry_tasks.add(retry_task)
         retry_task.add_done_callback(self._retry_tasks.discard)
       else:
-        self._fail_task_to_queue(exc)
+        self._fail_task_to_queue(task.request_id, exc)
 
   async def _retry_or_fail_task(
       self, task: _InFlightTask, worker_exc: Exception
   ) -> None:
     """Re-dispatches an orphaned `task` onto a surviving worker or fails it."""
     try:
+      self._prepare_task_for_retry(task)
       await self._dispatch_with_retries(task)
     except Exception as retry_exc:  # pylint: disable=broad-exception-caught
       if retry_exc.__cause__ is None and retry_exc is not worker_exc:
         # Keep the original worker failure visible, e.g. when no surviving
         # worker remains to route the retry to.
         retry_exc.__cause__ = worker_exc
-      self._fail_task_to_queue(retry_exc)
+      self._fail_task_to_queue(task.request_id, retry_exc)
 
   def _ensure_worker_polling(self, actor: ActorHandle) -> None:
     if actor in self._poll_tasks:
@@ -840,12 +886,6 @@ class TaskSession:
     With `on_worker_unreachable` set, also keeps polling an idle worker while it
     stays in the live actors (see `_watch_idle_workers`).
     """
-    # TODO(b/577214994): Detect same-port server restarts for static-handle
-    # callers (e.g. via a per-process incarnation token). Discovery-backed
-    # rollout workers replace `actor` in `self._actors_fn()` on rejoin, whereas
-    # static-handle `TaskSession` callers (pinned by
-    # `test_bug_pin_same_port_worker_restart_loses_in_flight_task`) can still
-    # reconnect to an empty restarted server and stall.
     outage_start: Optional[float] = None
     retry_attempts = 0
     try:
@@ -904,9 +944,9 @@ class TaskSession:
             self._in_flight = max(0, self._in_flight - 1)
             try:
               res = response.unwrap()
-              self._response_queue.put_nowait((res, None))
+              self._response_queue.put_nowait((response.request_id, res, None))
             except Exception as exc:  # pylint: disable=broad-exception-caught
-              self._response_queue.put_nowait((None, exc))
+              self._response_queue.put_nowait((response.request_id, None, exc))
             self._notify_if_zero_flight()
         except asyncio.CancelledError as exc:
           if self._closed or not self._keeps_polling(actor, dispatched_map):
@@ -976,7 +1016,9 @@ class TaskSession:
             break
           # Non-transient transport or polling failure on this worker; evict
           # and retry or fail all dispatched tasks on this worker immediately.
-          self._handle_worker_failure(actor, exc)
+          worker_err = self._normalize_worker_error(actor, exc, "polling")
+          assert isinstance(worker_err, Exception)
+          self._handle_worker_failure(actor, worker_err)
           break
         if backoff_s is not None:
           await asyncio.sleep(backoff_s)
@@ -988,19 +1030,25 @@ class TaskSession:
       if self._poll_tasks.get(actor) is asyncio.current_task():
         self._poll_tasks.pop(actor, None)
 
-  async def poll_completed(
+  async def poll_completed_with_ids(
       self, timeout_s: float = LONG_POLL_TIMEOUT_S
-  ) -> List[Tuple[Any, Optional[Exception]]]:
-    """Waits up to `timeout_s` for the first completion, then drains ready items.
+  ) -> List[Tuple[str, Any, Optional[Exception]]]:
+    """Waits up to `timeout_s` for completions and returns `(request_id, res, exc)`.
 
     Also starts long polls on idle live workers (see `_watch_idle_workers`), so
     the caller's polling loop keeps every worker watched.
+
+    Args:
+      timeout_s: Maximum seconds to wait for the first completion.
+
+    Returns:
+      List of `(request_id, result, exception)` tuples drained from the queue.
     """
     if self._closed:
       return []
     self._watch_idle_workers()
 
-    batch: List[Tuple[Any, Optional[Exception]]] = []
+    batch: List[Tuple[str, Any, Optional[Exception]]] = []
     # When idle (_in_flight == 0), yield briefly (<= 50ms) so concurrent
     # dispatch coroutines can run without stalling for the full 50s timeout.
     wait_s = (
@@ -1009,7 +1057,7 @@ class TaskSession:
         else timeout_s
     )
     try:
-      # Block until the first real (result, exc) completion arrives.
+      # Block until the first real (request_id, result, exc) completion arrives.
       while not batch:
         item = await asyncio.wait_for(
             self._response_queue.get(), timeout=wait_s
@@ -1033,6 +1081,17 @@ class TaskSession:
         batch.append(item)
     return batch
 
+  async def poll_completed(
+      self, timeout_s: float = LONG_POLL_TIMEOUT_S
+  ) -> List[Tuple[Any, Optional[Exception]]]:
+    """Waits up to `timeout_s` for the first completion, then drains ready items."""
+    return [
+        (res, exc)
+        for _, res, exc in await self.poll_completed_with_ids(
+            timeout_s=timeout_s
+        )
+    ]
+
   async def as_completed(
       self,
   ) -> AsyncIterator[Tuple[Any, Optional[Exception]]]:
@@ -1043,7 +1102,7 @@ class TaskSession:
         if self._in_flight == 0 and self._response_queue.empty():
           break
         continue
-      result, exc = item
+      _, result, exc = item
       yield result, exc
 
   async def abandon_in_flight(self) -> None:

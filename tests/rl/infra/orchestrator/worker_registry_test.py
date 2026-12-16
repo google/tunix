@@ -62,6 +62,10 @@ class WorkerRegistryTest(absltest.TestCase):
         registry.handle("r0"), remote_execution.InProcessActorHandle
     )
     self.assertIs(registry.handle("r0").server.bound_instance, rollout)
+    self.assertTrue(rollout.instance_id)
+    self.assertEqual(
+        registry.handle("r0")._expected_instance_id, rollout.instance_id
+    )
     self.assertLen(registry, 3)
     self.assertIn("t0", registry)
 
@@ -208,7 +212,9 @@ class WorkerRegistryTest(absltest.TestCase):
       })
       registry.register_from_hostname("host", 0, meta, rpc_timeout_s=120.0)
       mock_from_address.assert_called_with(
-          f"grpc://host:{port}", rpc_timeout_s=120.0
+          f"grpc://host:{port}",
+          rpc_timeout_s=120.0,
+          expected_instance_id=None,
       )
       self.assertEqual(
           registry.status(wid), worker_registry.AdmissionStatus.REGISTERED
@@ -984,6 +990,11 @@ class WorkerRegistryTest(absltest.TestCase):
     })
     info_1 = registry.register_from_hostname("host", 0, meta_r_a)
     self.assertEqual(info_1.instance_id, "inst-a")
+    mock_from_address.assert_called_with(
+        "grpc://host:5001",
+        rpc_timeout_s=1800.0,
+        expected_instance_id="inst-a",
+    )
     worker_registry_testing.set_status(
         registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
     )
@@ -1009,6 +1020,11 @@ class WorkerRegistryTest(absltest.TestCase):
     })
     info_2 = registry.register_from_hostname("host", 0, meta_r_b)
     self.assertEqual(info_2.instance_id, "inst-b")
+    mock_from_address.assert_called_with(
+        "grpc://host:5001",
+        rpc_timeout_s=1800.0,
+        expected_instance_id="inst-b",
+    )
     h_rollout_1.sync_close.assert_called_once()
     self.assertIs(registry.handle("rollout-0"), h_rollout_2)
     self.assertEqual(

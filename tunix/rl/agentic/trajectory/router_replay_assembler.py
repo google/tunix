@@ -144,7 +144,7 @@ def _validate_routed_experts_presence(
   )
 
 
-def _pad_unset_rows(count: int, sample_arr: np.ndarray) -> np.ndarray:
+def pad_unset_rows(count: int, sample_arr: np.ndarray) -> np.ndarray:
   """Creates `count` unset routing rows matching `sample_arr`'s wire format."""
   # Compact `+1`-shifted `uint8` and `uint10` encodings both store
   # `UNSET_ROUTED_EXPERT` (`-1`) as all-zero bytes, avoiding bit-packing on the
@@ -619,14 +619,14 @@ class RouterReplayAssembler:
           f" ({last_turn.asst_token_len})."
       )
     if needed_asst > 0:
-      pad = _pad_unset_rows(needed_asst, last_turn.asst_routed)
+      pad = pad_unset_rows(needed_asst, last_turn.asst_routed)
       last_turn.asst_routed = np.concatenate(
           [last_turn.asst_routed, pad], axis=0
       )
       updated = True
 
     if last_turn.env_token_len is not None and last_turn.env_routed is None:
-      last_turn.env_routed = _pad_unset_rows(
+      last_turn.env_routed = pad_unset_rows(
           last_turn.env_token_len, last_turn.asst_routed
       )
       updated = True
