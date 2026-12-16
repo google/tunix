@@ -370,6 +370,11 @@ weight_sync_config:
     # pre_weight_sync. Setting `false` requires `weight_sync_config.mode:
     # "raiden"`.
     auto_h2d: true
+    # Whether `inprocess_vllm` Raiden destinations receive weights only on
+    # DP-rank-0 and broadcast to replicated DP ranks over ICI (`true`), cutting
+    # Raiden DCN, host staging, and PCIe H2D volume by the DP degree. Requires
+    # `weight_sync_config.mode: "raiden"`.
+    intra_slice_ici_broadcast: false
   # Staging directory (gs:// or filesystem path) the trainer writes each round's
   # safetensors to when `mode` is "fs"; must be empty for other modes.
   staging_dir: ""

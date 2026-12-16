@@ -502,6 +502,9 @@ def _rollout_config(
   config = rollout_worker.RolloutConfig(
       weight_sync_mode=weight_sync_lib.WeightSyncMode(str(ws["mode"])),
       weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
+      weight_sync_intra_slice_ici_broadcast=bool(
+          ws["raiden"]["intra_slice_ici_broadcast"]
+      ),
       max_prompt_length=max_prompt_length,
       max_tokens_to_generate=max_tokens_to_generate,
       max_response_length=max_tokens_to_generate,
@@ -703,6 +706,55 @@ def _create_vanilla_sampler(
   )
 
 
+def _is_mcjax_local_rollout(hp: resolve_config.DistHyperParameters) -> bool:
+  """True when a multi-host McJAX `inprocess_vllm` slice runs 1 worker per host."""
+  cluster = hp.config_mapping("cluster_config")
+  return (
+      str(hp.config["rollout_engine"]) == "inprocess_vllm"
+      and not os.environ.get("TPU_MULTIHOST_BACKEND", "")
+      and str(cluster["k8s"]["rollout"]["jobset_yaml"]) == "jobset.mcjax.yaml"
+      and (
+          "POD_INDEX" in os.environ
+          or "JAX_COORDINATOR_ADDRESS" in os.environ
+      )
+  )
+
+
+def _create_local_rollout_mesh(
+    hp: resolve_config.DistHyperParameters,
+) -> Any:
+  """Builds a per-host local-device mesh for multi-host McJAX `inprocess_vllm`."""
+  import jax  # pylint: disable=g-import-not-at-top
+  import numpy as np  # pylint: disable=g-import-not-at-top
+
+  axes = hp.mesh_axes(_ROLLOUT_KEY)
+  if axes["dp"] != 1 or axes["expert"] != 1:
+    raise ValueError(
+        "Rollout local mesh only supports 2D ('fsdp', 'tp') sharding (dp=1,"
+        f" expert=1), got {_ROLLOUT_KEY}.mesh axes={axes}."
+    )
+  shape = (axes["fsdp"], axes["tp"])
+  local_devs = sorted(
+      jax.local_devices(),
+      key=lambda d: (
+          d.local_hardware_id
+          if isinstance(getattr(d, "local_hardware_id", None), int)
+          else -1,
+          int(d.id),
+      ),
+  )
+  if shape[0] * shape[1] != len(local_devs):
+    raise ValueError(
+        "Rollout local mesh dimensions must multiply to local JAX device count."
+        f" Got {_ROLLOUT_KEY}.mesh shape={shape},"
+        f" local_devices={len(local_devs)}."
+    )
+  return jax.sharding.Mesh(
+      np.array(local_devs, dtype=object).reshape(shape),
+      axis_names=node_utils.MESH_AXIS_NAMES,
+  )
+
+
 def _create_inprocess_vllm_sampler(
     hp: resolve_config.DistHyperParameters,
     worker_id: str,
@@ -718,11 +770,18 @@ def _create_inprocess_vllm_sampler(
   )
 
   multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
-  rollout_mesh = (
-      None
-      if multihost_backend
-      else node_utils.create_mesh(hp, _ROLLOUT_KEY, "Rollout")
-  )
+  if multihost_backend:
+    rollout_mesh = None
+  elif _is_mcjax_local_rollout(hp):
+    import jax  # pylint: disable=g-import-not-at-top
+
+    rollout_mesh = (
+        _create_local_rollout_mesh(hp)
+        if jax.process_count() > 1
+        else node_utils.create_mesh(hp, _ROLLOUT_KEY, "Rollout")
+    )
+  else:
+    rollout_mesh = node_utils.create_mesh(hp, _ROLLOUT_KEY, "Rollout")
   max_concurrency = int(
       hp.config_mapping("agentic_grpo_config")["max_concurrency"]
   )
@@ -938,14 +997,21 @@ def main(
   config_sha256 = node_utils.log_resolved_config(hp, "rollout")
 
   sampler_type = str(hp.config["rollout_engine"])
+  mcjax_local = _is_mcjax_local_rollout(hp)
   # On JAX, vLLM samplers (`inprocess_vllm`, `vllm`) initialize the JAX/Ray
-  # distributed runtime internally; vanilla JAX and non-JAX (e.g. `torch:tpu`)
-  # rollouts initialize their runtime here.
+  # distributed runtime internally; vanilla JAX, non-JAX (e.g. `torch:tpu`),
+  # and multi-host McJAX local-mesh rollouts initialize their runtime here.
   if (
       sampler_type == "vanilla"
       or rollout_target.framework != execution_target.Framework.JAX
+      or mcjax_local
   ):
     process_context.initialize_runtime(rollout_target)
+  if mcjax_local:
+    import jax  # pylint: disable=g-import-not-at-top
+
+    if jax.process_count() > 1:
+      worker_id = f"{worker_id}-p{jax.process_index()}"
 
   tokenizer = node_utils.load_hf_tokenizer(hp)
 

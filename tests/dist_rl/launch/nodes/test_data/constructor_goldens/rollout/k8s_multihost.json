@@ -72,6 +72,7 @@
             "run_id": "golden"
           },
           "weight_sync_auto_h2d": true,
+          "weight_sync_intra_slice_ici_broadcast": false,
           "weight_sync_mode": "WeightSyncMode.RAIDEN"
         }
       }
@@ -151,6 +152,7 @@
             "run_id": "golden"
           },
           "weight_sync_auto_h2d": true,
+          "weight_sync_intra_slice_ici_broadcast": false,
           "weight_sync_mode": "WeightSyncMode.RAIDEN"
         }
       }
@@ -181,6 +183,7 @@
       "tunix.dist_rl.weight_sync.raiden_weight_sync_delegate.RaidenWeightSyncDelegate": {
         "kwargs": {
           "auto_h2d": true,
+          "intra_slice_ici_broadcast": false,
           "server_id": "golden-rollout-1"
         }
       }

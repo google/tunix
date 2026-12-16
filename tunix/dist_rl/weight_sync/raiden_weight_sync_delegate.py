@@ -24,6 +24,7 @@ from typing import Any, List, Mapping, Protocol
 from absl import logging
 import jax
 from tunix.dist_rl.common import datatypes
+from tunix.dist_rl.weight_sync import ici_broadcast_synchronizer
 from tunix.dist_rl.weight_sync import raiden_synchronizer
 from tunix.dist_rl.weight_sync import weight_sync_coordinator
 
@@ -214,10 +215,16 @@ class RaidenWeightSyncDelegate:
       worker_index: int = 0,
       server_id: str = "rollout",
       auto_h2d: bool = True,
+      intra_slice_ici_broadcast: bool = False,
       synchronizer: DestinationWeightSynchronizer | None = None,
   ):
     if not isinstance(auto_h2d, bool):
       raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}")
+    if not isinstance(intra_slice_ici_broadcast, bool):
+      raise TypeError(
+          "intra_slice_ici_broadcast must be a bool, got"
+          f" {intra_slice_ici_broadcast!r}"
+      )
     # TODO(tunix-dev): add a lock when enabling multiple samplers in one worker.
     # The bound sampler's `config` (a `RolloutConfig`) is the source of truth
     # for `partial_rollout` and `rollout_vllm_free_kv_cache_during_weight_sync`.
@@ -233,6 +240,10 @@ class RaidenWeightSyncDelegate:
           auto_h2d=auto_h2d,
           is_destination=True,
       )
+      if intra_slice_ici_broadcast:
+        synchronizer = ici_broadcast_synchronizer.IciBroadcastSynchronizer(
+            synchronizer
+        )
     self._synchronizers: List[DestinationWeightSynchronizer] = [synchronizer]
     self._version = 0
     self._pending_version: int | None = None
@@ -271,7 +282,16 @@ class RaidenWeightSyncDelegate:
   async def get_weight_sync_metadata(self, **kwargs) -> Any:
     """Retrieves destination worker metadata for the sync coordinator."""
     del kwargs
-    return [s.work_unit_metadata() for s in self._synchronizers]
+    metadata = []
+    for sync in self._synchronizers:
+      entry = sync.work_unit_metadata()
+      if entry is None:
+        continue
+      if isinstance(entry, (list, tuple)):
+        metadata.extend(entry)
+      else:
+        metadata.append(entry)
+    return metadata
 
   def _has_round(self, sync_request: Any) -> bool:
     extra = getattr(sync_request, "extra_config", None) or {}

@@ -138,6 +138,9 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
           raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
               server_id=self.server_id,
               auto_h2d=self.config.weight_sync_auto_h2d,
+              intra_slice_ici_broadcast=(
+                  self.config.weight_sync_intra_slice_ici_broadcast
+              ),
           )
       )
 
@@ -257,6 +260,26 @@ class InprocessVllmSampler(RaidenDestinationWeightSyncMixin, Sampler):
         engine_kwargs=engine_kwargs,
         sampling_kwargs=config.rollout_vllm_sampling_kwargs,
     )
+    if (
+        self._mesh is not None
+        and jax.process_count() > 1
+        and self._mesh.size == jax.local_device_count()
+    ):
+      # In multi-process McJAX with a per-host local mesh, `tpu_inference`'s
+      # `cpu_mesh()` defaults to `jax.devices("cpu")[:1]` (process 0's remote
+      # CPU), causing `JaxDummyModelLoader` to fail on processes > 0 with
+      # `Cannot reshard an input that is not fully addressable`. Pre-seed
+      # `_cpu_mesh` with this process's local CPU device.
+      try:
+        from tpu_inference.layers.common import utils as tpu_inf_utils  # pylint: disable=g-import-not-at-top
+
+        local_cpus = jax.local_devices(backend="cpu")
+        if local_cpus:
+          tpu_inf_utils._cpu_mesh = jax.sharding.Mesh(  # pylint: disable=protected-access
+              local_cpus[:1], ("cpu",)
+          )
+      except ImportError:
+        pass
     self.vllm_sampler = vllm_lib.VllmSampler(
         tokenizer=self.tokenizer, config=vllm_config
     )

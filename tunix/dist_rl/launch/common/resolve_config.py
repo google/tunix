@@ -1408,6 +1408,11 @@ def _validate_launcher_settings(hp: cli_config.HyperParameters) -> None:
           raiden["auto_h2d"],
           bool,
       ),
+      (
+          "weight_sync_config.raiden.intra_slice_ici_broadcast",
+          raiden["intra_slice_ici_broadcast"],
+          bool,
+      ),
   ):
     if not isinstance(value, expected):
       raise TypeError(
@@ -1677,6 +1682,16 @@ def _validate_dist_invariants(
   ):
     raise ValueError(
         "weight_sync_config.raiden.auto_h2d=false requires"
+        " weight_sync_config.mode="
+        f"{common_datatypes.WeightSyncMode.RAIDEN.value!r}, got"
+        f" {ws['mode']!r}."
+    )
+  if (
+      ws["raiden"]["intra_slice_ici_broadcast"]
+      and ws["mode"] != common_datatypes.WeightSyncMode.RAIDEN.value
+  ):
+    raise ValueError(
+        "weight_sync_config.raiden.intra_slice_ici_broadcast=true requires"
         " weight_sync_config.mode="
         f"{common_datatypes.WeightSyncMode.RAIDEN.value!r}, got"
         f" {ws['mode']!r}."

@@ -88,8 +88,9 @@ def validate_routed_experts_encode_config(
 def validate_rollout_weight_sync_config(
     weight_sync_mode: str,
     weight_sync_auto_h2d: bool,
+    weight_sync_intra_slice_ici_broadcast: bool = False,
 ) -> None:
-  """Validates `weight_sync_mode` and `weight_sync_auto_h2d`."""
+  """Validates `weight_sync_mode` and Raiden destination sync options."""
   if weight_sync_mode not in _VALID_WEIGHT_SYNC_MODES:
     raise ValueError(
         f"weight_sync_mode must be one of {_VALID_WEIGHT_SYNC_MODES}, got"
@@ -100,12 +101,26 @@ def validate_rollout_weight_sync_config(
         "weight_sync_auto_h2d must be a bool, got"
         f" {weight_sync_auto_h2d!r}."
     )
+  if not isinstance(weight_sync_intra_slice_ici_broadcast, bool):
+    raise TypeError(
+        "weight_sync_intra_slice_ici_broadcast must be a bool, got"
+        f" {weight_sync_intra_slice_ici_broadcast!r}."
+    )
   if (
       not weight_sync_auto_h2d
       and weight_sync_mode != datatypes.WeightSyncMode.RAIDEN.value
   ):
     raise ValueError(
         "weight_sync_auto_h2d=False requires weight_sync_mode="
+        f"{datatypes.WeightSyncMode.RAIDEN.value!r}, got"
+        f" {weight_sync_mode!r}."
+    )
+  if (
+      weight_sync_intra_slice_ici_broadcast
+      and weight_sync_mode != datatypes.WeightSyncMode.RAIDEN.value
+  ):
+    raise ValueError(
+        "weight_sync_intra_slice_ici_broadcast=True requires weight_sync_mode="
         f"{datatypes.WeightSyncMode.RAIDEN.value!r}, got"
         f" {weight_sync_mode!r}."
     )
@@ -402,6 +417,11 @@ class RolloutConfig:
   # `weight_sync_mode="raiden"`.
   weight_sync_auto_h2d: bool = True
 
+  # Whether Raiden destinations receive weights only on DP-rank-0 and broadcast
+  # to replicated DP ranks over ICI (`True`), or receive on every DP rank over
+  # Raiden (`False`, default). `True` requires `weight_sync_mode="raiden"`.
+  weight_sync_intra_slice_ici_broadcast: bool = False
+
   def __post_init__(self):
     _is_positive_integer(self.max_response_length, "max_response_length")
     validate_routed_experts_encode_config(
@@ -419,7 +439,9 @@ class RolloutConfig:
       )
     self.episode_timeout = float(self.episode_timeout)
     validate_rollout_weight_sync_config(
-        self.weight_sync_mode, self.weight_sync_auto_h2d
+        self.weight_sync_mode,
+        self.weight_sync_auto_h2d,
+        self.weight_sync_intra_slice_ici_broadcast,
     )
     if self.num_logprobs < 1:
       raise ValueError(f"num_logprobs must be >= 1, got {self.num_logprobs}.")

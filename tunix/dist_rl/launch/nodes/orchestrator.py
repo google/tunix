@@ -63,6 +63,7 @@ import jax
 from tunix.cli.utils import data as data_lib
 from tunix.dist_rl.common import datatypes
 from tunix.dist_rl.common import timeouts
+from tunix.dist_rl.distributed.deployment import yaml_generator
 from tunix.dist_rl.distributed.runtime import context as runtime_context
 from tunix.dist_rl.launch.common import resolve_config
 from tunix.dist_rl.launch.nodes import node_utils
@@ -453,15 +454,37 @@ def load_prompt_items_context(
   return context
 
 
+def _mcjax_local_hosts_per_slice(
+    hp: resolve_config.DistHyperParameters,
+) -> int:
+  """Returns hosts per rollout slice for multi-host McJAX `inprocess_vllm`, else 1."""
+  cluster = hp.config_mapping("cluster_config")
+  if (
+      cluster["target"] != "k8s"
+      or str(hp.config["rollout_engine"]) != "inprocess_vllm"
+  ):
+    return 1
+  k8s_rollout = cluster["k8s"]["rollout"]
+  if str(k8s_rollout["jobset_yaml"]) != "jobset.mcjax.yaml":
+    return 1
+  tpu_slice = str(k8s_rollout["tpu_slice"])
+  if not tpu_slice or tpu_slice == ":":
+    return 1
+  spec = yaml_generator.parse_tpu_slice(tpu_slice)
+  return max(1, spec.num_chips // 4)
+
+
 def required_workers(
     hp: resolve_config.DistHyperParameters,
 ) -> dict[datatypes.Role | str, int]:
   """Returns the minimum number of workers per role to wait for at startup.
 
   The rollout count is `cluster_config.min_rollout_replicas` when set, or
-  `cluster_config.rollout_replicas` otherwise (one on `target: local`). Any
-  remaining rollout replicas register in the background after startup begins.
-  The reference inference worker is only needed for a KL penalty
+  `cluster_config.rollout_replicas` otherwise (one on `target: local`), scaled
+  by the number of hosts per slice when multi-host `jobset.mcjax.yaml` runs
+  one independent `inprocess_vllm` worker per host. Any remaining rollout
+  replicas register in the background after startup begins. The reference
+  inference worker is only needed for a KL penalty
   (`agentic_grpo_config.beta != 0`).
 
   Args:
@@ -473,12 +496,12 @@ def required_workers(
   cluster = hp.config_mapping("cluster_config")
   num_rollouts = int(cluster["rollout_replicas"])
   min_rollouts = cluster["min_rollout_replicas"]
+  hosts_per_slice = _mcjax_local_hosts_per_slice(hp)
+  base_rollouts = int(min_rollouts) if min_rollouts is not None else num_rollouts
   beta = float(hp.config_mapping("agentic_grpo_config")["beta"])
   return {
       datatypes.Role.ACTOR: 1,
-      datatypes.Role.ROLLOUT: (
-          int(min_rollouts) if min_rollouts is not None else num_rollouts
-      ),
+      datatypes.Role.ROLLOUT: base_rollouts * hosts_per_slice,
       datatypes.Role.REFERENCE: 1 if beta != 0.0 else 0,
   }
 
