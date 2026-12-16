@@ -24,6 +24,7 @@ import jax
 import jaxtyping
 import numpy as np
 from tunix.perf import metrics
+from tunix.perf.experimental import constants
 from tunix.perf.experimental import timeline
 from tunix.perf.experimental import timeline_utils
 
@@ -35,6 +36,27 @@ Span = timeline.Span
 Timeline = timeline.Timeline
 AsyncTimeline = timeline.AsyncTimeline
 BatchAsyncTimelines = timeline.BatchAsyncTimelines
+
+
+def _xprof_annotation(
+    name: str, tags: Mapping[str, Any] | None
+) -> jax.profiler.TraceAnnotation:
+  """Returns a TraceAnnotation that labels a span for XProf.
+
+  The annotation carries the `stage` stat and, when tagged, the `rl_step` and
+  `rl_role` stats, which XProf (Trace Viewer and CLI/automated analysis) uses
+  to group RL stages by global step. Other tags are not forwarded, as some
+  (e.g. `group_id`) are reserved XProf stats.
+
+  Args:
+    name: The name of the span.
+    tags: The tags of the span.
+  """
+  stats = {"stage": name}
+  for tag, stat in ((constants.STEP, "rl_step"), (constants.ROLE, "rl_role")):
+    if tags is not None and tag in tags:
+      stats[stat] = tags[tag]
+  return jax.profiler.TraceAnnotation(name, **stats)
 
 
 def _synchronize_devices() -> None:
@@ -108,7 +130,8 @@ class NoopTracer:
     Yields:
       An AsyncWaitlist for associating asynchronous computations with this span.
     """
-    yield AsyncWaitlist()
+    with _xprof_annotation(name, tags):
+      yield AsyncWaitlist()
 
 
 class PerfTracer(NoopTracer):
@@ -339,7 +362,8 @@ class PerfTracer(NoopTracer):
           timeline_utils.generate_host_timeline_id()
       )
       host_timeline.start_span(name, begin, tags=tags)
-      yield device_waitlist
+      with _xprof_annotation(name, tags):
+        yield device_waitlist
     finally:
       if host_timeline is not None:
         end = time.perf_counter()
