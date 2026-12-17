@@ -1,6 +1,8 @@
 # Tunix Code Review Style Guide
 
-This guide defines the architectural standards and review criteria for Tunix. **Gemini Code Assist must use this guide to provide high-level, context-aware reviews.**
+This guide is the single source of truth for open-source Tunix architectural
+standards and code review criteria across automated Tunix PR and code reviewers
+(including Gemini Code Assist).
 
 ---
 
@@ -16,9 +18,111 @@ Tunix is a JAX-native post-training library for LLMs. Tunix principally uses NNX
 
 ---
 
-## 2. Reference Documentation (Read First)
+## 2. Review Gates (Gates 1–5)
 
-**Gemini:** Before reviewing any code, **read the following files** to understand the architectural context. Your review should be grounded in these documents.
+Evaluate every changed hunk against all applicable gates below. Verify every
+claim, edge case, and error path against the post-change surrounding code and
+existing callers rather than trusting PR description claims alone.
+
+### Gate 1: Spec-Driven Correctness, Refactoring Safety & Architecture
+
+1.  **Infer & Validate the Spec**: Reconstruct the problem, requirements, and
+    non-regression constraints from the PR description, linked GitHub issues,
+    and baseline code. Verify bug fixes resolve the root cause at the owning
+    contract boundary rather than masking symptoms or adding workarounds.
+2.  **Refactoring & Cross-Caller Compatibility**: Compare against the baseline
+    and search callers when signatures, configs, checkpoint formats, sharding
+    contracts, or CLI flags change so existing models, pipelines, and supported
+    hardware paths do not silently regress.
+3.  **Architecture, Typing & Complexity**: Enforce strict concrete type hints,
+    single canonical contracts (One Well-Lit Path / fail-loud error handling),
+    `%`-placeholder lazy logging, no mutable default arguments or silent broad
+    `except Exception`, and bounded local control-flow complexity (see Section 6
+    below).
+
+### Gate 2: JAX, Flax NNX, SPMD Sharding & Accelerator Execution
+
+1.  **JIT Tracer Purity & Compilation Hygiene**: Flag Python side effects,
+    global state mutation, host I/O, unintended host-device synchronizations,
+    eager host memory spikes, or shape/value-dependent Python control flow that
+    causes tracer leaks or repeated XLA recompilation inside JIT-compiled steps.
+2.  **SPMD Sharding & Distributed Topology**: Verify `Mesh`, `PartitionSpec`,
+    and `NamedSharding` annotations match tensor ranks and axis semantics across
+    single-device and multi-host topologies without unintended replication or
+    avoidable cross-host resharding/collectives.
+3.  **Accelerator Backend & Dtype Correctness**: When custom kernels, fast
+    paths, or backend-specific branches change, verify behavioral equivalence
+    with reference implementations across supported backends (CPU/TPU/GPU),
+    execution modes (prefill, decode, training), mask/padding structures, shape
+    boundaries, and dtype precision contracts (flagging silent precision loss or
+    unintended dtype promotions).
+
+### Gate 3: Post-Training Numerical & Algorithmic Correctness
+
+When training, inference, alignment, or distributed orchestration logic changes:
+
+1.  **Alignment & Masking**: Verify input/target sequence alignment and confirm
+    non-target tokens (such as prompts, padding, or masked context) are excluded
+    from loss, gradient, and metric reductions, with safe handling of empty or
+    fully masked batches.
+2.  **Numerical Stability & Gradient Flow**: Check numerically stable
+    log-probability/divergence formulations, zero-variance/divide-by-zero guards
+    in normalization, `jax.lax.stop_gradient` on non-trainable
+    reference/teacher/target values, correct objective/clipping signs, and
+    consistent weight/trajectory synchronization across workers.
+
+### Gate 4: CI Workflow Security & PR Hygiene
+
+1.  **CI Workflow Security**: On `.github/workflows/` or CI script edits, flag
+    untrusted PR/event inputs interpolated directly into shell scripts,
+    privileged `pull_request_target` workflows checking out or executing
+    untrusted PR head code with secrets or runner credentials, over-broad token
+    permissions, or unpinned third-party GitHub Actions (require full 40-char
+    commit SHAs).
+2.  **PR Hygiene & Dependency Purity**: Flag secret-gated external dependencies
+    introduced into fork PR unit tests, broken wheel/packaging exclusions, or
+    PR descriptions that omit the problem, reproduction, or expected behavior.
+
+### Gate 5: Behavioral Test Adequacy
+
+*   Verify every bug fix, new behavior, and critical edge case is backed by
+    behavior-driven assertions over public contracts rather than mock-only or
+    shape-only smoke checks.
+*   Prefer real implementations or faithful fakes over mocks, enforce
+    `autospec=True` when mocking external boundaries, consolidate same-skeleton
+    cases with `absl.testing.parameterized`, and isolate files/env state with
+    temporary directories or `mock.patch.dict`.
+*   Confirm unit tests run fast and deterministically with minimal synthetic
+    configs/weights and clean skips when optional hardware/backends are absent.
+
+---
+
+## 3. Concise Review Budget & Severity Tiers
+
+*   **High-Signal & Changed-Lines Only**: Report only verifiable issues on
+    added/modified or deleted diff lines, stating the concrete trigger condition
+    and impact. Never post speculative "please verify/confirm" prompts,
+    praise-only notes, or line-by-line formatting/lint nits (see Section 6).
+*   **Severity Tiers**:
+    *   `🔴` **Critical / Blocking**: Definite bug, silent numerical/data
+        corruption, security vulnerability, or broken build/CI.
+    *   `🟠` **High**: Significant spec gap, missing regression test,
+        architectural/typing contract break, or major performance/complexity
+        violation.
+    *   `🟡` **Suggestion**: Targeted, high-signal improvement.
+*   **Concise Comment Budget**: Keep each localized finding to **2–3 sentences
+    (≤ 60 words / ≤ 4 prose lines)** written as **problem/trigger → impact**
+    (plus a brief fix when non-obvious). Structural or cross-module findings may
+    run up to **120 words** using compact labels (`**Issue**: ...`,
+    `**Why**: ...`, `**Suggested shape**: ...`). Merge same-root-cause repeats
+    across locations into one grouped finding.
+
+---
+
+## 4. Reference Documentation (Read First)
+
+**Reviewer:** Before reviewing any code, consult the relevant architectural
+docs below when touching those subsystems:
 
 *   **Contributing guidelines**: [`contributing.md`](https://raw.githubusercontent.com/google/tunix/refs/heads/main/docs/contributing.md)
 *   **Models**: [`models.md`](https://raw.githubusercontent.com/google/tunix/refs/heads/main/docs/models.md) - `AutoModel` patterns and naming.
@@ -31,7 +135,7 @@ In general, you can look into the [documentation files](https://raw.githubuserco
 
 ---
 
-## 3. Review Categories
+## 5. Review Categories
 
 Identify the type of contribution and apply the corresponding checklist.
 
@@ -65,12 +169,16 @@ Prioritise readability. Have explanatory text cells to explain the code. Mention
 
 ---
 
-## 4. Formatting & Linting
+## 6. Formatting, Linting & Coding Standards
 
 **Instructions for Contributors:**
-If the formatting is off, please instruct the user to run the linter/formatter. You can pull instructions from [contributing.md](https://raw.githubusercontent.com/google/tunix/refs/heads/main/docs/contributing.md).
-
-## 5. Other generic advice
+GitHub CI does not currently run an automated formatter/linter check
+(formatting relies on local `pre-commit` hooks in `.pre-commit-config.yaml`).
+Avoid line-by-line whitespace nitpicks; instead, point contributors once to
+the formatter instructions in
+[contributing.md](https://raw.githubusercontent.com/google/tunix/refs/heads/main/docs/contributing.md)
+when formatting is noticeably inconsistent (deferring routine formatting
+entirely once automated CI checks are enabled).
 
 ### Type hints & Strict Typing
 
