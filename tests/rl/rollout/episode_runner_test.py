@@ -422,6 +422,23 @@ class EpisodeRunnerTest(absltest.TestCase):
     self.assertEqual(item.traj["status"], "MAX_STEPS_REACHED")
     self.assertEqual(item.traj["assistant_turn_lengths"], [10, 10])
 
+  def test_hung_first_turn_raises_episode_timeout(self):
+    class _HungFirstTurnSampler(_MockSampler):
+
+      async def sample(self, req):
+        await asyncio.sleep(10)
+        return await super().sample(req)
+
+    engine = self._make_two_turn_runner(
+        _HungFirstTurnSampler(token_lengths=[10, 10])
+    )
+    # `RolloutManager` turns the raise into a `TrajectoryError`, so the slot is
+    # freed and the rollout is dropped as invalid.
+    with self.assertRaisesRegex(
+        asyncio.TimeoutError, "before the first model turn finished"
+    ):
+      asyncio.run(engine.run_episode())
+
   def test_run_episode_carries_sampler_topk_into_trajectory(self):
     class _TopKSampler(_MockSampler):
 

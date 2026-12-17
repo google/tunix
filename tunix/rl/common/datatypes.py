@@ -309,10 +309,11 @@ class FaultToleranceConfig:
         the weight-sync redesign.
       sampler_errors: Detects worker failures only via transport errors (e.g.
         process exit or unreachability). If the worker process stays up, a hung
-        generation never returns (the first turn has no episode timeout) and
-        sampler errors return `FAILED` trajectories without evicting the worker.
-        TODO(b/577214994): Make fatal sampler errors exit the worker process so
-        they surface as worker failures.
+        generation is cut off once `episode_timeout` is spent (the rollout ends
+        `TIMEOUT`, or fails if it has no turn yet) and sampler errors fail the
+        rollout, both without evicting the worker. TODO(b/577214994): Make fatal
+        sampler errors exit the worker process so they surface as worker
+        failures.
       live_evicted_workers: Rollout workers register with discovery only once at
         startup, so a live worker evicted after exhausting its retry budget does
         not rejoin (sustained pool shrink is bounded by
