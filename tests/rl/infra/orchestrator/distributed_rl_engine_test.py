@@ -55,15 +55,18 @@ class MockActorHandle(mock.MagicMock):
         timeout_s: float = remote_execution.LONG_POLL_TIMEOUT_S,
     ):
       val = self.poll_responses.return_value
-      if val is None or val == [] or isinstance(val, mock.MagicMock):
+      # Like a real worker, only answer a poll for a dispatched request; an
+      # idle worker's poll just times out empty.
+      if (
+          val is None
+          or val == []
+          or isinstance(val, mock.MagicMock)
+          or not self._dispatched_request_ids
+      ):
         await asyncio.sleep(min(timeout_s, 0.05))
         return None
       self.poll_responses.return_value = None
-      req_id = (
-          self._dispatched_request_ids.popleft()
-          if self._dispatched_request_ids
-          else ""
-      )
+      req_id = self._dispatched_request_ids.popleft()
       if isinstance(val, remote_execution.ExecutionResponse):
         if not val.request_id and req_id:
           val.request_id = req_id

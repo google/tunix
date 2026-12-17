@@ -720,7 +720,7 @@ class TaskSession:
         poller_alive = actor in self._poll_tasks
         del dispatched_map[task.request_id]
         task.dispatching = False
-        if not dispatched_map:
+        if not dispatched_map and not self._watches_idle_workers:
           poll_task = self._poll_tasks.pop(actor, None)
           if poll_task is not None and not poll_task.done():
             poll_task.cancel()
@@ -801,8 +801,45 @@ class TaskSession:
       return
     self._poll_tasks[actor] = asyncio.create_task(self._poll_worker_loop(actor))
 
+  @property
+  def _watches_idle_workers(self) -> bool:
+    """Whether live workers stay polled while idle so their death is noticed.
+
+    Only meaningful when `on_worker_unreachable` can evict a dead worker from
+    the live actors; otherwise a dead idle worker would be polled forever.
+    """
+    return self._on_worker_unreachable is not None
+
+  def _watch_idle_workers(self) -> None:
+    """Starts a long poll on every live worker that has none, even if idle.
+
+    A worker without in-flight tasks is otherwise never polled, so its death
+    goes unnoticed until the next RPC to it (e.g. a weight sync round, which
+    then fails). The same poll loop that delivers results turns a dead idle
+    worker's transport errors into eviction through `on_worker_unreachable`.
+    """
+    if not self._watches_idle_workers:
+      return
+    for actor in self._actors_fn():
+      if actor not in self._poll_tasks:
+        self._poll_tasks[actor] = asyncio.create_task(
+            self._poll_worker_loop(actor)
+        )
+
+  def _keeps_polling(
+      self, actor: ActorHandle, dispatched_map: Dict[str, _InFlightTask]
+  ) -> bool:
+    """Whether `_poll_worker_loop` should keep polling `actor`."""
+    if dispatched_map:
+      return True
+    return self._watches_idle_workers and actor in self._actors_fn()
+
   async def _poll_worker_loop(self, actor: ActorHandle) -> None:
-    """Long-polls a single active worker until its in-flight set drains."""
+    """Long-polls a single worker while it has in-flight tasks.
+
+    With `on_worker_unreachable` set, also keeps polling an idle worker while it
+    stays in the live actors (see `_watch_idle_workers`).
+    """
     # TODO(b/577214994): Detect same-port server restarts for static-handle
     # callers (e.g. via a per-process incarnation token). Discovery-backed
     # rollout workers replace `actor` in `self._actors_fn()` on rejoin, whereas
@@ -814,11 +851,13 @@ class TaskSession:
     try:
       while not self._closed:
         dispatched_map = self._dispatched_tasks.setdefault(actor, {})
-        if not dispatched_map:
+        if not self._keeps_polling(actor, dispatched_map):
           break
         if (
-            self._fault_tolerance_enabled or outage_start is not None
-        ) and actor not in self._actors_fn():
+            dispatched_map
+            and (self._fault_tolerance_enabled or outage_start is not None)
+            and actor not in self._actors_fn()
+        ):
           self._handle_worker_failure(
               actor,
               WorkerUnreachableError(
@@ -833,7 +872,7 @@ class TaskSession:
               0.0 if outage_start is not None else LONG_POLL_TIMEOUT_S
           )
           response = await actor.poll_responses(timeout_s=poll_timeout_s)
-          if self._closed or not dispatched_map:
+          if self._closed or not self._keeps_polling(actor, dispatched_map):
             break
           outage_start = None
           retry_attempts = 0
@@ -870,7 +909,7 @@ class TaskSession:
               self._response_queue.put_nowait((None, exc))
             self._notify_if_zero_flight()
         except asyncio.CancelledError as exc:
-          if self._closed or not dispatched_map:
+          if self._closed or not self._keeps_polling(actor, dispatched_map):
             break
           curr_task = asyncio.current_task()
           if curr_task is not None and curr_task.cancelling() > 0:
@@ -883,9 +922,9 @@ class TaskSession:
           self._handle_worker_failure(actor, cancel_err)
           break
         except TransientTransportError as exc:
-          if self._closed or not dispatched_map:
+          if self._closed or not self._keeps_polling(actor, dispatched_map):
             break
-          if actor not in self._actors_fn():
+          if dispatched_map and actor not in self._actors_fn():
             evicted_err = WorkerUnreachableError(
                 f"Worker {actor!r} was removed from the session's active"
                 f" actors during a transient poll error: {exc}"
@@ -933,7 +972,7 @@ class TaskSession:
                 exc,
             )
         except Exception as exc:  # pylint: disable=broad-exception-caught
-          if self._closed or not dispatched_map:
+          if self._closed or not self._keeps_polling(actor, dispatched_map):
             break
           # Non-transient transport or polling failure on this worker; evict
           # and retry or fail all dispatched tasks on this worker immediately.
@@ -942,18 +981,24 @@ class TaskSession:
         if backoff_s is not None:
           await asyncio.sleep(backoff_s)
     finally:
-      # No respawn here: a normal exit only happens once the in-flight map is
-      # empty (with no `await` in between), and every other exit is either a
-      # worker failure handled by `_handle_worker_failure` or session close.
+      # No respawn here: a normal exit only happens once the worker no longer
+      # needs polling (with no `await` in between), and every other exit is
+      # either a worker failure handled by `_handle_worker_failure` or session
+      # close.
       if self._poll_tasks.get(actor) is asyncio.current_task():
         self._poll_tasks.pop(actor, None)
 
   async def poll_completed(
       self, timeout_s: float = LONG_POLL_TIMEOUT_S
   ) -> List[Tuple[Any, Optional[Exception]]]:
-    """Waits up to `timeout_s` for the first completion, then drains ready items."""
+    """Waits up to `timeout_s` for the first completion, then drains ready items.
+
+    Also starts long polls on idle live workers (see `_watch_idle_workers`), so
+    the caller's polling loop keeps every worker watched.
+    """
     if self._closed:
       return []
+    self._watch_idle_workers()
 
     batch: List[Tuple[Any, Optional[Exception]]] = []
     # When idle (_in_flight == 0), yield briefly (<= 50ms) so concurrent

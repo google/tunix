@@ -295,11 +295,13 @@ class FaultToleranceConfig:
       re-dispatches and in-place retry probes/resends). When `False`, fault
       tolerance is disabled (`effective_max_task_retries` is `0` and
       `min_active_rollout_workers` is ignored). Known limitations when `True`:
-      weight_sync: `TaskSession` detects failures only on workers holding
-        in-flight tasks, so a rollout worker that dies with none (after its last
-        delivery and before or during the next weight-sync round) is noticed
-        only by the next weight-sync round, which fails and aborts the program,
-        as with `enabled=False`. If the worker restarts and re-registers through
+      weight_sync: `TaskSession` long-polls every `ACTIVE` rollout worker,
+        including idle ones, so a worker that dies between weight-sync rounds is
+        evicted once its poll fails past `effective_poll_retry_budget_s`, before
+        the next round starts. A worker that dies during a round, before its
+        failed poll is noticed, or while still `PENDING_WEIGHT_SYNC` (not yet
+        polled) still fails that round and aborts the program, as with
+        `enabled=False`. If the worker restarts and re-registers through
         discovery before that round starts, it re-enters `REGISTERED` ->
         `PENDING_WEIGHT_SYNC` and rejoins without failing the round (provided at
         least one rollout worker is `ACTIVE` or `PENDING_WEIGHT_SYNC` when the
