@@ -940,6 +940,20 @@ class OtelDashboardTest(absltest.TestCase):
           project="proj-a", run_cmd=stdout_only_error
       )
 
+  def test_default_dashboard_renders_environment_section_above_event_logs(self):
+    dashboard = otel_dashboard.render_dashboard()
+    headers = [
+        tile["widget"]["text"]["content"]
+        for tile in dashboard["mosaicLayout"]["tiles"]
+        if "text" in tile["widget"]
+    ]
+    self.assertEqual(headers[-2:], ["### Environment", "### Event Logs"])
+    titles = [w["title"] for w in _xy_widgets(dashboard)]
+    for spec in otel_registry.specs_by_role()["env"]:
+      self.assertTrue(
+          any(t.startswith(spec.name) for t in titles), msg=spec.name
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -452,6 +452,43 @@ class OtelRegistryTest(absltest.TestCase):
         bytes_written.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+  def test_env_specs_registered_under_environment_role(self):
+    self.assertEqual(otel_registry.role_title("env"), "Environment")
+    self.assertEqual(list(otel_registry.ROLE_TITLES)[-1], "env")
+    env_specs = otel_registry.specs_by_role()["env"]
+    self.assertEqual(
+        [s.name for s in env_specs],
+        [
+            "tunix.env.acquire_sec",
+            "tunix.env.acquires.total",
+            "tunix.env.warmpool.replicas",
+            "tunix.env.active_leases",
+            "tunix.env.premature_ends.total",
+        ],
+    )
+    self.assertEqual(
+        otel_registry.ENV_ACQUIRE_SEC_SPEC.effective_aggregations,
+        (
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+    self.assertEqual(
+        otel_registry.ENV_ACQUIRES_TOTAL_SPEC.plot_type, "STACKED_AREA"
+    )
+    self.assertEqual(
+        otel_registry.ENV_WARMPOOL_REPLICAS_SPEC.effective_aggregations,
+        (("ALIGN_MEAN", "REDUCE_MEAN"),),
+    )
+    self.assertEqual(
+        otel_registry.ENV_ACTIVE_LEASES_SPEC.effective_aggregations,
+        (("ALIGN_MEAN", "REDUCE_SUM"),),
+    )
+    self.assertEqual(
+        otel_registry.ENV_PREMATURE_ENDS_TOTAL_SPEC.plot_type,
+        "STACKED_BAR",
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

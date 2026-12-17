@@ -38,6 +38,7 @@ Role = Literal[
     "weight_sync",
     "orchestrator",
     "traj_store",
+    "env",
 ]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
@@ -163,6 +164,7 @@ ROLE_TITLES: Mapping[Role, str] = {
     "weight_sync": "Weight Sync",
     "orchestrator": "Orchestrator",
     "traj_store": "Trajectory Store",
+    "env": "Environment",
 }
 
 
@@ -891,5 +893,82 @@ CLUSTER_ALLOCATED_CHIPS_SPEC = register(
         ),
         group_by=("role", "status"),
         y_label="chips",
+    )
+)
+# Generic sandbox / environment instruments emitted by external environment
+# backends into the host process's OpenTelemetry MeterProvider.
+ENV_ACQUIRE_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.env.acquire_sec",
+        kind="histogram",
+        role="env",
+        unit="s",
+        description=(
+            "Latency to acquire a sandbox pod or claim (including transient"
+            " retries), grouped by warm-pool hit classification."
+        ),
+        group_by=("warm",),
+        y_label="seconds",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+)
+ENV_ACQUIRES_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.env.acquires.total",
+        kind="counter",
+        role="env",
+        unit="{acquire}",
+        description=(
+            "Cumulative sandbox acquire requests by outcome (warm, cold,"
+            " unknown, failed)."
+        ),
+        group_by=("outcome",),
+        y_label="acquires/s",
+        plot_type="STACKED_AREA",
+    )
+)
+ENV_WARMPOOL_REPLICAS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.env.warmpool.replicas",
+        kind="gauge",
+        role="env",
+        unit="{sandbox}",
+        description=(
+            "Run-wide sandbox warm-pool replica counts by state (demand vs."
+            " ready)."
+        ),
+        group_by=("state",),
+        y_label="sandboxes",
+        aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
+    )
+)
+ENV_ACTIVE_LEASES_SPEC = register(
+    InstrumentSpec(
+        name="tunix.env.active_leases",
+        kind="gauge",
+        role="env",
+        unit="{lease}",
+        description="Number of sandbox leases currently held by this worker.",
+        group_by=(),
+        y_label="leases",
+        aggregations=(("ALIGN_MEAN", "REDUCE_SUM"),),
+    )
+)
+ENV_PREMATURE_ENDS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.env.premature_ends.total",
+        kind="counter",
+        role="env",
+        unit="{event}",
+        description=(
+            "Cumulative sandboxes that terminated before episode close, grouped"
+            " by reason."
+        ),
+        group_by=("reason",),
+        y_label="events/s",
+        plot_type="STACKED_BAR",
     )
 )
