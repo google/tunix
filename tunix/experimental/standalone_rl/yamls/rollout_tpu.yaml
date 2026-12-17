@@ -1,0 +1,186 @@
+# Standalone RL rollout JobSet: N independent single-host vLLM TPU replicas
+# in one JobSet (DNS: <ROLLOUT_JOBSET_NAME>-proc-<r>-0.<ROLLOUT_JOBSET_NAME>).
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: ${ROLLOUT_JOBSET_NAME}
+  namespace: ${NAMESPACE}
+  labels:
+    kueue.x-k8s.io/queue-name: ${KUEUE_QUEUE_NAME}
+spec:
+  failurePolicy:
+    maxRestarts: 3
+    restartStrategy: Recreate
+  network:
+    enableDNSHostnames: true
+    publishNotReadyAddresses: true
+  replicatedJobs:
+  - name: proc
+    replicas: ${ROLLOUT_REPLICAS}
+    template:
+      metadata:
+        annotations:
+          cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+      spec:
+        backoffLimit: 2048000
+        completionMode: Indexed
+        completions: 1
+        parallelism: 1
+        template:
+          metadata:
+            annotations:
+              cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+          spec:
+            priorityClassName: ${PRIORITY_CLASS}
+            serviceAccountName: ${SERVICE_ACCOUNT}
+            dnsPolicy: ClusterFirstWithHostNet
+            hostNetwork: true
+            restartPolicy: OnFailure
+            terminationGracePeriodSeconds: 10
+            nodeSelector:
+              cloud.google.com/gke-tpu-accelerator: ${TPU_ACCELERATOR}
+              cloud.google.com/gke-tpu-topology: ${ROLLOUT_TPU_TOPOLOGY}
+            volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+            - name: shared-tmp
+              emptyDir: {}
+            containers:
+            - name: rollout
+              image: ${TUNIX_IMAGE}
+              imagePullPolicy: Always
+              # Matches tunix/deployment/yamls/jobset.tpu.yaml (required by GKE
+              # TPU v5p runtime and Raiden NIC access on TPU nodes).
+              securityContext:
+                privileged: true
+              resources:
+                limits:
+                  google.com/tpu: "4"
+                requests:
+                  google.com/tpu: "4"
+              ports:
+              - containerPort: ${ROLLOUT_PORT}
+                name: rpc
+              env:
+              - name: JAX_PLATFORMS
+                value: "tpu,cpu"
+              - name: VLLM_ENABLE_V1_MULTIPROCESSING
+                value: "0"
+              - name: ENABLE_MULTI_NUMA
+                value: "0"
+              - name: TUNIX_ALLOCATED_CHIPS
+                value: "4"
+              - name: TPU_RAIDEN_DATA_NICS
+                value: "eth0"
+              - name: RAIDEN_USE_FFI
+                value: "0"
+              - name: RAIDEN_DEVICES_PER_HOST
+                value: "4"
+              - name: RAIDEN_TRANSPORT_COALESCE_WINDOW_BYTES
+                value: "67108864"
+              - name: RAIDEN_WEIGHT_SYNC_PIPELINE_GROUP_SIZE
+                value: "16"
+              - name: RAIDEN_PARALLELISM
+                value: "16"
+              - name: RAIDEN_BROADCAST_HOST_RATIO
+                value: "1.0"
+              - name: RAIDEN_BROADCAST_PIPELINE_STAGES
+                value: "4"
+              - name: HF_HOME
+                value: /dev/shm/hf
+              - name: RAY_memory_monitor_refresh_ms
+                value: "0"
+              - name: VLLM_LOGGING_LEVEL
+                value: INFO
+              - name: VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+                value: "1800"
+              - name: ONEHOT_MOE_PERMUTE_THRESHOLD
+                value: "32768"
+              - name: ATTN_BUCKETIZED_NUM_REQS
+                value: "true"
+              - name: ATTN_CUSTOM_NUM_REQS_BUCKETS
+                value: "4"
+              - name: RAGGED_GATHER_REDUCE_VERSION
+                value: "v2"
+              - name: VLLM_MOE_CHUNK_SIZE
+                value: "256"
+              - name: SLICE_ROPE_CACHE
+                value: "1"
+              - name: DP_SCHED_BATCH_PREFILL
+                value: "false"
+              - name: TPU_SMALL_ALL_REDUCE
+                value: "0"
+              - name: TPU_MOE_SINGLE_SORT
+                value: "0"
+              - name: TPU_MOE_ROUTER_TOPK
+                value: "sort"
+              - name: TPU_MOE_LOWTOK
+                value: "0"
+              - name: USE_BATCHED_RPA_LONG_CTX_KERNEL
+                value: "false"
+              - name: OPENHANDS_MULTI_TOOL_CALLS
+                value: "false"
+              - name: LIBTPU_INIT_ARGS
+                value: "${ROLLOUT_LIBTPU_ARGS}"
+              - name: JOB_INDEX
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/job-index']
+              - name: ORCHESTRATOR_ID
+                value: ${DRIVER_JOBSET_NAME}
+              - name: NAMESPACE
+                value: ${NAMESPACE}
+              - name: NODE_SELECTOR_KEY
+                value: cloud.google.com/gke-nodepool
+              - name: NODE_SELECTOR_VAL
+                value: sandbox-cpu-pool
+              - name: IMAGE_REWRITE_PREFIX
+                value: "${IMAGE_REWRITE_PREFIX}"
+              - name: OPENHANDS_SERVER_IMAGE
+                value: "${OPENHANDS_SERVER_IMAGE}"
+              - name: STANDALONE_RL_RPC_TOKEN
+                valueFrom:
+                  secretKeyRef:
+                    name: ${RPC_AUTH_SECRET_NAME}
+                    key: token
+                    optional: true
+              - name: OVERLAY_GCS
+                value: "${OVERLAY_GCS}"
+              - name: OVERLAY_SHA256
+                value: "${OVERLAY_SHA256}"
+              - name: CONFIG_PATH_IN_POD
+                value: "${CONFIG_PATH_IN_POD}"
+              command:
+              - bash
+              - -c
+              - |
+                set -euo pipefail
+                python - <<'PY'
+                import hashlib, io, os, pathlib, tarfile, gcsfs, tunix
+                data = gcsfs.GCSFileSystem().cat_file(os.environ["OVERLAY_GCS"])
+                expected = os.environ["OVERLAY_SHA256"]
+                actual = hashlib.sha256(data).hexdigest()
+                if actual != expected:
+                  raise RuntimeError(
+                      f"Overlay SHA-256 mismatch: expected {expected}, got {actual}"
+                  )
+                dst = pathlib.Path(tunix.__file__).parent / "experimental" / "standalone_rl"
+                dst.mkdir(parents=True, exist_ok=True)
+                os.makedirs("/tmp/standalone_rl_cfg", exist_ok=True)
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+                  tf.extractall(dst, filter="data")
+                for p in (dst / "recipes").glob("*.yaml"):
+                  pathlib.Path("/tmp/standalone_rl_cfg", p.name).write_bytes(p.read_bytes())
+                PY
+                python -m tunix.experimental.standalone_rl.rollout_server \
+                  --config="$$CONFIG_PATH_IN_POD" ${EXTRA_SET_ARGS}
+              volumeMounts:
+              - name: dshm
+                mountPath: /dev/shm
+              - name: shared-tmp
+                mountPath: /tmp
+  startupPolicy:
+    startupPolicyOrder: AnyOrder
+  successPolicy:
+    operator: All
