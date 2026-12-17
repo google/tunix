@@ -32,6 +32,7 @@ import safetensors.torch
 import torch
 from torchtitan.experiments.tpu import qwen3 as tpu_qwen3
 from torchtitan.experiments.tpu.components import unflatten_shim
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.rope import CosSinRoPE
 from torchtitan.models.qwen3.state_dict_adapter import Qwen3StateDictAdapter
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
@@ -65,22 +66,12 @@ class _Qwen3HfConfig:
   model_type: str = "qwen3"
 
 
-def _set_ffn_dims(ffn_cfg: Any, *, dim: int, hidden_dim: int) -> None:
-  """Resizes a TorchTitan feed-forward config.
-
-  TorchTitan fuses the gate (`w1`) and up (`w3`) projections into one `w13`
-  projection with twice the hidden size; older versions keep them separate.
-  """
-  if hasattr(ffn_cfg, "w13"):
-    ffn_cfg.w13.in_features = dim
-    ffn_cfg.w13.out_features = 2 * hidden_dim
-  else:
-    # TODO(jeremiahhsu): Remove this branch once the TorchTitan sync that fuses
-    # `w1`/`w3` into `w13` has landed.
-    ffn_cfg.w1.in_features = dim
-    ffn_cfg.w1.out_features = hidden_dim
-    ffn_cfg.w3.in_features = dim
-    ffn_cfg.w3.out_features = hidden_dim
+def _set_ffn_dims(
+    ffn_cfg: FeedForward.Config, *, dim: int, hidden_dim: int
+) -> None:
+  """Resizes a TorchTitan stacked-`w13` feed-forward config."""
+  ffn_cfg.w13.in_features = dim
+  ffn_cfg.w13.out_features = hidden_dim
   ffn_cfg.w2.in_features = hidden_dim
   ffn_cfg.w2.out_features = dim
 

@@ -52,6 +52,8 @@ from torchtitan.experiments.tpu.components import unflatten_shim
 from torchtitan.experiments.tpu.distributed import spmd_utils as tpu_spmd_utils
 from torchtitan.experiments.tpu.tpu_job_config import SplashAttentionKernelConfig
 from torchtitan.models.common.decoder import Decoder
+from torchtitan.models.common.linear import CastLinear
+from torchtitan.models.common.linear import Linear as TitanLinear
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.qwen3.state_dict_adapter import Qwen3StateDictAdapter
 from tunix.experimental.torchtitan import engine as engine_lib
@@ -3533,10 +3535,12 @@ class TorchTitanWorkerTest(absltest.TestCase):
       self.assertAlmostEqual(
           metrics[k], ref_metrics[k], places=4, msg=f"metric={k}"
       )
+    # 2-rank (batch=2) vs 1-rank (batch=4) float32 GEMM rounding (~1 ULP at
+    # logp ~= -7.6) bounds Pearson parity to ~1e-6; match grpo_loss_test's bar.
     self.assertAlmostEqual(
         metrics["rollout_corr/probs_pearson_corr"],
         ref_metrics["rollout_corr/probs_pearson_corr"],
-        places=6,
+        places=5,
     )
     self.assertFalse(any(k.startswith("_denom/") for k in metrics))
 
@@ -3940,28 +3944,46 @@ class TorchTitanWorkerTest(absltest.TestCase):
       engine_fused._is_sharded = True
       self.assertFalse(engine_fused._should_use_fused_ce())
 
-      class _FakeSimpleFSDPLinear(torch.nn.Linear):
+      class _FakeSimpleFSDPLinear(TitanLinear):
         pass
 
-      cast(Decoder, engine_fused.model).lm_head = cast(
-          Any, _FakeSimpleFSDPLinear(4, 8, bias=False)
+      cast(Decoder, engine_fused.model).lm_head = _FakeSimpleFSDPLinear(
+          TitanLinear.Config(in_features=4, out_features=8, bias=False)
       )
       self.assertTrue(engine_fused._should_use_fused_ce())
 
       engine_fused._is_sharded = False
+      cast(Decoder, engine_fused.model).lm_head = TitanLinear.Config(
+          in_features=4, out_features=8, bias=True
+      ).build()
+      self.assertFalse(engine_fused._should_use_fused_ce())
+
+      # Non-TitanLinear heads (plain torch.nn.Linear) are rejected.
       cast(Decoder, engine_fused.model).lm_head = cast(
-          Any, torch.nn.Linear(4, 8, bias=True)
+          Any, torch.nn.Linear(4, 8, bias=False)
       )
       self.assertFalse(engine_fused._should_use_fused_ce())
 
-      class _CustomForwardLinear(torch.nn.Linear):
+      class _CustomForwardLinear(TitanLinear):
 
         def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
           return super().forward(input_tensor) + 0.0
 
-      cast(Decoder, engine_fused.model).lm_head = cast(
-          Any, _CustomForwardLinear(4, 8, bias=False)
+      cast(Decoder, engine_fused.model).lm_head = _CustomForwardLinear(
+          TitanLinear.Config(in_features=4, out_features=8, bias=False)
       )
+      self.assertFalse(engine_fused._should_use_fused_ce())
+
+      # Stacked TorchTitan Linear (num_linears > 1) and custom-forward
+      # subclasses (e.g. CastLinear) must stay off the 2D fused-CE path.
+      cast(Decoder, engine_fused.model).lm_head = TitanLinear.Config(
+          in_features=4, out_features=8, num_linears=2, bias=False
+      ).build()
+      self.assertFalse(engine_fused._should_use_fused_ce())
+
+      cast(Decoder, engine_fused.model).lm_head = CastLinear.Config(
+          in_features=4, out_features=8, bias=False
+      ).build()
       self.assertFalse(engine_fused._should_use_fused_ce())
     finally:
       engine_full.device = orig_device

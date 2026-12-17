@@ -52,6 +52,7 @@ from torchtitan.experiments.tpu.distributed import spmd_utils as tpu_spmd_utils
 from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import install_tpu_replicate_computation
 from torchtitan.experiments.tpu.tpu_job_config import SplashAttentionKernelConfig
 from torchtitan.models.common.decoder import Decoder
+from torchtitan.models.common.linear import Linear as TitanLinear
 from torchtitan.models.common.moe import MoE
 from tunix.experimental.torchtitan import grpo_loss
 from tunix.experimental.torchtitan import model_registry
@@ -621,10 +622,15 @@ class TorchTitanEngine:
     ):
       return False
     lm_head = self.model.lm_head
+    # Decoder.Config.lm_head is a TorchTitan Linear, whose forward only
+    # flattens/unflattens stacked projections (num_linears > 1); for
+    # num_linears == 1 with no subclass override (e.g., CastLinear), it is
+    # plain F.linear.
     return (
-        isinstance(lm_head, torch.nn.Linear)
+        isinstance(lm_head, TitanLinear)
         and lm_head.bias is None
-        and type(lm_head).forward is torch.nn.Linear.forward
+        and type(lm_head).forward is TitanLinear.forward
+        and lm_head.num_linears == 1
         and (not self._is_sharded or "SimpleFSDP" in type(lm_head).__name__)
     )
 
