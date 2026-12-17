@@ -975,7 +975,11 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
       turn_versions_seen.append(v)
       if len(turn_versions_seen) == 2:
         turn2_called_sampler.set()
-      return sampler_lib.SamplingResponse(request_id="req", text="ans")
+      return sampler_lib.SamplingResponse(
+          request_id="req",
+          text="ans",
+          prompt_token_ids=np.array([1, 2], dtype=np.int32),
+      )
 
     sampler.sample = _sample_fn
 

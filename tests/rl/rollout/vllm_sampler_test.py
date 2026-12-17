@@ -207,6 +207,50 @@ class VllmSamplerTest(parameterized.TestCase):
     self.assertEqual(res.error.error_type, "RuntimeError")
     self.assertIn("OOM", res.error.message)
     self.assertTrue(res.error.retryable)
+    self.assertEqual(res.finish_reason, "error")
+
+  def test_sample_empty_output_sets_error_and_finish_reason_error(self):
+    async def mock_empty_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, sampling_params, request_id, data_parallel_rank
+      for _ in ():
+        yield None
+
+    self.mock_engine.generate.side_effect = mock_empty_stream
+    req = base_sampler_lib.SamplingRequest(
+        prompt="Empty output prompt", request_id="empty_req"
+    )
+    res = asyncio.run(self.sampler.sample(req))
+    self.assertIsNotNone(res.error)
+    self.assertEqual(res.error.error_type, "EmptyOutput")
+    self.assertEqual(res.finish_reason, "error")
+
+  def test_sample_preserves_abort_finish_reason(self):
+    async def mock_aborted_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, sampling_params, request_id, data_parallel_rank
+      yield SimpleNamespace(
+          prompt_token_ids=[1, 2],
+          outputs=[
+              SimpleNamespace(
+                  text="partial",
+                  token_ids=[10],
+                  finish_reason="abort",
+                  logprobs=[{10: SimpleNamespace(logprob=-0.1)}],
+              )
+          ],
+      )
+
+    self.mock_engine.generate.side_effect = mock_aborted_stream
+    req = base_sampler_lib.SamplingRequest(
+        prompt="Abort prompt", request_id="abort_req"
+    )
+    res = asyncio.run(self.sampler.sample(req))
+    self.assertIsNone(res.error)
+    self.assertEqual(res.finish_reason, "abort")
+    self.assertEqual(res.text, "partial")
 
   def test_malformed_response_raises_instead_of_empty_completion(self):
     async def mock_generate_stream(

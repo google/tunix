@@ -400,6 +400,24 @@ class TitoTokenStreamTest(parameterized.TestCase):
     stream = tito_stream.TitoTokenStream(routed_experts_encode_mode="int16")
     plan0 = stream.plan_turn()
 
+    # Turn 0 echoed_prompt_length == 0 fails closed (e.g. empty error echo).
+    with self.assertRaisesRegex(ValueError, "Turn 0 echoed_prompt_length"):
+      stream.validate_turn_echo(
+          plan=plan0,
+          echoed_prompt_tokens=_i32(0),
+          echoed_prompt_length=0,
+          has_routed_experts=False,
+      )
+    with self.assertRaisesRegex(ValueError, "Turn 0 echoed_prompt_length"):
+      stream.commit_turn(
+          plan=plan0,
+          echoed_prompt_tokens=_i32(),
+          echoed_prompt_length=0,
+          sampled_token_ids=_i32(10),
+          missing_close_token_ids=_i32(),
+          sampled_logprobs=None,
+      )
+
     # echoed_prompt_length > len(echoed_prompt_tokens) fails fast.
     with self.assertRaisesRegex(ValueError, "exceeds echoed_prompt_tokens"):
       stream.validate_turn_echo(

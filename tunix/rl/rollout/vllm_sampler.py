@@ -644,7 +644,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
             prompt_token_ids=np.zeros(0, dtype=np.int32),
             logprobs=None,
             routed_experts=None,
-            finish_reason="stop",
+            finish_reason="error",
             error=err_obj,
         )
 
@@ -708,7 +708,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
           prompt_token_ids=np.zeros(0, dtype=np.int32),
           logprobs=None,
           routed_experts=None,
-          finish_reason="stop",
+          finish_reason="error",
           error=err_obj,
       )
 

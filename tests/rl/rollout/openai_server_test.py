@@ -1998,6 +1998,28 @@ class RLSessionServerTest(parameterized.TestCase):
               self.assertEqual(body["error"]["code"], "sampler_error")
               self.assertNotIn("secret_sampler_path", body["error"]["message"])
 
+          # Aborted finish_reason with error=None -> generic 500 sampler_error.
+          async def _aborted_sample(req):
+            return sampler_lib.SamplingResponse(
+                request_id=req.request_id,
+                text="secret_partial_abort",
+                token_ids=np.array([1], dtype=np.int32),
+                finish_reason="abort",
+                error=None,
+            )
+
+          with mock.patch.object(
+              err_sampler, "sample", side_effect=_aborted_sample
+          ):
+            async with client.post(
+                f"{srv.base_url}/v1/chat/completions",
+                json=_valid_payload(),
+            ) as resp:
+              self.assertEqual(resp.status, 500)
+              body = await resp.json()
+              self.assertEqual(body["error"]["code"], "sampler_error")
+              self.assertNotIn("secret_partial_abort", body["error"]["message"])
+
           # Raising renderer.parse_completion() -> generic 500 parse error.
           err_sampler.fail_with_error = False
           with mock.patch.object(

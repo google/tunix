@@ -1020,12 +1020,9 @@ class OpenAIRolloutServer:
             error_type="server_error",
             code="sampler_error",
         )
-      if raw_resp.error is not None:
-        logging.error(
-            "STATELESS_EVAL sampler returned error (%s): %s",
-            raw_resp.error.error_type,
-            raw_resp.error.message,
-        )
+      err_msg = sampler_lib.sampling_response_error_message(raw_resp)
+      if err_msg is not None:
+        logging.error("STATELESS_EVAL %s", err_msg)
         raise openai_wire.OpenAIProtocolError(
             "Sampler returned an internal error.",
             http_status=500,

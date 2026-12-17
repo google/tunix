@@ -155,6 +155,7 @@ class _TurnScript:
   routed_len_override: int | None = None
   emit_topk: bool = True
   error: datatypes.ErrorInfo | None = None
+  finish_reason: str = "stop"
   echo_prompt_override: Sequence[int] | None = None
 
 
@@ -287,6 +288,7 @@ class _ScriptedRLSampler:
         logprobs=lps,
         topk_token_ids=tk_ids,
         topk_logprobs=tk_lps,
+        finish_reason=script.finish_reason,
         routed_experts=routed,
     )
     self.responses.append(resp)
@@ -1945,6 +1947,10 @@ class OpenAISessionDriverTest(parameterized.TestCase):
           (
               _TurnScript(text="ok<|im_end|>", echo_prompt_override=[999, 998]),
               "echoed prompt",
+          ),
+          (
+              _TurnScript(text="partial", finish_reason="abort"),
+              "finish_reason='abort'",
           ),
       ):
         _, err_bad = await _run_session(

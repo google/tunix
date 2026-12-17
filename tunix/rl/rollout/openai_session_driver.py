@@ -832,11 +832,9 @@ class OpenAISessionDriver:
         routed_experts_prompt_start=prepared.routed_experts_prompt_start,
     )
     resp = turn_result.response
-    if resp.error is not None:
-      raise RuntimeError(
-          f"Sampler returned error ({resp.error.error_type}):"
-          f" {resp.error.message}"
-      )
+    err_msg = sampler_lib.sampling_response_error_message(resp)
+    if err_msg is not None:
+      raise RuntimeError(err_msg)
     echoed_prompt = packing.as_token_ids(resp.prompt_token_ids)
     if not np.array_equal(echoed_prompt, prepared.prompt_token_ids):
       raise ValueError(

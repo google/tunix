@@ -275,7 +275,12 @@ class EpisodeRunner:
             "turn": turn_idx,
             "policy_version": started_policy_version,
             "duration_s": round(sample_dt, 6),
-            "ok": sample_res is not None and sample_res.error is None,
+            "ok": (
+                sample_res is not None
+                and sampler_lib.sampling_response_error_message(sample_res)
+                is None
+                and self._extract_prompt_tokens(sample_res).size > 0
+            ),
         }
         if sample_res is not None:
           done_attrs["completion_tokens"] = len(sample_res.token_ids)
@@ -285,6 +290,58 @@ class EpisodeRunner:
             lineage_ctx=lineage_ctx,
             attributes=done_attrs,
         )
+
+  @staticmethod
+  def _extract_prompt_tokens(res: sampler_lib.SamplingResponse) -> np.ndarray:
+    if res.prompt_token_ids is None:
+      return np.zeros(0, dtype=np.int32)
+    return np.asarray(res.prompt_token_ids, dtype=np.int32).reshape(-1)
+
+  def _build_turn_output(
+      self,
+      res: sampler_lib.SamplingResponse,
+      *,
+      turn_idx: int,
+  ) -> base_rollout.RolloutOutput:
+    """Validates `SamplingResponse` and converts it to `RolloutOutput`."""
+    err_msg = sampler_lib.sampling_response_error_message(res)
+    if err_msg is not None:
+      raise RuntimeError(f"{err_msg} for {self.traj_id} turn {turn_idx}.")
+    prompt_tokens = self._extract_prompt_tokens(res)
+    prompt_len = int(prompt_tokens.size)
+    if prompt_len == 0:
+      raise ValueError(
+          f"Sampler response for {self.traj_id} turn {turn_idx} returned empty"
+          " prompt_token_ids."
+      )
+    if (
+        self.max_prompt_length is not None
+        and turn_idx == 0
+        and prompt_len > self.max_prompt_length
+    ):
+      raise ValueError(
+          f"Turn-0 prompt length ({prompt_len} tokens) for {self.traj_id}"
+          f" exceeds configured max_prompt_length ({self.max_prompt_length})."
+      )
+    return base_rollout.RolloutOutput(
+        text=[res.text],
+        logits=None,
+        tokens=[res.token_ids],
+        left_padded_prompt_tokens=prompt_tokens.reshape(1, -1),
+        prompt_lengths=np.asarray([prompt_len], dtype=np.int32),
+        logprobs=[res.logprobs] if res.logprobs is not None else None,
+        routed_experts=(
+            [np.asarray(res.routed_experts)]
+            if res.routed_experts is not None
+            else None
+        ),
+        topk_token_ids=(
+            [res.topk_token_ids] if res.topk_token_ids is not None else None
+        ),
+        topk_logprobs=(
+            [res.topk_logprobs] if res.topk_logprobs is not None else None
+        ),
+    )
 
   async def run_episode(self) -> agent_types.TrajectoryItem:
     """Executes multi-turn agentic rollout episode and returns TrajectoryItem."""
@@ -305,7 +362,6 @@ class EpisodeRunner:
       del env
       nonlocal sample_turn
       turn_idx = sample_turn
-      is_turn0 = turn_idx == 0
       sample_turn += 1
       max_tokens = self.config.max_tokens_to_generate
       if max_generation_steps is not None:
@@ -323,47 +379,9 @@ class EpisodeRunner:
           lineage_ctx=lineage_ctx,
           turn_idx=turn_idx,
       )
-      text = res.text
-      tokens = res.token_ids
-      logprobs = res.logprobs
-      routed_experts = res.routed_experts
-      prompt_tokens = np.asarray(res.prompt_token_ids, dtype=np.int32).reshape(
-          -1
-      )
-      prompt_len = int(prompt_tokens.size)
-      if (
-          self.max_prompt_length is not None
-          and is_turn0
-          and prompt_len > self.max_prompt_length
-      ):
-        raise ValueError(
-            f"Turn-0 prompt length ({prompt_len} tokens) for {self.traj_id}"
-            f" exceeds configured max_prompt_length ({self.max_prompt_length})."
-        )
-      if prompt_tokens.size:
-        prompt_tokens = prompt_tokens.reshape(1, -1)
-      else:
-        prompt_tokens = np.array([[0]], dtype=np.int32)
-
-      return base_rollout.RolloutOutput(
-          text=[text],
-          logits=None,
-          tokens=[tokens],
-          left_padded_prompt_tokens=prompt_tokens,
-          prompt_lengths=np.asarray([prompt_len], dtype=np.int32),
-          logprobs=[logprobs] if logprobs is not None else None,
-          routed_experts=[np.asarray(routed_experts)]
-          if routed_experts is not None
-          else None,
-          topk_token_ids=(
-              [res.topk_token_ids]
-              if res.topk_token_ids is not None
-              else None
-          ),
-          topk_logprobs=(
-              [res.topk_logprobs] if res.topk_logprobs is not None else None
-          ),
-      )
+      # Check after `_sample_with_events` returns so its `finally:` block has
+      # already emitted `sample_done(ok=False)` before failing the episode.
+      return self._build_turn_output(res, turn_idx=turn_idx)
 
     if not self.agent or not self.env:
       raise RuntimeError(
