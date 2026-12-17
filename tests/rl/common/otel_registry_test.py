@@ -13,10 +13,11 @@
 # limitations under the License.
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from tunix.rl.common import otel_registry
 
 
-class OtelRegistryTest(absltest.TestCase):
+class OtelRegistryTest(parameterized.TestCase):
 
   def test_spec_defaults_and_validation(self):
     spec = otel_registry.InstrumentSpec(
@@ -451,6 +452,65 @@ class OtelRegistryTest(absltest.TestCase):
         bytes_written.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+  def test_env_role_is_empty_by_default_and_ordered_last(self):
+    self.assertEqual(otel_registry.role_title("env"), "Environment")
+    default_specs = otel_registry.registered_specs()
+    self.assertTrue(default_specs)
+    self.assertFalse(any(spec.role == "env" for spec in default_specs))
+    self.assertNotIn("env", otel_registry.specs_by_role())
+
+    env_spec = otel_registry.InstrumentSpec(
+        name="ext.env.acquire_sec",
+        kind="histogram",
+        role="env",
+        unit="s",
+        description="External env acquire latency.",
+    )
+    grouped = otel_registry.specs_by_role((*default_specs, env_spec))
+    self.assertEqual(list(grouped)[-1], "env")
+    self.assertEqual(grouped["env"], (env_spec,))
+
+  def test_registered_specs_preserves_registration_order(self):
+    first = otel_registry.InstrumentSpec(
+        name="tunix.test.order_z",
+        kind="counter",
+        role="rollout",
+        unit="1",
+        description="First temp spec.",
+    )
+    second = otel_registry.InstrumentSpec(
+        name="tunix.test.order_a",
+        kind="counter",
+        role="rollout",
+        unit="1",
+        description="Second temp spec.",
+    )
+    self.addCleanup(otel_registry._REGISTRY.pop, first.name, None)
+    self.addCleanup(otel_registry._REGISTRY.pop, second.name, None)
+    otel_registry.register(first)
+    otel_registry.register(second)
+    self.assertEqual(otel_registry.registered_specs()[-2:], (first, second))
+
+  @parameterized.named_parameters(
+      ("stacked_area", "STACKED_AREA"),
+      ("stacked_bar", "STACKED_BAR"),
+  )
+  def test_multi_aggregation_rejects_stacked_plot_type(self, plot_type):
+    with self.assertRaisesRegex(
+        ValueError, "multi-aggregation overlays require plot_type='LINE'"
+    ):
+      otel_registry.InstrumentSpec(
+          name="tunix.worker.bad_overlay_sec",
+          kind="histogram",
+          role="rollout",
+          unit="s",
+          description="Bad stacked overlay.",
+          plot_type=plot_type,
+          aggregations=(
+              ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+              ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+          ),
+      )
 
 if __name__ == "__main__":
   absltest.main()
