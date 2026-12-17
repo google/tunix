@@ -33,6 +33,7 @@ from opentelemetry.sdk import resources as sdk_resources
 from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 import portpicker
+import prometheus_client
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.common import lineage_otel
@@ -1707,6 +1708,69 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
             {"worker_id": "rollout_otel_0", "phase": "paused"},
         ],
     )
+
+  def test_forwards_vllm_stats_reader_to_otel_metrics_and_detaches_on_stop(
+      self,
+  ):
+    prom_registry = prometheus_client.CollectorRegistry()
+    running = prometheus_client.Gauge(
+        "vllm:num_requests_running", "running", registry=prom_registry
+    )
+    waiting = prometheus_client.Gauge(
+        "vllm:num_requests_waiting", "waiting", registry=prom_registry
+    )
+    kv = prometheus_client.Gauge(
+        "vllm:kv_cache_usage_perc", "kv", registry=prom_registry
+    )
+    gen_tokens = prometheus_client.Counter(
+        "vllm:generation_tokens_total", "tokens", registry=prom_registry
+    )
+    running.set(2.0)
+    waiting.set(3.0)
+    kv.set(0.45)
+    gen_tokens.inc(120)
+
+    worker_reader = sdk_metrics_export.InMemoryMetricReader()
+    worker_provider = sdk_metrics.MeterProvider(metric_readers=[worker_reader])
+    self.addCleanup(worker_provider.shutdown)
+
+    worker = rollout_worker.RolloutWorker(
+        config=rollout_worker.RolloutConfig(),
+        worker_id="rollout_vllm_di_0",
+        sampler=self.sampler,
+        env_name="mock_env",
+        agent_name="mock_agent",
+        tokenizer=mocks.MockTokenizer(),
+        chat_parser=mocks.MockChatParser(),
+        otel_meter_provider=worker_provider,
+        vllm_stats_reader=otel_metrics.VllmPrometheusStatsReader(
+            registry=prom_registry
+        ),
+    )
+    self.addCleanup(worker.stop)
+
+    metrics = otel_testing.collect_metrics(worker_reader)
+    vllm_reqs = {
+        attrs["state"]: val
+        for val, _, attrs in metrics["tunix.worker.vllm.requests"]
+    }
+    self.assertEqual(vllm_reqs, {"running": 2, "waiting": 3})
+    self.assertEqual(
+        metrics["tunix.worker.kv_cache_usage_ratio"],
+        [(0.45, None, {"worker_id": "rollout_vllm_di_0"})],
+    )
+    self.assertEqual(
+        metrics["tunix.worker.decode_tokens.total"],
+        [(120, None, {"worker_id": "rollout_vllm_di_0"})],
+    )
+
+    # Stopping the worker unregisters its observable vLLM and inflight metrics.
+    worker.stop()
+    post_stop = otel_testing.collect_metrics(worker_reader)
+    self.assertNotIn("tunix.worker.vllm.requests", post_stop)
+    self.assertNotIn("tunix.worker.kv_cache_usage_ratio", post_stop)
+    self.assertNotIn("tunix.worker.decode_tokens.total", post_stop)
+    self.assertNotIn("tunix.worker.requests_inflight", post_stop)
 
   def test_emits_rollout_worker_otel_events_without_mutating_lineage(self):
     exporter = sdk_logs_export.InMemoryLogRecordExporter()
