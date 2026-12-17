@@ -34,12 +34,12 @@ from __future__ import annotations
 import collections
 from collections.abc import Mapping, Sequence
 
-import jax
 from tunix.common import datatypes
 from tunix.experimental.generate import configs
+from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import request as request_lib
 from tunix.experimental.generate import single_type_kv_cache_manager
-from tunix.experimental.generate import tiered_page_pool as page_pool_lib
+import tunix.experimental.generate.tiered_page_pool as page_pool_lib
 from tunix.experimental.generate import utils
 
 
@@ -49,10 +49,8 @@ Page = single_type_kv_cache_manager.Page
 def _create_kv_cache_group_managers(
     config: configs.CacheConfig,
     cache_geometries: Mapping[str, datatypes.CacheGeometry],
-) -> tuple[
-    Sequence[single_type_kv_cache_manager.SingleTypeKVCacheManager],
-    dict[int | None, int],
-]:
+    model_runner: model_runner_lib.ModelRunner,
+) -> Sequence[single_type_kv_cache_manager.SingleTypeKVCacheManager]:
   """Creates one `SingleTypeKVCacheManager` per unique cache geometry."""
   if not cache_geometries:
     raise ValueError("At least one cache must be configured.")
@@ -63,40 +61,27 @@ def _create_kv_cache_group_managers(
   for cache, geometry in cache_geometries.items():
     caches_by_geometry[geometry].append(cache)
 
-  kv_shapes: dict[datatypes.CacheGeometry, tuple[int, int, int]] = {
-      geometry: utils.derive_kv_geometry(
-          config, geometry.num_kv_heads, geometry.head_dim
-      )
-      for geometry in caches_by_geometry
-  }
-  sharding = utils.derive_cache_sharding()
-  page_limits = utils.compute_page_limits(
-      config, cache_geometries, kv_shapes, sharding
-  )
+  page_limits = model_runner.page_limits
+  num_dp_ranks = utils.dp_size(model_runner.config.mesh)
 
   managers: list[single_type_kv_cache_manager.SingleTypeKVCacheManager] = []
   for geometry, caches in caches_by_geometry.items():
-    num_device_pages, num_host_pages = page_limits[geometry]
+    num_global_device_pages, num_host_pages = page_limits[geometry]
+    num_rank_device_pages = num_global_device_pages // num_dp_ranks
     page_pool_config = page_pool_lib.TieredPagePoolConfig(
         page_size=config.page_size,
-        element_shape=kv_shapes[geometry],
-        dtype=config.dtype,
         partition_keys=tuple(caches),
-        num_device_pages=num_device_pages,
+        num_device_pages=num_rank_device_pages,
         num_host_pages=num_host_pages,
-        sharding=sharding,
     )
     managers.append(
         single_type_kv_cache_manager.SingleTypeKVCacheManager(
             page_pool_config=page_pool_config,
+            model_runner=model_runner,
             window_size=geometry.window_size,
         )
     )
-  device_pages_by_window = {
-      geometry.window_size: num_device_pages
-      for geometry, (num_device_pages, _) in page_limits.items()
-  }
-  return managers, device_pages_by_window
+  return managers
 
 
 class KVCacheManager:
@@ -106,21 +91,33 @@ class KVCacheManager:
       self,
       config: configs.CacheConfig,
       cache_geometries: Mapping[str, datatypes.CacheGeometry],
+      model_runner: model_runner_lib.ModelRunner,
   ):
     """Initializes the cache.
 
     Args:
       config: Cache configuration.
       cache_geometries: The geometry of each named cache.
+      model_runner: The model runner that owns the physical KV cache buffers.
     """
     self._cache_names = tuple(cache_geometries.keys())
 
     self._page_size = config.page_size
     self._enable_prefix_caching = config.enable_prefix_caching
     self._request_to_prefix_hashes: dict[str, list[int]] = {}
-    self._kv_cache_group_managers, self._device_pages_by_window = (
-        _create_kv_cache_group_managers(config, cache_geometries)
+    self._kv_cache_group_managers = _create_kv_cache_group_managers(
+        config,
+        cache_geometries,
+        model_runner,
     )
+    num_dp_ranks = utils.dp_size(model_runner.config.mesh)
+    self._device_pages_by_window: dict[int | None, int] = {
+        geometry.window_size: num_global_device_pages // num_dp_ranks
+        for geometry, (
+            num_global_device_pages,
+            _,
+        ) in model_runner.page_limits.items()
+    }
 
   @property
   def page_size(self) -> int:
@@ -217,13 +214,6 @@ class KVCacheManager:
       for cache in manager.cache_names:
         page_idxs[cache] = group_page_idxs
     return page_idxs
-
-  def get_physical_pages(self) -> dict[str, jax.Array]:
-    """Returns a mapping of cache name to physical device pages."""
-    physical_pages: dict[str, jax.Array] = {}
-    for manager in self._kv_cache_group_managers:
-      physical_pages.update(manager.get_physical_pages())
-    return physical_pages
 
   def sync_request_state(self, req: request_lib.RequestState) -> None:
     """Advances the cache's view of a request to its current token count.
@@ -348,30 +338,8 @@ class KVCacheManager:
       manager.release_request(req.request_id)
     self._request_to_prefix_hashes.pop(req.request_id, None)
 
-  def update_device_pool(
-      self, new_pages: dict[str, jax.Array]
-  ) -> None:
-    """Updates the physical device pages."""
-    unknown_caches = set(new_pages) - set(self._cache_names)
-    if unknown_caches:
-      raise ValueError(f"Unknown caches: {sorted(unknown_caches)}.")
-
-    for manager in self._kv_cache_group_managers:
-      manager.update_device_pool(new_pages)
-
   def reset_kv_caches(self) -> None:
-    """Releases all requests and frees all pages."""
+    """Releases all requests and frees all logical pages."""
     for manager in self._kv_cache_group_managers:
       manager.reset_kv_caches()
     self._request_to_prefix_hashes.clear()
-
-  def delete_device_pool(self) -> None:
-    """Releases all requests and deletes physical device page buffers."""
-    self.reset_kv_caches()
-    for manager in self._kv_cache_group_managers:
-      manager.delete_device_pool()
-
-  def reallocate_device_pool(self) -> None:
-    """Reallocates physical device page buffers if they were deleted."""
-    for manager in self._kv_cache_group_managers:
-      manager.reallocate_device_pool()

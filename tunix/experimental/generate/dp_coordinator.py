@@ -21,12 +21,12 @@ request queueing, batch preparation, and output token updates.
 from collections.abc import Mapping
 import itertools
 
-import jax
 import numpy as np
 
 from tunix.common import datatypes
 from tunix.experimental.generate import configs
 from tunix.experimental.generate import kv_cache_manager as kv_cache_manager_lib
+from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import request as request_lib
 from tunix.experimental.generate import scheduler as scheduler_lib
 from tunix.experimental.generate import utils
@@ -43,9 +43,9 @@ class DPCoordinator:
       cache_config: configs.CacheConfig,
       scheduler_config: configs.SchedulerConfig,
       cache_geometries: Mapping[str, datatypes.CacheGeometry],
-      mesh: jax.sharding.Mesh,
       max_model_len: int,
       eos_token_ids: frozenset[int],
+      model_runner: model_runner_lib.ModelRunner,
   ):
     """Initializes the DP coordinator.
 
@@ -53,10 +53,10 @@ class DPCoordinator:
       cache_config: The KV cache configuration for this rank.
       scheduler_config: The scheduler configuration for this rank.
       cache_geometries: The KV cache geometries of the model.
-      mesh: The device mesh slice for this DP rank.
       max_model_len: The maximum number of tokens a sequence may hold (prompt +
         generated).
       eos_token_ids: The token IDs that stop generation.
+      model_runner: The model runner that owns the physical KV cache buffers.
 
     Raises:
       ValueError: If `max_model_len` is not positive, or if `max_model_len`
@@ -65,10 +65,11 @@ class DPCoordinator:
     if max_model_len <= 0:
       raise ValueError(f'max_model_len must be positive, got {max_model_len}.')
 
-    with jax.set_mesh(mesh):
-      self._kv_cache_manager = kv_cache_manager_lib.KVCacheManager(
-          cache_config, cache_geometries
-      )
+    self._kv_cache_manager = kv_cache_manager_lib.KVCacheManager(
+        cache_config,
+        cache_geometries,
+        model_runner=model_runner,
+    )
     self._scheduler = scheduler_lib.Scheduler(
         config=scheduler_config, kv_cache_manager=self._kv_cache_manager
     )
@@ -112,28 +113,13 @@ class DPCoordinator:
     self._requests: dict[str, request_lib.RequestState] = {}
 
   def reset_kv_caches(self) -> None:
-    """Discards all KV, for after the weights change in place.
+    """Discards all logical KV state, for after the weights change in place.
 
     Every in-flight request is preempted, and re-prefills its prompt and the
-    tokens sampled so far. The prefix cache is cleared. If the device KV page
-    pools were deleted, they are reallocated.
+    tokens sampled so far. The prefix cache is cleared.
     """
     self._scheduler.preempt_all()
     self._kv_cache_manager.reset_kv_caches()
-    self._kv_cache_manager.reallocate_device_pool()
-
-  def delete_kv_caches(self) -> None:
-    """Preempts requests and deletes device KV buffers."""
-    self._scheduler.preempt_all()
-    self._kv_cache_manager.delete_device_pool()
-
-  def get_physical_pages(self) -> dict[str, jax.Array]:
-    """Returns this rank's physical KV cache buffers."""
-    return self._kv_cache_manager.get_physical_pages()
-
-  def update_device_pool(self, pages: dict[str, jax.Array]) -> None:
-    """Updates this rank's physical KV cache buffers."""
-    self._kv_cache_manager.update_device_pool(pages)
 
   def add_request(self, request: request_lib.EngineRequest) -> None:
     """Submits a request, to be scheduled from the next step on."""

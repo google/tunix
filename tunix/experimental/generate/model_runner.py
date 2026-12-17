@@ -18,7 +18,7 @@
 sampling on device.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import functools
 import math
@@ -34,6 +34,7 @@ import jax
 import jax.numpy as jnp
 import jaxtyping
 import numpy as np
+from tunix.common import datatypes
 from tunix.experimental.generate import configs
 from tunix.experimental.generate import request as request_lib
 from tunix.experimental.generate import utils
@@ -448,6 +449,31 @@ def _stack_steps(
   return jax.tree.map(pad, first_step)
 
 
+@functools.partial(jax.jit, donate_argnames=('device_pages', 'slices'))
+def _scatter_device_pages(
+    device_pages: dict[str, jax.Array],
+    indices: jax.Array,
+    slices: dict[str, jax.Array],
+) -> dict[str, jax.Array]:
+  """Scatters pages into the device KV cache buffers."""
+  return {k: device_pages[k].at[indices].set(slices[k]) for k in device_pages}
+
+
+@jax.jit
+def _get_device_slices(
+    device_pages: dict[str, jax.Array],
+    indices: jax.Array,
+) -> dict[str, jax.Array]:
+  """Gathers slices from the device KV cache buffers."""
+  return {layer: device_pages[layer][indices] for layer in device_pages}
+
+
+def _pad_page_indices(indices: Sequence[int], max_length: int) -> list[int]:
+  """Pads `indices` to the next power of 2 (capped at `max_length`)."""
+  padded_length = min(1 << (len(indices) - 1).bit_length(), max_length)
+  return [*indices, *[indices[0]] * (padded_length - len(indices))]
+
+
 class ModelRunner:
   """Runs the transformer forward pass and samples tokens."""
 
@@ -455,13 +481,20 @@ class ModelRunner:
       self,
       transformer: nnx.Module,
       config: configs.ModelRunnerConfig,
+      cache_config: configs.CacheConfig,
+      cache_geometries: Mapping[str, datatypes.CacheGeometry],
   ):
-    """Initializes the runner.
+    """Initializes the runner and allocates physical KV cache buffers.
 
     Args:
       transformer: An instance of the transformer to run.
       config: The runner's configuration.
+      cache_config: The KV cache configuration.
+      cache_geometries: The KV cache geometries of the model.
     """
+    if not cache_geometries:
+      raise ValueError('At least one cache must be configured.')
+
     self._transformer_graphdef: graph.GraphDef[nnx.Module] = nnx.graphdef(
         transformer
     )
@@ -473,6 +506,9 @@ class ModelRunner:
 
     self._config = config
     self._rng = self._to_device(jax.random.PRNGKey(config.seed))
+    self._kv_caches, self._host_kv_caches = self._init_kv_caches(
+        cache_geometries, cache_config
+    )
 
     self._compiled_model_step_fn = jax.jit(
         self._model_step_fn,
@@ -487,6 +523,150 @@ class ModelRunner:
   @property
   def config(self) -> configs.ModelRunnerConfig:
     return self._config
+
+  @property
+  def kv_caches(self) -> Cache:
+    """The physical device KV cache buffers owned by this runner."""
+    return self._kv_caches
+
+  @property
+  def page_limits(self) -> Mapping[datatypes.CacheGeometry, tuple[int, int]]:
+    """Global `(num_device_pages, num_host_pages)` per cache geometry."""
+    return self._page_limits
+
+  def _init_kv_caches(
+      self,
+      cache_geometries: Mapping[str, datatypes.CacheGeometry],
+      cache_config: configs.CacheConfig,
+  ) -> tuple[Cache, dict[str, np.ndarray]]:
+    """Initializes the physical device KV cache buffers."""
+
+    with jax.set_mesh(self._config.mesh):
+      sharding = utils.derive_cache_sharding()
+      kv_shapes = {
+          geometry: utils.derive_kv_geometry(
+              cache_config, geometry.num_kv_heads, geometry.head_dim
+          )
+          for geometry in set(cache_geometries.values())
+      }
+      self._page_limits = utils.compute_page_limits(
+          cache_config, cache_geometries, kv_shapes, sharding
+      )
+
+      kv_caches: Cache = {}
+      host_kv_caches: dict[str, np.ndarray] = {}
+      for cache_name, geometry in cache_geometries.items():
+        num_global_pages, num_host_pages = self._page_limits[geometry]
+        page_shape = (
+            num_global_pages,
+            cache_config.page_size,
+            *kv_shapes[geometry],
+        )
+
+        kv_caches[cache_name] = jnp.zeros(
+            page_shape, dtype=cache_config.dtype, device=sharding
+        )
+        if num_host_pages > 0:
+          host_kv_caches[cache_name] = np.zeros(
+              (num_host_pages, cache_config.page_size, *kv_shapes[geometry]),
+              dtype=cache_config.dtype,
+          )
+    return kv_caches, host_kv_caches
+
+  def load_kv_pages(
+      self,
+      cache_names: Sequence[str],
+      host_idxs: Sequence[int],
+      device_idxs: Sequence[int],
+  ) -> None:
+    """Transfers physical KV cache pages from host RAM to device HBM."""
+    if len(host_idxs) != len(device_idxs):
+      raise ValueError(
+          f'Mismatched index lengths: {len(host_idxs)} host vs'
+          f' {len(device_idxs)} device.'
+      )
+
+    if not host_idxs:
+      return
+    for k in cache_names:
+      if k not in self._host_kv_caches:
+        raise ValueError(f'Host KV cache not allocated for {k!r}.')
+
+    device_pages = {k: self._kv_caches[k] for k in cache_names}
+    first_arr = device_pages[cache_names[0]]
+
+    max_length = first_arr.shape[0]
+    padded_host_idxs = _pad_page_indices(host_idxs, max_length)
+    padded_device_idxs = _pad_page_indices(device_idxs, max_length)
+    host_slices = {
+        k: self._host_kv_caches[k][padded_host_idxs] for k in cache_names
+    }
+
+    device_sharding = first_arr.sharding
+    if isinstance(device_sharding, jax.sharding.NamedSharding):
+      transferred_sharding: jax.sharding.Sharding = jax.sharding.NamedSharding(
+          device_sharding.mesh,
+          jax.sharding.PartitionSpec(None, *device_sharding.spec[1:]),
+      )
+    else:
+      transferred_sharding = device_sharding
+
+    device_slices = jax.device_put(host_slices, transferred_sharding)
+    device_indices_arr = jnp.array(padded_device_idxs, dtype=jnp.int32)
+    updated = _scatter_device_pages(
+        device_pages, device_indices_arr, device_slices
+    )
+
+    self._kv_caches.update(updated)
+
+  def offload_kv_pages(
+      self,
+      cache_names: Sequence[str],
+      device_idxs: Sequence[int],
+      host_idxs: Sequence[int],
+  ) -> None:
+    """Transfers physical KV cache pages from device HBM to host RAM."""
+    if len(device_idxs) != len(host_idxs):
+      raise ValueError(
+          f'Mismatched index lengths: {len(device_idxs)} device vs'
+          f' {len(host_idxs)} host.'
+      )
+    if not device_idxs:
+      return
+    for k in cache_names:
+      if k not in self._host_kv_caches:
+        raise ValueError(f'Host KV cache not allocated for {k!r}.')
+
+    device_pages = {k: self._kv_caches[k] for k in cache_names}
+    max_length = device_pages[cache_names[0]].shape[0]
+
+    padded_device_idxs = _pad_page_indices(device_idxs, max_length)
+    device_indices_arr = jnp.array(padded_device_idxs, dtype=jnp.int32)
+    device_slices = _get_device_slices(device_pages, device_indices_arr)
+    host_slices = jax.device_get(device_slices)
+
+    for k, host_slice in host_slices.items():
+      self._host_kv_caches[k][host_idxs] = host_slice[: len(device_idxs)]
+
+  def delete_kv_caches(self) -> None:
+    """Deletes the physical device KV cache buffers to free HBM."""
+    live_arrays = [
+        arr for arr in self._kv_caches.values() if not arr.is_deleted()
+    ]
+    if live_arrays:
+      jax.block_until_ready(live_arrays)
+      for arr in live_arrays:
+        arr.delete()
+
+  def reallocate_kv_caches(self) -> None:
+    """Reallocates physical device KV cache buffers if deleted."""
+    if not any(arr.is_deleted() for arr in self._kv_caches.values()):
+      return
+    reallocated: Cache = {
+        k: jnp.zeros(arr.shape, dtype=arr.dtype, device=arr.sharding)
+        for k, arr in self._kv_caches.items()
+    }
+    self._kv_caches.update(reallocated)
 
   def model_def_and_state(
       self,
@@ -947,18 +1127,17 @@ class ModelRunner:
 
   def execute_step(
       self,
-      cache: Cache,
       tokens: jax.Array,
       metadata: paged_attention.PagedAttnMetadata,
       sampling_params: Sequence[request_lib.SamplingParams],
-  ) -> tuple[ModelRunnerOutput, Cache]:
+  ) -> ModelRunnerOutput:
     """Runs model forward passes on a batch of requests, and samples tokens.
 
     Note: This function runs `num_scheduler_steps` forward passes, and samples
-    `num_scheduler_steps` tokens.
+    `num_scheduler_steps` tokens, reading and updating `self.kv_caches` in
+    place.
 
     Args:
-      cache: The physical KV cache pages to read and write.
       tokens: `[num_groups, tokens_per_group]` array of tokens for the batch,
         where each row is a DP group's padded ragged token array.
       metadata: Ragged execution metadata for the attention kernel.
@@ -966,11 +1145,8 @@ class ModelRunner:
         order.
 
     Returns:
-      A tuple of:
-        - output: Each step's sampled tokens, with their logits, logprobs and
-          most likely tokens, as `[num_rows, num_scheduler_steps, ...]`
-          arrays.
-        - updated cache: The updated KV cache pages.
+      Each step's sampled tokens, with their logits, logprobs and most likely
+      tokens, as `[num_rows, num_scheduler_steps, ...]` arrays.
 
     Raises:
       ValueError: If `sampling_params` does not hold one entry per scheduled
@@ -997,9 +1173,9 @@ class ModelRunner:
     ))
 
     with jax.set_mesh(config.mesh):
-      output, cache, self._rng = self._compiled_model_step_fn(
+      output, self._kv_caches, self._rng = self._compiled_model_step_fn(
           self._flattened_transformer_state,
-          cache,
+          self._kv_caches,
           tokens,
           device_metadata,
           sampling_metadata,
@@ -1021,14 +1197,16 @@ class ModelRunner:
 
       decode_output = None
       if num_decode_steps:
-        decode_output, cache, self._rng = self._compiled_decode_loop_fn(
-            self._flattened_transformer_state,
-            cache,
-            output.sampled_tokens,
-            dataclasses.replace(device_metadata, decode_only=True),
-            sampling_metadata,
-            self._rng,
-            num_steps=num_decode_steps,
+        decode_output, self._kv_caches, self._rng = (
+            self._compiled_decode_loop_fn(
+                self._flattened_transformer_state,
+                self._kv_caches,
+                output.sampled_tokens,
+                dataclasses.replace(device_metadata, decode_only=True),
+                sampling_metadata,
+                self._rng,
+                num_steps=num_decode_steps,
+            )
         )
 
-    return _stack_steps(output, decode_output, num_steps=num_steps), cache
+    return _stack_steps(output, decode_output, num_steps=num_steps)
