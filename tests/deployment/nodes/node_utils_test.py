@@ -553,7 +553,7 @@ class SetupOtelMetricsTest(absltest.TestCase):
     self.assertTrue(
         any(
             "builder/dash-99;filters=type:mlabel,key:tunix_run_id,"
-            "val:run_a%5C%2Cb%5C%2Bc?project=proj-1"
+            "val:run_a%5C%2Cb%5C%2Bc,var:tunix_run_id?project=proj-1"
             in msg
             for msg in logs.output
         ),

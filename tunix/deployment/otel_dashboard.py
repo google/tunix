@@ -53,7 +53,8 @@ from tunix.rl.common import otel_registry
 DEFAULT_DISPLAY_NAME = "Tunix RL: streaming OTel metrics"
 METRIC_PREFIX = "workload.googleapis.com"
 ALIGNMENT_PERIOD = "60s"
-RUN_ID_LABEL = "metric.label.tunix_run_id"
+RUN_ID_TEMPLATE_VAR = "tunix_run_id"
+RUN_ID_LABEL = f"metric.label.{RUN_ID_TEMPLATE_VAR}"
 DASHBOARD_REV_LABEL = "tunix_dashboard_rev"
 EVENT_LOG_NAME = "tunix-rl-events"
 EVENT_LOG_RUN_ID_LABEL = "tunix.run_id"
@@ -85,9 +86,23 @@ JsonObject = dict[str, object]
 EnsureAction = Literal["created", "reused", "updated"]
 
 
+_PROMQL_MONITORED_RESOURCES: tuple[str, ...] = (
+    "gce_instance",
+    "k8s_cluster",
+    "k8s_pod",
+    "k8s_container",
+    "generic_node",
+    "generic_task",
+)
+
+
+PromqlFn = Literal["rate", "avg_over_time"]
+PromqlAgg = Literal["sum", "avg"]
+
+
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Chart:
-  """One aggregated Cloud Monitoring chart."""
+  """One aggregated Cloud Monitoring `timeSeriesFilter` chart."""
 
   title: str
   kind: Kind
@@ -99,8 +114,97 @@ class Chart:
   plot_type: PlotType = "LINE"
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class RatioChart:
+  """One derived Cloud Monitoring PromQL ratio chart."""
+
+  title: str
+  metric: str
+  denominator_metric: str
+  y_label: str
+  plot_type: PlotType = "LINE"
+  group_by: tuple[str, ...] = ()
+  numerator_fn: PromqlFn = "rate"
+  numerator_agg: PromqlAgg = "sum"
+  numerator_matchers: tuple[tuple[str, str], ...] = ()
+  denominator_fn: PromqlFn = "avg_over_time"
+  denominator_agg: PromqlAgg = "avg"
+  denominator_matchers: tuple[tuple[str, str], ...] = ()
+
+
+DashboardChart = Chart | RatioChart
+
+
 def _metric_label(field: str) -> str:
   return field if field.startswith("metric.label.") else f"metric.label.{field}"
+
+
+def _quote(value: str) -> str:
+  return json.dumps(value)
+
+
+def _per_chip_chart(
+    spec: otel_registry.InstrumentSpec,
+    *,
+    title_suffix: str = "tok/s/chip",
+    matchers: tuple[tuple[str, str], ...] = (),
+    keep_group_by: bool = False,
+) -> RatioChart:
+  """Derives a per-active-chip throughput PromQL ratio chart from a counter."""
+  return RatioChart(
+      title=f"{spec.name} ({title_suffix})",
+      metric=spec.name,
+      denominator_metric=otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name,
+      group_by=spec.group_by if keep_group_by else (),
+      y_label="tokens/s/chip",
+      plot_type=spec.plot_type if keep_group_by else "LINE",
+      numerator_matchers=matchers,
+      denominator_matchers=(("role", spec.role), ("status", "active")),
+  )
+
+
+# Derived ratio charts use PromQL `or`-unions across monitored resources
+# instead of `timeSeriesFilterRatio`, because `timeSeriesFilterRatio` fails at
+# query time whenever numerator and denominator have been ingested on different
+# sets of monitored resource types in the project (for example `gce_instance` +
+# `k8s_cluster` vs `k8s_cluster` only). `avg_over_time` + `avg by` averages
+# identical Orchestrator chip totals across any mid-bucket restart,
+# `status="active"` excludes unpromoted `pending_weight_sync` workers, and
+# `> 0` drops 0-denominator points cleanly. Because Cloud Monitoring's frontend
+# PromQL filter parser does not recognize binary `or`, shared (`run_id=None`)
+# dashboards bind `tunix_run_id` as a template variable (`${tunix_run_id}`) in
+# both PromQL selectors and `timeSeriesFilter` clauses; `[${__interval}]` with
+# `minAlignmentPeriod` scales range windows with the chart step on wide views.
+_DERIVED_RATIO_CHARTS_BY_ROLE: Mapping[
+    otel_registry.Role, tuple[RatioChart, ...]
+] = {
+    "rollout": (
+        _per_chip_chart(
+            otel_registry.ROLLOUT_PREFILL_TOKENS_TOTAL_SPEC,
+            keep_group_by=True,
+        ),
+        _per_chip_chart(otel_registry.ROLLOUT_DECODE_TOKENS_TOTAL_SPEC),
+    ),
+    "trainer": (
+        _per_chip_chart(
+            otel_registry.TRAINER_TOKENS_PROCESSED_SPEC,
+            title_suffix="valid tok/s/chip",
+            matchers=(("token_type", "valid"),),
+        ),
+        RatioChart(
+            title=(
+                f"{otel_registry.TRAINER_TOKENS_PROCESSED_SPEC.name}"
+                " (padding ratio)"
+            ),
+            metric=otel_registry.TRAINER_TOKENS_PROCESSED_SPEC.name,
+            denominator_metric=otel_registry.TRAINER_TOKENS_PROCESSED_SPEC.name,
+            y_label="ratio",
+            numerator_matchers=(("token_type", "padded"),),
+            denominator_fn="rate",
+            denominator_agg="sum",
+        ),
+    ),
+}
 
 
 def charts_from_spec(spec: otel_registry.InstrumentSpec) -> tuple[Chart, ...]:
@@ -129,19 +233,25 @@ def charts_from_spec(spec: otel_registry.InstrumentSpec) -> tuple[Chart, ...]:
 
 def charts_by_role(
     specs: Sequence[otel_registry.InstrumentSpec] | None = None,
-) -> tuple[tuple[str, tuple[Chart, ...]], ...]:
+) -> tuple[tuple[str, tuple[DashboardChart, ...]], ...]:
   """Builds `(section_title, charts)` sections automatically by role."""
-  sections: list[tuple[str, tuple[Chart, ...]]] = []
-  for role, role_specs in otel_registry.specs_by_role(specs).items():
-    role_charts: list[Chart] = []
+  by_role = otel_registry.specs_by_role(specs)
+  present_metrics: set[str] = set()
+  for role_specs in by_role.values():
+    present_metrics.update(spec.name for spec in role_specs)
+  sections: list[tuple[str, tuple[DashboardChart, ...]]] = []
+  for role, role_specs in by_role.items():
+    role_charts: list[DashboardChart] = []
     for spec in role_specs:
       role_charts.extend(charts_from_spec(spec))
+    for derived in _DERIVED_RATIO_CHARTS_BY_ROLE.get(role, ()):
+      if (
+          derived.metric in present_metrics
+          and derived.denominator_metric in present_metrics
+      ):
+        role_charts.append(derived)
     sections.append((otel_registry.role_title(role), tuple(role_charts)))
   return tuple(sections)
-
-
-def _quote(value: str) -> str:
-  return json.dumps(value)
 
 
 def label_value(raw: str) -> str:
@@ -150,12 +260,68 @@ def label_value(raw: str) -> str:
   return cleaned[:_LABEL_VALUE_MAX_LEN] or "unknown"
 
 
-def _dataset(chart: Chart, *, run_id: str | None) -> JsonObject:
+def _promql_union(
+    metric: str,
+    *,
+    fn: PromqlFn,
+    matchers: Sequence[tuple[str, str]],
+    run_id: str | None,
+) -> str:
+  """Builds a PromQL `or`-union across Tunix monitored resource types."""
+  prom_name = (
+      f"{METRIC_PREFIX.replace('.', '_')}:"
+      f"{metric.replace('.', '_').replace('/', '_')}"
+  )
+  extra = [f"{k}={_quote(v)}" for k, v in matchers]
+  if run_id:
+    extra.append(f"{RUN_ID_TEMPLATE_VAR}={_quote(run_id)}")
+  else:
+    extra.append(f"${{{RUN_ID_TEMPLATE_VAR}}}")
+  branches: list[str] = []
+  for resource in _PROMQL_MONITORED_RESOURCES:
+    labels = ", ".join((f"monitored_resource={_quote(resource)}", *extra))
+    branches.append(f"{fn}({prom_name}{{{labels}}}[${{__interval}}])")
+  return " or ".join(branches)
+
+
+def _promql_ratio(chart: RatioChart, *, run_id: str | None) -> str:
+  """Builds a resource-agnostic PromQL ratio query for a derived ratio chart."""
+  run_by = () if run_id else (RUN_ID_TEMPLATE_VAR,)
+  num_by = (*run_by, *chart.group_by)
+  num_clause = f" by ({', '.join(num_by)})" if num_by else ""
+  denom_clause = f" by ({', '.join(run_by)})" if run_by else ""
+  numerator = (
+      f"{chart.numerator_agg}{num_clause} ("
+      f"{_promql_union(chart.metric, fn=chart.numerator_fn, matchers=chart.numerator_matchers, run_id=run_id)}"
+      ")"
+  )
+  denominator = (
+      f"{chart.denominator_agg}{denom_clause} ("
+      f"{_promql_union(chart.denominator_metric, fn=chart.denominator_fn, matchers=chart.denominator_matchers, run_id=run_id)}"
+      ") > 0"
+  )
+  join = (
+      f" / on ({', '.join(run_by)}) group_left() " if chart.group_by else " / "
+  )
+  return f"{numerator}{join}({denominator})"
+
+
+def _dataset(chart: DashboardChart, *, run_id: str | None) -> JsonObject:
   """Builds the `xyChart.dataSets` entry for `chart`."""
+  if isinstance(chart, RatioChart):
+    return {
+        "plotType": chart.plot_type,
+        "minAlignmentPeriod": ALIGNMENT_PERIOD,
+        "timeSeriesQuery": {
+            "prometheusQuery": _promql_ratio(chart, run_id=run_id),
+        },
+    }
   metric_type = f"{METRIC_PREFIX}/{chart.metric}"
   clauses = [f"metric.type={_quote(metric_type)}"]
   if run_id:
     clauses.append(f"{RUN_ID_LABEL}={_quote(run_id)}")
+  else:
+    clauses.append(f"${{{RUN_ID_TEMPLATE_VAR}}}")
   group_by = list(chart.group_by)
   if not run_id and RUN_ID_LABEL not in group_by:
     group_by = [RUN_ID_LABEL, *group_by]
@@ -177,7 +343,7 @@ def _dataset(chart: Chart, *, run_id: str | None) -> JsonObject:
   }
 
 
-def xy_chart_widget(chart: Chart, *, run_id: str | None) -> JsonObject:
+def xy_chart_widget(chart: DashboardChart, *, run_id: str | None) -> JsonObject:
   """Renders `chart` as a Cloud Monitoring `Widget` dict."""
   return {
       "title": chart.title,
@@ -234,7 +400,7 @@ def _append_section_tiles(
     *,
     y: int,
     title: str,
-    charts: Sequence[Chart],
+    charts: Sequence[DashboardChart],
     run_id: str | None,
 ) -> int:
   """Appends a section header and two-column chart tiles, returning next `y`."""
@@ -308,7 +474,8 @@ def render_dashboard(
   if not run_id:
     dashboard_filters.append({
         "filterType": "METRIC_LABEL",
-        "labelKey": "tunix_run_id",
+        "labelKey": RUN_ID_TEMPLATE_VAR,
+        "templateVariable": RUN_ID_TEMPLATE_VAR,
     })
   mosaic_layout: JsonObject = {"columns": _COLUMNS, "tiles": tiles}
   labels = {

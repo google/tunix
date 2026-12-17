@@ -172,7 +172,23 @@ def dashboard_url(
     project: str,
     run_id: str | None = None,
 ) -> str:
-  """Builds a Cloud Monitoring dashboard URL, optionally filtered to `run_id`."""
+  """Builds a Cloud Monitoring dashboard URL, optionally filtered to `run_id`.
+
+  When `run_id` is set, the URL binds `var:tunix_run_id` to match the
+  `templateVariable: "tunix_run_id"` dashboard filter rendered by
+  `otel_dashboard.py`. Pinned custom or pre-existing dashboards passed via
+  `otel_config.dashboard_id` (where `--ensure` is skipped) must define
+  `templateVariable: "tunix_run_id"` and `${tunix_run_id}` references—or be
+  refreshed with `otel_dashboard --ensure`—for the URL filter to apply.
+
+  Args:
+    dashboard_id: Cloud Monitoring dashboard ID.
+    project: Target GCP project ID.
+    run_id: Optional `tunix_run_id` filter value; omit for an unfiltered URL.
+
+  Returns:
+    The formatted Cloud Monitoring dashboard builder URL.
+  """
   base = (
       "https://console.cloud.google.com/monitoring/dashboards/builder/"
       + urllib.parse.quote(dashboard_id, safe="")
@@ -182,7 +198,10 @@ def dashboard_url(
         run_id.replace("\\", "\\\\").replace(",", "\\,").replace("+", "\\+")
     )
     encoded_run = urllib.parse.quote(escaped, safe="-._~")
-    base += f";filters=type:mlabel,key:tunix_run_id,val:{encoded_run}"
+    base += (
+        f";filters=type:mlabel,key:tunix_run_id,val:{encoded_run}"
+        ",var:tunix_run_id"
+    )
   return base + "?project=" + urllib.parse.quote(project, safe="")
 
 

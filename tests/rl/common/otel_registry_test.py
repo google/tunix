@@ -104,6 +104,7 @@ class OtelRegistryTest(absltest.TestCase):
         ),
         "https://console.cloud.google.com/monitoring/dashboards/builder/dash-1"
         ";filters=type:mlabel,key:tunix_run_id,val:r%5C%2Ca%5C%2Bb"
+        ",var:tunix_run_id"
         "?project=proj-1",
     )
 

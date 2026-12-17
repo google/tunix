@@ -1423,7 +1423,8 @@ class LaunchScriptsTest(absltest.TestCase):
     self.assertIn(
         "[launcher] OTel dashboard:"
         " https://console.cloud.google.com/monitoring/dashboards/builder/shared-42"
-        ";filters=type:mlabel,key:tunix_run_id,val:run_auto_1?project=proj-auto",
+        ";filters=type:mlabel,key:tunix_run_id,val:run_auto_1"
+        ",var:tunix_run_id?project=proj-auto",
         res.stderr,
     )
     self.assertNotIn("otel_config.dashboard_id=", kubectl_log.read_text())
