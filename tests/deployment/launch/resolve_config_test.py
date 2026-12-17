@@ -4716,54 +4716,38 @@ class EvalRunTest(parameterized.TestCase):
         evaluation.config["weight_sync_config"]["in_flight_weight_updates"]
     )
 
-  @parameterized.named_parameters(
-      (
-          "multihost_env",
-          ["cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND=ray"],
-          "TPU_MULTIHOST_BACKEND.*not yet validated",
-      ),
-      (
-          "ray_template",
-          [
-              "cluster_config.target=k8s",
-              "cluster_config.k8s.rollout.jobset_yaml="
-              "leaderworkerset.mcjax.ray.yaml",
-          ],
-          "Ray rollout template",
-      ),
-      (
-          "vllm_multihost_env",
-          [
-              "rollout_engine=vllm",
-              "cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND=ray",
-          ],
-          "TPU_MULTIHOST_BACKEND.*not yet validated",
-      ),
-      (
-          "vllm_ray_template",
-          [
-              "rollout_engine=vllm",
+  @parameterized.product(
+      rollout_engine=("inprocess_vllm", "vllm"),
+      overrides=(
+          ("cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND=ray",),
+          (
               "cluster_config.target=k8s",
               (
                   "cluster_config.k8s.rollout.jobset_yaml="
                   "leaderworkerset.mcjax.ray.yaml"
               ),
-          ],
-          "Ray rollout template",
+          ),
+          (
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+          ),
       ),
   )
-  def test_checkpoint_eval_rejects_a_ray_multihost_rollout(
-      self, overrides, message
+  def test_checkpoint_eval_accepts_a_ray_multihost_rollout(
+      self, rollout_engine, overrides
   ):
-    with self.assertRaisesRegex(
-        ValueError, f"eval_config.checkpoint_step does not support .*{message}"
-    ):
-      resolve_config.initialize([
-          *_MAXTEXT_TRAINING_OVERRIDES,
-          *overrides,
-          "run_mode=eval",
-          *_CHECKPOINT,
-      ])
+    hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        f"rollout_engine={rollout_engine}",
+        *overrides,
+        "run_mode=eval",
+        *_CHECKPOINT,
+    ])
+    self.assertEqual(
+        resolve_config.eval_checkpoint_path(hp), "/runs/1/checkpoints/20"
+    )
+    self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
+    self.assertIs(hp.config["vllm_config"]["init_with_random_weights"], False)
 
   def test_eval_rollouts_sample_at_the_eval_temperature(self):
     overrides = [

@@ -314,9 +314,8 @@ def _validate_rollout_config(hp: resolve_config.DistHyperParameters) -> None:
   Raises:
     ValueError: On a non-positive episode timeout, a `lora_config` without
       `rank`, invalid `vllm_config.engine_kwargs`, an unsupported model-family
-      vLLM sampler combination, a setting the configured `rollout_engine`
-      would silently ignore, or an evaluation checkpoint with
-      `TPU_MULTIHOST_BACKEND` set. The typed `vllm_config` routed-experts and
+      vLLM sampler combination, or a setting the configured `rollout_engine`
+      would silently ignore. The typed `vllm_config` routed-experts and
       detokenize settings are validated by `DistHyperParameters`.
     TypeError: If `chat_parser_config.reasoning_effort` is neither a string nor
       None.
@@ -341,16 +340,6 @@ def _validate_rollout_config(hp: resolve_config.DistHyperParameters) -> None:
         f" rollout_engine: {rollout_engine!r}."
     )
   _validate_vllm_model_config(hp)
-  if resolve_config.eval_checkpoint_path(hp) is not None:
-    # `resolve_config` rejects the Ray backend it can see in the config; this
-    # catches one set in the worker's own environment.
-    multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
-    if multihost_backend:
-      raise ValueError(
-          "Loading an evaluation checkpoint does not support"
-          f" TPU_MULTIHOST_BACKEND={multihost_backend!r}: Ray multi-host"
-          " scanned checkpoint loading is not yet validated."
-      )
 
 
 def _chat_parser_for(

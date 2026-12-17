@@ -1358,17 +1358,32 @@ class EvalCheckpointConfigTest(absltest.TestCase):
         maxtext_config["load_scanned_parameters_path"], "/runs/1/checkpoints/20"
     )
 
-  def test_rejects_a_ray_multihost_worker(self):
-    for extra_argv in ((), ("rollout_engine=vllm",)):
-      with self.subTest(extra_argv=extra_argv):
-        hp = _hp(*_EVAL_CHECKPOINT_ARGV, *extra_argv)
-        with mock.patch.dict(os.environ, {"TPU_MULTIHOST_BACKEND": "ray"}):
-          with self.assertRaisesRegex(
-              ValueError, "does not support TPU_MULTIHOST_BACKEND='ray'"
-          ):
-            rollout._validate_rollout_config(hp)
+  def test_accepts_a_ray_multihost_worker(self):
     with mock.patch.dict(os.environ, {"TPU_MULTIHOST_BACKEND": "ray"}):
-      rollout._validate_rollout_config(_hp(*_MAXTEXT_ROLLOUT_ARGV))
+      for extra_argv in ((), ("rollout_engine=vllm",)):
+        with self.subTest(extra_argv=extra_argv):
+          rollout._validate_rollout_config(
+              _hp(*_EVAL_CHECKPOINT_ARGV, *extra_argv)
+          )
+      hp = _hp(*_EVAL_CHECKPOINT_ARGV)
+      config = _inprocess_vllm_rollout_config(*_EVAL_CHECKPOINT_ARGV)
+      with (
+          mock.patch.object(rollout, "_import_vllm_sampler"),
+          mock.patch.object(
+              rollout.node_utils, "create_mesh"
+          ) as mock_create_mesh,
+          mock.patch(
+              "tunix.rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler"
+          ) as mock_sampler_cls,
+      ):
+        rollout._create_inprocess_vllm_sampler(
+            hp, "rollout-0", mock.MagicMock(), config
+        )
+      mock_create_mesh.assert_not_called()
+      kwargs = mock_sampler_cls.call_args.kwargs
+      self.assertIsNone(kwargs["mesh"])
+      self.assertIsNone(kwargs["raiden_sync_delegate"])
+      self.assertIs(kwargs["config"], config)
 
   def test_eval_checkpoint_forbids_override_and_omits_when_unset(self):
     for engine in ("vllm", "inprocess_vllm"):

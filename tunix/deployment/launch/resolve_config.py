@@ -2961,14 +2961,6 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
           " Leave eval_config.checkpoint_dir and eval_config.checkpoint_step"
           " unset to evaluate the weights the rollout workers start with."
       )
-    # Ray multi-host scanned checkpoint loading is not yet validated.
-    _reject_ray_multihost_rollout(
-        hp,
-        "eval_config.checkpoint_step",
-        reason=(
-            "Ray multi-host scanned checkpoint loading is not yet validated."
-        ),
-    )
   elif (
       maxtext_rollout
       and rollout_engine != "vanilla"
