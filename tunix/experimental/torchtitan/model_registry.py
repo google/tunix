@@ -22,9 +22,9 @@ from typing import Final
 
 from etils import epath
 from torchtitan.experiments.tpu import qwen3 as tpu_qwen3
-from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.rope import RoPE
 from torchtitan.protocols.model import BaseModel
+from torchtitan.protocols.model_spec import ModelSpec
 
 _QWEN3_FLAVOR_MAP: Final[dict[str, str]] = {
     **{k.lower().replace("_", "-"): k for k in tpu_qwen3.qwen3_configs},
@@ -114,20 +114,20 @@ def resolve_model_name_and_flavor(
   )
 
 
-def resolve_model_config(
+def resolve_model_spec(
     model_name: str,
     flavor: str,
     *,
     attn_backend: str = "sdpa",
     max_context_length: int = 0,
     hf_assets_path: str = "",
-) -> Decoder.Config:
-  """Resolves and configures a model config for the given model_name and flavor."""
+) -> ModelSpec:
+  """Resolves and configures a ModelSpec for the given model_name and flavor."""
   canonical_name, canonical_flavor = resolve_model_name_and_flavor(
       model_name, explicit_flavor=flavor
   )
   if canonical_name == "qwen3":
-    model_config = tpu_qwen3.model_registry(
+    model_spec = tpu_qwen3.model_registry(
         canonical_flavor, attn_backend=attn_backend
     )
   else:
@@ -138,11 +138,11 @@ def resolve_model_config(
     if cfg_file.exists():
       hf_cfg = json.loads(cfg_file.read_text())
       if "tie_word_embeddings" in hf_cfg and isinstance(
-          model_config, tpu_qwen3.Qwen3Model.Config
+          model_spec.model, tpu_qwen3.Qwen3Model.Config
       ):
-        model_config.enable_weight_tying = bool(
+        model_spec.model.enable_weight_tying = bool(
             hf_cfg["tie_word_embeddings"]
         )
 
-  fit_rope_to_context(model_config, max_context_length)
-  return model_config
+  fit_rope_to_context(model_spec.model, max_context_length)
+  return model_spec

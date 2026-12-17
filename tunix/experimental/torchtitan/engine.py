@@ -454,7 +454,7 @@ class TorchTitanEngine:
     model_name, flavor = model_registry.resolve_model_name_and_flavor(
         config.model_name, config.flavor
     )
-    self.model_config = model_registry.resolve_model_config(
+    self.model_spec = model_registry.resolve_model_spec(
         model_name,
         flavor,
         attn_backend="sdpa",
@@ -463,22 +463,21 @@ class TorchTitanEngine:
     )
     if (
         effective_max_context_length > 0
-        and effective_max_context_length > self.model_config.max_context_length
+        and effective_max_context_length > self.model_spec.max_context_length
     ):
       raise ValueError(
           f"Effective max_context_length ({effective_max_context_length})"
-          " exceeds model_config.max_context_length"
-          f" ({self.model_config.max_context_length}) for"
+          " exceeds model_spec.max_context_length"
+          f" ({self.model_spec.max_context_length}) for"
           f" {model_name}/{flavor}."
       )
 
     if model is not None:
       self.model = model
       self.model.to(self.master_dtype)
-      model_cfg = getattr(model, "config", self.model_config)
-      adapter_cls = getattr(type(self.model), "state_dict_adapter_cls", None)
-      if adapter_cls is not None:
-        self.state_dict_adapter = adapter_cls(
+      model_cfg = getattr(model, "config", self.model_spec.model)
+      if self.model_spec.state_dict_adapter is not None:
+        self.state_dict_adapter = self.model_spec.state_dict_adapter(
             model_cfg, config.hf_assets_path or None
         )
       else:
@@ -490,7 +489,7 @@ class TorchTitanEngine:
     else:
       if is_sharded:
         with torch.device("meta"):
-          built_model = self.model_config.build()
+          built_model = self.model_spec.model.build()
         if not isinstance(built_model, Decoder):
           raise TypeError(
               "Expected Decoder model for SimpleFSDP sharding, got"
@@ -512,7 +511,7 @@ class TorchTitanEngine:
           self.model.to(self.master_dtype)
         _retie_embeddings_if_needed(self.model)
       else:
-        self.model = self.model_config.build().to(
+        self.model = self.model_spec.model.build().to(
             device=self.device, dtype=self.master_dtype
         )
         self.model = self._apply_model_transforms(
@@ -520,10 +519,9 @@ class TorchTitanEngine:
         )
         _retie_embeddings_if_needed(self.model)
 
-      adapter_cls = getattr(type(self.model), "state_dict_adapter_cls", None)
-      if adapter_cls is not None:
-        self.state_dict_adapter = adapter_cls(
-            self.model_config, config.hf_assets_path or None
+      if self.model_spec.state_dict_adapter is not None:
+        self.state_dict_adapter = self.model_spec.state_dict_adapter(
+            self.model_spec.model, config.hf_assets_path or None
         )
       else:
         self.state_dict_adapter = None

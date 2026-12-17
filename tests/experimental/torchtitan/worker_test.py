@@ -967,14 +967,14 @@ def _run_fused_is_tombstone_worker_process(
 
 def _create_qwen3_hf_dir(hf_dir: str, *, tie_word_embeddings: bool) -> None:
   """Writes a deterministic Qwen3 debugmodel safetensors + config.json."""
-  model_cfg = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
-  model_cfg.enable_weight_tying = tie_word_embeddings
-  dummy_model = model_cfg.build().to(torch.float32)
+  model_spec = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
+  model_spec.model.enable_weight_tying = tie_word_embeddings
+  dummy_model = model_spec.model.build().to(torch.float32)
   torch.manual_seed(42)
   with torch.no_grad():
     for p in dummy_model.parameters():
       p.data.normal_(0.0, 0.02)
-  adapter = Qwen3StateDictAdapter(model_cfg, None)
+  adapter = Qwen3StateDictAdapter(model_spec.model, None)
   hf_sd = adapter.to_hf(dummy_model.state_dict())
   safetensors.torch.save_file(hf_sd, os.path.join(hf_dir, "model.safetensors"))
   with open(os.path.join(hf_dir, "config.json"), "w") as f:
@@ -1301,14 +1301,14 @@ class TorchTitanWorkerTest(absltest.TestCase):
     super().setUp()
     self.temp_dir = self.create_tempdir().full_path
     # Prepare HF weights
-    model_cfg = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
-    model_cfg.enable_weight_tying = False
-    dummy_model = model_cfg.build().to(torch.float32)
+    model_spec = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
+    model_spec.model.enable_weight_tying = False
+    dummy_model = model_spec.model.build().to(torch.float32)
     torch.manual_seed(42)
     with torch.no_grad():
       for p in dummy_model.parameters():
         p.data.normal_(0.0, 0.02)
-    adapter = Qwen3StateDictAdapter(model_cfg, None)
+    adapter = Qwen3StateDictAdapter(model_spec.model, None)
     hf_sd = adapter.to_hf(dummy_model.state_dict())
     safetensors.torch.save_file(
         hf_sd, os.path.join(self.temp_dir, "model.safetensors")
@@ -4962,7 +4962,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
     with self.assertRaisesRegex(
         ValueError,
         r"Effective max_context_length \(4224\) exceeds"
-        r" model_config\.max_context_length \(4096\)",
+        r" model_spec\.max_context_length \(4096\)",
     ):
       TorchTitanEngine(
           config=dataclasses.replace(
@@ -4994,8 +4994,8 @@ class TorchTitanWorkerTest(absltest.TestCase):
               device=tpu_dev,
           )
 
-    custom_cfg = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
-    custom_model = custom_cfg.build().to(torch.float32)
+    custom_spec = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
+    custom_model = custom_spec.model.build().to(torch.float32)
     with mock.patch.object(
         tpu_workarounds, "use_tokamax_splash_attention_patch", autospec=True
     ):
@@ -5015,9 +5015,9 @@ class TorchTitanWorkerTest(absltest.TestCase):
           model=custom_model,
           device=tpu_dev,
       )
-      assert isinstance(engine_splash.model_config, Decoder.Config)
+      assert isinstance(engine_splash.model_spec.model, Decoder.Config)
       self.assertEqual(
-          engine_splash.model_config.layers[
+          engine_splash.model_spec.model.layers[
               0
           ].attention.rope.max_context_length,
           5120,
@@ -5038,7 +5038,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
               use_flash_attention=True,
               flash_attention_block_size=1024,
           ),
-          model=custom_cfg.build().to(torch.float32),
+          model=custom_spec.model.build().to(torch.float32),
           device=tpu_dev,
       )
       self.assertEqual(
@@ -5046,8 +5046,8 @@ class TorchTitanWorkerTest(absltest.TestCase):
       )
 
   def test_simulated_tpu_transform_order_splash_compile_ac_simple_fsdp(self):
-    custom_cfg = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
-    debug_model = custom_cfg.build().to(torch.float32)
+    custom_spec = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
+    debug_model = custom_spec.model.build().to(torch.float32)
     num_layers = len(debug_model.layers)
     tpu_dev = cast(torch.device, mock.Mock(spec=torch.device, type="tpu"))
     mock_mesh = mock.Mock(spec=DeviceMesh)
@@ -5168,7 +5168,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
 
         moe_stub = MoE.__new__(MoE)
         torch.nn.Module.__init__(moe_stub)
-        moe_model = custom_cfg.build().to(torch.float32)
+        moe_model = custom_spec.model.build().to(torch.float32)
         self.assertGreaterEqual(len(moe_model.layers), 2)
         moe_layer = moe_model.layers["0"]
         moe_layer.add_module("test_moe", moe_stub)
