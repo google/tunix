@@ -109,7 +109,6 @@ class SamplerTurnExecutor:
       partial_rollout: bool = False,
       route_key: str | None = None,
       clock: Callable[[], float] | None = None,
-      on_policy_version: Callable[[int], None] | None = None,
   ) -> None:
     """Initializes the per-episode sampler turn executor.
 
@@ -131,15 +130,12 @@ class SamplerTurnExecutor:
         both `sampler_time_s` (around `await sampler.sample(...)`) and
         `pause_wait_s` (around `wait_unpaused()`). Defaults to
         `time.perf_counter()` resolved per call.
-      on_policy_version: Optional callback invoked with the resolved start-of-
-        turn `policy_version` immediately before `await sampler.sample(...)`.
 
     Raises:
       ValueError: If `traj_id` or `route_key` is empty/non-str, `sampler` is
         `None`, or `target_policy_version` is negative/non-int.
       TypeError: If `partial_rollout` is not a `bool`, or any provided callable
-        hook (`policy_version_fn`, `clock`, `on_policy_version`) is not
-        callable.
+        hook (`policy_version_fn`, `clock`) is not callable.
     """
     _validate_non_empty_str(traj_id, "traj_id")
     if sampler is None:
@@ -162,11 +158,6 @@ class SamplerTurnExecutor:
       raise TypeError(
           f"clock must be callable or None, got {type(clock).__name__}."
       )
-    if on_policy_version is not None and not callable(on_policy_version):
-      raise TypeError(
-          "on_policy_version must be callable or None, got"
-          f" {type(on_policy_version).__name__}."
-      )
 
     self._traj_id = traj_id
     self._sampler = sampler
@@ -176,7 +167,6 @@ class SamplerTurnExecutor:
     self._route_key = route_key
     self._episode_cache_salt: str | None = None
     self._clock = clock
-    self._on_policy_version = on_policy_version
 
     self._unpaused = asyncio.Event()
     self._unpaused.set()
@@ -396,6 +386,7 @@ class SamplerTurnExecutor:
       attempt: IntLike = 0,
       request_id: str | None = None,
       routed_experts_prompt_start: IntLike = 0,
+      on_policy_version: Callable[[int], None] | None = None,
   ) -> SamplerTurnResult:
     """Executes one sampler turn through the pause gate with phase & time tracking.
 
@@ -412,6 +403,8 @@ class SamplerTurnExecutor:
         exclusive with `turn_idx` and non-zero `attempt`).
       routed_experts_prompt_start: Non-negative prompt token offset for delta
         MoE router-replay capture.
+      on_policy_version: Optional callback invoked with the resolved start-of-
+        turn `policy_version` immediately before `await sampler.sample(...)`.
 
     Returns:
       A frozen `SamplerTurnResult` carrying the `SamplingResponse`, active
@@ -424,11 +417,17 @@ class SamplerTurnExecutor:
       ValueError: If any numeric/string argument fails boundary validation, if
         both `request_id` and `turn_idx`/`attempt` are specified, or if
         `policy_version_fn()` returns a negative integer.
-      TypeError: If `policy_version_fn()` returns a non-integer, or if
-        `sampler.sample()` does not return a `SamplingResponse`.
+      TypeError: If `on_policy_version` is not callable or `None`, if
+        `policy_version_fn()` returns a non-integer, or if `sampler.sample()`
+        does not return a `SamplingResponse`.
       RuntimeError: If called concurrently while another `sample_turn()` is
         already active on this executor.
     """
+    if on_policy_version is not None and not callable(on_policy_version):
+      raise TypeError(
+          "on_policy_version must be callable or None, got"
+          f" {type(on_policy_version).__name__}."
+      )
     resolved_max_tokens = (
         _validate_int_bound(max_tokens, name="max_tokens", min_value=1)
         if max_tokens is not None
@@ -457,8 +456,8 @@ class SamplerTurnExecutor:
       await self.wait_unpaused()
 
       turn_policy_version = self._resolve_policy_version()
-      if self._on_policy_version is not None:
-        self._on_policy_version(turn_policy_version)
+      if on_policy_version is not None:
+        on_policy_version(turn_policy_version)
       resolved_cache_salt = self._resolve_cache_salt(turn_policy_version)
       effective_request_id = self._allocate_request_id(
           turn_idx=resolved_turn_idx,

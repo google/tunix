@@ -189,12 +189,6 @@ class SamplerTurnExecutorValidationTest(parameterized.TestCase):
           sampler=sampler,
           clock=123,  # pyrefly: ignore[bad-argument-type]
       )
-    with self.assertRaisesRegex(TypeError, "on_policy_version"):
-      sampler_turn.SamplerTurnExecutor(
-          traj_id="t1",
-          sampler=sampler,
-          on_policy_version=123,  # pyrefly: ignore[bad-argument-type]
-      )
 
   @parameterized.named_parameters(
       ("neg_target_pv", -1),
@@ -260,6 +254,23 @@ class SamplerTurnExecutorValidationTest(parameterized.TestCase):
 
     with self.assertRaisesRegex(ValueError, pattern):
       asyncio.run(executor.sample_turn(prompt="hi", **kwargs))
+    self.assertEmpty(sampler.requests)
+    self.assertEqual(executor.inflight_phase, "env")
+
+  def test_sample_turn_rejects_non_callable_on_policy_version_before_pause_gate(
+      self,
+  ) -> None:
+    sampler = _FakeSampler()
+    executor = sampler_turn.SamplerTurnExecutor(traj_id="t1", sampler=sampler)
+    executor.pause()
+
+    with self.assertRaisesRegex(TypeError, "on_policy_version"):
+      asyncio.run(
+          executor.sample_turn(
+              prompt="hi",
+              on_policy_version=123,  # pyrefly: ignore[bad-argument-type]
+          )
+      )
     self.assertEmpty(sampler.requests)
     self.assertEqual(executor.inflight_phase, "env")
 
@@ -584,11 +595,28 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
           sampler=_FakeSampler(on_sample=_record_sample),
           target_policy_version=2,
           policy_version_fn=lambda: 5,
+      )
+      res = await executor.sample_turn(
+          prompt="p",
+          max_tokens=4,
+          turn_idx=0,
           on_policy_version=lambda v: events.append(f"pv:{v}"),
       )
-      res = await executor.sample_turn(prompt="p", max_tokens=4, turn_idx=0)
       self.assertEqual(res.policy_version, 5)
       self.assertEqual(events, ["pv:5", "sample:start"])
+
+      # Subsequent turn without callback does not invoke the previous turn's
+      # callback, and a new callback receives only its own turn's version.
+      turn2_versions: list[int] = []
+      await executor.sample_turn(prompt="p2", max_tokens=4, turn_idx=1)
+      self.assertEqual(events, ["pv:5", "sample:start", "sample:start"])
+      await executor.sample_turn(
+          prompt="p3",
+          max_tokens=4,
+          turn_idx=2,
+          on_policy_version=turn2_versions.append,
+      )
+      self.assertEqual(turn2_versions, [5])
 
       # 2. Sampler error: callback already fired before failure.
       err_versions: list[int] = []
@@ -597,10 +625,11 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
           sampler=_FakeSampler(fail_with=RuntimeError("boom")),
           target_policy_version=1,
           policy_version_fn=lambda: 7,
-          on_policy_version=err_versions.append,
       )
       with self.assertRaisesRegex(RuntimeError, "boom"):
-        await err_executor.sample_turn(prompt="p", max_tokens=4)
+        await err_executor.sample_turn(
+            prompt="p", max_tokens=4, on_policy_version=err_versions.append
+        )
       self.assertEqual(err_versions, [7])
 
       # 3. Cancellation inside sample(): callback already fired before cancel.
@@ -619,10 +648,13 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
           sampler=_FakeSampler(on_sample=_hang),
           target_policy_version=4,
           policy_version_fn=lambda: 9,
-          on_policy_version=cancel_versions.append,
       )
       task = asyncio.create_task(
-          cancel_executor.sample_turn(prompt="p", max_tokens=4)
+          cancel_executor.sample_turn(
+              prompt="p",
+              max_tokens=4,
+              on_policy_version=cancel_versions.append,
+          )
       )
       await asyncio.wait_for(entered.wait(), timeout=5.0)
       self.assertEqual(cancel_versions, [9])
@@ -670,7 +702,6 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
         target_policy_version=target_pv,
         policy_version_fn=lambda: live_pv,
         partial_rollout=True,
-        on_policy_version=observed_pv.append,
     )
     res = asyncio.run(
         executor.sample_turn(
@@ -679,6 +710,7 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
             turn_idx=turn_idx,
             attempt=attempt,
             routed_experts_prompt_start=prompt_start,
+            on_policy_version=observed_pv.append,
         )
     )
     expected_pv = max(int(target_pv), int(live_pv))

@@ -32,13 +32,13 @@ from tunix.rl.agentic.environments import base_environment
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
-from tunix.rl.common import otel_events
 from tunix.rl.common import packing
 from tunix.rl.common import train_common as rl_common
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import payload_builder
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import episode_runner
+from tunix.rl.rollout import otel_telemetry
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.rl.rollout import sampler_turn
 from tunix.tests.rl import test_utils as mocks
@@ -2366,11 +2366,10 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
     )
     self.addCleanup(self.provider.shutdown)
 
-  def _make_event_logger(self):
-    return otel_events.OtelEventLogger(
-        "tunix.rollout",
+  def _make_episode_tracer(self):
+    return otel_telemetry.RolloutEpisodeTracer(
+        worker_id="rollout_0",
         logger_provider=self.provider,
-        default_attributes={"worker_id": "rollout_0"},
     )
 
   def _make_single_turn_env(self):
@@ -2400,9 +2399,10 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
         chat_parser=_RecordingParser(),
         config=base_rollout.RolloutConfig(),
         policy_version_fn=lambda: next(policy_versions),
-        event_logger=self._make_event_logger(),
+        episode_tracer=self._make_episode_tracer(),
     )
-    asyncio.run(engine.run_episode())
+    item = asyncio.run(engine.run_episode())
+    self.assertEqual(item.policy_versions, [3, 4])
     self.assertEmpty(ctx.events)
     ep_recs = [
         r.log_record
@@ -2502,7 +2502,7 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
         tokenizer=_MockTokenizer(),
         chat_parser=_RecordingParser(),
         config=base_rollout.RolloutConfig(),
-        event_logger=self._make_event_logger(),
+        episode_tracer=self._make_episode_tracer(),
     )
     asyncio.run(engine.run_episode())
     sample_dones = [
@@ -2543,10 +2543,9 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
     failing_provider = sdk_logs.LoggerProvider()
     failing_provider.add_log_record_processor(processor)
     self.addCleanup(failing_provider.shutdown)
-    event_logger = otel_events.OtelEventLogger(
-        "tunix.rollout",
+    episode_tracer = otel_telemetry.RolloutEpisodeTracer(
+        worker_id="rollout_0",
         logger_provider=failing_provider,
-        default_attributes={"worker_id": "rollout_0"},
     )
     ctx = lineage.LineageContext(
         tracking_id="traj_emit_fail",
@@ -2569,14 +2568,14 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
         tokenizer=_MockTokenizer(),
         chat_parser=_RecordingParser(),
         config=base_rollout.RolloutConfig(),
-        event_logger=event_logger,
+        episode_tracer=episode_tracer,
     )
     item = asyncio.run(ok_engine.run_episode())
     self.assertTrue(item.is_valid)
     self.assertGreaterEqual(processor.calls, 4)
 
     # Env error is not masked by `env_step_done` processor failure.
-    span_fn = ok_engine._make_env_op_span(ctx)
+    span_fn = episode_tracer.make_env_op_span(ctx)
     self.assertIsNotNone(span_fn)
     with self.assertRaisesRegex(RuntimeError, "real env error"):
       with span_fn("env_step", 0):
@@ -2592,7 +2591,7 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
         tokenizer=_MockTokenizer(),
         chat_parser=_RecordingParser(),
         config=base_rollout.RolloutConfig(),
-        event_logger=event_logger,
+        episode_tracer=episode_tracer,
     )
     with self.assertRaisesRegex(RuntimeError, "real sampler error"):
       asyncio.run(failing_engine.run_episode())
@@ -2622,7 +2621,7 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
         tokenizer=_MockTokenizer(),
         chat_parser=_RecordingParser(),
         config=base_rollout.RolloutConfig(),
-        event_logger=self._make_event_logger(),
+        episode_tracer=self._make_episode_tracer(),
     )
     with self.assertRaisesRegex(RuntimeError, "sampler boom"):
       asyncio.run(engine.run_episode())
