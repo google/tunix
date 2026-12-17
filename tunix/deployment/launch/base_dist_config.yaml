@@ -320,6 +320,18 @@ agentic_grpo_config:
   # Fail after this many consecutive groups are dropped by
   # `drop_zero_variance_groups`. Null disables the guard.
   max_consecutive_filtered_groups: null
+  # Multi-round Reinforce-Ada per-prompt adaptive sampling schedule (e.g.
+  # `[4, 12, 16]` or `[8, 8, 16]`). Null disables adaptive sampling. Requires
+  # `drop_zero_variance_groups: true` and at least two positive ints summing to
+  # at least `num_generations`.
+  adaptive_sampling_round_sizes: null
+  # Minimum valid positive and negative rollouts required before adaptive
+  # sampling stops early (`1` = pos, `num_generations // 2` = balance).
+  adaptive_sampling_min_per_class: 1
+  # Cutoff classifying a finite valid reward as positive (`reward > threshold`).
+  adaptive_sampling_reward_threshold: 0.0
+  # RNG seed for balanced downsampling back to `num_generations`.
+  adaptive_sampling_seed: 0
   reward_mode: "env"
   episode_timeout: 600
   max_turns: 8

@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import functools
+import math
 from typing import Any, Dict, Generic, Optional, Protocol, TYPE_CHECKING, TypeAlias, TypeVar, runtime_checkable
 import warnings
 from absl import logging
@@ -128,6 +129,24 @@ class AlgorithmConfig:
     max_consecutive_filtered_groups: Raises `RuntimeError` after this many
       consecutive groups are dropped by `drop_zero_variance_groups` in the
       distributed `StandardRLProgram`. `None` disables the guard.
+    adaptive_sampling_round_sizes: Optional per-round rollout counts sampled per
+      prompt for multi-round Reinforce-Ada adaptive sampling (e.g. `(4, 12, 16)`
+      or `(8, 8, 16)`). `None` disables adaptive sampling. When enabled, easy
+      all-positive tied prompts drop after round 0, hard prompts expand across
+      subsequent rounds up to `sum(adaptive_sampling_round_sizes)`, advantages
+      are computed over the full accumulated pool, and emitted groups are
+      downsampled back to `num_generations`. Requires
+      `drop_zero_variance_groups=True`, at least two positive integers, and
+      `sum(adaptive_sampling_round_sizes) >= num_generations`. Enforced only by
+      the distributed `StandardRLProgram`.
+    adaptive_sampling_min_per_class: Minimum valid positive and negative
+      trajectories required before adaptive sampling stops expanding early
+      (`1` for Reinforce-Ada-pos, `num_generations // 2` for
+      Reinforce-Ada-balance).
+    adaptive_sampling_reward_threshold: Reward cutoff classifying a finite valid
+      trajectory as positive (`reward > threshold`) during adaptive sampling.
+    adaptive_sampling_seed: Deterministic RNG seed used when downsampling an
+      oversampled adaptive prompt pool to `num_generations`.
   """
 
   algo_variant: str = "grpo"
@@ -203,6 +222,12 @@ class AlgorithmConfig:
   # `drop_zero_variance_groups` in `StandardRLProgram`. `None` disables the
   # guard.
   max_consecutive_filtered_groups: int | None = None
+  # Multi-round Reinforce-Ada adaptive sampling schedule (`None` disables).
+  # Enforced only by the distributed `StandardRLProgram`.
+  adaptive_sampling_round_sizes: tuple[int, ...] | None = None
+  adaptive_sampling_min_per_class: int = 1
+  adaptive_sampling_reward_threshold: float = 0.0
+  adaptive_sampling_seed: int = 0
 
   def __post_init__(self):
     self.temperature = None
@@ -266,6 +291,7 @@ class AlgorithmConfig:
         self.routed_experts_num_experts,
     )
     self._validate_drop_zero_variance_groups()
+    self._validate_adaptive_sampling()
     self._validate_sampler_is_and_rs_options()
 
     # Automatically prints configuration upon initialization.
@@ -302,6 +328,86 @@ class AlgorithmConfig:
           "max_consecutive_filtered_groups must be a positive int or None,"
           f" got {limit!r}."
       )
+
+  def _validate_adaptive_sampling(self) -> None:
+    """Validates and normalizes multi-round Reinforce-Ada sampling options."""
+    if isinstance(self.adaptive_sampling_min_per_class, bool) or not isinstance(
+        self.adaptive_sampling_min_per_class, int
+    ):
+      raise TypeError(
+          "adaptive_sampling_min_per_class must be an int, got"
+          f" {self.adaptive_sampling_min_per_class!r}."
+      )
+    if self.adaptive_sampling_min_per_class < 1:
+      raise ValueError(
+          "adaptive_sampling_min_per_class must be >= 1, got"
+          f" {self.adaptive_sampling_min_per_class}."
+      )
+    if isinstance(
+        self.adaptive_sampling_reward_threshold, bool
+    ) or not isinstance(self.adaptive_sampling_reward_threshold, (int, float)):
+      raise TypeError(
+          "adaptive_sampling_reward_threshold must be a float, got"
+          f" {self.adaptive_sampling_reward_threshold!r}."
+      )
+    if not math.isfinite(float(self.adaptive_sampling_reward_threshold)):
+      raise ValueError(
+          "adaptive_sampling_reward_threshold must be finite, got"
+          f" {self.adaptive_sampling_reward_threshold!r}."
+      )
+    if isinstance(self.adaptive_sampling_seed, bool) or not isinstance(
+        self.adaptive_sampling_seed, int
+    ):
+      raise TypeError(
+          "adaptive_sampling_seed must be an int, got"
+          f" {self.adaptive_sampling_seed!r}."
+      )
+
+    raw_sizes = self.adaptive_sampling_round_sizes
+    if raw_sizes is None:
+      return
+    if isinstance(raw_sizes, (str, bytes)) or not isinstance(
+        raw_sizes, Sequence
+    ):
+      raise TypeError(
+          "adaptive_sampling_round_sizes must be a sequence of positive ints"
+          f" or None, got {raw_sizes!r}."
+      )
+    sizes: list[int] = []
+    for entry in raw_sizes:
+      if isinstance(entry, bool) or not isinstance(entry, int):
+        raise TypeError(
+            "adaptive_sampling_round_sizes entries must be ints, got"
+            f" {entry!r}."
+        )
+      if entry <= 0:
+        raise ValueError(
+            "adaptive_sampling_round_sizes entries must be positive, got"
+            f" {entry}."
+        )
+      sizes.append(entry)
+    if len(sizes) < 2:
+      raise ValueError(
+          "adaptive_sampling_round_sizes must contain at least 2 rounds, got"
+          f" {sizes!r}."
+      )
+    if not self.drop_zero_variance_groups:
+      raise ValueError(
+          "adaptive_sampling_round_sizes requires"
+          " drop_zero_variance_groups=True."
+      )
+    if sum(sizes) < self.num_generations:
+      raise ValueError(
+          f"sum(adaptive_sampling_round_sizes)={sum(sizes)} must be >="
+          f" num_generations={self.num_generations}."
+      )
+    if self.adaptive_sampling_min_per_class > self.num_generations // 2:
+      raise ValueError(
+          "adaptive_sampling_min_per_class="
+          f"{self.adaptive_sampling_min_per_class} must be <="
+          f" num_generations // 2 ({self.num_generations // 2})."
+      )
+    self.adaptive_sampling_round_sizes = tuple(sizes)
 
   def _validate_sampler_is_and_rs_options(self):
     """Checks sampler-vs-trainer error masking, IS and RS.
@@ -637,6 +743,12 @@ class DAPOConfig(GRPOConfig):
   # TODO(sizhi): Drop zero-variance groups in `DAPOLearner` too.
   drop_zero_variance_groups: bool = True
   max_consecutive_filtered_groups: int | None = None
+  # Multi-round Reinforce-Ada adaptive sampling schedule (`None` disables).
+  # Enforced only by the distributed `StandardRLProgram`.
+  adaptive_sampling_round_sizes: tuple[int, ...] | None = None
+  adaptive_sampling_min_per_class: int = 1
+  adaptive_sampling_reward_threshold: float = 0.0
+  adaptive_sampling_seed: int = 0
   overlong_buffer: Optional[Dict[str, Any]] = dataclasses.field(
       default_factory=lambda: {
           "enable": True,

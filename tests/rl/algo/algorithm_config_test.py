@@ -414,6 +414,60 @@ class AlgorithmConfigTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "positive int or None"):
         algorithm_config.GRPOConfig(max_consecutive_filtered_groups=bad_limit)
 
+  def test_adaptive_sampling_validation(self):
+    self.assertIsNone(
+        algorithm_config.GRPOConfig().adaptive_sampling_round_sizes
+    )
+    cfg = algorithm_config.GRPOConfig(
+        num_generations=8,
+        drop_zero_variance_groups=True,
+        adaptive_sampling_round_sizes=[4, 12, 16],
+        adaptive_sampling_min_per_class=2,
+        adaptive_sampling_reward_threshold=0.5,
+        adaptive_sampling_seed=7,
+    )
+    self.assertEqual(cfg.adaptive_sampling_round_sizes, (4, 12, 16))
+
+    with self.assertRaisesRegex(ValueError, "drop_zero_variance_groups=True"):
+      algorithm_config.GRPOConfig(
+          num_generations=8, adaptive_sampling_round_sizes=(4, 4)
+      )
+    with self.assertRaisesRegex(ValueError, "at least 2 rounds"):
+      algorithm_config.GRPOConfig(
+          num_generations=4,
+          drop_zero_variance_groups=True,
+          adaptive_sampling_round_sizes=(4,),
+      )
+    with self.assertRaisesRegex(ValueError, "must be >= num_generations"):
+      algorithm_config.GRPOConfig(
+          num_generations=8,
+          drop_zero_variance_groups=True,
+          adaptive_sampling_round_sizes=(2, 4),
+      )
+    with self.assertRaisesRegex(ValueError, "entries must be positive"):
+      algorithm_config.GRPOConfig(
+          num_generations=4,
+          drop_zero_variance_groups=True,
+          adaptive_sampling_round_sizes=(4, 0),
+      )
+    with self.assertRaisesRegex(TypeError, "entries must be ints"):
+      algorithm_config.GRPOConfig(
+          num_generations=4,
+          drop_zero_variance_groups=True,
+          adaptive_sampling_round_sizes=(4, True),
+      )
+    with self.assertRaisesRegex(ValueError, "num_generations // 2"):
+      algorithm_config.GRPOConfig(
+          num_generations=4,
+          drop_zero_variance_groups=True,
+          adaptive_sampling_round_sizes=(4, 4),
+          adaptive_sampling_min_per_class=3,
+      )
+    with self.assertRaisesRegex(ValueError, "must be finite"):
+      algorithm_config.GRPOConfig(
+          adaptive_sampling_reward_threshold=float("nan")
+      )
+
   def test_policy_loss_dataclasses_and_fn(self):
     inputs = algorithm_config.PolicyLossInputs(
         per_token_logps=[[-0.5, -0.2]],

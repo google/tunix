@@ -10,6 +10,10 @@
     {
       "tunix.rl.algo.algorithm_config.GRPOConfig": {
         "kwargs": {
+          "adaptive_sampling_min_per_class": 1,
+          "adaptive_sampling_reward_threshold": 0.0,
+          "adaptive_sampling_round_sizes": null,
+          "adaptive_sampling_seed": 0,
           "advantage_estimator": "grpo",
           "beta": 0.0,
           "drop_zero_variance_groups": false,

@@ -173,12 +173,18 @@ def prompt_items_context(
         initial_lookahead_steps=initial_lookahead_steps,
     )
   num_generations = int(grpo["num_generations"])
+  round_sizes = grpo["adaptive_sampling_round_sizes"]
+  peak_generations = (
+      max(num_generations, *(int(s) for s in round_sizes))
+      if round_sizes is not None
+      else num_generations
+  )
   return prewarm_sandboxes(
       prompt_items,
       batch_size=int(hp.config["batch_size"]),
-      num_generations=num_generations,
+      num_generations=peak_generations,
       max_staleness=int(grpo["off_policy_steps"]),
       env_kwargs=hp.config_mapping("env_kwargs"),
       max_concurrency=_MAX_CONCURRENCY,
-      max_warmpool_replicas=num_generations,
+      max_warmpool_replicas=peak_generations,
   )

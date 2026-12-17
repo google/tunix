@@ -393,6 +393,22 @@ class BuildersTest(parameterized.TestCase):
     self.assertTrue(config.drop_zero_variance_groups)
     self.assertEqual(config.max_consecutive_filtered_groups, 32)
 
+  def test_grpo_config_forwards_adaptive_sampling_settings(self):
+    config = orchestrator.build_grpo_config(
+        _config(
+            "agentic_grpo_config.drop_zero_variance_groups=true",
+            "agentic_grpo_config.num_generations=8",
+            "agentic_grpo_config.adaptive_sampling_round_sizes=[4,12,16]",
+            "agentic_grpo_config.adaptive_sampling_min_per_class=2",
+            "agentic_grpo_config.adaptive_sampling_reward_threshold=0.5",
+            "agentic_grpo_config.adaptive_sampling_seed=11",
+        )
+    )
+    self.assertEqual(config.adaptive_sampling_round_sizes, (4, 12, 16))
+    self.assertEqual(config.adaptive_sampling_min_per_class, 2)
+    self.assertEqual(config.adaptive_sampling_reward_threshold, 0.5)
+    self.assertEqual(config.adaptive_sampling_seed, 11)
+
   def test_batch_config(self):
     config = orchestrator.build_batch_config(
         _config(

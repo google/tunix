@@ -122,8 +122,12 @@ def build_grpo_config(
   }
   grpo = hp.config_mapping("agentic_grpo_config")
   vllm = hp.config_mapping("vllm_config")
+  kwargs = {key: grpo[key] for key in init_fields & grpo.keys()}
+  round_sizes = kwargs["adaptive_sampling_round_sizes"]
+  if round_sizes is not None:
+    kwargs["adaptive_sampling_round_sizes"] = tuple(int(s) for s in round_sizes)
   return algorithm_config.GRPOConfig(
-      **{key: grpo[key] for key in init_fields & grpo.keys()},
+      **kwargs,
       routed_experts_encode_mode=vllm["routed_experts_encode_mode"],
       routed_experts_num_experts=vllm["routed_experts_num_experts"],
   )

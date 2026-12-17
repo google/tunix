@@ -1730,6 +1730,427 @@ class RLProgramTest(parameterized.TestCase):
 
     asyncio.run(_run())
 
+  def test_adaptive_sampling_drops_easy_expands_hard_and_downsamples(self):
+    async def _run():
+      round_rewards = {
+          ("prompt_0", 0): [1.0, 1.0],
+          ("prompt_1", 0): [0.0, 0.0],
+          ("prompt_1", 2): [0.0, 1.0, 0.0, 0.0],
+      }
+      dispatches: list[tuple[str, int, int]] = []
+      scored_sizes: list[int] = []
+      finished: list[int] = []
+      ready: list[list[datatypes.TrajectoryItem]] = []
+      released_refs: list[datatypes.RoutedExpertsRef] = []
+      ref_counter = itertools.count(1)
+
+      async def mock_dispatch(prompts, **dk):
+        offset = dk.get("group_index_offset", 0)
+        count = dk["num_generations"]
+        for prompt in prompts:
+          pid = prompt["prompt_id"]
+          dispatches.append((pid, count, offset))
+          rewards = round_rewards[(pid, offset)]
+          group = []
+          for local_i, r_val in enumerate(rewards):
+            g_idx = offset + local_i
+            ref = datatypes.RoutedExpertsRef(
+                worker_id="w0", instance_id="i0", ref_id=next(ref_counter)
+            )
+            group.append(
+                datatypes.TrajectoryItem(
+                    prompt_id=pid,
+                    group_index=g_idx,
+                    start_step=0,
+                    traj={
+                        "policy_versions": [dk["policy_version"]],
+                        "trajectory_reward": r_val,
+                        "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                        "conversation_text": [
+                            {"role": "user", "content": "q"},
+                            {"role": "assistant", "content": "a"},
+                        ],
+                        "prompt_tokens": np.array([1, 2], dtype=np.int32),
+                        "conversation_tokens": np.array(
+                            [10 + g_idx, 20 + g_idx], dtype=np.int32
+                        ),
+                        "conversation_masks": np.array(
+                            [1.0, 1.0], dtype=np.float32
+                        ),
+                    },
+                    routed_experts_ref=ref,
+                    metadata={
+                        **prompt["metadata"],
+                        "prompt_id": pid,
+                        "group_index": g_idx,
+                    },
+                )
+            )
+          ready.append(group)
+
+      async def mock_poll(timeout_s=0.1):
+        del timeout_s
+        if ready:
+          return ready.pop(0)
+        await asyncio.sleep(0.005)
+        return []
+
+      async def mock_release(refs):
+        released_refs.extend(refs)
+
+      async def mock_fetch(refs):
+        fetched = {ref: np.ones((4, 2, 2), dtype=np.uint8) for ref in refs}
+        return rl_engine_interface.RoutedExpertsFetchResult(
+            fetched=fetched, failed_refs=frozenset()
+        )
+
+      self.mock_engine.dispatch_rollouts.side_effect = mock_dispatch
+      self.mock_engine.poll_rollouts.side_effect = mock_poll
+      self.mock_engine.release_routed_experts.side_effect = mock_release
+      self.mock_engine.fetch_routed_experts.side_effect = mock_fetch
+      captured_payloads: list[list[datatypes.RLTrainerPayload]] = []
+
+      def _real_create_payloads(*args, **kwargs):
+        out = self._orig_create_trainer_payloads(*args, **kwargs)
+        captured_payloads.append(out)
+        return out
+
+      self.mock_create_trainer_payloads.side_effect = _real_create_payloads
+
+      def _reward_fn(prompts, completions, trajectory_rewards=None, **_):
+        del completions
+        scored_sizes.append(len(prompts))
+        return list(trajectory_rewards)
+
+      batch_cfg = batch_assembly.BatchConfig(
+          mini_batch_size=1,
+          train_micro_batch_size=4,
+          max_prompt_length=8,
+          max_response_length=8,
+      )
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=4,
+              beta=0.0,
+              use_rollout_logps=False,
+              advantage_estimator="grpo",
+              drop_zero_variance_groups=True,
+              adaptive_sampling_round_sizes=(2, 4, 4),
+              adaptive_sampling_min_per_class=1,
+              adaptive_sampling_seed=0,
+              routed_experts_encode_mode="uint8",
+          ),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=True,
+          use_routed_experts_relay=True,
+          dataset=["easy", "hard"],
+          batch_size=1,
+          batch_config=batch_cfg,
+          reward_fns=[_reward_fn],
+          on_prompt_finished=finished.append,
+          max_steps=1,
+      )
+      self.addCleanup(program.close)
+      logged = {}
+      orig_log = program._log_metric
+      program._log_metric = lambda name, val, step, **kw: (
+          logged.__setitem__((name, step), val),
+          orig_log(name, val, step, **kw),
+      )
+
+      with self.assertLogs(level="INFO") as logs:
+        await asyncio.wait_for(
+            program.run_async(self.mock_engine), timeout=10.0
+        )
+
+      self.assertEqual(
+          dispatches,
+          [("prompt_0", 2, 0), ("prompt_1", 2, 0), ("prompt_1", 4, 2)],
+      )
+      self.assertTrue(
+          any(
+              "[pipeline] DROP reason=tied_rewards prompt_id=prompt_0 round=0"
+              " total=2 adaptive_reason=all_positive pos=2 neg=0 invalid=0"
+              in msg
+              for msg in logs.output
+          ),
+          logs.output,
+      )
+      self.assertTrue(
+          any(
+              "[pipeline] EXPAND prompt_id=prompt_1 round=1 extra=4 total=6"
+              " reason=all_negative pos=0 neg=2 invalid=0"
+              in msg
+              for msg in logs.output
+          ),
+          logs.output,
+      )
+      self.assertEqual(scored_sizes, [2, 2, 4])
+      self.assertEqual(finished, [0, 1])
+      self.assertEqual(program.step, 1)
+      self.assertEqual(program.last_step_result.num_rollouts, 4)
+      self.assertEmpty(program._adaptive_prompts)
+      # Relay staging was sized for sum(round_sizes)=10, not G=4.
+      self.assertEqual(
+          self.mock_engine.configure_staging_liveness.call_args.kwargs[
+              "required_slots"
+          ],
+          20,
+      )
+      # All 8 staged refs (2 dropped easy + 2 discarded hard + 4 trained hard)
+      # were released.
+      self.assertLen({r.ref_id for r in released_refs}, 8)
+      # Advantages reflect the full 6-sample pool (1 pos, 5 neg), not 1-of-4.
+      self.assertLen(captured_payloads, 1)
+      self.assertLen(captured_payloads[0], 4)
+      expected_full = algo_core.compute_advantages(
+          [0.0, 0.0, 0.0, 1.0, 0.0, 0.0], num_generations=6
+      )
+      kept_advs = sorted(float(p.advantages[0]) for p in captured_payloads[0])
+      self.assertAlmostEqual(kept_advs[-1], float(expected_full[3]), places=5)
+      self.assertAlmostEqual(kept_advs[0], float(expected_full[0]), places=5)
+      self.assertEqual(
+          logged[("rollout/adaptive_sampling/sampled_trajectories_count", 0)],
+          8.0,
+      )
+      self.assertEqual(
+          logged[("rollout/adaptive_sampling/discarded_trajectories_count", 0)],
+          2.0,
+      )
+      self.assertEqual(
+          logged[("rollout/adaptive_sampling/dropped_round_0_count", 0)], 1.0
+      )
+      # Reward log metrics concatenate across all 6 accumulated rollouts (not
+      # just round 1's 4 rollouts, which would give mean=0.25).
+      self.assertAlmostEqual(logged[("rewards/mean", 0)], 1.0 / 6.0, places=5)
+      self.assertEqual(logged[("rewards/sum", 0)], 1.0)
+      self.assertEqual(
+          logged[("rollout/adaptive_sampling/emitted_round_1_count", 0)], 1.0
+      )
+
+    asyncio.run(_run())
+
+  def test_adaptive_sampling_mixed_probe_tops_up_and_eof_exits(self):
+    async def _run():
+      dispatches: list[tuple[str, int, int]] = []
+      ready: list[list[datatypes.TrajectoryItem]] = []
+      rewards_by_call = [[0.0, 1.0], [0.0, 0.0]]
+
+      async def mock_dispatch(prompts, **dk):
+        offset = dk.get("group_index_offset", 0)
+        count = dk["num_generations"]
+        for prompt in prompts:
+          pid = prompt["prompt_id"]
+          dispatches.append((pid, count, offset))
+          vals = rewards_by_call.pop(0)
+          ready.append([
+              datatypes.TrajectoryItem(
+                  prompt_id=pid,
+                  group_index=offset + i,
+                  traj={
+                      "policy_versions": [dk["policy_version"]],
+                      "trajectory_reward": v,
+                      "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                      "conversation_text": [
+                          {"role": "user", "content": "q"},
+                          {"role": "assistant", "content": "a"},
+                      ],
+                      "prompt_tokens": np.array([1], dtype=np.int32),
+                      "conversation_tokens": np.array([2 + i], dtype=np.int32),
+                      "conversation_masks": np.array([1.0], dtype=np.float32),
+                  },
+                  metadata={**prompt["metadata"], "prompt_id": pid},
+              )
+              for i, v in enumerate(vals)
+          ])
+
+      async def mock_poll(timeout_s=0.1):
+        del timeout_s
+        if ready:
+          return ready.pop(0)
+        await asyncio.sleep(0.005)
+        return []
+
+      self.mock_engine.dispatch_rollouts.side_effect = mock_dispatch
+      self.mock_engine.poll_rollouts.side_effect = mock_poll
+      self.mock_create_trainer_payloads.side_effect = (
+          self._orig_create_trainer_payloads
+      )
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=4,
+              beta=0.0,
+              use_rollout_logps=False,
+              reward_mode="env",
+              drop_zero_variance_groups=True,
+              adaptive_sampling_round_sizes=(2, 6),
+              adaptive_sampling_min_per_class=1,
+          ),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          dataset=["only_prompt"],
+          batch_size=1,
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=4,
+              max_prompt_length=4,
+              max_response_length=4,
+          ),
+          max_steps=1,
+      )
+      self.addCleanup(program.close)
+      logged = {}
+      orig_log = program._log_metric
+      program._log_metric = lambda name, val, step, **kw: (
+          logged.__setitem__((name, step), val),
+          orig_log(name, val, step, **kw),
+      )
+      with self.assertLogs(level="INFO") as logs:
+        await asyncio.wait_for(
+            program.run_async(self.mock_engine), timeout=10.0
+        )
+      # Mixed 2-sample probe topped up by 2 (not 6) to reach G=4.
+      self.assertEqual(dispatches, [("prompt_0", 2, 0), ("prompt_0", 2, 2)])
+      self.assertEqual(program.step, 1)
+      # Positive reward from round 0 is preserved when round 1 is all-zero.
+      self.assertEqual(logged[("rewards/sum", 0)], 1.0)
+      self.assertAlmostEqual(logged[("rewards/mean", 0)], 0.25, places=5)
+      self.assertTrue(
+          any(
+              "[pipeline] EXPAND prompt_id=prompt_0 round=1 extra=2 total=4"
+              " reason=top_up pos=1 neg=1 invalid=0"
+              in msg
+              for msg in logs.output
+          ),
+          logs.output,
+      )
+
+      # Exhausted all-fail prompt at EOF terminates cleanly with step=0.
+      dispatches.clear()
+      ready.clear()
+      rewards_by_call[:] = [[0.0, 0.0], [0.0, 0.0]]
+      program_eof = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=4,
+              beta=0.0,
+              use_rollout_logps=False,
+              reward_mode="env",
+              drop_zero_variance_groups=True,
+              adaptive_sampling_round_sizes=(2, 2),
+          ),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          dataset=["hard_only"],
+          batch_size=1,
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=4,
+              max_prompt_length=4,
+              max_response_length=4,
+          ),
+          max_steps=1,
+      )
+      self.addCleanup(program_eof.close)
+      with self.assertLogs(level="INFO") as eof_logs:
+        await asyncio.wait_for(
+            program_eof.run_async(self.mock_engine), timeout=10.0
+        )
+      self.assertEqual(dispatches, [("prompt_0", 2, 0), ("prompt_0", 2, 2)])
+      self.assertEqual(program_eof.step, 0)
+      self.assertEmpty(program_eof._adaptive_prompts)
+      self.assertTrue(
+          any(
+              "[pipeline] DROP reason=tied_rewards prompt_id=prompt_0 round=1"
+              " total=4 adaptive_reason=exhausted pos=0 neg=4 invalid=0"
+              in msg
+              for msg in eof_logs.output
+          ),
+          eof_logs.output,
+      )
+
+    asyncio.run(_run())
+
+  def test_adaptive_sampling_drops_stale_combined_pool(self):
+    async def _run():
+      ready: list[list[datatypes.TrajectoryItem]] = []
+      finished: list[int] = []
+      versions = {("prompt_0", 0): 0, ("prompt_0", 2): 1}
+      program_ref: list[rl_program.StandardRLProgram] = []
+
+      async def mock_dispatch(prompts, **dk):
+        offset = dk.get("group_index_offset", 0)
+        program_ref[0].policy_version = 1
+        for prompt in prompts:
+          pid = prompt["prompt_id"]
+          ver = versions.get((pid, offset), 1)
+          ready.append([
+              datatypes.TrajectoryItem(
+                  prompt_id=pid,
+                  group_index=offset + i,
+                  traj={
+                      "policy_versions": [ver],
+                      "trajectory_reward": (
+                          0.0 if pid == "prompt_0" else float(i % 2)
+                      ),
+                      "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                      "conversation_text": [
+                          {"role": "user", "content": "q"},
+                          {"role": "assistant", "content": "a"},
+                      ],
+                      "prompt_tokens": np.array([1], dtype=np.int32),
+                      "conversation_tokens": np.array([2 + i], dtype=np.int32),
+                      "conversation_masks": np.array([1.0], dtype=np.float32),
+                  },
+                  metadata={**prompt["metadata"], "prompt_id": pid},
+              )
+              for i in range(dk["num_generations"])
+          ])
+
+      async def mock_poll(timeout_s=0.1):
+        del timeout_s
+        if ready:
+          return ready.pop(0)
+        await asyncio.sleep(0.005)
+        return []
+
+      self.mock_engine.dispatch_rollouts.side_effect = mock_dispatch
+      self.mock_engine.poll_rollouts.side_effect = mock_poll
+      self.mock_create_trainer_payloads.side_effect = (
+          self._orig_create_trainer_payloads
+      )
+      program = rl_program.StandardRLProgram(
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=4,
+              beta=0.0,
+              use_rollout_logps=False,
+              reward_mode="env",
+              drop_zero_variance_groups=True,
+              adaptive_sampling_round_sizes=(2, 2),
+          ),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          dataset=["stale", "fresh"],
+          batch_size=1,
+          max_staleness=1,
+          max_version_span=0,
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              train_micro_batch_size=4,
+              max_prompt_length=4,
+              max_response_length=4,
+          ),
+          on_prompt_finished=finished.append,
+          max_steps=1,
+      )
+      program_ref.append(program)
+      self.addCleanup(program.close)
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+      self.assertIn(0, finished)
+      self.assertNotIn("prompt_0", program._adaptive_prompts)
+      self.assertEqual(program.step, 1)
+
+    asyncio.run(_run())
+
   def _zero_variance_program(self, group_rewards, **kwargs):
     """Builds a program whose i-th dispatched prompt gets `group_rewards[i]`."""
     dispatched: list[str] = []

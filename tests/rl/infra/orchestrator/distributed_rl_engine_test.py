@@ -973,6 +973,54 @@ class DistributedRLEngineTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_dispatch_rollouts_respects_group_index_offset(self):
+    async def _run():
+      dict_item = {
+          "prompt": "Solve math",
+          "prompt_id": "math_1",
+          "metadata": {"env_config": {"gold_answer": "42"}},
+      }
+      req_ids = await self.engine.dispatch_rollouts(
+          [dict_item],
+          num_generations=3,
+          group_index_offset=4,
+          policy_version=2,
+      )
+      self.assertCountEqual(
+          req_ids,
+          ["req_math_1_g4_v2", "req_math_1_g5_v2", "req_math_1_g6_v2"],
+      )
+      all_dispatched = []
+      for mock_w in (self.mock_rollout_1, self.mock_rollout_2):
+        for c in mock_w.generate.call_args_list:
+          all_dispatched.extend(c.kwargs["requests"])
+      self.assertEqual({r.group_index for r in all_dispatched}, {4, 5, 6})
+      self.assertEqual(
+          {r.metadata["group_index"] for r in all_dispatched}, {4, 5, 6}
+      )
+      self.assertEqual(
+          {r.metadata["env_config"]["group_index"] for r in all_dispatched},
+          {4, 5, 6},
+      )
+      self.assertTrue(
+          all(r.metadata["num_generations"] == 3 for r in all_dispatched)
+      )
+
+      with self.assertRaisesRegex(
+          ValueError, "group_index_offset must be >= 0"
+      ):
+        await self.engine.dispatch_rollouts(
+            [dict_item], num_generations=1, group_index_offset=-1
+        )
+      with self.assertRaisesRegex(
+          TypeError, "group_index_offset must be an int"
+      ):
+        await self.engine.dispatch_rollouts(
+            [dict_item], num_generations=1, group_index_offset=True
+        )
+
+    asyncio.run(_run())
+
   def test_dispatch_rollouts_auto_extracts_prompt_and_group_ids(self):
     async def _run():
       dict_item = {

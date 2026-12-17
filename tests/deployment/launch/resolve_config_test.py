@@ -1349,6 +1349,59 @@ weight_sync_config:
         32,
     )
 
+  def test_adaptive_sampling_settings_validation(self):
+    for overrides, exc_type, pattern in (
+        (
+            ["agentic_grpo_config.adaptive_sampling_round_sizes=[4,8]"],
+            ValueError,
+            "drop_zero_variance_groups=true",
+        ),
+        (
+            [
+                "agentic_grpo_config.drop_zero_variance_groups=true",
+                "agentic_grpo_config.adaptive_sampling_round_sizes=[8]",
+            ],
+            ValueError,
+            "at least 2 rounds",
+        ),
+        (
+            [
+                "agentic_grpo_config.drop_zero_variance_groups=true",
+                "agentic_grpo_config.num_generations=8",
+                "agentic_grpo_config.adaptive_sampling_round_sizes=[2,4]",
+            ],
+            ValueError,
+            "must be >= num_generations",
+        ),
+        (
+            [
+                "agentic_grpo_config.drop_zero_variance_groups=true",
+                "agentic_grpo_config.num_generations=4",
+                "agentic_grpo_config.adaptive_sampling_round_sizes=[4,4]",
+                "agentic_grpo_config.adaptive_sampling_min_per_class=3",
+            ],
+            ValueError,
+            "num_generations // 2",
+        ),
+    ):
+      with self.subTest(overrides=overrides):
+        with self.assertRaisesRegex(exc_type, pattern):
+          resolve_config.initialize(overrides)
+
+    hp = resolve_config.initialize([
+        "agentic_grpo_config.drop_zero_variance_groups=true",
+        "agentic_grpo_config.num_generations=8",
+        "agentic_grpo_config.adaptive_sampling_round_sizes=[4,12,16]",
+        "agentic_grpo_config.adaptive_sampling_min_per_class=2",
+        "agentic_grpo_config.adaptive_sampling_reward_threshold=0.5",
+        "agentic_grpo_config.adaptive_sampling_seed=3",
+    ])
+    grpo = hp.config["agentic_grpo_config"]
+    self.assertEqual(list(grpo["adaptive_sampling_round_sizes"]), [4, 12, 16])
+    self.assertEqual(grpo["adaptive_sampling_min_per_class"], 2)
+    self.assertEqual(grpo["adaptive_sampling_reward_threshold"], 0.5)
+    self.assertEqual(grpo["adaptive_sampling_seed"], 3)
+
   def test_max_seq_tokens_per_device_syncs_with_legacy_tpu_field(self):
     hp = resolve_config.initialize([
         "batch_size=6",

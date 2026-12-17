@@ -1435,6 +1435,18 @@ class GRPOLearnerTest(parameterized.TestCase):
                   drop_zero_variance_groups=True,
               ),
           )
+    with self.assertRaisesRegex(
+        ValueError, 'adaptive_sampling_round_sizes is only supported'
+    ):
+      grpo_lib.GRPOLearner(
+          rl_engine=mock.MagicMock(),
+          reward_fns=reward_1,
+          algo_config=grpo_lib.GRPOConfig(
+              num_generations=2,
+              drop_zero_variance_groups=True,
+              adaptive_sampling_round_sizes=(2, 2),
+          ),
+      )
 
 
 if __name__ == '__main__':
