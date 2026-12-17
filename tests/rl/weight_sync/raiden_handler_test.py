@@ -34,6 +34,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from tunix.rl.weight_sync import delta_round_policy
 from tunix.rl.weight_sync import raiden_handler
 from tunix.rl.weight_sync import weight_sync
@@ -88,9 +89,15 @@ class _FakeFuture:
   tests pin that down.
   """
 
-  def __init__(self, already_started: bool = False, exc: Any = None):
+  def __init__(
+      self,
+      already_started: bool = False,
+      exc: Optional[BaseException] = None,
+      wait_threadsafe_exc: Optional[BaseException] = None,
+  ):
     self._started = already_started
     self._exc = exc
+    self._wait_threadsafe_exc = wait_threadsafe_exc
     self.waited_async = False
     self.waited_threadsafe = False
 
@@ -106,12 +113,16 @@ class _FakeFuture:
       raise self._exc
 
   def wait_threadsafe(self, timeout: Optional[float] = None) -> None:
+    del timeout
     self.waited_threadsafe = True
-    if self._exc:
-      raise self._exc
+    if self._wait_threadsafe_exc:
+      raise self._wait_threadsafe_exc
+
+  def exception(self) -> Optional[Exception]:
+    return self._exc if isinstance(self._exc, Exception) else None
 
 
-class RaidenHandlerTest(absltest.TestCase):
+class RaidenHandlerTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -649,38 +660,49 @@ class RaidenHandlerTest(absltest.TestCase):
 
   def test_exception_driving_a_created_future_is_outcome_unknown(self):
     self._register_both()
-    future = _FakeFuture(exc=RuntimeError("worker reset after push"))
+    wait_err = RuntimeError("worker reset after push")
+    future = _FakeFuture(exc=wait_err)
     self.controller.start_transfer.side_effect = None
     self.controller.start_transfer.return_value = future
 
-    with self.assertRaises(weight_sync.TransferOutcomeUnknownError):
+    with self.assertRaisesRegex(
+        weight_sync.TransferOutcomeUnknownError,
+        "controller future or final status",
+    ) as ctx:
       self.handler.transfer(
           src_units=[SRC], dst_units=[DST], expected_block_count=4
       )
+    self.assertIs(ctx.exception.__cause__, wait_err)
 
   def test_exception_waiting_on_another_driver_is_outcome_unknown(self):
     self._register_both()
-    future = _FakeFuture(
-        already_started=True, exc=RuntimeError("driver disappeared")
-    )
+    wait_err = RuntimeError("driver disappeared")
+    future = _FakeFuture(already_started=True, wait_threadsafe_exc=wait_err)
     self.controller.start_transfer.side_effect = None
     self.controller.start_transfer.return_value = future
 
-    with self.assertRaises(weight_sync.TransferOutcomeUnknownError):
+    with self.assertRaisesRegex(
+        weight_sync.TransferOutcomeUnknownError,
+        "controller future or final status",
+    ) as ctx:
       self.handler.transfer(
           src_units=[SRC], dst_units=[DST], expected_block_count=4
       )
+    self.assertIs(ctx.exception.__cause__, wait_err)
 
   def test_final_status_query_failure_is_outcome_unknown(self):
     self._register_both()
-    self.controller.get_transfer_status.side_effect = RuntimeError(
-        "status channel reset"
-    )
+    status_err = RuntimeError("status channel reset")
+    self.controller.get_transfer_status.side_effect = status_err
 
-    with self.assertRaises(weight_sync.TransferOutcomeUnknownError):
+    with self.assertRaisesRegex(
+        weight_sync.TransferOutcomeUnknownError,
+        "controller future or final status",
+    ) as ctx:
       self.handler.transfer(
           src_units=[SRC], dst_units=[DST], expected_block_count=4
       )
+    self.assertIs(ctx.exception.__cause__, status_err)
 
   def test_loop_creation_failure_happens_before_future_is_requested(self):
     self._register_both()
@@ -862,23 +884,127 @@ class RaidenHandlerTest(absltest.TestCase):
         raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_IN_PROGRESS
     )
 
-    with self.assertRaises(weight_sync.TransferOutcomeUnknownError):
+    with self.assertRaisesRegex(
+        weight_sync.TransferOutcomeUnknownError,
+        "non-terminal status",
+    ) as ctx:
       self.handler.transfer(
           src_units=[SRC], dst_units=[DST], expected_block_count=4
       )
+    self.assertIsNone(ctx.exception.__cause__)
 
-  def test_failed_status_is_known_failure(self):
-    self._register_both()
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="host_staged_auto_h2d_false",
+          dst_modes=(False,),
+          already_started=False,
+          with_future_exc=False,
+      ),
+      dict(
+          testcase_name="streaming_auto_h2d_true",
+          dst_modes=(True,),
+          already_started=False,
+          with_future_exc=False,
+      ),
+      dict(
+          testcase_name="default_auto_h2d_none",
+          dst_modes=(None,),
+          already_started=False,
+          with_future_exc=False,
+      ),
+      dict(
+          testcase_name="mixed_false_and_true",
+          dst_modes=(False, True),
+          already_started=False,
+          with_future_exc=False,
+      ),
+      dict(
+          testcase_name="non_driver_wait_threadsafe_with_cause",
+          dst_modes=(False,),
+          already_started=True,
+          with_future_exc=True,
+      ),
+      dict(
+          testcase_name="non_driver_wait_threadsafe_without_cause",
+          dst_modes=(False,),
+          already_started=True,
+          with_future_exc=False,
+      ),
+  )
+  def test_status_failed_is_outcome_unknown(
+      self,
+      dst_modes: tuple[Optional[bool], ...],
+      already_started: bool,
+      with_future_exc: bool,
+  ):
+    dst2 = WorkUnitId(
+        job_name="sampler",
+        job_replica_id="1",
+        data_name="weights",
+        data_replica_idx=5,
+    )
+    self.handler.register_work_unit(make_metadata(SRC))
+    dst_units = [DST] if len(dst_modes) == 1 else [DST, dst2]
+    for unit, auto_h2d in zip(dst_units, dst_modes, strict=True):
+      self.handler.register_work_unit(make_metadata(unit, auto_h2d=auto_h2d))
+    driver_exc = (
+        RuntimeError("driver saw dead peer") if with_future_exc else None
+    )
+    future = _FakeFuture(already_started=already_started, exc=driver_exc)
+    self.controller.start_transfer.side_effect = None
+    self.controller.start_transfer.return_value = future
     self.controller.get_transfer_status.return_value = (
         raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED
     )
 
-    result = self.handler.transfer(
-        src_units=[SRC], dst_units=[DST], expected_block_count=4
-    )
+    with self.assertRaisesRegex(
+        weight_sync.TransferOutcomeUnknownError,
+        "STATUS_FAILED",
+    ) as ctx:
+      self.handler.transfer(
+          src_units=[SRC], dst_units=dst_units, expected_block_count=4
+      )
+    self.assertIs(ctx.exception.__cause__, driver_exc)
+    self.assertEqual(future.waited_threadsafe, already_started)
+    self.assertEqual(future.waited_async, not already_started)
 
-    self.assertFalse(result.success)
-    self.assertIn("STATUS_FAILED", result.message)
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="wait_keyboard_interrupt",
+          phase="wait",
+          exc_cls=KeyboardInterrupt,
+      ),
+      dict(
+          testcase_name="wait_system_exit",
+          phase="wait",
+          exc_cls=SystemExit,
+      ),
+      dict(
+          testcase_name="status_keyboard_interrupt",
+          phase="status",
+          exc_cls=KeyboardInterrupt,
+      ),
+      dict(
+          testcase_name="status_system_exit",
+          phase="status",
+          exc_cls=SystemExit,
+      ),
+  )
+  def test_keyboard_interrupt_and_system_exit_propagate_immediately(
+      self, phase: str, exc_cls: type[BaseException]
+  ):
+    self.handler.register_work_unit(make_metadata(SRC))
+    self.handler.register_work_unit(make_metadata(DST, auto_h2d=False))
+    self.controller.start_transfer.side_effect = None
+    if phase == "wait":
+      self.controller.start_transfer.return_value = _FakeFuture(exc=exc_cls())
+    else:
+      self.controller.start_transfer.return_value = _FakeFuture()
+      self.controller.get_transfer_status.side_effect = exc_cls()
+    with self.assertRaises(exc_cls):
+      self.handler.transfer(
+          src_units=[SRC], dst_units=[DST], expected_block_count=4
+      )
 
   def test_accepts_destination_superset_is_true(self):
     self.assertTrue(self.handler.accepts_destination_superset)
@@ -1444,6 +1570,140 @@ class RealRaidenControllerDeltaPlanTest(absltest.TestCase):
         )
     )
     self.assertIs(sup_full_2, sup_full_1)
+
+
+class RealRaidenControllerFailureTest(absltest.TestCase):
+  """Pins `RaidenHandler` failure handling against real `RaidenController`."""
+
+  def setUp(self):
+    super().setUp()
+    server_cls = self.enter_context(
+        mock.patch.object(
+            raiden_handler.raiden_controller,
+            "RaidenControllerServer",
+            autospec=True,
+        )
+    )
+    server_cls.return_value.start.return_value = 15000
+
+  def _make_registered_handler(self) -> raiden_handler.RaidenHandler:
+    handler = raiden_handler.RaidenHandler(port=0)
+    self.addCleanup(handler.close)
+    handler.register_work_unit(
+        make_metadata(
+            SRC,
+            shards=("10.0.0.1:20000",) * 4,
+            control_plane_rpc_address="10.0.0.1:20001",
+            auto_h2d=False,
+        )
+    )
+    handler.register_work_unit(
+        make_metadata(
+            DST,
+            shards=("10.0.0.2:20000",) * 4,
+            control_plane_rpc_address="10.0.0.2:20001",
+            auto_h2d=False,
+        )
+    )
+    return handler
+
+  def test_driver_rpc_failure_is_outcome_unknown_and_marks_status_failed(self):
+    handler = self._make_registered_handler()
+    ctrl = handler._transport._controller
+    rpc_err = RuntimeError("worker rpc dead")
+
+    with mock.patch.object(
+        ctrl.worker_rpc_client,
+        "start_transfer",
+        autospec=True,
+        side_effect=rpc_err,
+    ):
+      with self.assertRaisesRegex(
+          weight_sync.TransferOutcomeUnknownError,
+          "controller future or final status",
+      ) as ctx:
+        handler.transfer(
+            src_units=[SRC],
+            dst_units=[DST],
+            expected_block_count=4,
+            req_id="req_driver_fail",
+        )
+
+    self.assertIs(ctx.exception.__cause__, rpc_err)
+    self.assertEqual(
+        ctrl.get_transfer_status("req_driver_fail"),
+        raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_FAILED,
+    )
+
+  def test_non_driver_wait_threadsafe_status_failed_is_outcome_unknown(self):
+    handler = self._make_registered_handler()
+    ctrl = handler._transport._controller
+    rpc_err = RuntimeError("peer killed during push")
+
+    with mock.patch.object(
+        ctrl.worker_rpc_client,
+        "start_transfer",
+        autospec=True,
+        side_effect=rpc_err,
+    ):
+      # First caller drives the real RaidenFuture to failure.
+      with self.assertRaisesRegex(
+          weight_sync.TransferOutcomeUnknownError,
+          "controller future or final status",
+      ) as driver_ctx:
+        handler.transfer(
+            src_units=[SRC],
+            dst_units=[DST],
+            expected_block_count=4,
+            req_id="req_shared_fail",
+        )
+      self.assertIs(driver_ctx.exception.__cause__, rpc_err)
+
+      # Second caller joins the same req_id via RaidenFuture.wait_threadsafe
+      # (which returns None) and must still fail closed on STATUS_FAILED with
+      # the original driver exception chained from future.exception().
+      with self.assertRaisesRegex(
+          weight_sync.TransferOutcomeUnknownError,
+          "STATUS_FAILED",
+      ) as ctx:
+        handler.transfer(
+            src_units=[SRC],
+            dst_units=[DST],
+            expected_block_count=4,
+            req_id="req_shared_fail",
+        )
+
+    self.assertIs(ctx.exception.__cause__, rpc_err)
+
+  def test_cancelled_error_is_outcome_unknown_despite_completed_status(self):
+    handler = self._make_registered_handler()
+    ctrl = handler._transport._controller
+    cancelled_err = asyncio.CancelledError()
+
+    with mock.patch.object(
+        ctrl.worker_rpc_client,
+        "start_transfer",
+        autospec=True,
+        side_effect=cancelled_err,
+    ):
+      with self.assertRaisesRegex(
+          weight_sync.TransferOutcomeUnknownError,
+          "controller future or final status",
+      ) as ctx:
+        handler.transfer(
+            src_units=[SRC],
+            dst_units=[DST],
+            expected_block_count=4,
+            req_id="req_cancelled",
+        )
+
+    self.assertIsInstance(ctx.exception.__cause__, asyncio.CancelledError)
+    # Real RaidenFuture.wait() catches only Exception, so CancelledError leaves
+    # _exception=None and STATUS_COMPLETED; handler must still fail closed.
+    self.assertEqual(
+        ctrl.get_transfer_status("req_cancelled"),
+        raiden_handler.controller_service_pb2.GetTransferStatusResponse.STATUS_COMPLETED,
+    )
 
 
 if __name__ == "__main__":

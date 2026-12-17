@@ -527,10 +527,14 @@ class TransferOutcomeUnknownError(RuntimeError):
   """The transfer RPC's outcome is unknown, NOT known-failed.
 
   Raised after a controller future has been created when driving that future,
-  waiting for another driver, or reading its final status fails. At that point
-  the controller may still be executing the transfer, with workers still
-  writing into destination staging. Callers must treat this like a transfer
-  deadline -- no rollback, no source release -- never like a failed transfer.
+  waiting for another driver, or reading its final status fails, or when the
+  controller reports `STATUS_FAILED` or a non-terminal status. `STATUS_FAILED`
+  does not guarantee that dispatched worker pushes have drained, and
+  `auto_h2d=True` destinations stream directly into live device memory, so
+  workers may still be writing into shared staging buffers or live device
+  weights may have been partially overwritten. Callers must treat this like a
+  transfer deadline -- no rollback, no source release -- never like a failed
+  transfer.
   """
 
 

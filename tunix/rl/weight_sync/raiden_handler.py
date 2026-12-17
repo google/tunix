@@ -449,9 +449,9 @@ class _RaidenTransport:
         else:
           future.wait_threadsafe()
         status = self._controller.get_transfer_status(req_id)
-      except BaseException as error:
-        if isinstance(error, (KeyboardInterrupt, SystemExit)):
-          raise
+      except (KeyboardInterrupt, SystemExit):
+        raise
+      except BaseException as error:  # pylint: disable=broad-except
         raise weight_sync.TransferOutcomeUnknownError(
             f"transfer {req_id}: the controller future or final status could"
             " not be observed; the transfer may still be running"
@@ -464,11 +464,18 @@ class _RaidenTransport:
       if status == completed:
         return weight_sync.TransferResult(req_id=req_id, success=True)
       if status == failed:
-        return weight_sync.TransferResult(
-            req_id=req_id,
-            success=False,
-            message="transfer reported STATUS_FAILED",
-        )
+        # STATUS_FAILED does not guarantee worker pushes have drained:
+        # RaidenController reports STATUS_FAILED on the first future exception
+        # while sibling host RPCs and C++ push_pool_ tasks may still be writing
+        # un-sessioned chunks into shared destination buffers (and auto_h2d=True
+        # writes directly into live device HBM). Fail closed until tpu_raiden
+        # guarantees push drain or fences rounds with TransferSession.
+        cause = future.exception()
+        raise weight_sync.TransferOutcomeUnknownError(
+            f"transfer {req_id}: controller reported STATUS_FAILED; worker"
+            " pushes may still be in flight or destination weights may have"
+            " been partially overwritten"
+        ) from cause
       raise weight_sync.TransferOutcomeUnknownError(
           f"transfer {req_id}: controller reported non-terminal status"
           f" {status} after its future resolved"
