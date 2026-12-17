@@ -15,8 +15,9 @@
 """Tests for the deprecated module aliases (shims) kept after a module moves.
 
 A shim keeps a moved module importable under its old path by making the old
-name the same module object as the new one (see `tunix/rl/reshard.py`). To
-cover a new shim, add one entry to `_SHIMS`; every test below then checks it.
+name the same module object as the new one (see
+`tunix/rl/function_registry.py`). To cover a new shim, add one entry to
+`_SHIMS`; every test below then checks it.
 """
 
 import ast
@@ -62,16 +63,9 @@ rl_pkg = tunix.rl
 loaded = [m for m in sys.modules if m.split('.')[0] in ('jax', 'flax')]
 assert not loaded, f'unexpected eager imports: {loaded}'
 
-# Ordered so that no read binds a later name as a side effect: reading
-# `algo_core` imports `tunix.rl.common.train_common`, which binds `common`.
 new_modules = {
     'common': 'tunix.rl.common',
-    'reshard': 'tunix.utils.reshard',
     'function_registry': 'tunix.rl.algo.function_registry',
-    'advantages': 'tunix.rl.algo.advantages',
-    'algorithm_config': 'tunix.rl.algo.algorithm_config',
-    'reward_manager': 'tunix.rl.algo.reward_manager',
-    'algo_core': 'tunix.rl.algo.algo_core',
 }
 assert set(new_modules) == rl_pkg._SHIMMED_SUBMODULES, rl_pkg._SHIMMED_SUBMODULES
 for name, new_module in new_modules.items():
@@ -104,7 +98,7 @@ class _Shim(NamedTuple):
   """A deprecated import path and the module it aliases.
 
   Attributes:
-    old: The deprecated import path, e.g. `tunix.rl.reshard`.
+    old: The deprecated import path, e.g. `tunix.rl.function_registry`.
     new: The import path of the module that now holds the code.
     attr: A public attribute of the new module, used to probe the alias.
   """
@@ -116,39 +110,9 @@ class _Shim(NamedTuple):
 
 _SHIMS: tuple[_Shim, ...] = (
     _Shim(
-        old='tunix.rl.reshard',
-        new='tunix.utils.reshard',
-        attr='reshard_pytree',
-    ),
-    _Shim(
-        old='tunix.rl.advantages',
-        new='tunix.rl.algo.advantages',
-        attr='compute_rloo_advantages',
-    ),
-    _Shim(
-        old='tunix.rl.algorithm_config',
-        new='tunix.rl.algo.algorithm_config',
-        attr='AlgorithmConfig',
-    ),
-    _Shim(
-        old='tunix.rl.algo_core',
-        new='tunix.rl.algo.algo_core',
-        attr='ppo_policy_loss_fn',
-    ),
-    _Shim(
         old='tunix.rl.function_registry',
         new='tunix.rl.algo.function_registry',
         attr='FunctionRegistry',
-    ),
-    _Shim(
-        old='tunix.rl.reward_manager',
-        new='tunix.rl.algo.reward_manager',
-        attr='SequenceRewardManager',
-    ),
-    _Shim(
-        old='tunix.rl.queue.data_queue',
-        new='tunix.rl.infra.queue.data_queue',
-        attr='SimpleDataQueue',
     ),
     _Shim(
         old='tunix.rl.agentic.trajectory.trajectory_collect_engine',
