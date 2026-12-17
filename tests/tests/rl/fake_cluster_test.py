@@ -75,6 +75,14 @@ class FakeClusterTest(absltest.TestCase):
       self.assertNotEmpty(handler.transfers)
       self.assertNotEmpty(handler.registered_work_units)
 
+  def test_invalid_allocated_chips_by_role_raises(self) -> None:
+    with self.assertRaisesRegex(ValueError, "actor"):
+      fake_cluster.FakeClusterHarness(allocated_chips_by_role={"actor": 8})
+    with self.assertRaises(ValueError):
+      fake_cluster.FakeClusterHarness(allocated_chips_by_role={"rollout": -1})
+    with self.assertRaises(TypeError):
+      fake_cluster.FakeClusterHarness(allocated_chips_by_role={"trainer": True})
+
 
 if __name__ == "__main__":
   absltest.main()
