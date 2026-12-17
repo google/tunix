@@ -87,6 +87,7 @@ class AbstractRLEngine(Protocol):
       prompts: Sequence[Any],
       *,
       num_generations: int = 1,
+      group_index_offset: int = 0,
       policy_version: int = 0,
       route_metadata: Mapping[str, Any] | None = None,
       stage_routed_experts: bool = False,
@@ -103,13 +104,17 @@ class AbstractRLEngine(Protocol):
          rollout requests with deterministic IDs
          `req_{prompt_id}_g{g_idx}_v{version}` (appending `_e{epoch}` after
          `clear_all_staged_routed_experts()` resets the rollout epoch) and sets
-         `group_index = g_idx` (0..G-1).
+         `group_index = g_idx` for `g_idx` in
+         `range(group_index_offset, group_index_offset + num_generations)`.
 
     Args:
       prompts: Sequence of prompt items (dicts, objects, or RolloutRequests).
         Every prompt item MUST provide a unique `prompt_id`.
-      num_generations: Number of rollout trajectories to generate per prompt
-        (G).
+      num_generations: Number of rollout trajectories to generate per prompt in
+        this dispatch.
+      group_index_offset: Non-negative starting `group_index` for this dispatch.
+        Use this when dispatching follow-up rollout rounds for the same
+        `prompt_id` so `group_index`, `request_id`, and `traj_id` stay unique.
       policy_version: Active policy version for generation.
       route_metadata: Optional routing metadata merged into each request's
         metadata.

@@ -250,6 +250,88 @@ class QueueManagerTest(absltest.TestCase):
 
     asyncio.run(_run_test())
 
+  def test_create_with_custom_group_fn_supports_variable_sizes_and_staleness(
+      self,
+  ):
+    async def _run_test():
+      targets = {"p_small": 2, "p_large": 3, "p_stale": 2}
+      dropped = []
+
+      def _group_fn(buckets, item):
+        key = trajectory_queue_manager.default_key_fn(item)
+        bucket = buckets[key]
+        bucket.append(item)
+        if len(bucket) == targets[key]:
+          del buckets[key]
+          return bucket
+        return None
+
+      manager = trajectory_queue_manager.TrajectoryQueueManager.create(
+          group_fn=_group_fn,
+          max_staleness=0,
+          current_policy_version=lambda: 3,
+          on_group_filtered=dropped.append,
+      )
+      await manager.put(
+          _create_item("p_large", group_index=0, policy_version=3)
+      )
+      await manager.put(
+          _create_item("p_small", group_index=0, policy_version=3)
+      )
+      await manager.put(
+          _create_item("p_small", group_index=1, policy_version=3)
+      )
+      self.assertEqual(manager.ready_groups_count, 1)
+
+      # Stale variable-size group is still dropped by the version filter.
+      await manager.put(
+          _create_item("p_stale", group_index=0, policy_version=1)
+      )
+      await manager.put(
+          _create_item("p_stale", group_index=1, policy_version=1)
+      )
+      self.assertLen(dropped, 1)
+      self.assertEqual(dropped[0][0].prompt_id, "p_stale")
+
+      await manager.put(
+          _create_item("p_large", group_index=1, policy_version=3)
+      )
+      await manager.put(
+          _create_item("p_large", group_index=2, policy_version=3)
+      )
+      g1 = await manager.get_group()
+      g2 = await manager.get_group()
+      self.assertEqual([x.prompt_id for x in g1], ["p_small", "p_small"])
+      self.assertEqual(
+          [x.prompt_id for x in g2], ["p_large", "p_large", "p_large"]
+      )
+
+      # Public version-window helper checks combined span across rounds.
+      self.assertTrue(
+          trajectory_queue_manager.is_group_within_version_window(
+              [
+                  _create_item("p", group_index=0, policy_version=2),
+                  _create_item("p", group_index=1, policy_version=3),
+              ],
+              max_staleness=1,
+              policy_version_fn=lambda: 3,
+              span_limit=1,
+          )
+      )
+      self.assertFalse(
+          trajectory_queue_manager.is_group_within_version_window(
+              [
+                  _create_item("p", group_index=0, policy_version=1),
+                  _create_item("p", group_index=1, policy_version=3),
+              ],
+              max_staleness=1,
+              policy_version_fn=lambda: 3,
+              span_limit=1,
+          )
+      )
+
+    asyncio.run(_run_test())
+
   def test_put_exception(self):
     """Tests exception propagation."""
 
