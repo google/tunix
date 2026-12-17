@@ -28,7 +28,7 @@ import numpy as np
 import qwix
 from tunix.common import datatypes
 from tunix.experimental.generate import configs as generate_configs
-from tunix.experimental.generate import kv_cache_manager
+from tunix.experimental.generate import utils as generate_utils
 from tunix.models import cache_utils
 from tunix.models import paged_attention
 from tunix.models.gemma4 import attention as attention_lib
@@ -256,7 +256,7 @@ class ModelTest(parameterized.TestCase):
     )
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ('tp',))
     with jax.set_mesh(mesh):
-      manager = kv_cache_manager.KVCacheManager(
+      cache = generate_utils.allocate_kv_caches(
           generate_configs.CacheConfig(
               max_device_size_gib=(1 << 20) / (1 << 30),
               page_size=4,
@@ -264,7 +264,6 @@ class ModelTest(parameterized.TestCase):
           ),
           geometries,
       )
-    cache = manager.get_physical_pages()
     # Distinct page tables per cache verify `cache_name` routing; -1 marks
     # unallocated page slots. The last row and trailing tokens are padding.
     pages_0 = np.array([[0, 1], [2, -1], [-1, -1]], dtype=np.int32)

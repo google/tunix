@@ -465,6 +465,28 @@ class CacheSizingTest(parameterized.TestCase):
       size_gib = utils.resolve_max_device_size_gib(0.5, mesh)
     self.assertEqual(size_gib, (500 - 300) / _GIB)
 
+  def test_resolve_max_device_size_gib_takes_min_across_hosts(self):
+    mesh = _create_mesh((1,), ("tp",))
+    with (
+        mock.patch.object(
+            jax.sharding.Mesh,
+            "local_devices",
+            new_callable=mock.PropertyMock,
+            return_value=[
+                _FakeDevice({"bytes_limit": 20 * _GIB, "bytes_in_use": 0}),
+            ],
+        ),
+        mock.patch.object(jax, "process_count", return_value=2),
+        mock.patch.object(
+            utils.multihost_utils,
+            "process_allgather",
+            return_value=np.array([10 * _GIB, 6 * _GIB], dtype=np.int64),
+        ) as allgather_mock,
+    ):
+      size_gib = utils.resolve_max_device_size_gib(0.5, mesh)
+    allgather_mock.assert_called_once_with(np.int64(10 * _GIB))
+    self.assertEqual(size_gib, 6.0)
+
   def test_resolve_max_device_size_gib_insufficient_hbm_raises(self):
     mesh = _create_mesh((1,), ("tp",))
     with mock.patch.object(
@@ -582,15 +604,38 @@ class ConfigAndSamplingParamsTest(parameterized.TestCase):
     self.assertEqual(cache_config.dtype, jnp.bfloat16)
     self.assertIsNone(cache_config.max_window_pages)
 
-  def test_to_cache_config_splits_host_size_gib_across_dp_ranks(self):
-    cache_config = self._to_cache_config(
-        common_configs.RolloutConfig(rollout_vanilla_v2_host_size_gib=10.0),
-        _create_mesh((4, 1), ("dp", "tp")),
-        {"layer": self._FULL},
-    )
+  def test_to_cache_config_rejects_host_size_gib_with_multiple_dp_ranks(self):
+    with self.assertRaisesRegex(ValueError, "Host KV cache offloading"):
+      self._to_cache_config(
+          common_configs.RolloutConfig(rollout_vanilla_v2_host_size_gib=10.0),
+          _create_mesh((4, 1), ("dp", "tp")),
+          {"layer": self._FULL},
+      )
 
-    self.assertEqual(cache_config.max_device_size_gib, 8.0)
-    self.assertEqual(cache_config.max_host_size_gib, 2.5)
+  def test_to_cache_config_rejects_host_size_gib_with_multihost_jax(self):
+    with mock.patch.object(jax, "process_count", return_value=2):
+      with self.assertRaisesRegex(ValueError, "Host KV cache offloading"):
+        self._to_cache_config(
+            common_configs.RolloutConfig(rollout_vanilla_v2_host_size_gib=1.0),
+            _create_mesh((1,), ("tp",)),
+            {"layer": self._FULL},
+        )
+
+  def test_to_cache_config_scales_max_window_pages_by_dp_size(self):
+    rollout_config = common_configs.RolloutConfig(
+        rollout_vanilla_v2_use_full_kv_cache_for_sliding_window=False,
+        rollout_vanilla_v2_max_num_seqs=4,
+        rollout_vanilla_v2_chunked_prefill_length=64,
+        rollout_vanilla_v2_max_num_batched_tokens=64,
+    )
+    cache_config = self._to_cache_config(
+        rollout_config,
+        _create_mesh((4, 1), ("dp", "tp")),
+        {"full": self._FULL, "sliding": self._SLIDING},
+    )
+    self.assertEqual(
+        cache_config.max_window_pages, {128: 4 * self._SLIDING_PAGES}
+    )
 
   # With 4 running sequences, a 64-token prefill past the 128-token window
   # spans 12 pages, plus one, so the sliding cache needs 4 * 13 = 52.
@@ -796,77 +841,30 @@ class DPRanksTest(parameterized.TestCase):
           testcase_name="dp_and_tp",
           shape=(2, 2),
           axis_names=("dp", "tp"),
-          expected_device_ids=((0, 1), (2, 3)),
+          expected_dp_size=2,
       ),
-      # A rank's devices run along "tp", wherever it is in the mesh.
       dict(
           testcase_name="tp_first",
           shape=(2, 2),
           axis_names=("tp", "dp"),
-          expected_device_ids=((0, 2), (1, 3)),
+          expected_dp_size=2,
       ),
-      # The DP axes ("dp" and "fsdp") index the ranks, in mesh order.
       dict(
           testcase_name="two_dp_axes",
           shape=(2, 2),
           axis_names=("dp", "fsdp"),
-          expected_device_ids=((0,), (1,), (2,), (3,)),
+          expected_dp_size=4,
       ),
       dict(
           testcase_name="tp_only",
           shape=(4,),
           axis_names=("tp",),
-          expected_device_ids=((0, 1, 2, 3),),
+          expected_dp_size=1,
       ),
   )
-  def test_dp_ranks(self, shape, axis_names, expected_device_ids):
-    devices = jax.devices()
-    ranks = utils.dp_ranks(_create_mesh(shape, axis_names))
-
+  def test_dp_size(self, shape, axis_names, expected_dp_size):
     self.assertEqual(
-        tuple(tuple(r.devices.flat) for r in ranks),
-        tuple(tuple(devices[i] for i in ids) for ids in expected_device_ids),
+        utils.dp_size(_create_mesh(shape, axis_names)), expected_dp_size
     )
-    for r in ranks:
-      self.assertEqual(r.axis_names, ("tp",))
-
-  def test_stitch_and_split_physical_pages_single_rank(self):
-    mesh = _create_mesh((1,), ("tp",))
-    pages = {"layer_0": jnp.zeros((2, 4, 2, 1, 8), dtype=jnp.float32)}
-    stitched = utils.stitch_physical_pages(mesh, [pages])
-    np.testing.assert_array_equal(stitched["layer_0"], pages["layer_0"])
-    (split_rank,) = utils.split_physical_pages(stitched, [pages])
-    np.testing.assert_array_equal(split_rank["layer_0"], pages["layer_0"])
-
-  def test_stitch_and_split_physical_pages_multiple_ranks(self):
-    mesh = _create_mesh((2,), ("dp",))
-    rank_pages = []
-    for r, rank_mesh in enumerate(utils.dp_ranks(mesh)):
-      sharding = jax.sharding.NamedSharding(
-          rank_mesh,
-          jax.sharding.PartitionSpec(),
-      )
-      arr = jax.device_put(
-          jnp.full((2, 4, 2, 1, 8), r + 1, dtype=jnp.float32), sharding
-      )
-      rank_pages.append({"layer_0": arr})
-
-    stitched = utils.stitch_physical_pages(mesh, rank_pages)
-    self.assertEqual(stitched["layer_0"].shape, (4, 4, 2, 1, 8))
-    np.testing.assert_array_equal(stitched["layer_0"][:2], 1.0)
-    np.testing.assert_array_equal(stitched["layer_0"][2:], 2.0)
-
-    split_ranks = utils.split_physical_pages(stitched, rank_pages)
-    self.assertLen(split_ranks, 2)
-    for r, (split_rank, orig_rank) in enumerate(
-        zip(split_ranks, rank_pages)
-    ):
-      self.assertEqual(
-          split_rank["layer_0"].shape, orig_rank["layer_0"].shape
-      )
-      self.assertEqual(
-          split_rank["layer_0"].sharding, orig_rank["layer_0"].sharding
-      )
-      np.testing.assert_array_equal(split_rank["layer_0"], r + 1)
 if __name__ == "__main__":
   absltest.main()

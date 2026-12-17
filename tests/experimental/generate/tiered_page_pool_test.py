@@ -1,26 +1,22 @@
-import os
 from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
-import jax
-import jax.numpy as jnp
-from jax.sharding import Mesh
-import numpy as np
+from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import tiered_page_pool
 
-os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
-
 PageLocation = tiered_page_pool.PageLocation
+
+
+def _mock_runner() -> mock.MagicMock:
+  return mock.create_autospec(model_runner_lib.ModelRunner, instance=True)
 
 
 class PagePoolTest(parameterized.TestCase):
 
   def test_init_state(self):
     total_pages = 10
-    pages_dict: dict[str, jax.Array] = {
-        "layer1": jnp.zeros((total_pages, 8))
-    }
-    pool = tiered_page_pool._PartitionedPagePool(partition_pages=pages_dict)
+    pool = tiered_page_pool._PartitionedPagePool(num_pages=total_pages)
     self.assertEqual(pool.num_free_pages, total_pages)
     self.assertEqual(pool._available_page_indices, list(range(total_pages)))
     self.assertEqual(pool._in_use, set())
@@ -28,10 +24,7 @@ class PagePoolTest(parameterized.TestCase):
   @parameterized.parameters((0,), (1,), (5,))
   def test_allocate(self, num_pages: int):
     total_pages = 10
-    pages_dict: dict[str, jax.Array] = {
-        "layer1": jnp.zeros((total_pages, 8))
-    }
-    pool = tiered_page_pool._PartitionedPagePool(partition_pages=pages_dict)
+    pool = tiered_page_pool._PartitionedPagePool(num_pages=total_pages)
     prev_unallocated = set(range(total_pages))
     prev_len = total_pages
 
@@ -57,10 +50,7 @@ class PagePoolTest(parameterized.TestCase):
   @parameterized.parameters((0,), (1,), (5,))
   def test_free(self, num_pages: int):
     total_pages = 10
-    pages_dict: dict[str, jax.Array] = {
-        "layer1": jnp.zeros((total_pages, 8))
-    }
-    pool = tiered_page_pool._PartitionedPagePool(partition_pages=pages_dict)
+    pool = tiered_page_pool._PartitionedPagePool(num_pages=total_pages)
     allocated = pool.allocate(num_pages)
     prev_avail = list(pool._available_page_indices)
     prev_len = len(prev_avail)
@@ -83,25 +73,11 @@ class PagePoolTest(parameterized.TestCase):
 
   def test_validations(self):
     with self.assertRaisesRegex(
-        ValueError, r"Partition pages cannot be empty\."
+        ValueError, r"num_pages must be positive, got 0\."
     ):
-      tiered_page_pool._PartitionedPagePool(partition_pages={})
+      tiered_page_pool._PartitionedPagePool(num_pages=0)
 
-    pages_dict: dict[str, jax.Array] = {
-        "layer1": jnp.zeros((5, 8))
-    }
-    mismatched: dict[str, jax.Array] = {
-        "layer1": jnp.zeros((5, 8)),
-        "layer2": jnp.zeros((6, 8)),
-    }
-    with self.assertRaisesRegex(
-        ValueError,
-        r"Partition 'layer2' does not match pool spec\. Expected shape=\(5, 8\),"
-        r" dtype=float32; got shape=\(6, 8\), dtype=float32\.",
-    ):
-      tiered_page_pool._PartitionedPagePool(partition_pages=mismatched)
-
-    pool = tiered_page_pool._PartitionedPagePool(partition_pages=pages_dict)
+    pool = tiered_page_pool._PartitionedPagePool(num_pages=5)
 
     with self.assertRaisesRegex(
         ValueError, r"Cannot allocate a negative number of pages: -1\."
@@ -130,12 +106,10 @@ class TieredPagePoolConfigTest(parameterized.TestCase):
 
   def test_config_validations(self):
     with self.assertRaisesRegex(
-        ValueError,
-        r"All dimensions of page_shape must be positive, got 0 in \(10, 0\)\.",
+        ValueError, r"page_size must be positive, got 0\."
     ):
       tiered_page_pool.TieredPagePoolConfig(
           page_size=0,
-          dtype=jnp.float32,
           partition_keys=("layer_0",),
           num_device_pages=10,
       )
@@ -144,7 +118,6 @@ class TieredPagePoolConfigTest(parameterized.TestCase):
     ):
       tiered_page_pool.TieredPagePoolConfig(
           page_size=16,
-          dtype=jnp.float32,
           partition_keys=(),
           num_device_pages=10,
       )
@@ -153,7 +126,6 @@ class TieredPagePoolConfigTest(parameterized.TestCase):
     ):
       tiered_page_pool.TieredPagePoolConfig(
           page_size=16,
-          dtype=jnp.float32,
           partition_keys=("layer_0",),
           num_device_pages=-1,
       )
@@ -162,7 +134,6 @@ class TieredPagePoolConfigTest(parameterized.TestCase):
     ):
       tiered_page_pool.TieredPagePoolConfig(
           page_size=16,
-          dtype=jnp.float32,
           partition_keys=("layer_0",),
           num_device_pages=0,
       )
@@ -171,203 +142,53 @@ class TieredPagePoolConfigTest(parameterized.TestCase):
     ):
       tiered_page_pool.TieredPagePoolConfig(
           page_size=16,
-          dtype=jnp.float32,
           partition_keys=("layer_0",),
           num_device_pages=10,
           num_host_pages=-1,
       )
-    with self.assertRaisesRegex(
-        ValueError,
-        r"All dimensions of page_shape must be positive, got 0 in \(10, 16, 2,"
-        r" 0\)\.",
-    ):
-      tiered_page_pool.TieredPagePoolConfig(
-          page_size=16,
-          element_shape=(2, 0),
-          dtype=jnp.float32,
-          partition_keys=("layer_0",),
-          num_device_pages=10,
-      )
-    with self.assertRaisesRegex(
-        ValueError,
-        r"All dimensions of page_shape must be positive, got -1 in \(10, 16,"
-        r" -1\)\.",
-    ):
-      tiered_page_pool.TieredPagePoolConfig(
-          page_size=16,
-          element_shape=(-1,),
-          dtype=jnp.float32,
-          partition_keys=("layer_0",),
-          num_device_pages=10,
-      )
-    # Valid configs with a concrete Sharding succeed.
-    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("dp",))
-    config_1d = tiered_page_pool.TieredPagePoolConfig(
-        page_size=16,
-        dtype=jnp.float32,
-        partition_keys=("layer_0",),
-        num_device_pages=10,
-        sharding=jax.sharding.NamedSharding(
-            mesh, jax.sharding.PartitionSpec("dp")
-        ),
-    )
-    self.assertIsNotNone(config_1d)
-
-    config_full = tiered_page_pool.TieredPagePoolConfig(
-        page_size=16,
-        element_shape=(2, 3),
-        dtype=jnp.float32,
-        partition_keys=("layer_0",),
-        num_device_pages=10,
-        sharding=jax.sharding.NamedSharding(
-            mesh, jax.sharding.PartitionSpec("dp", None, None, None)
-        ),
-    )
-    self.assertIsNotNone(config_full)
-
-  def test_page_shape(self):
-    config = tiered_page_pool.TieredPagePoolConfig(
-        page_size=16,
-        element_shape=(2, 3),
-        dtype=jnp.float32,
-        partition_keys=("layer_0",),
-        num_device_pages=10,
-    )
-    self.assertEqual(config._page_shape(5), (5, 16, 2, 3))
-
-    config_no_subshape = tiered_page_pool.TieredPagePoolConfig(
-        page_size=16,
-        dtype=jnp.float32,
-        partition_keys=("layer_0",),
-        num_device_pages=10,
-    )
-    self.assertEqual(config_no_subshape._page_shape(5), (5, 16))
 
   def test_create_manager(self):
     config = tiered_page_pool.TieredPagePoolConfig(
         page_size=16,
-        dtype=jnp.float32,
         partition_keys=("layer_0", "layer_1"),
         num_device_pages=10,
         num_host_pages=5,
     )
-    manager = config.create_manager()
+    manager = config.create_manager(_mock_runner())
     self.assertIsNotNone(manager._host_pool)
     self.assertEqual(manager.num_free_device_pages, 10)
     self.assertEqual(manager.num_free_host_pages, 5)
-    assert manager._host_pool is not None
-    self.assertIsInstance(
-        manager._host_pool.partition_pages["layer_0"], np.ndarray
-    )
-    self.assertIsInstance(manager._device_pool.partition_pages["layer_0"], jax.Array)
 
     config_no_host = tiered_page_pool.TieredPagePoolConfig(
         page_size=16,
-        dtype=jnp.float32,
         partition_keys=("layer_0",),
         num_device_pages=10,
         num_host_pages=0,
     )
-    manager_no_host = config_no_host.create_manager()
+    manager_no_host = config_no_host.create_manager(_mock_runner())
     self.assertIsNone(manager_no_host._host_pool)
     self.assertEqual(manager_no_host.num_free_host_pages, 0)
     self.assertEqual(manager_no_host.num_free_device_pages, 10)
 
 
-class InternalHelpersTest(parameterized.TestCase):
-
-  def test_scatter_device_pages(self):
-    device_pages = {
-        "layer_0": jnp.zeros((4, 8), dtype=jnp.float32),
-        "layer_1": jnp.zeros((4, 8), dtype=jnp.float32),
-    }
-    indices = jnp.array([1, 3], dtype=jnp.int32)
-    slices = {
-        "layer_0": jnp.ones((2, 8), dtype=jnp.float32),
-        "layer_1": jnp.full((2, 8), 2.0, dtype=jnp.float32),
-    }
-    updated = tiered_page_pool._scatter_device_pages(
-        device_pages, indices, slices
-    )
-    np.testing.assert_allclose(updated["layer_0"][1], np.ones(8))
-    np.testing.assert_allclose(updated["layer_0"][3], np.ones(8))
-    np.testing.assert_allclose(updated["layer_0"][0], np.zeros(8))
-    np.testing.assert_allclose(updated["layer_0"][2], np.zeros(8))
-    np.testing.assert_allclose(updated["layer_1"][1], np.full(8, 2.0))
-    np.testing.assert_allclose(updated["layer_1"][3], np.full(8, 2.0))
-
-  def test_get_device_slices(self):
-    layer_0 = jnp.arange(32, dtype=jnp.float32).reshape((4, 8))
-    device_pages = {"layer_0": layer_0}
-    indices = jnp.array([0, 2], dtype=jnp.int32)
-    slices = tiered_page_pool._get_device_slices(device_pages, indices)
-    np.testing.assert_allclose(slices["layer_0"], layer_0[indices])
-
-  @parameterized.parameters(
-      ([3], 10, [3]),
-      ([3, 5], 10, [3, 5]),
-      ([3, 5, 7], 10, [3, 5, 7, 3]),
-      ([3, 5, 7, 1], 10, [3, 5, 7, 1]),
-      ([3, 5, 7, 1, 2], 10, [3, 5, 7, 1, 2, 3, 3, 3]),
-      ([0, 1, 2, 3, 4, 5, 6, 7, 8], 10, [0, 1, 2, 3, 4, 5, 6, 7, 8, 0]),
-  )
-  def test_pad_indices(
-      self, indices: list[int], max_length: int, expected: list[int]
-  ):
-    self.assertEqual(
-        tiered_page_pool._pad_indices(indices, max_length), expected
-    )
-
-
 class TieredPagePoolManagerTest(parameterized.TestCase):
 
-  def setUp(self):
-    super().setUp()
-    if len(jax.devices()) < 4:
-      self.skipTest("Requires at least 4 devices")
-    mesh_shape = (2, 2)
-    self.devices = np.array(jax.devices()[:4]).reshape(mesh_shape)
-    self.mesh = Mesh(self.devices, axis_names=("dp", "tp"))
-
-  def get_config(self, sharding_type: str, has_subshape: bool = True):
-    page_size = 16
-    element_shape = (2, 1, 5) if has_subshape else ()
-    sharding = None
-
-    def named(*spec):
-      return jax.sharding.NamedSharding(
-          self.mesh, jax.sharding.PartitionSpec(*spec)
-      )
-
-    if has_subshape:
-      if sharding_type == "dp device sharding":
-        sharding = named("dp", None, None, None, None)
-      elif sharding_type == "tp device sharding":
-        sharding = named(None, None, "tp", None, None)
-      elif sharding_type == "dp + tp device sharding":
-        sharding = named("dp", None, "tp", None, None)
-    else:
-      if sharding_type == "dp device sharding":
-        sharding = named("dp", None)
-      elif sharding_type == "tp device sharding":
-        sharding = named(None, "tp")
-      elif sharding_type == "dp + tp device sharding":
-        sharding = named("dp", "tp")
-
+  def _make_config(
+      self,
+      num_device_pages: int = 10,
+      num_host_pages: int = 10,
+      partition_keys: tuple[str, ...] = ("layer_0", "layer_1"),
+  ) -> tiered_page_pool.TieredPagePoolConfig:
     return tiered_page_pool.TieredPagePoolConfig(
-        page_size=page_size,
-        element_shape=element_shape,
-        dtype=jnp.float32,
-        partition_keys=("layer_0", "layer_1"),
-        num_device_pages=10,
-        num_host_pages=10,
-        sharding=sharding,
+        page_size=16,
+        partition_keys=partition_keys,
+        num_device_pages=num_device_pages,
+        num_host_pages=num_host_pages,
     )
 
   @parameterized.parameters((0,), (1,), (5,))
   def test_allocate_device_pages(self, num_pages: int):
-    config = self.get_config("no device sharding", has_subshape=False)
-    manager = config.create_manager()
+    manager = self._make_config().create_manager(_mock_runner())
 
     allocated = manager.allocate_device_pages(num_pages)
 
@@ -378,8 +199,7 @@ class TieredPagePoolManagerTest(parameterized.TestCase):
       self.assertNotIn(phys_idx, manager._device_pool._available_page_indices)
 
   def test_allocate_device_pages_errors(self):
-    config = self.get_config("no device sharding", has_subshape=False)
-    manager = config.create_manager()
+    manager = self._make_config().create_manager(_mock_runner())
 
     with self.assertRaisesRegex(
         ValueError, r"Cannot allocate a negative number of pages\."
@@ -392,172 +212,60 @@ class TieredPagePoolManagerTest(parameterized.TestCase):
       manager.allocate_device_pages(100)
 
   def test_num_free_host_pages_when_host_pool_is_none(self):
-    config_no_host = tiered_page_pool.TieredPagePoolConfig(
-        page_size=16,
-        dtype=jnp.float32,
-        partition_keys=("layer_0",),
-        num_device_pages=10,
-        num_host_pages=0,
-    )
-    manager_no_host = config_no_host.create_manager()
+    manager_no_host = self._make_config(
+        partition_keys=("layer_0",), num_host_pages=0
+    ).create_manager(_mock_runner())
     self.assertEqual(manager_no_host.num_free_host_pages, 0)
 
-  @parameterized.product(
-      [
-          dict(sharding_type="no device sharding", has_subshape=False),
-          dict(sharding_type="no device sharding", has_subshape=True),
-          dict(sharding_type="dp device sharding", has_subshape=True),
-          dict(sharding_type="tp device sharding", has_subshape=True),
-          dict(sharding_type="dp + tp device sharding", has_subshape=True),
-      ],
-      num_pages=[1, 2, 5],
-  )
-  def test_load_offload(
-      self, sharding_type: str, has_subshape: bool, num_pages: int
-  ):
-    with jax.set_mesh(self.mesh):
-      config = self.get_config(sharding_type, has_subshape=has_subshape)
-      manager = config.create_manager()
+  @parameterized.parameters(1, 2, 5)
+  def test_load_offload(self, num_pages: int):
+    runner = _mock_runner()
+    config = self._make_config()
+    manager = config.create_manager(runner)
 
-      n_layers = len(config.partition_keys)
-      page_vals = np.zeros((n_layers, num_pages), dtype=np.float32)
-      for l in range(n_layers):
-        for p in range(num_pages):
-          page_vals[l, p] = (l + 1) * 100.0 + (p + 1)
+    device_pids = manager.allocate_device_pages(num_pages)
+    orig_device_idxs = [manager.page_idx(pid) for pid in device_pids]
 
-      device_pids = manager.allocate_device_pages(num_pages)
-      orig_device_idxs: list[int] = []
-      for pid in device_pids:
-        idx = manager.page_idx(pid)
-        self.assertIsNotNone(idx)
-        assert idx is not None
-        orig_device_idxs.append(idx)
+    prev_host_free = manager.num_free_host_pages
+    prev_device_free = manager.num_free_device_pages
 
-      # Populate allocated device pages with distinct values from page_vals.
-      new_device_pages = dict(manager._device_pool.partition_pages)
-      for l_idx, layer in enumerate(config.partition_keys):
-        pages = new_device_pages[layer]
-        assert isinstance(pages, jax.Array)
-        for p_idx, phys_idx in enumerate(orig_device_idxs):
-          pages = pages.at[phys_idx].set(page_vals[l_idx, p_idx])
-        new_device_pages[layer] = pages
-      manager.update_device_pool(new_device_pages)
+    manager.offload(device_pids)
 
-      prev_host_free = manager.num_free_host_pages
-      prev_device_free = manager.num_free_device_pages
+    for pid in device_pids:
+      self.assertEqual(manager.page_location(pid), PageLocation.HOST)
+    self.assertEqual(manager.num_free_host_pages, prev_host_free - num_pages)
+    self.assertEqual(
+        manager.num_free_device_pages, prev_device_free + num_pages
+    )
+    host_idxs = [manager.page_idx(pid) for pid in device_pids]
+    runner.offload_kv_pages.assert_called_once_with(
+        config.partition_keys, orig_device_idxs, host_idxs
+    )
 
-      manager.offload(device_pids)
+    manager.load(device_pids)
 
-      for pid in device_pids:
-        self.assertEqual(manager.page_location(pid), PageLocation.HOST)
-
-      self.assertEqual(manager.num_free_host_pages, prev_host_free - num_pages)
-      self.assertEqual(
-          manager.num_free_device_pages, prev_device_free + num_pages
-      )
-
-      # Verify pages on host have their distinct values per page and per layer.
-      self.assertIsNotNone(manager._host_pool)
-      assert manager._host_pool is not None
-      for l_idx, layer in enumerate(config.partition_keys):
-        host_pages = manager._host_pool.partition_pages[layer]
-        for p_idx, pid in enumerate(device_pids):
-          host_idx = manager.page_idx(pid)
-          assert host_idx is not None
-          np.testing.assert_allclose(
-              host_pages[host_idx], page_vals[l_idx, p_idx]
-          )
-
-      # Overwrite the freed device slots with sentinel values before loading to
-      # guarantee that load() actively transfers data rather than reusing stale
-      # device buffers.
-      dirty_device_pages = {}
-      for layer, pages in manager._device_pool.partition_pages.items():
-        assert isinstance(pages, jax.Array)
-        for phys_idx in orig_device_idxs:
-          pages = pages.at[phys_idx].set(-999.0)
-        dirty_device_pages[layer] = pages
-      manager.update_device_pool(dirty_device_pages)
-
-      for pages in manager._device_pool.partition_pages.values():
-        for phys_idx in orig_device_idxs:
-          np.testing.assert_allclose(pages[phys_idx], -999.0)
-
-      manager.load(device_pids)
-      for pid in device_pids:
-        self.assertEqual(manager.page_location(pid), PageLocation.DEVICE)
-
-      self.assertEqual(manager.num_free_host_pages, prev_host_free)
-      self.assertEqual(manager.num_free_device_pages, prev_device_free)
-
-      # Verify device pages have restored their distinct per-page and per-layer values.
-      for l_idx, layer in enumerate(config.partition_keys):
-        hbm_pages = manager._device_pool.partition_pages[layer]
-        for p_idx, pid in enumerate(device_pids):
-          device_idx = manager.page_idx(pid)
-          assert device_idx is not None
-          np.testing.assert_allclose(
-              hbm_pages[device_idx], page_vals[l_idx, p_idx]
-          )
-        if config.sharding is not None and hasattr(hbm_pages, "sharding"):
-          self.assertEqual(hbm_pages.sharding, config.sharding)
+    for pid in device_pids:
+      self.assertEqual(manager.page_location(pid), PageLocation.DEVICE)
+    self.assertEqual(manager.num_free_host_pages, prev_host_free)
+    self.assertEqual(manager.num_free_device_pages, prev_device_free)
+    reloaded_device_idxs = [manager.page_idx(pid) for pid in device_pids]
+    runner.load_kv_pages.assert_called_once_with(
+        config.partition_keys, host_idxs, reloaded_device_idxs
+    )
 
   def test_empty_load_offload(self):
-    config = self.get_config("no device sharding", has_subshape=False)
-    manager = config.create_manager()
+    runner = _mock_runner()
+    manager = self._make_config().create_manager(runner)
     # Empty operations should be no-ops
     manager.load([])
     manager.offload([])
-
-  @parameterized.parameters((3, 4), (9, 10))
-  def test_load_offload_pads_transfers(
-      self, num_pages: int, expected_padded_length: int
-  ):
-    config = self.get_config("no device sharding", has_subshape=False)
-    manager = config.create_manager()
-    pids = manager.allocate_device_pages(num_pages)
-    manager.update_device_pool({
-        k: jnp.arange(config.num_device_pages, dtype=jnp.float32)[:, None]
-        * jnp.ones((1, config.page_size))
-        for k in config.partition_keys
-    })
-    orig_vals = [float(manager.page_idx(pid)) for pid in pids]
-
-    with mock.patch.object(
-        tiered_page_pool,
-        "_get_device_slices",
-        wraps=tiered_page_pool._get_device_slices,
-    ) as get_slices:
-      manager.offload(pids)
-    self.assertEqual(
-        get_slices.call_args.args[1].shape, (expected_padded_length,)
-    )
-
-    manager.update_device_pool({
-        k: jnp.full_like(v, -1.0)
-        for k, v in manager.physical_device_pages.items()
-    })
-    with mock.patch.object(
-        tiered_page_pool,
-        "_scatter_device_pages",
-        wraps=tiered_page_pool._scatter_device_pages,
-    ) as scatter:
-      manager.load(pids)
-    self.assertEqual(scatter.call_args.args[1].shape, (expected_padded_length,))
-
-    for pid, val in zip(pids, orig_vals):
-      for pages in manager.physical_device_pages.values():
-        np.testing.assert_allclose(pages[manager.page_idx(pid)], val)
+    runner.load_kv_pages.assert_not_called()
+    runner.offload_kv_pages.assert_not_called()
 
   def test_load_offload_errors(self):
-    config_no_host = tiered_page_pool.TieredPagePoolConfig(
-        page_size=16,
-        dtype=jnp.float32,
-        partition_keys=("layer_0", "layer_1"),
-        num_device_pages=10,
-        num_host_pages=0,
+    manager_no_host = self._make_config(num_host_pages=0).create_manager(
+        _mock_runner()
     )
-    manager_no_host = config_no_host.create_manager()
     pids = manager_no_host.allocate_device_pages(2)
     with self.assertRaisesRegex(
         ValueError,
@@ -572,8 +280,7 @@ class TieredPagePoolManagerTest(parameterized.TestCase):
     ):
       manager_no_host.load(pids)
 
-    config = self.get_config("no device sharding", has_subshape=False)
-    manager = config.create_manager()
+    manager = self._make_config().create_manager(_mock_runner())
     device_pids = manager.allocate_device_pages(2)
 
     with self.assertRaisesRegex(
@@ -586,14 +293,9 @@ class TieredPagePoolManagerTest(parameterized.TestCase):
     ):
       manager.offload([999])
 
-    config_small_host = tiered_page_pool.TieredPagePoolConfig(
-        page_size=16,
-        dtype=jnp.float32,
-        partition_keys=("layer_0",),
-        num_device_pages=10,
-        num_host_pages=1,
-    )
-    mgr_small = config_small_host.create_manager()
+    mgr_small = self._make_config(
+        partition_keys=("layer_0",), num_host_pages=1
+    ).create_manager(_mock_runner())
     more_pids = mgr_small.allocate_device_pages(2)
     with self.assertRaisesRegex(
         ValueError, r"Cannot offload 2 pages, only 1 available\."
@@ -625,14 +327,9 @@ class TieredPagePoolManagerTest(parameterized.TestCase):
       manager.load([999])
 
     # Test load when device pool is full / has insufficient free pages.
-    config_small_device = tiered_page_pool.TieredPagePoolConfig(
-        page_size=16,
-        dtype=jnp.float32,
-        partition_keys=("layer_0",),
-        num_device_pages=2,
-        num_host_pages=2,
-    )
-    mgr_small_device = config_small_device.create_manager()
+    mgr_small_device = self._make_config(
+        partition_keys=("layer_0",), num_device_pages=2, num_host_pages=2
+    ).create_manager(_mock_runner())
     pids_device = mgr_small_device.allocate_device_pages(2)
     mgr_small_device.offload(pids_device)
     # Re-allocate device pool to capacity so 0 free device pages remain
@@ -643,8 +340,7 @@ class TieredPagePoolManagerTest(parameterized.TestCase):
       mgr_small_device.load(pids_device)
 
   def test_free(self):
-    config = self.get_config("no device sharding", has_subshape=False)
-    manager = config.create_manager()
+    manager = self._make_config().create_manager(_mock_runner())
 
     device_pids = manager.allocate_device_pages(4)
     # Offload 2 pages to host
@@ -680,8 +376,7 @@ class TieredPagePoolManagerTest(parameterized.TestCase):
     self.assertIsNone(manager.page_location(device_pids_device_only[0]))
 
   def test_free_errors(self):
-    config = self.get_config("no device sharding", has_subshape=False)
-    manager = config.create_manager()
+    manager = self._make_config().create_manager(_mock_runner())
     pids = manager.allocate_device_pages(2)
 
     with self.assertRaisesRegex(
@@ -691,25 +386,6 @@ class TieredPagePoolManagerTest(parameterized.TestCase):
 
     with self.assertRaisesRegex(ValueError, r"Cannot free duplicate pages\."):
       manager.free([pids[0], pids[0]])
-
-  def test_delete_and_reallocate_device_pool(self):
-    config = self.get_config("no device sharding", has_subshape=True)
-    manager = config.create_manager()
-
-    pids = manager.allocate_device_pages(2)
-    manager.free(pids)
-    for arr in manager.physical_device_pages.values():
-      self.assertFalse(arr.is_deleted())
-
-    manager.delete_device_pool()
-    for arr in manager.physical_device_pages.values():
-      self.assertTrue(arr.is_deleted())
-
-    manager.reallocate_device_pool()
-    for arr in manager.physical_device_pages.values():
-      self.assertFalse(arr.is_deleted())
-      self.assertEqual(arr.shape, config._page_shape(config.num_device_pages))
-      self.assertEqual(arr.dtype, config.dtype)
 
 
 if __name__ == "__main__":

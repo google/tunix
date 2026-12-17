@@ -1,32 +1,22 @@
-"""A tiered memory cache manager for device and host memory.
+"""A tiered page index manager for device and host memory.
+
+# TODO(yatlas): Rename TieredPagePool* once decoupled from physical buffers.
 
 This module provides a `TieredPagePoolManager`.
 
-The `TieredPagePoolManager` abstracts device and host memory logic
-by wrapping around an underlying _PartitionedPagePool. Callers interact
-exclusively via stable logical page IDs, while the manager tracks physical
-indices and handles swapping (load/offload) across memory tiers.
+The `TieredPagePoolManager` tracks logical page IDs, their current tier
+(`DEVICE` or `HOST`), and free/in-use physical page indices, delegating actual
+H2D/D2H transfers to `ModelRunner`.
 
 Caller should initialize a TieredPagePoolManager via
-TieredPagePoolConfig.create_manager().
-A single TieredPagePoolManager coordinates multiple KV caches that share
-identical memory geometry (page size, element shape, and data type), with each
-cache mapping to a dedicated partition within the underlying pools.
+TieredPagePoolConfig.create_manager(model_runner).
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 import dataclasses
 import enum
-import functools
-from typing import Generic, TypeVar
 
-import jax
-import jax.numpy as jnp
-from jax.typing import DTypeLike
-import numpy as np
-
-# The array type of a pool's pages: `jax.Array` on device, `np.ndarray` on host.
-_ArrayT = TypeVar("_ArrayT", jax.Array, np.ndarray)
+from tunix.experimental.generate import model_runner as model_runner_lib
 
 
 class PageLocation(enum.Enum):
@@ -37,11 +27,10 @@ class PageLocation(enum.Enum):
 
 
 @dataclasses.dataclass(kw_only=True)
-class _PartitionedPagePool(Generic[_ArrayT]):
-  """A partitioned page pool."""
+class _PartitionedPagePool:
+  """Tracks free and in-use page indices for one memory tier."""
 
-  # A mapping of partition names to the pages for that partition.
-  partition_pages: dict[str, _ArrayT]
+  num_pages: int
   # A list of available page indices across all partitions.
   _available_page_indices: list[int] = dataclasses.field(
       default_factory=list, init=False
@@ -50,34 +39,14 @@ class _PartitionedPagePool(Generic[_ArrayT]):
   # operations.
   _in_use: set[int] = dataclasses.field(default_factory=set, init=False)
 
-  # Store the expected shape/dtype per partition to validate updates.
-  _expected_shape: tuple[int, ...] = dataclasses.field(init=False)
-  _expected_dtype: jnp.dtype = dataclasses.field(init=False)
-
   def __post_init__(self):
-    if not self.partition_pages:
-      raise ValueError("Partition pages cannot be empty.")
-
-    # Derive pool spec from the first partition
-    first_arr = next(iter(self.partition_pages.values()))
-    self._expected_shape = first_arr.shape
-    self._expected_dtype = first_arr.dtype
-
-    # Validate that all partitions conform to the same spec
-    for k, v in self.partition_pages.items():
-      if v.shape != self._expected_shape or v.dtype != self._expected_dtype:
-        raise ValueError(
-            f"Partition '{k}' does not match pool spec. Expected "
-            f"shape={self._expected_shape}, dtype={self._expected_dtype}; "
-            f"got shape={v.shape}, dtype={v.dtype}."
-        )
-
-    n_pages = self._expected_shape[0]
-    self._available_page_indices = list(range(n_pages))
+    if self.num_pages <= 0:
+      raise ValueError(f"num_pages must be positive, got {self.num_pages}.")
+    self._available_page_indices = list(range(self.num_pages))
     self._in_use = set()
 
   def allocate(self, num_pages: int) -> list[int]:
-    """Allocates `num_pages` pages for each partition."""
+    """Allocates `num_pages` page indices."""
     if num_pages < 0:
       raise ValueError(
           f"Cannot allocate a negative number of pages: {num_pages}."
@@ -100,7 +69,7 @@ class _PartitionedPagePool(Generic[_ArrayT]):
     return indices
 
   def free(self, indices: Sequence[int]):
-    """Frees pages with the given indices for each partition."""
+    """Frees pages with the given indices."""
     indices_set = set(indices)
     if len(indices_set) != len(indices):
       raise ValueError("Cannot free duplicate page indices.")
@@ -115,69 +84,6 @@ class _PartitionedPagePool(Generic[_ArrayT]):
       self._in_use.remove(idx)
     self._available_page_indices.extend(indices)
 
-  def update_pages(
-      self,
-      new_pages: Mapping[str, _ArrayT],
-  ):
-    """Updates the underlying pages for each partition with `new_pages`."""
-    for k, new_arr in new_pages.items():
-      # Skip partitions not belonging to this pool. Callers broadcast new_pages
-      # containing partitions for all pools.
-      if k not in self.partition_pages:
-        continue
-
-      if (
-          new_arr.shape != self._expected_shape
-          or new_arr.dtype != self._expected_dtype
-      ):
-        raise ValueError(
-            f"Updated partition '{k}' does not match pool spec. Expected "
-            f"shape={self._expected_shape}, dtype={self._expected_dtype}; "
-            f"got shape={new_arr.shape}, dtype={new_arr.dtype}."
-        )
-
-      self.partition_pages[k] = new_arr
-
-  def delete_pages(self) -> None:
-    """Deletes underlying device buffers if supported."""
-    live_arrays = [
-        arr
-        for arr in self.partition_pages.values()
-        if isinstance(arr, jax.Array) and not arr.is_deleted()
-    ]
-    if live_arrays:
-      jax.block_until_ready(live_arrays)
-      for arr in live_arrays:
-        arr.delete()
-
-  def reallocate_pages(self) -> None:
-    """Reallocates zeroed page pool arrays if they were deleted."""
-    if not self.is_deleted:
-      return
-    first_arr = next(iter(self.partition_pages.values()))
-    assert isinstance(first_arr, jax.Array)
-    sharding = first_arr.sharding
-    init_fn = jax.jit(
-        lambda: jnp.zeros(
-            self._expected_shape,
-            dtype=self._expected_dtype,
-        ),
-        out_shardings=sharding,
-    )
-    new_pages = {k: init_fn() for k in self.partition_pages}
-    self.update_pages(new_pages)
-
-  @property
-  def is_deleted(self) -> bool:
-    return any(
-        isinstance(arr, jax.Array) and arr.is_deleted()
-        for arr in self.partition_pages.values()
-    )
-
-  @property
-  def num_pages(self) -> int:
-    return self._expected_shape[0]
-
   @property
   def num_free_pages(self) -> int:
     return len(self._available_page_indices)
@@ -189,21 +95,16 @@ class TieredPagePoolConfig:
 
   # The number of elements in a page.
   page_size: int
-  # The shape of an individual element in a page.
-  element_shape: tuple[int, ...] = ()
-  # The data type of the elements in a page.
-  dtype: DTypeLike
   # The names of the pool partitions (e.g. layer1, layer2).
   partition_keys: tuple[str, ...]
   # The number of device pages to allocate.
   num_device_pages: int
   # The number of host pages to allocate.
   num_host_pages: int = 0
-  # The device sharding of the page pool tensor.
-  # (Page dim, elements dim, element shape dim0, element shape dim1, ...)
-  sharding: jax.sharding.Sharding | None = None
 
   def __post_init__(self):
+    if self.page_size <= 0:
+      raise ValueError(f"page_size must be positive, got {self.page_size}.")
     if self.num_device_pages <= 0:
       raise ValueError(
           f"num_device_pages must be positive, got {self.num_device_pages}."
@@ -215,147 +116,41 @@ class TieredPagePoolConfig:
     if not self.partition_keys:
       raise ValueError("partition_keys cannot be empty.")
 
-    page_shape = self._page_shape()
-    if not page_shape:
-      raise ValueError("page_shape cannot be empty.")
-
-    for dim in page_shape:
-      if dim <= 0:
-        raise ValueError(
-            f"All dimensions of page_shape must be positive, got {dim} in"
-            f" {page_shape}."
-        )
-
-  def _page_shape(self, num_pages: int | None = None) -> tuple[int, ...]:
-    if num_pages is None:
-      num_pages = self.num_device_pages
-    return (num_pages, self.page_size, *self.element_shape)
-
-  def _make_device_pool(self) -> _PartitionedPagePool[jax.Array]:
-    """Creates the device page pool."""
-    page_shape = self._page_shape(self.num_device_pages)
-    if self.sharding is not None:
-      init_fn = jax.jit(
-          lambda: jnp.zeros(page_shape, dtype=self.dtype),
-          out_shardings=self.sharding,
-      )
-      pages = {k: init_fn() for k in self.partition_keys}
-    else:
-      pages = {
-          k: jnp.zeros(page_shape, dtype=self.dtype)
-          for k in self.partition_keys
-      }
-    return _PartitionedPagePool(partition_pages=pages)
-
-  def _make_host_pool(self) -> _PartitionedPagePool[np.ndarray]:
-    """Creates the host page pool."""
-    page_shape = self._page_shape(self.num_host_pages)
-    return _PartitionedPagePool(
-        partition_pages={
-            k: np.zeros(page_shape, dtype=self.dtype)
-            for k in self.partition_keys
-        }
-    )
-
-  def create_manager(self) -> "TieredPagePoolManager":
+  def create_manager(
+      self, model_runner: model_runner_lib.ModelRunner
+  ) -> "TieredPagePoolManager":
     """Initializes a TieredPagePoolManager with the given configuration."""
     return TieredPagePoolManager(
-        device_pool=self._make_device_pool(),
-        host_pool=self._make_host_pool() if self.num_host_pages > 0 else None,
+        device_pool=_PartitionedPagePool(num_pages=self.num_device_pages),
+        host_pool=(
+            _PartitionedPagePool(num_pages=self.num_host_pages)
+            if self.num_host_pages > 0
+            else None
+        ),
+        partition_keys=self.partition_keys,
+        model_runner=model_runner,
     )
-
-
-@functools.partial(jax.jit, donate_argnames=("device_pages", "slices"))
-def _scatter_device_pages(
-    device_pages: dict[str, jax.Array],
-    indices: jax.Array,
-    slices: dict[str, jax.Array],
-) -> dict[str, jax.Array]:
-  """Scatters pages into the device page pool.
-
-  To optimize memory and prevent XLA from allocating redundant copies, the
-  `device_pages` and `slices` buffers are donated. The function is jitted so
-  that these scattered updates are executed concurrently across all device
-  partitions.
-
-  Args:
-    device_pages: The current device page pool.
-    indices: The indices of the pages to scatter.
-    slices: The slices of the pages to scatter.
-
-  Returns:
-    The updated device page pool.
-  """
-  return {k: device_pages[k].at[indices].set(slices[k]) for k in device_pages}
-
-
-@jax.jit
-def _get_device_slices(
-    device_pages: dict[str, jax.Array],
-    indices: jax.Array,
-) -> dict[str, jax.Array]:
-  """Returns the slices of the device pages for the given indices.
-
-  The function is jitted to ensure these slices are executed concurrently across
-  all device partitions.
-
-  Args:
-    device_pages: The current device page pool.
-    indices: The indices of the pages to get slices for.
-
-  Returns:
-    The slices of the device pages for the given indices.
-  """
-  return {layer: device_pages[layer][indices] for layer in device_pages}
-
-
-def _pad_indices(indices: Sequence[int], max_length: int) -> list[int]:
-  """Pads `indices` to the next power of 2, capped at `max_length`.
-
-  Transfers are padded so that the jitted `_scatter_device_pages` and
-  `_get_device_slices` only compile O(log N) shapes. Padded entries repeat the
-  first index, so they read or write the same page with the same values.
-
-  Args:
-    indices: The page indices to pad. Must be non-empty.
-    max_length: The maximum padded length.
-
-  Returns:
-    The padded page indices.
-  """
-  padded_length = min(1 << (len(indices) - 1).bit_length(), max_length)
-  return [*indices, *[indices[0]] * (padded_length - len(indices))]
 
 
 class TieredPagePoolManager:
-  """Manager for tiered device/host memory."""
+  """Manager for tiered device/host page indices."""
 
   def __init__(
       self,
-      device_pool: _PartitionedPagePool[jax.Array],
+      device_pool: _PartitionedPagePool,
       # None if host offloading is disabled.
-      host_pool: _PartitionedPagePool[np.ndarray] | None,
+      host_pool: _PartitionedPagePool | None,
+      partition_keys: tuple[str, ...],
+      model_runner: model_runner_lib.ModelRunner,
   ):
     self._device_pool = device_pool
     self._host_pool = host_pool
+    self._partition_keys = partition_keys
+    self._model_runner = model_runner
 
     self._next_page_id: int = 0
     self._page_id_to_idx: dict[int, int] = {}
     self._page_location: dict[int, PageLocation] = {}
-
-    # The type parameters are not checked at runtime, so check the arrays.
-    for k, arr in self._device_pool.partition_pages.items():
-      if not isinstance(arr, jax.Array):
-        raise ValueError(
-            f"Device pool partition '{k}' must be jax.Array, got {type(arr)}."
-        )
-
-    if self._host_pool:
-      for k, arr in self._host_pool.partition_pages.items():
-        if not isinstance(arr, np.ndarray):
-          raise ValueError(
-              f"Host pool partition '{k}' must be np.ndarray, got {type(arr)}."
-          )
 
   @property
   def num_free_device_pages(self) -> int:
@@ -366,11 +161,6 @@ class TieredPagePoolManager:
     if self._host_pool:
       return self._host_pool.num_free_pages
     return 0
-
-  @property
-  def physical_device_pages(self) -> dict[str, jax.Array]:
-    """Returns the underlying device page arrays."""
-    return self._device_pool.partition_pages
 
   def page_location(self, page_id: int) -> PageLocation | None:
     return self._page_location.get(page_id)
@@ -405,36 +195,6 @@ class TieredPagePoolManager:
 
     return allocated_ids
 
-  def update_device_pool(self, new_pages: Mapping[str, jax.Array]) -> None:
-    """Updates the underlying device pool partition pages with new pages."""
-    self._device_pool.update_pages(new_pages)
-
-  def delete_device_pool(self) -> None:
-    """Deletes the underlying device page pool arrays to free HBM."""
-    self._device_pool.delete_pages()
-
-  def reallocate_device_pool(self) -> None:
-    """Reallocates zeroed device page pool arrays if they were deleted."""
-    self._device_pool.reallocate_pages()
-
-  @property
-  def _device_sharding(self) -> jax.sharding.Sharding:
-    first_layer_pages = next(iter(self._device_pool.partition_pages.values()))
-    return first_layer_pages.sharding
-
-  @property
-  def _transferred_sharding(self) -> jax.sharding.Sharding:
-    """Returns the target sharding for transferring to device."""
-    device_sharding = self._device_sharding
-
-    # Replicate the page dimension across all devices, so that pages are
-    # scattered without cross-device communication.
-    if isinstance(device_sharding, jax.sharding.NamedSharding):
-      slice_spec = jax.sharding.PartitionSpec(None, *device_sharding.spec[1:])
-      return jax.sharding.NamedSharding(device_sharding.mesh, slice_spec)
-
-    return device_sharding
-
   def load(self, page_ids: Sequence[int]) -> None:
     """Transfers logical pages from host to device."""
     # TODO(yatlas): device_get only handles process local sharding.
@@ -465,29 +225,9 @@ class TieredPagePoolManager:
 
     host_idxs = [self._page_id_to_idx[pid] for pid in page_ids]
     device_idxs = self._device_pool.allocate(len(page_ids))
-    max_length = self._device_pool.num_pages
-    padded_host_idxs = _pad_indices(host_idxs, max_length)
-    padded_device_idxs = _pad_indices(device_idxs, max_length)
-
-    # Gather all the pages that need to be transferred to device.
-    host_slices = {
-        k: self._host_pool.partition_pages[k][padded_host_idxs]
-        for k in self._device_pool.partition_pages
-    }
-
-    # Transfer pages to the device
-    device_slices = jax.device_put(host_slices, self._transferred_sharding)
-
-    # Scatter pages to the device partitions.
-    device_indices_arr = jnp.array(padded_device_idxs, dtype=jnp.int32)
-    device_partitions = self._device_pool.partition_pages
-
-    # Use a jit-compiled function to avoid replicating page pools when
-    # scattering pages across all device partitions.
-    updated_device_pages = _scatter_device_pages(
-        device_partitions, device_indices_arr, device_slices
+    self._model_runner.load_kv_pages(
+        self._partition_keys, host_idxs, device_idxs
     )
-    self._device_pool.update_pages(updated_device_pages)
 
     # Update page state
     self._host_pool.free(host_idxs)
@@ -523,23 +263,9 @@ class TieredPagePoolManager:
 
     physical_device_idxs = [self._page_id_to_idx[pid] for pid in page_ids]
     physical_host_idxs = self._host_pool.allocate(len(page_ids))
-    padded_device_idxs = _pad_indices(
-        physical_device_idxs, self._device_pool.num_pages
+    self._model_runner.offload_kv_pages(
+        self._partition_keys, physical_device_idxs, physical_host_idxs
     )
-    device_indices_arr = jnp.array(padded_device_idxs, dtype=jnp.int32)
-
-    # Use a jit-compiled function here to concurrently gather slices from all
-    # device partitions.
-    # TODO(yatlas): Make this not blocking, and overlap page loading with
-    # the engine step.
-    device_slices = _get_device_slices(
-        self._device_pool.partition_pages, device_indices_arr
-    )
-    host_slices = jax.device_get(device_slices)
-    for layer, host_slice in host_slices.items():
-      self._host_pool.partition_pages[layer][physical_host_idxs] = host_slice[
-          : len(page_ids)
-      ]
 
     self._device_pool.free(physical_device_idxs)
     for pid, p_idx in zip(page_ids, physical_host_idxs):
