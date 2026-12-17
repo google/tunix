@@ -22,7 +22,7 @@ import functools
 import os
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, TypeVar, Union, runtime_checkable
 import unittest
 import zlib
 import numpy as np
@@ -177,6 +177,27 @@ class TokenizerLike(Protocol):
     ...
 
 
+@runtime_checkable
+class AsyncGate(Protocol):
+  """Minimal asynchronous gate protocol (satisfied by `FaultGate`)."""
+
+  async def wait_async(self) -> None:
+    ...
+
+
+SampleGate = (
+    AsyncGate
+    | Callable[[Sequence[base_sampler_lib.SamplingRequest]], AsyncGate | None]
+)
+
+
+class SyncGate(Protocol):
+  """Minimal synchronous gate protocol (satisfied by `FaultGate`)."""
+
+  def wait_sync(self, timeout: float = ...) -> None:
+    ...
+
+
 def _build_routed_slab(
     shape_spec: tuple[int, int] | None, num_experts: int
 ) -> np.ndarray | None:
@@ -213,6 +234,7 @@ class MockBaseSamplerImpl(base_sampler_lib.Sampler):
       num_experts: int = 256,
       eos_token_id: int | None = None,
       tokenizer: TokenizerLike | None = None,
+      sample_gate: SampleGate | None = None,
       **kwargs,
   ):
     self.server_id = server_id or sampler_name
@@ -242,6 +264,7 @@ class MockBaseSamplerImpl(base_sampler_lib.Sampler):
     # Per-request overrides of `default_delay` and `min_turns`.
     self.delay_by_request_id: dict[str, float] = {}
     self.min_turns_by_request_id: dict[str, int] = {}
+    self.sample_gate: SampleGate | None = sample_gate
     self.tokenizer: TokenizerLike = (
         tokenizer if tokenizer is not None else MockTokenizer()
     )
@@ -448,6 +471,11 @@ class MockBaseSamplerImpl(base_sampler_lib.Sampler):
     """Simulates LLM inference latency and agentic turn responses."""
     is_single = isinstance(sampling_requests, base_sampler_lib.SamplingRequest)
     requests = [sampling_requests] if is_single else list(sampling_requests)
+    sample_gate = self.sample_gate
+    if not isinstance(sample_gate, AsyncGate) and callable(sample_gate):
+      sample_gate = sample_gate(requests)
+    if sample_gate is not None:
+      await sample_gate.wait_async()
     delay = max(
         (
             _lookup_request_override(
@@ -531,6 +559,7 @@ class FakeTrainer(abstract_trainer.AbstractTrainer):
       step_count: int = 0,
       compile_error: Exception | None = None,
       fwd_bwd_sleep_s: float = 0.0,
+      fwd_bwd_gate: SyncGate | None = None,
       expected_routed_experts_ndim: int | None = None,
       routed_experts_shape_spec: tuple[int, int] | None = None,
       num_experts: int = 256,
@@ -553,6 +582,7 @@ class FakeTrainer(abstract_trainer.AbstractTrainer):
     self.compile_error = compile_error
     self._fwd_only_fn: Callable[..., Any] | None = None
     self.fwd_bwd_sleep_s = float(fwd_bwd_sleep_s)
+    self.fwd_bwd_gate: SyncGate | None = fwd_bwd_gate
     self.expected_routed_experts_ndim = expected_routed_experts_ndim
     self.synthetic_fwd_only = bool(synthetic_fwd_only)
     self.prepare_calls: int = 0
@@ -641,6 +671,9 @@ class FakeTrainer(abstract_trainer.AbstractTrainer):
       self._record_rl_tokens(payload)
       self._record_rl_routed(payload.routed_experts)
     self.fwd_bwd_calls += 1
+    fwd_bwd_gate = self.fwd_bwd_gate
+    if fwd_bwd_gate is not None:
+      fwd_bwd_gate.wait_sync()
     if self.fwd_bwd_sleep_s > 0:
       time.sleep(self.fwd_bwd_sleep_s)
     return _IMMEDIATE_READY

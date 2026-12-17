@@ -216,8 +216,182 @@ class FaultInjectionTest(absltest.TestCase):
       self.assertEqual(block_result, ["unblock_me"])
       self.assertEqual(worker.counter, 3)
 
+      # 6. PollResponses Raise fault aborts long-poll with UNAVAILABLE while
+      # keeping the worker server alive for subsequent RPCs.
+      injector.on(
+          worker_id="worker_test_0",
+          method_name="poll_responses",
+          action=fault_injection.Raise(ConnectionError("partitioned poll")),
+          times=1,
+      )
+      with self.assertRaises(
+          remote_execution.TransientTransportError
+      ) as poll_ctx:
+        asyncio.run(handle.poll_responses(timeout_s=1.0))
+      self.assertIn("UNAVAILABLE", str(poll_ctx.exception))
+      self.assertIn("partitioned poll", str(poll_ctx.exception))
+      self.assertEqual(handle.submit("ping", "still_alive"), "still_alive")
+
+      # 7. PollResponses Block fault pauses poll until gate release.
+      poll_gate = fault_injection.FaultGate()
+      injector.on(
+          worker_id="worker_test_0",
+          method_name="poll_responses",
+          action=fault_injection.Block(poll_gate),
+          times=1,
+      )
+      poll_done = threading.Event()
+      poll_errors: list[BaseException] = []
+
+      def _blocked_poll():
+        try:
+          asyncio.run(handle.poll_responses(timeout_s=0.1))
+        except BaseException as exc:  # pylint: disable=broad-exception-caught
+          poll_errors.append(exc)
+        finally:
+          poll_done.set()
+
+      pt = threading.Thread(target=_blocked_poll, daemon=True)
+      pt.start()
+      self.assertTrue(poll_gate.entered.wait(timeout=5.0))
+      self.assertFalse(poll_done.is_set())
+      poll_gate.release()
+      self.assertTrue(poll_done.wait(timeout=5.0))
+      pt.join(timeout=5.0)
+      self.assertEmpty(poll_errors)
+
     finally:
       running.stop()
+
+  def test_poll_responses_rejects_after_super_and_unsupported_actions(self):
+    worker = _DummyWorker()
+    injector = fault_injection.FaultInjector()
+    server = fault_injection.FaultInjectingServer(
+        worker, worker_id="worker_bad_poll", injector=injector
+    )
+
+    injector.on(
+        worker_id="worker_bad_poll",
+        method_name="poll_responses",
+        action=fault_injection.Block(
+            fault_injection.FaultGate(), after_super=True
+        ),
+        times=1,
+    )
+    with self.assertRaisesRegex(ValueError, "after_super=True"):
+      asyncio.run(server._handle_poll_responses(b"", None).__anext__())  # pylint: disable=protected-access
+
+    injector.on(
+        worker_id="worker_bad_poll",
+        method_name="poll_responses",
+        action=fault_injection.Return("bad"),
+        times=1,
+    )
+    with self.assertRaisesRegex(TypeError, "Unsupported poll_responses"):
+      asyncio.run(server._handle_poll_responses(b"", None).__anext__())  # pylint: disable=protected-access
+
+  def test_wildcard_method_fault_skips_poll_responses(self):
+    worker = _DummyWorker()
+    injector = fault_injection.FaultInjector()
+    server = fault_injection.FaultInjectingServer(
+        worker, worker_id="worker_wildcard_poll", injector=injector
+    )
+    running = fault_injection.RunningWorkerServer(server, port=0)
+    port = running.start()
+    try:
+      handle = remote_execution.ActorHandle.from_address(
+          f"grpc://localhost:{port}", rpc_timeout_s=5.0
+      )
+      injector.on(
+          worker_id="worker_wildcard_poll",
+          method_name=fault_injection.ANY,
+          action=fault_injection.Raise(RuntimeError("wildcard fault")),
+          times=1,
+      )
+      # Wildcard ANY should not intercept background poll_responses.
+      self.assertIsNone(asyncio.run(handle.poll_responses(timeout_s=0.05)))
+      with self.assertRaisesRegex(RuntimeError, "wildcard fault"):
+        handle.submit("ping", "hello")
+    finally:
+      running.stop()
+
+  def test_running_worker_server_stop_reraises_callback_error_after_teardown(
+      self,
+  ):
+    worker = _DummyWorker()
+    server = fault_injection.FaultInjectingServer(
+        worker, worker_id="worker_stop_err"
+    )
+    running = fault_injection.RunningWorkerServer(server, port=0)
+    running.start()
+
+    events: list[tuple[str, int]] = []
+    orig_stop_serving = server.stop_serving
+
+    async def _recording_stop_serving(grace: float = 0.0) -> None:
+      await orig_stop_serving(grace=grace)
+      events.append(("stop_serving", threading.get_ident()))
+
+    server.stop_serving = _recording_stop_serving
+
+    def _boom() -> None:
+      events.append(("callback", threading.get_ident()))
+      raise RuntimeError("callback boom")
+
+    with self.assertRaisesRegex(RuntimeError, "callback boom"):
+      running.stop(grace=0.0, on_after_stop_serving=_boom)
+    # Callback runs after stop_serving finishes on the server loop thread (not
+    # the caller thread), and teardown completes despite the error.
+    self.assertEqual([e[0] for e in events], ["stop_serving", "callback"])
+    self.assertEqual(events[0][1], events[1][1])
+    self.assertNotEqual(events[1][1], threading.get_ident())
+    self.assertIsNone(running._thread)  # pylint: disable=protected-access
+
+    def _start_failing_stop_server(
+        wid: str,
+    ) -> fault_injection.RunningWorkerServer:
+      srv = fault_injection.RunningWorkerServer(
+          fault_injection.FaultInjectingServer(_DummyWorker(), worker_id=wid),
+          port=0,
+      )
+      srv.start()
+      orig_stop = srv.server.stop_serving
+
+      async def _failing_stop_serving(grace: float = 0.0) -> None:
+        await orig_stop(grace=grace)
+        raise OSError("stop boom")
+
+      srv.server.stop_serving = _failing_stop_serving
+      return srv
+
+    # If stop_serving and callback both raise, stop_error is chained from
+    # callback_error.
+    running2 = _start_failing_stop_server("worker_stop_both_err")
+    callback_called = threading.Event()
+
+    def _also_boom() -> None:
+      callback_called.set()
+      raise RuntimeError("after stop boom")
+
+    with self.assertRaisesRegex(OSError, "stop boom") as ctx:
+      running2.stop(grace=0.0, on_after_stop_serving=_also_boom)
+    self.assertTrue(callback_called.is_set())
+    self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+    self.assertIsNone(running2._thread)  # pylint: disable=protected-access
+
+    # If stop_serving raises while callback succeeds, stop_error is re-raised
+    # without a cause; default stop() with no callback suppresses stop_error.
+    running3 = _start_failing_stop_server("worker_stop_cb_ok")
+    cb3_called = threading.Event()
+    with self.assertRaisesRegex(OSError, "stop boom") as ctx3:
+      running3.stop(grace=0.0, on_after_stop_serving=cb3_called.set)
+    self.assertTrue(cb3_called.is_set())
+    self.assertIsNone(ctx3.exception.__cause__)
+    self.assertIsNone(running3._thread)  # pylint: disable=protected-access
+
+    running4 = _start_failing_stop_server("worker_stop_suppressed")
+    running4.stop(grace=0.0)
+    self.assertIsNone(running4._thread)  # pylint: disable=protected-access
 
 
 if __name__ == "__main__":
