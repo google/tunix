@@ -437,6 +437,17 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     self.assertIn("tunix.worker.kv_cache_usage_ratio", metrics_partial)
     self.assertIn("tunix.worker.decode_tokens.total", metrics_partial)
 
+    # Verify `tunix.worker.vllm.preemptions.total` stays monotonic across an
+    # engine restart and subsequent increment (7 -> 2 => 9, 2 -> 5 => 12).
+    for raw_preemptions, expected_total in ((7.0, 7), (2.0, 9), (5.0, 12)):
+      registry_w0.families[:] = _vllm_families(preemptions=(raw_preemptions,))
+      self.assertEqual(
+          otel_testing.collect_metrics(self.reader)[
+              "tunix.worker.vllm.preemptions.total"
+          ],
+          [(expected_total, None, {"worker_id": "rollout_0"})],
+      )
+
     # Empty registry makes all vLLM metrics Absent while keeping
     # requests_inflight.
     registry_w0.families[:] = []
