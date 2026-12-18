@@ -925,30 +925,10 @@ def _local_dot(
   w_2d = w if w.ndim == 2 else jnp.moveaxis(w, -2, 0).reshape(k, -1)
   n_total = w_2d.shape[0] if w_nk else w_2d.shape[1]
 
-  # Pad each K group up to a multiple of `_LANES` (128) so `block_k` is always
-  # lane-aligned and `dot_k` depends only on `group_k` (invariant across TP).
-  # TODO(yatlas): Avoid HBM K-padding for `group_k % 128 != 0` shapes (e.g.
-  # Gemma 4 `K=2816/1536`) once VMEM-side handling or aligned contracts land.
-  group_k = k // num_blocks
-  group_k_pad = -(-group_k // _LANES) * _LANES
-  if group_k_pad != group_k:
-    pad_k = group_k_pad - group_k
-    x = jnp.pad(
-        x.reshape(m, num_blocks, group_k),
-        ((0, 0), (0, 0), (0, pad_k)),
-    ).reshape(m, num_blocks * group_k_pad)
-    if w_nk:
-      w_2d = jnp.pad(
-          w_2d.reshape(n_total, num_blocks, group_k),
-          ((0, 0), (0, 0), (0, pad_k)),
-      ).reshape(n_total, num_blocks * group_k_pad)
-    else:
-      w_2d = jnp.pad(
-          w_2d.reshape(num_blocks, group_k, n_total),
-          ((0, 0), (0, pad_k), (0, 0)),
-      ).reshape(num_blocks * group_k_pad, n_total)
-
   # Select `(block_m, block_n, block_k, dot_k)` for `pallas_matmul.matmul`.
+  # `dot_k` depends only on `group_size` (invariant across TP); unaligned
+  # `group_size % 128 != 0` shapes (e.g. Gemma 4 `K=2816/1536`) are stitched in
+  # VMEM inside `pallas_matmul` without an HBM K-padding copy.
   # Calls `tile_policy` directly because `(256, 128)` is not in
   # `pallas_matmul.CONTRACT_NK_TILES`: passing `block_n=BN` keeps
   # `block_n >= 256` for `dot_k=128`, and rounding `n_tiled` to `BN` (mirroring
@@ -958,11 +938,14 @@ def _local_dot(
   # TODO(yatlas): Move `block_k`/`tile_policy` selection behind a
   # `zero_tim_kernel` helper (with VMEM budgeting) once `padded_matmul` wiring
   # lands.
-  dot_k = pallas_matmul.BK if group_k_pad % pallas_matmul.BK == 0 else _LANES
+  group_size = k // num_blocks
+  group_size_pad = -(-group_size // _LANES) * _LANES
+  dot_k = pallas_matmul.BK if group_size_pad % pallas_matmul.BK == 0 else _LANES
   max_block_k = 512 if op_dtype.itemsize >= 4 else 1024
+  align_target = group_size if group_size % _LANES == 0 else k
   block_k = dot_k
   for mult in (4, 2):
-    if dot_k * mult <= max_block_k and group_k_pad % (dot_k * mult) == 0:
+    if dot_k * mult <= max_block_k and align_target % (dot_k * mult) == 0:
       block_k = dot_k * mult
       break
   m_pad, block_m = pallas_matmul.adaptive_row_bucket(m)
@@ -970,7 +953,7 @@ def _local_dot(
     x = jnp.pad(x, ((0, m_pad - m), (0, 0)))
   n_tiled = -(-n_total // pallas_matmul.BN) * pallas_matmul.BN
   block_m, block_n, dot_k = pallas_matmul.tile_policy(
-      m_pad, num_blocks * group_k_pad, n_tiled, (block_m, pallas_matmul.BN, dot_k)
+      m_pad, k, n_tiled, (block_m, pallas_matmul.BN, dot_k)
   )
   matmul_out_dt = (
       out_dt

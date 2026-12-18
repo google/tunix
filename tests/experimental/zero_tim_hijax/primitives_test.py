@@ -230,9 +230,7 @@ class PrimitivesTest(parameterized.TestCase):
     # `x @ w.T` with an `[N, K]` weight (e.g. tied embedding logits) must give
     # the bits of `x @ (w.T)` without copying the weight into `[K, N]` first.
     rng = np.random.default_rng(304)
-    # TODO(yatlas): Re-test zero-copy on k=2816 (group_k=352) once VMEM-side
-    # K-padding or aligned contracts land.
-    k, n = 2048, 1024  # K blocks of 256: lane-aligned for zero-copy streaming.
+    k, n = 2816, 1024  # K blocks of 352: unaligned group_size streamed in VMEM.
     x_np = test_utils.random_bf16(rng, (m, k))
     w_np = test_utils.random_bf16(rng, (n, k))
     expected = _one_chip(x_np, jnp.asarray(w_np).T)

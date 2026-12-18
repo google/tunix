@@ -239,7 +239,6 @@ class MatmulValidationTest(parameterized.TestCase):
       ("rank", (2, 128, 256), (256, 256), {}),
       ("contracted_mismatch", (128, 256), (512, 256), {}),
       ("m_not_tiled", (100, 256), (256, 256), {}),
-      ("k_not_tiled", (128, 200), (200, 256), {}),
       ("n_not_tiled", (128, 256), (256, 200), {}),
       ("non_positive_tile", (128, 256), (256, 256), {"block_m": 0}),
       ("non_positive_block_k", (128, 256), (256, 256), {"block_k": 0}),
@@ -252,12 +251,6 @@ class MatmulValidationTest(parameterized.TestCase):
           {"block_k": 128, "dot_k": 256},
       ),
       (
-          "k_not_multiple_of_block_k",
-          (128, 512),
-          (512, 256),
-          {"block_k": 1024, "dot_k": 256},
-      ),
-      (
           "block_k_not_multiple_of_dot_k",
           (128, 512),
           (512, 256),
@@ -265,13 +258,8 @@ class MatmulValidationTest(parameterized.TestCase):
       ),
       ("non_power_of_two_k_groups", (128, 768), (768, 256), {"k_groups": 3}),
       ("zero_k_groups", (128, 256), (256, 256), {"k_groups": 0}),
+      ("zero_k", (128, 0), (0, 256), {}),
       ("k_not_multiple_of_k_groups", (128, 256), (256, 256), {"k_groups": 512}),
-      (
-          "group_k_not_multiple_of_block_k",
-          (128, 1024),
-          (1024, 256),
-          {"block_k": 512, "dot_k": 256, "k_groups": 4},
-      ),
   )
   def test_rejects(self, x_shape, y_shape, kwargs):
     x = jnp.zeros(x_shape, jnp.bfloat16)
@@ -526,19 +514,218 @@ class MatmulValidationTest(parameterized.TestCase):
         np.asarray(out), np.asarray(lhs) @ np.asarray(rhs), rtol=1e-4, atol=1e-4
     )
 
+  @parameterized.named_parameters(
+      ("gemma4_k2816_kg8_nn", 8, 2816, 256, 128, 128, 8, False),
+      ("gemma4_k2816_kg8_nt", 8, 2816, 256, 256, 128, 8, True),
+      ("gemma4_k1536_kg8_nn", 16, 1536, 256, 512, 128, 8, False),
+      ("gemma4_k2112_kg4_nt", 8, 2112, 256, 256, 128, 4, True),
+      ("tiny_group_lt_dot_k", 8, 384, 256, 256, 128, 4, False),
+      ("ragged_k_single_group", 8, 352, 256, 128, 128, 1, True),
+  )
+  def test_unaligned_group_size_matches_per_group_tree(
+      self, m, k, n, block_k, dot_k, k_groups, transposed
+  ):
+    rng = np.random.default_rng(k + k_groups + int(transposed))
+    lhs = test_utils.random_bf16(rng, (m, k))
+    rhs_kn = test_utils.random_bf16(rng, (k, n), scale=0.05)
+    rhs = rhs_kn.T if transposed else rhs_kn
+
+    got = pallas_matmul.matmul(
+        lhs,
+        rhs,
+        interpret=True,
+        block_m=m,
+        block_n=n,
+        block_k=block_k,
+        dot_k=dot_k,
+        k_groups=k_groups,
+        rhs_transposed=transposed,
+    )
+
+    # Compare against per-group `k_groups=1` matmuls (exact TP-sharded reference)
+    # AND against zero-padded per-group aligned `pallas_matmul`.
+    group_size = k // k_groups
+    group_pad = -(-group_size // dot_k) * dot_k
+    leaf_fn = jax.jit(
+        lambda a, b: pallas_matmul.matmul(
+            a,
+            b,
+            interpret=True,
+            block_m=m,
+            block_n=n,
+            block_k=dot_k,
+            dot_k=dot_k,
+            k_groups=1,
+            rhs_transposed=transposed,
+        )
+    )
+    leaves = []
+    for g in range(k_groups):
+      lo, hi = g * group_size, (g + 1) * group_size
+      x_g = lhs[:, lo:hi]
+      w_g = rhs[:, lo:hi] if transposed else rhs[lo:hi, :]
+      # Unpadded per-group (tp=k_groups shard)
+      leaf_unpadded = leaf_fn(x_g, w_g)
+      # Zero-padded aligned reference for this group
+      pad_k = group_pad - group_size
+      x_p = jnp.pad(x_g, ((0, 0), (0, pad_k)))
+      w_p = (
+          jnp.pad(w_g, ((0, 0), (0, pad_k)))
+          if transposed
+          else jnp.pad(w_g, ((0, pad_k), (0, 0)))
+      )
+      leaf_padded = leaf_fn(x_p, w_p)
+      test_utils.assert_bitwise_equal(leaf_unpadded, leaf_padded)
+      leaves.append(leaf_unpadded)
+
+    want = jax.tree.reduce_associative(
+        lambda a, b: (a.astype(jnp.float32) + b.astype(jnp.float32)).astype(
+            jnp.bfloat16
+        ),
+        leaves,
+    )
+    test_utils.assert_bitwise_equal(got, want)
+
+  def test_unaligned_multi_tile_ragged_n_and_dot_k_256(self):
+    # Exercises per-(i, j) scratch reset (`q == 0`) across a 2x2 output grid
+    # with ragged_n=True and Gemma 4 E2B's canon_dot tiling (K=1536, kg=8,
+    # dot_k=256, block_k=512).
+    rng = np.random.default_rng(1536)
+    m, k, n, k_groups = 16, 1536, 300, 8
+    lhs = test_utils.random_bf16(rng, (m, k))
+    rhs = test_utils.random_bf16(rng, (k, n), scale=0.05)
+    got, launches = _launches(
+        lambda: pallas_matmul.matmul(
+            lhs,
+            rhs,
+            interpret=True,
+            block_m=8,
+            block_n=256,
+            block_k=512,
+            dot_k=256,
+            k_groups=k_groups,
+            ragged_n=True,
+        )
+    )
+    self.assertEqual(launches[0][1], (2, 2, 3))
+    # Zero-pad each 192-element group to 256 so the reference takes the aligned
+    # stream, avoiding a self-consistent bug on `_RollLeafStream`.
+    group_size = k // k_groups
+    pad_k = 256 - group_size
+    leaf_fn = jax.jit(
+        lambda a, b: pallas_matmul.matmul(
+            a,
+            b,
+            interpret=True,
+            block_m=8,
+            block_n=256,
+            block_k=256,
+            dot_k=256,
+            k_groups=1,
+            ragged_n=True,
+        )
+    )
+    leaves = [
+        leaf_fn(
+            jnp.pad(
+                lhs[:, g * group_size : (g + 1) * group_size],
+                ((0, 0), (0, pad_k)),
+            ),
+            jnp.pad(
+                rhs[g * group_size : (g + 1) * group_size, :],
+                ((0, pad_k), (0, 0)),
+            ),
+        )
+        for g in range(k_groups)
+    ]
+    want = jax.tree.reduce_associative(
+        lambda a, b: (a.astype(jnp.float32) + b.astype(jnp.float32)).astype(
+            jnp.bfloat16
+        ),
+        leaves,
+    )
+    test_utils.assert_bitwise_equal(got, want)
+    ref_f64 = np.asarray(lhs, np.float64) @ np.asarray(rhs, np.float64)
+    np.testing.assert_allclose(
+        test_utils.as_f32(got), ref_f64, rtol=5e-2, atol=5e-2
+    )
+
+  def test_rhs_sublane_align_selection(self):
+    def _align(group_size, dtype, *, rhs_transposed=False, dot_k=128):
+      stream = pallas_matmul._RollLeafStream(
+          k=group_size * 2,
+          k_groups=2,
+          group_size=group_size,
+          block_m=8,
+          block_n=256,
+          block_k=dot_k,
+          dot_k=dot_k,
+          lhs_dtype=dtype,
+          rhs_dtype=dtype,
+          rhs_transposed=rhs_transposed,
+      )
+      return stream._rhs_sublane_align
+
+    self.assertEqual(_align(352, jnp.bfloat16), 16)
+    self.assertIsNone(_align(136, jnp.bfloat16))
+    self.assertEqual(_align(136, jnp.float32), 8)
+    self.assertIsNone(_align(352, jnp.bfloat16, rhs_transposed=True))
+
+  def test_unaligned_group_size_f32(self):
+    rng = np.random.default_rng(704)
+    m, k, n, k_groups = 8, 704, 256, 4
+    lhs = jnp.asarray(rng.standard_normal((m, k)), jnp.float32)
+    rhs = jnp.asarray(rng.standard_normal((k, n)) * 0.05, jnp.float32)
+    got = pallas_matmul.matmul(
+        lhs,
+        rhs,
+        interpret=True,
+        block_m=m,
+        block_n=n,
+        block_k=128,
+        dot_k=128,
+        k_groups=k_groups,
+        out_dtype=jnp.float32,
+    )
+    self.assertEqual(got.dtype, jnp.float32)
+    np.testing.assert_allclose(
+        np.asarray(got), np.asarray(lhs) @ np.asarray(rhs), rtol=1e-4, atol=1e-4
+    )
+
+  def test_unaligned_group_size_is_invariant_across_block_k(self):
+    rng = np.random.default_rng(352)
+    lhs = test_utils.random_bf16(rng, (8, 2816))
+    rhs = test_utils.random_bf16(rng, (256, 2816), scale=0.05)
+    ref = pallas_matmul.matmul(
+        lhs,
+        rhs,
+        interpret=True,
+        block_m=8,
+        block_n=256,
+        block_k=128,
+        dot_k=128,
+        k_groups=8,
+        rhs_transposed=True,
+    )
+    for block_k in (256, 512):
+      got = pallas_matmul.matmul(
+          lhs,
+          rhs,
+          interpret=True,
+          block_m=8,
+          block_n=256,
+          block_k=block_k,
+          dot_k=128,
+          k_groups=8,
+          rhs_transposed=True,
+      )
+      test_utils.assert_bitwise_equal(got, ref)
+
   def test_ragged_n_is_opt_in(self):
     x = jnp.zeros((128, 256), jnp.bfloat16)
     y = jnp.zeros((256, 200), jnp.bfloat16)
     with self.assertRaises(ValueError):
       pallas_matmul.matmul(x, y, interpret=True)
-    # K is never ragged.
-    with self.assertRaises(ValueError):
-      pallas_matmul.matmul(
-          jnp.zeros((128, 200), jnp.bfloat16),
-          jnp.zeros((200, 256), jnp.bfloat16),
-          interpret=True,
-          ragged_n=True,
-      )
 
   def test_rejects_mismatched_or_unsupported_dtypes(self):
     with self.assertRaisesRegex(ValueError, "matching bf16 or f32"):

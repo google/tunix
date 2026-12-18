@@ -19,10 +19,16 @@ number of rows in the batch). Decode (`M=1..8`) and prefill/scoring (`M=bucket`)
 therefore disagree by a few ULPs.
 
 Contraction model:
-  1. Load `[block_m, block_k]` and `[block_k, block_n]` DMA blocks into VMEM.
-  2. Compute `dot_k`-wide dot products along `K`.
-  3. Partition `K` into `k_groups` groups, accumulating each group left-to-right
-     in `f32` and rounding to `out_dtype` at the group boundary.
+  1. Partition `K` into `k_groups` contiguous **groups** of
+     `group_size = K // k_groups` elements (matching the per-chip shard
+     boundary when TP-sharded across `k_groups` chips).
+  2. Stream `[block_m, block_k]` and `[block_k, block_n]` (or
+     `[block_n, block_k]` when `rhs_transposed`) HBM tiles into VMEM.
+  3. Slice each group left-to-right into `dot_k`-wide chunks (zero-masking any
+     partial tail `< dot_k`), accumulating in `f32` and rounding to `out_dtype`
+     at the group boundary. When HBM tiles straddle group boundaries
+     (`group_size % block_k != 0`), tiles are aligned in VMEM via a carry buffer
+     (1.0x HBM reads, zero HBM padding).
   4. Reduce the `k_groups` group sums in an in-order balanced binary tree
      (`k_groups=1` is plain left-to-right accumulation).
 
@@ -31,6 +37,8 @@ fix the numerics.
 """
 
 from __future__ import annotations
+
+from typing import Any, NamedTuple
 
 import jax
 from jax.experimental import pallas as pl
@@ -113,6 +121,443 @@ def _is_power_of_two(n: int) -> bool:
   return n >= 1 and (n & (n - 1)) == 0
 
 
+def _dot(lhs_blk, rhs_blk, *, rhs_transposed: bool):
+  if rhs_transposed:
+    return jax.lax.dot_general(
+        lhs_blk,
+        rhs_blk,
+        (((1,), (1,)), ((), ())),
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
+  return jnp.dot(
+      lhs_blk,
+      rhs_blk,
+      precision=jax.lax.Precision.DEFAULT,
+      preferred_element_type=jnp.float32,
+  )
+
+
+def _roll_stitch(
+    prev, curr, num_carry_elements, curr_pos, chunk_k, *, dot_k: int, axis: int
+):
+  """Aligns `chunk_k` elements from `[prev_tail | curr]` to `[0..chunk_k)`."""
+  shift = jnp.where(
+      num_carry_elements > 0, num_carry_elements, (dot_k - curr_pos) % dot_k
+  )
+  rot_prev = pltpu.roll(prev, shift, axis=axis)
+  rot_curr = pltpu.roll(curr, shift, axis=axis)
+  idx = jax.lax.broadcasted_iota(jnp.int32, curr.shape, axis)
+  aligned = jnp.where(idx < num_carry_elements, rot_prev, rot_curr)
+  return jnp.where(idx < chunk_k, aligned, 0)
+
+
+def _slice_k(ref, start, size: int, *, axis: int):
+  k_slice = pl.ds(start, size)
+  return ref[:, k_slice] if axis == 1 else ref[k_slice, :]
+
+
+def _sublane_slice_k(
+    tile_ref,
+    carry_ref,
+    curr,
+    s: int,
+    num_carry_elements,
+    curr_pos,
+    chunk_k,
+    *,
+    dot_k: int,
+    sublane_align: int,
+):
+  """Aligns `chunk_k` axis-0 rows via sublane `pl.ds` (falling back to roll)."""
+  # When `num_carry_elements > 0`, `curr_pos` is 0, so `[prev | curr]` starts
+  # at `base - num_carry_elements` with `dot_k` rows strictly in-bounds. When
+  # `num_carry_elements == 0` and `curr_pos > 0` (tail chunk inside `curr`), a
+  # `dot_k`-wide slice starting at `curr_pos` would read past `curr`, so shift
+  # `curr` via `pltpu.roll` instead.
+  use_slice = (num_carry_elements > 0) | (curr_pos == 0)
+
+  def _from_slice():
+    if s > 0:
+      row = pl.multiple_of(s * dot_k - num_carry_elements, sublane_align)
+      return tile_ref[pl.ds(row, dot_k), :]
+    carry_ref[pl.ds(dot_k, dot_k), :] = curr
+    row = pl.multiple_of(dot_k - num_carry_elements, sublane_align)
+    return carry_ref[pl.ds(row, dot_k), :]
+
+  def _from_roll():
+    return pltpu.roll(curr, (dot_k - curr_pos) % dot_k, axis=0)
+
+  blk = jax.lax.cond(use_slice, _from_slice, _from_roll)
+  idx = jax.lax.broadcasted_iota(jnp.int32, blk.shape, 0)
+  return jnp.where(idx < chunk_k, blk, 0)
+
+
+def _read_aligned_k(
+    tile_ref,
+    carry_ref,
+    curr,
+    s: int,
+    num_carry_elements,
+    curr_pos,
+    chunk_k,
+    *,
+    dot_k: int,
+    axis: int,
+    sublane_align: int | None,
+):
+  """Returns a `dot_k`-wide aligned K chunk (tail-masked to `chunk_k`)."""
+  if sublane_align is not None:
+    return _sublane_slice_k(
+        tile_ref,
+        carry_ref,
+        curr,
+        s,
+        num_carry_elements,
+        curr_pos,
+        chunk_k,
+        dot_k=dot_k,
+        sublane_align=sublane_align,
+    )
+  prev = (
+      carry_ref[...]
+      if s == 0
+      else _slice_k(tile_ref, (s - 1) * dot_k, dot_k, axis=axis)
+  )
+  return _roll_stitch(
+      prev, curr, num_carry_elements, curr_pos, chunk_k, dot_k=dot_k, axis=axis
+  )
+
+
+class _TreeStack:
+  """Balanced binary-tree reducer over completed group leaves.
+
+  Equivalent to `jax.tree.reduce_associative(add, [leaf_0, ..., leaf_{G-1}])`,
+  e.g. for G=8: `(((l0 + l1) + (l2 + l3)) + ((l4 + l5) + (l6 + l7)))`.
+  `stack_refs[d]` holds the pending left-child subtree of size `2**d` until
+  its right sibling arrives; `leaf_ref` carries the active subtree up.
+  """
+
+  def __init__(self, stack_refs):
+    self._stack_refs = stack_refs
+
+  def push(self, leaf_ref, leaf_idx):
+    """Merges a completed leaf in `leaf_ref` into the binary tree."""
+    for d, stack_ref in enumerate(self._stack_refs):
+      span = 1 << d
+      node_done = (leaf_idx + 1) % span == 0
+      is_right_child = (leaf_idx // span) % 2 == 1
+
+      @pl.when(node_done & ~is_right_child)
+      def _(stack_ref=stack_ref):
+        stack_ref[...] = leaf_ref[...]
+
+      @pl.when(node_done & is_right_child)
+      def _(stack_ref=stack_ref):
+        leaf_ref[...] = (
+            stack_ref[...].astype(jnp.float32)
+            + leaf_ref[...].astype(jnp.float32)
+        ).astype(leaf_ref.dtype)
+
+
+class _AlignedLeafStream:
+  """Zero-copy stream when HBM `block_k` tiles align with group boundaries."""
+
+  scratch_shapes = ()
+
+  def __init__(
+      self,
+      *,
+      group_size: int,
+      block_k: int,
+      dot_k: int,
+      rhs_transposed: bool,
+  ):
+    self._blocks_per_group = group_size // block_k
+    self._dots_per_block = block_k // dot_k
+    self._dot_k = dot_k
+    self._rhs_transposed = rhs_transposed
+
+  def feed_tile(self, q, lhs_ref, rhs_ref, acc_ref, stream_refs):
+    """Accumulates one aligned `block_k` tile, yielding `(leaf_ready, idx)`."""
+    del stream_refs
+    rhs_axis = 1 if self._rhs_transposed else 0
+    for s in range(self._dots_per_block):
+      start = s * self._dot_k
+      lhs_curr = _slice_k(lhs_ref, start, self._dot_k, axis=1)
+      rhs_curr = _slice_k(rhs_ref, start, self._dot_k, axis=rhs_axis)
+      acc_ref[...] = acc_ref[...] + _dot(
+          lhs_curr, rhs_curr, rhs_transposed=self._rhs_transposed
+      )
+
+    leaf_done = (q % self._blocks_per_group) == (self._blocks_per_group - 1)
+    yield leaf_done, q // self._blocks_per_group
+
+
+class _RollScratch(NamedTuple):
+  """Named PyTree of persistent VMEM/SMEM scratch refs for `_RollLeafStream`."""
+
+  lhs_prev: Any
+  rhs_prev: Any
+  num_carry_elements: Any
+  group_rem: Any
+  leaf_idx: Any
+
+
+class _StreamState(NamedTuple):
+  """Scalar carry and group-progress state across `dot_k` slices."""
+
+  num_carry_elements: Any
+  group_rem: Any
+  leaf_idx: Any
+
+
+class _SliceTile(NamedTuple):
+  """Current `dot_k` slice view extracted from an HBM `block_k` block."""
+
+  s: int
+  lhs_block_ref: Any
+  rhs_block_ref: Any
+  lhs_slice: Any
+  rhs_slice: Any
+  num_new_elements: Any
+
+
+class _RollLeafStream:
+  """VMEM carry-buffer stream aligning straddling or ragged tiles to groups."""
+
+  def __init__(
+      self,
+      *,
+      k: int,
+      k_groups: int,
+      group_size: int,
+      block_m: int,
+      block_n: int,
+      block_k: int,
+      dot_k: int,
+      lhs_dtype,
+      rhs_dtype,
+      rhs_transposed: bool,
+  ):
+    self._k = k
+    self._k_groups = k_groups
+    self._group_size = group_size
+    self._block_k = block_k
+    self._dot_k = dot_k
+    self._dots_per_block = block_k // dot_k
+    self._rhs_transposed = rhs_transposed
+    # 16-bit memrefs use 16-row second-minor tiling on TPU v7+ (Ghostfish),
+    # while 32-bit memrefs use 8-row sublane tiling (`MIN_BLOCK_M`).
+    sublane_align = 16 if jnp.dtype(rhs_dtype).itemsize == 2 else MIN_BLOCK_M
+    self._rhs_sublane_align = (
+        sublane_align
+        if (
+            not rhs_transposed
+            and group_size % sublane_align == 0
+            and dot_k % sublane_align == 0
+            and group_size >= dot_k
+        )
+        else None
+    )
+    rhs_carry_shape = (
+        (block_n, dot_k)
+        if rhs_transposed
+        else (2 * dot_k if self._rhs_sublane_align is not None else dot_k, block_n)
+    )
+    self.scratch_shapes = _RollScratch(
+        lhs_prev=pltpu.VMEM((block_m, dot_k), lhs_dtype),
+        rhs_prev=pltpu.VMEM(rhs_carry_shape, rhs_dtype),
+        num_carry_elements=pltpu.SMEM((1,), jnp.int32),
+        group_rem=pltpu.SMEM((1,), jnp.int32),
+        leaf_idx=pltpu.SMEM((1,), jnp.int32),
+    )
+
+  def _init_refs(self, scratch: _RollScratch):
+    scratch.num_carry_elements[0] = 0
+    scratch.group_rem[0] = self._group_size
+    scratch.leaf_idx[0] = 0
+    scratch.lhs_prev[...] = jnp.zeros_like(scratch.lhs_prev)
+    scratch.rhs_prev[...] = jnp.zeros_like(scratch.rhs_prev)
+
+  def _stage_slice(
+      self, q, s: int, lhs_ref, rhs_ref, scratch: _RollScratch
+  ) -> tuple[_SliceTile, _StreamState]:
+    """Stage 1: Loads slice `s` of the HBM tile and reads carry/group state."""
+    start = s * self._dot_k
+    tile = _SliceTile(
+        s=s,
+        lhs_block_ref=lhs_ref,
+        rhs_block_ref=rhs_ref,
+        lhs_slice=_slice_k(lhs_ref, start, self._dot_k, axis=1),
+        rhs_slice=_slice_k(
+            rhs_ref, start, self._dot_k, axis=1 if self._rhs_transposed else 0
+        ),
+        num_new_elements=jnp.clip(
+            self._k - (q * self._block_k + start), 0, self._dot_k
+        ),
+    )
+    state = _StreamState(
+        num_carry_elements=scratch.num_carry_elements[0],
+        group_rem=scratch.group_rem[0],
+        leaf_idx=scratch.leaf_idx[0],
+    )
+    return tile, state
+
+  def _emit_chunk(
+      self,
+      tile: _SliceTile,
+      acc_ref,
+      scratch: _RollScratch,
+      *,
+      num_carry_elements,
+      remaining_new,
+      curr_pos,
+      chunk_k,
+  ):
+    """Accumulates one aligned `dot_k` chunk into `acc_ref`."""
+    # Fast path: carry buffer is empty and the full fresh `dot_k` slice is
+    # consumed as one chunk, so dot directly without touching carry VMEM.
+    is_direct = (
+        (num_carry_elements == 0)
+        & (remaining_new == self._dot_k)
+        & (chunk_k == self._dot_k)
+    )
+
+    @pl.when(is_direct)
+    def _direct_dot():
+      acc_ref[...] = acc_ref[...] + _dot(
+          tile.lhs_slice, tile.rhs_slice, rhs_transposed=self._rhs_transposed
+      )
+
+    @pl.when(~is_direct)
+    def _buffered_dot():
+      lhs_blk = _read_aligned_k(
+          tile.lhs_block_ref,
+          scratch.lhs_prev,
+          tile.lhs_slice,
+          tile.s,
+          num_carry_elements,
+          curr_pos,
+          chunk_k,
+          dot_k=self._dot_k,
+          axis=1,
+          sublane_align=None,
+      )
+      rhs_blk = _read_aligned_k(
+          tile.rhs_block_ref,
+          scratch.rhs_prev,
+          tile.rhs_slice,
+          tile.s,
+          num_carry_elements,
+          curr_pos,
+          chunk_k,
+          dot_k=self._dot_k,
+          axis=1 if self._rhs_transposed else 0,
+          sublane_align=self._rhs_sublane_align,
+      )
+      acc_ref[...] = acc_ref[...] + _dot(
+          lhs_blk, rhs_blk, rhs_transposed=self._rhs_transposed
+      )
+
+  def _consume_elements(
+      self,
+      tile: _SliceTile,
+      acc_ref,
+      scratch: _RollScratch,
+      state: _StreamState,
+  ):
+    """Stage 2: Consumes carry + new slice into `dot_k` chunks and leaves."""
+    if self._k_groups == 1 or self._group_size % self._dot_k == 0:
+      max_chunks_per_slice = 1
+    elif self._group_size < self._dot_k:
+      max_chunks_per_slice = pl.cdiv(self._dot_k, self._group_size)
+    else:
+      max_chunks_per_slice = 2
+    num_carry_elements, group_rem, leaf_idx = state
+    remaining_new = tile.num_new_elements
+
+    for _ in range(max_chunks_per_slice):
+      chunk_k = jnp.minimum(self._dot_k, group_rem)
+      has_chunk = (leaf_idx < self._k_groups) & (
+          num_carry_elements + remaining_new >= chunk_k
+      )
+      curr_pos = tile.num_new_elements - remaining_new
+      group_rem_next = group_rem - chunk_k
+      leaf_done = has_chunk & (group_rem_next == 0)
+
+      @pl.when(has_chunk)
+      def _step(
+          num_carry_elements=num_carry_elements,
+          remaining_new=remaining_new,
+          curr_pos=curr_pos,
+          chunk_k=chunk_k,
+      ):
+        self._emit_chunk(
+            tile,
+            acc_ref,
+            scratch,
+            num_carry_elements=num_carry_elements,
+            remaining_new=remaining_new,
+            curr_pos=curr_pos,
+            chunk_k=chunk_k,
+        )
+
+      yield leaf_done, leaf_idx
+
+      used_carry = jnp.where(
+          has_chunk, jnp.minimum(num_carry_elements, chunk_k), 0
+      )
+      used_new = jnp.where(has_chunk, chunk_k - used_carry, 0)
+      num_carry_elements = num_carry_elements - used_carry
+      remaining_new = remaining_new - used_new
+      group_rem = jnp.where(
+          has_chunk,
+          jnp.where(leaf_done, self._group_size, group_rem_next),
+          group_rem,
+      )
+      leaf_idx = jnp.where(leaf_done, leaf_idx + 1, leaf_idx)
+
+    return _StreamState(
+        num_carry_elements=remaining_new,
+        group_rem=group_rem,
+        leaf_idx=leaf_idx,
+    )
+
+  def _commit_carry(
+      self, tile: _SliceTile, scratch: _RollScratch, state: _StreamState
+  ):
+    """Persists unread carry and group state after consuming slice `s`."""
+
+    @pl.when(tile.num_new_elements > 0)
+    def _save_state():
+      scratch.num_carry_elements[0] = state.num_carry_elements
+      scratch.group_rem[0] = state.group_rem
+      scratch.leaf_idx[0] = state.leaf_idx
+
+    if tile.s == self._dots_per_block - 1:
+
+      @pl.when((tile.num_new_elements > 0) & (state.num_carry_elements > 0))
+      def _save_carry():
+        scratch.lhs_prev[...] = tile.lhs_slice
+        if self._rhs_sublane_align is not None:
+          scratch.rhs_prev[pl.ds(0, self._dot_k), :] = tile.rhs_slice
+        else:
+          scratch.rhs_prev[...] = tile.rhs_slice
+
+  def feed_tile(self, q, lhs_ref, rhs_ref, acc_ref, scratch: _RollScratch):
+    """Streams one `block_k` tile via carry buffer, yielding `(ready, idx)`."""
+    @pl.when(q == 0)
+    def _init():
+      self._init_refs(scratch)
+
+    for s in range(self._dots_per_block):
+      # Stage 1: Feed slice `s` into the carry buffer.
+      tile, state = self._stage_slice(q, s, lhs_ref, rhs_ref, scratch)
+      # Stage 2: Consume carried + fresh elements to produce completed leaves.
+      state = yield from self._consume_elements(tile, acc_ref, scratch, state)
+      self._commit_carry(tile, scratch, state)
+
 def matmul(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -132,9 +577,9 @@ def matmul(
   """Computes `lhs @ rhs` (or `lhs @ rhs.T`) with fixed K contraction order.
 
   Args:
-    lhs: `[M, K]` (`bf16` or `f32`); `M % block_m == 0` and `K % block_k == 0`.
-      Contractions use `lax.Precision.DEFAULT` with `f32` accumulation (matching
-      JAX's default TPU `jnp.dot` precision for both `bf16` and `f32`).
+    lhs: `[M, K]` (`bf16` or `f32`); `M % block_m == 0`. Contractions use
+      `lax.Precision.DEFAULT` with `f32` accumulation (matching JAX's default
+      TPU `jnp.dot` precision for both `bf16` and `f32`).
     rhs: `[K, N]`, or `[N, K]` (`rhs.T` of the right operand) when
       `rhs_transposed`. Must match `lhs.dtype`.
     interpret: Run the kernel in Pallas interpret mode (CPU tests).
@@ -144,14 +589,15 @@ def matmul(
     block_k: Block size along the K (contracting) dimension; must be a multiple
       of `dot_k`.
     dot_k: Contraction sub-block size along the K dimension (fixes the
-      accumulation granularity).
-    k_groups: Power-of-two number of `K` leaves combined in balanced binary-tree
-      order (default `1`, plain left-to-right accumulation). Each leaf
+      accumulation granularity within each group).
+    k_groups: Power-of-two number of contiguous `K` groups (each of
+      `group_size = K // k_groups` elements) combined in balanced binary-tree
+      order (default `1`, plain left-to-right accumulation). Each group
       accumulates in `f32` and rounds to `out_dtype` before the tree reduction.
     out_dtype: Output dtype (`bf16` or `f32`; default `bf16`).
     ragged_n: Allow `N % block_n != 0`: the last column block is partial (Pallas
       pads its out-of-bounds `rhs` lanes with unspecified values and discards its
-      out-of-bounds stores). `K` is never ragged.
+      out-of-bounds stores).
     rhs_transposed: `rhs` is `[N, K]`: reads `[block_n, block_k]` blocks and
       contracts both minor dims, avoiding an HBM relayout copy of `rhs.T`.
     vmem_limit_bytes: Optional Mosaic scoped-VMEM limit for wide blocks.
@@ -209,92 +655,68 @@ def matmul(
         f"pallas_matmul block_k ({block_k}) must divide evenly by dot_k"
         f" ({dot_k})"
     )
-  if m % block_m or (n % block_n and not ragged_n) or k % block_k:
+  if m % block_m or (n % block_n and not ragged_n):
     raise ValueError(
-        "pallas_matmul shape must divide block_m/block_n/block_k="
-        f"{block_m}/{block_n}/{block_k}, got {(m, k, n)}"
+        "pallas_matmul shape must divide block_m/block_n="
+        f"{block_m}/{block_n}, got {(m, k, n)}"
     )
-  if k % k_groups:
+  if k <= 0 or k % k_groups:
     raise ValueError(
-        f"pallas_matmul K ({k}) must divide evenly by k_groups ({k_groups})"
-    )
-  group_k = k // k_groups
-  if group_k % block_k:
-    raise ValueError(
-        f"pallas_matmul group_k ({group_k}) must be a multiple of block_k"
-        f" ({block_k})"
+        f"pallas_matmul K ({k}) must be positive and divide evenly by k_groups"
+        f" ({k_groups})"
     )
 
-  blocks_per_group = group_k // block_k
+  group_size = k // k_groups
   dots_per_block = block_k // dot_k
   num_levels = (k_groups - 1).bit_length()
-
-  def _dot(lhs_blk, rhs_blk):
-    if rhs_transposed:
-      return jax.lax.dot_general(
-          lhs_blk,
-          rhs_blk,
-          (((1,), (1,)), ((), ())),
-          precision=jax.lax.Precision.DEFAULT,
-          preferred_element_type=jnp.float32,
+  tiles_aligned = group_size % block_k == 0
+  stream = (
+      _AlignedLeafStream(
+          group_size=group_size,
+          block_k=block_k,
+          dot_k=dot_k,
+          rhs_transposed=rhs_transposed,
       )
-    return jnp.dot(
-        lhs_blk,
-        rhs_blk,
-        precision=jax.lax.Precision.DEFAULT,
-        preferred_element_type=jnp.float32,
-    )
+      if tiles_aligned
+      else _RollLeafStream(
+          k=k,
+          k_groups=k_groups,
+          group_size=group_size,
+          block_m=block_m,
+          block_n=block_n,
+          block_k=block_k,
+          dot_k=dot_k,
+          lhs_dtype=lhs.dtype,
+          rhs_dtype=rhs.dtype,
+          rhs_transposed=rhs_transposed,
+      )
+  )
 
-  def _tree_reduce_step(new_node_ref, stack_refs, step_idx):
-    """Streaming balanced binary-tree sum across sequential `step_idx` steps.
-
-    Equivalent to `jax.tree.reduce_associative(add, [p_0, ..., p_{N-1}])`, e.g.
-    for N=8: `(((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)))`.
-
-    `stack_refs[d]` holds the pending left-child subtree of size `2**d` until
-    its right sibling arrives; `new_node_ref` carries the active subtree up the
-    tree.
-    """
-    for d, stack_ref in enumerate(stack_refs):
-      span = 1 << d
-      node_done = (step_idx + 1) % span == 0
-      is_right_child = (step_idx // span) % 2 == 1
-
-      @pl.when(node_done & ~is_right_child)
-      def _(stack_ref=stack_ref):
-        stack_ref[...] = new_node_ref[...]
-
-      @pl.when(node_done & is_right_child)
-      def _(stack_ref=stack_ref):
-        new_node_ref[...] = (
-            stack_ref[...].astype(jnp.float32)
-            + new_node_ref[...].astype(jnp.float32)
-        ).astype(new_node_ref.dtype)
-
-  def _kernel(lhs_ref, rhs_ref, out_ref, acc_ref, *stack_refs):
+  def _kernel(lhs_ref, rhs_ref, out_ref, acc_ref, stack_refs, stream_scratch):
+    stack = _TreeStack(stack_refs)
     q = pl.program_id(2)
 
-    @pl.when(q % blocks_per_group == 0)
-    def _init_group():
+    @pl.when(q == 0)
+    def _init_acc():
       acc_ref[...] = jnp.zeros_like(acc_ref)
 
-    # Ascending `dot_k` sub-blocks, one f32 add each (the `dots_per_block=1`
-    # chain).
-    for s in range(dots_per_block):
-      k_slice = pl.ds(s * dot_k, dot_k)
-      rhs_blk = rhs_ref[:, k_slice] if rhs_transposed else rhs_ref[k_slice, :]
-      acc_ref[...] = acc_ref[...] + _dot(lhs_ref[:, k_slice], rhs_blk)
+    for leaf_ready, leaf_idx in stream.feed_tile(
+        q, lhs_ref, rhs_ref, acc_ref, stream_scratch
+    ):
 
-    @pl.when(q % blocks_per_group == blocks_per_group - 1)
-    def _finish_group():
-      out_ref[...] = acc_ref[...].astype(out_ref.dtype)
+      @pl.when(leaf_ready)
+      def _push():
+        out_ref[...] = acc_ref[...].astype(out_ref.dtype)
+        stack.push(out_ref, leaf_idx)
+        acc_ref[...] = jnp.zeros_like(acc_ref)
 
-      # When a group finishes, insert it as a node in the reduction tree.
-      _tree_reduce_step(out_ref, stack_refs, q // blocks_per_group)
-
-  scratch_shapes = [pltpu.VMEM((block_m, block_n), jnp.float32)] + [
-      pltpu.VMEM((block_m, block_n), out_dtype) for _ in range(num_levels)
-  ]
+  scratch_shapes = (
+      pltpu.VMEM((block_m, block_n), jnp.float32),
+      tuple(
+          pltpu.VMEM((block_m, block_n), out_dtype) for _ in range(num_levels)
+      ),
+      stream.scratch_shapes,
+  )
   return pl.pallas_call(
       _kernel,
       out_shape=jax.ShapeDtypeStruct((m, n), out_dtype),
@@ -307,7 +729,7 @@ def matmul(
               else pl.BlockSpec((block_k, block_n), lambda _i, j, q: (q, j)),
           ],
           out_specs=pl.BlockSpec((block_m, block_n), lambda i, j, _q: (i, j)),
-          grid=(m // block_m, pl.cdiv(n, block_n), k // block_k),
+          grid=(m // block_m, pl.cdiv(n, block_n), pl.cdiv(k, block_k)),
           scratch_shapes=scratch_shapes,
       ),
       compiler_params=pltpu.CompilerParams(
