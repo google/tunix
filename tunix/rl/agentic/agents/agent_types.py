@@ -126,14 +126,19 @@ INVALID_TRAJECTORY_STATUSES: frozenset[TrajectoryStatus] = frozenset({
 })
 
 
-def is_valid_trajectory_dict(traj: Any) -> bool:
-  """Returns True when a trajectory dict has a valid status and trainable tokens."""
+def has_invalid_trajectory_status(traj: Any) -> bool:
+  """Returns True when `traj` is not a dict or has an invalid status."""
   if not isinstance(traj, dict):
-    return False
+    return True
   status = traj.get("status")
   if isinstance(status, str):
     status = TrajectoryStatus.__members__.get(status.upper(), status)
-  if status in INVALID_TRAJECTORY_STATUSES:
+  return status in INVALID_TRAJECTORY_STATUSES
+
+
+def is_valid_trajectory_dict(traj: Any) -> bool:
+  """Returns True when a trajectory dict has a valid status and trainable tokens."""
+  if has_invalid_trajectory_status(traj):
     return False
   # Overlong trajectories (`MAX_STEPS_REACHED`, `MAX_CONTEXT_LIMIT_REACHED`)
   # keep their status when `overlong_filter=True`, and are masked out by
@@ -324,6 +329,11 @@ class TrajectoryItem:
             " routed_experts_ref."
         )
     object.__setattr__(self, name, value)
+
+  @property
+  def has_invalid_status(self) -> bool:
+    """Whether the trajectory ended in an invalid status (or non-dict traj)."""
+    return has_invalid_trajectory_status(self.traj)
 
   @property
   def is_valid(self) -> bool:

@@ -378,6 +378,10 @@ class ScoredGroup:
     critique_time_s: Duration of `_critique_group` in seconds.
     reward_log_metrics: Per-group reward manager log metrics (`name -> (values,
       agg_fn)`) to be aggregated across the step in `train_stage`.
+    token_fates: Per-group critique-time (or post-OPD) sampled completion token
+      counts partitioned by goodput fate (`effective`, `zero_advantage`,
+      `loss_masked`, `invalid`), excluding later batch-assembly truncation or
+      post-critique loss masking.
   """
 
   payloads: tuple[datatypes.RLTrainerPayload, ...]
@@ -386,6 +390,9 @@ class ScoredGroup:
   rollout_ready_mono: float | None = None
   critique_time_s: float = 0.0
   reward_log_metrics: RewardLogMetrics = dataclasses.field(default_factory=dict)
+  token_fates: Mapping[step_telemetry.TokenFate, int] = dataclasses.field(
+      default_factory=dict
+  )
 
   def __post_init__(self) -> None:
     if not (len(self.payloads) == len(self.items) == len(self.rewards)):
@@ -814,6 +821,12 @@ class StandardRLProgram(RLProgram):
     self._tied_dropped_trajectories_count = 0
     self._tied_dropped_trajectory_ids: list[str] = []
     self._consecutive_tied_groups = 0
+    # Per-step dropped-group token-fate counts (version_window + tied_rewards)
+    # accumulated as scalars so dropped `TrajectoryItem`s are never retained in
+    # host RAM across the step.
+    self._dropped_token_fates: collections.Counter[step_telemetry.TokenFate] = (
+        collections.Counter()
+    )
     self.max_staleness = max_staleness
     self.max_version_span = max_version_span
     self.sync_weights = sync_weights
@@ -1031,17 +1044,23 @@ class StandardRLProgram(RLProgram):
       self,
       group: list[datatypes.TrajectoryItem],
       *,
-      filter_reason: str = otel_events.FILTER_REASON_VERSION_WINDOW,
+      filter_reason: otel_events.FilterReason = (
+          otel_events.FILTER_REASON_VERSION_WINDOW
+      ),
   ) -> None:
-    """Notifies `dispatch_window`, emits drop lineage, and frees staged refs."""
+    """Notifies `dispatch_window`, frees staged refs, and records drop stats."""
+    fates = step_telemetry.filtered_token_fates(
+        group, filter_reason=filter_reason
+    )
     self.dispatch_window.on_group_filtered(group)
+    if self._relay is not None:
+      self._relay.release_dropped_refs(group)
+    self._dropped_token_fates.update(fates)
     self._otel_event_logs.record_filtered_group(
         group,
         policy_version=self.trainer_policy_version,
         filter_reason=filter_reason,
     )
-    if self._relay is not None:
-      self._relay.release_dropped_refs(group)
     self._notify_group_prompt_finished(group)
 
   def _lineage_metadata(
@@ -1364,6 +1383,13 @@ class StandardRLProgram(RLProgram):
         self._build_scored_item(src_item, payload, reward_val)
         for src_item, payload, reward_val in zip(group, payloads, rewards)
     ]
+    # OPD rewrites payload advantages in `_apply_opd`, so defer token-fate
+    # classification there when OPD is enabled to avoid double work.
+    group_token_fates: dict[step_telemetry.TokenFate, int] = (
+        {}
+        if self.opd_config is not None
+        else step_telemetry.classify_scored_tokens(items, payloads)
+    )
     critique_time_s = time.monotonic() - critique_start
     self._otel_metrics.record_phase_time("critique", critique_time_s)
     self._otel_event_logs.record_scored_group(items, rewards)
@@ -1374,6 +1400,7 @@ class StandardRLProgram(RLProgram):
         rollout_ready_mono=rollout_ready_mono,
         critique_time_s=critique_time_s,
         reward_log_metrics=group_reward_log_metrics,
+        token_fates=group_token_fates,
     )
 
   def _record_phase_time(
@@ -1447,10 +1474,14 @@ class StandardRLProgram(RLProgram):
         max_prompt_length=max_prompt_length,
         max_response_length=max_response_length,
     )
+    updated_token_fates = await asyncio.to_thread(
+        step_telemetry.classify_scored_tokens, scored_group.items, updated
+    )
     return dataclasses.replace(
         scored_group,
         payloads=tuple(updated),
         reward_log_metrics={**scored_group.reward_log_metrics, **metrics},
+        token_fates=updated_token_fates,
     )
 
   def _log_group_arrived(self, arrival_info: _GroupArrivalInfo) -> None:
@@ -1808,8 +1839,9 @@ class StandardRLProgram(RLProgram):
     advantage_abs_mean = (
         float(np.mean(np.abs(step_advantages))) if step_advantages else 0.0
     )
+    zero_atol = step_telemetry.ZERO_ADVANTAGE_ATOL
     advantage_nonzero_frac = (
-        float(np.mean(np.abs(step_advantages) > 1e-8))
+        float(np.mean(np.abs(step_advantages) > zero_atol))
         if step_advantages
         else 0.0
     )
@@ -2300,6 +2332,9 @@ class StandardRLProgram(RLProgram):
 
         uncommitted_groups: list[list[datatypes.TrajectoryItem]] = []
         step_reward_log_metrics: list[RewardLogMetrics] = []
+        step_token_fates: collections.Counter[step_telemetry.TokenFate] = (
+            collections.Counter()
+        )
         step_result = None
         trainer_metrics = None
         step_sampler_agreement: dict[str, tuple[Any, list[Any]]] = {}
@@ -2442,6 +2477,7 @@ class StandardRLProgram(RLProgram):
             group_items = list(scored_group.items)
             if scored_group.reward_log_metrics:
               step_reward_log_metrics.append(scored_group.reward_log_metrics)
+            step_token_fates.update(scored_group.token_fates)
             payloads = []
             for item, payload in zip(
                 scored_group.items,
@@ -2542,6 +2578,7 @@ class StandardRLProgram(RLProgram):
           self._tied_dropped_groups_count = 0
           self._tied_dropped_trajectories_count = 0
           self._tied_dropped_trajectory_ids.clear()
+          self._dropped_token_fates.clear()
           logging.info(
               "Dataset exhausted at step %d before max_steps.", current_step
           )
@@ -2591,6 +2628,8 @@ class StandardRLProgram(RLProgram):
         self._tied_dropped_groups_count = 0
         self._tied_dropped_trajectories_count = 0
         self._tied_dropped_trajectory_ids.clear()
+        step_token_fates.update(self._dropped_token_fates)
+        self._dropped_token_fates.clear()
         step_scalars: dict[str, float] | None = (
             {} if self._otel_event_logs.enabled else None
         )
@@ -2634,6 +2673,10 @@ class StandardRLProgram(RLProgram):
             trainer_data_waits=trainer_data_waits,
             scalar_sink=step_scalars,
         )
+        for tag, val in step_telemetry.goodput_metrics(
+            step_token_fates
+        ).items():
+          step_log_metric(tag, val, current_step)
         if step_scalars is not None:
           filtered_trajectory_ids = [
               item.traj_id
@@ -2717,6 +2760,7 @@ class StandardRLProgram(RLProgram):
         task = pending_trains.popleft()
         with contextlib.suppress(asyncio.CancelledError, Exception):
           await task
+      self._dropped_token_fates.clear()
 
   async def run_async(
       self,
@@ -2806,6 +2850,7 @@ class StandardRLProgram(RLProgram):
       self._tied_dropped_trajectories_count = 0
       self._tied_dropped_trajectory_ids.clear()
       self._consecutive_tied_groups = 0
+      self._dropped_token_fates.clear()
       if self._relay is not None:
         await self._relay.teardown(suppress_errors=not completed_cleanly)
 
