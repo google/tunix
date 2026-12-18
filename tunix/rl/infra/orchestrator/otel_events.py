@@ -27,6 +27,7 @@ from typing import Any, TYPE_CHECKING
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.common import otel_events
+from tunix.rl.infra.orchestrator import step_telemetry
 
 _logger = logging.getLogger(__name__)
 
@@ -47,8 +48,13 @@ MODE_ATTRIBUTE = f"tunix.{_MODE_ATTR_KEY}"
 STEP_COMMIT_EVENT_NAME = "tunix.step.commit"
 RUN_START_EVENT_NAME = "tunix.run.start"
 RUN_END_EVENT_NAME = "tunix.run.end"
-FILTER_REASON_VERSION_WINDOW = "version_window"
-FILTER_REASON_TIED_REWARDS = "tied_rewards"
+FilterReason = step_telemetry.FilterReason
+FILTER_REASON_VERSION_WINDOW: FilterReason = (
+    step_telemetry.FILTER_REASON_VERSION_WINDOW
+)
+FILTER_REASON_TIED_REWARDS: FilterReason = (
+    step_telemetry.FILTER_REASON_TIED_REWARDS
+)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -83,7 +89,7 @@ class OrchestratorEventLogger(otel_events.OtelEventLogger):
       group: Sequence[datatypes.TrajectoryItem],
       *,
       policy_version: int,
-      filter_reason: str = FILTER_REASON_VERSION_WINDOW,
+      filter_reason: FilterReason = FILTER_REASON_VERSION_WINDOW,
   ) -> None:
     """Emits `orchestrator.queue.filtered` events immediately on drop."""
     if not group or not self.enabled:
