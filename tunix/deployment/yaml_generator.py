@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import shlex
 import string
 import types
 from typing import Any
@@ -265,6 +266,28 @@ def validate_ckpt_gcsfuse_mount_path(mount_path: str) -> None:
     raise ValueError(
         "the checkpoint GCSFuse mount path must be an absolute path, got"
         f" {mount_path!r}."
+    )
+
+
+def validate_image_ref(value: str | None, *, field_name: str) -> None:
+  """Rejects a container image reference with whitespace or control characters.
+
+  The templates take image references as they are, so a line break in one
+  would add fields to the manifest.
+
+  Args:
+    value: The image reference; surrounding spaces are ignored.
+    field_name: The flag or config key to name in the error.
+
+  Raises:
+    ValueError: If the reference has whitespace or a control character.
+  """
+  # Only spaces are stripped: the templates take most references unstripped,
+  # so a leading or trailing line break must fail too.
+  if any(c.isspace() or not c.isprintable() for c in (value or "").strip(" ")):
+    raise ValueError(
+        f"{field_name} must not contain whitespace or control characters, got"
+        f" {value!r}."
     )
 
 
@@ -754,6 +777,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
       ),
   )
   parser.add_argument(
+      "--colocated_python_sidecar_command",
+      default="",
+      help=(
+          "Command of the colocated Python sidecar, split like a shell"
+          " command; empty keeps the image's entrypoint"
+      ),
+  )
+  parser.add_argument(
       "--colocated_python_sidecar_memory",
       default="16Gi",
       help="Memory request of the colocated Python sidecar; empty sets none",
@@ -1159,12 +1190,19 @@ def build_substitutions(
         "    name: shared-tmp"
     )
   if sidecar_image:
+    sidecar_command = "".join(
+        f"  - {json.dumps(token)}\n"
+        for token in shlex.split(args.colocated_python_sidecar_command)
+    )
+    if sidecar_command:
+      sidecar_command = "  command:\n" + sidecar_command
     colocated_python_sidecar_block = (
         f"{worker_shm_mount}"
         "initContainers:\n"
         "- name: colocated-python-sidecar\n"
-        f"  image: {sidecar_image}\n"
+        f"  image: {json.dumps(sidecar_image)}\n"
         "  imagePullPolicy: Always\n"
+        f"{sidecar_command}"
         "  env:\n"
         "  - name: GRPC_SERVER_ADDRESS\n"
         f'    value: "0.0.0.0:50051"{sidecar_shm_env}\n'
@@ -1424,6 +1462,13 @@ def render_template(template_text: str, args: argparse.Namespace) -> str:
         f"{_DATA_NICS_ENV} is set in the environment, which is no longer read;"
         " use --raiden_data_nics."
     )
+  for flag in (
+      "pathways_server_image",
+      "pathways_proxy_server_image",
+      "worker_container_image",
+      "colocated_python_sidecar_image",
+  ):
+    validate_image_ref(getattr(args, flag), field_name=f"--{flag}")
   is_pathways = "name: pathways-worker" in template_text
   sidecar_image = args.colocated_python_sidecar_image.strip()
   if is_pathways and sidecar_image:
@@ -1442,6 +1487,14 @@ def render_template(template_text: str, args: argparse.Namespace) -> str:
           f"--colocated_python_sidecar_image is set, but template "
           f"{args.template_file} lacks {', '.join(missing_placeholders)}"
       )
+  if args.colocated_python_sidecar_command.strip() and not (
+      is_pathways and sidecar_image
+  ):
+    raise ValueError(
+        "--colocated_python_sidecar_command needs"
+        " --colocated_python_sidecar_image and a Pathways template, got"
+        f" image {sidecar_image!r} and template {args.template_file}"
+    )
   if is_pathways and parse_ckpt_gcsfuse_bucket(args.ckpt_gcsfuse_bucket):
     missing_placeholders = [
         p

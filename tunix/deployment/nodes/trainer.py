@@ -656,6 +656,10 @@ def _create_maxtext_trainer_factory(
         opt["schedule_type"],
     )
   max_seq_tokens_per_device = rl_train["max_seq_tokens_per_device"]
+  colocated_python = (
+      resolve_config.effective_trainer_checkpoint_backend(hp)
+      == "colocated_python"
+  )
   maxtext_config = maxtext_utils.build_maxtext_config(
       model_name=maxtext_model_name,
       worker_id=worker_id,
@@ -702,6 +706,12 @@ def _create_maxtext_trainer_factory(
       weight_dtype=str(actor["load_dtype"]),
       attention=_kwarg(kwargs, "attention", ""),
       device_host_concurrent_gb=_ckpt_d2h_concurrent_gb(hp),
+      colocated_python_checkpointing=colocated_python,
+      # The deployment sets the variable, which MaxText and Orbax read too.
+      pathways_persistence=(
+          not colocated_python
+          and os.environ.get("ENABLE_PATHWAYS_PERSISTENCE", "") == "1"
+      ),
       extra_flags=_maxtext_extra_flags(hp),
       skip_step_on_spikes=bool(
           node_utils.optional_bool(kwargs, "skip_step_on_spikes")

@@ -266,6 +266,8 @@ def build_maxtext_config(
     weight_dtype: str = DEFAULT_TRAINER_WEIGHT_DTYPE,
     attention: str = "",
     device_host_concurrent_gb: int | None = None,
+    colocated_python_checkpointing: bool = False,
+    pathways_persistence: bool = False,
     extra_flags: Sequence[str] = (),
     skip_step_on_spikes: bool = False,
     skip_step_on_nan: bool | None = None,
@@ -280,7 +282,16 @@ def build_maxtext_config(
       token order rather than MaxText's grain `DUAL_CHUNK_SWAP` order.
     device_host_concurrent_gb: Caps the GB that checkpoint saves copy from
       device to host at once (`checkpoint_storage_device_host_concurrent_gb`);
-      None keeps MaxText's default.
+      None keeps MaxText's default, or sets no cap under
+      `colocated_python_checkpointing`.
+    colocated_python_checkpointing: Has the colocated Python sidecars of the
+      Pathways workers write OCDBT checkpoints. Without a
+      `device_host_concurrent_gb` it also lifts MaxText's cap, which would
+      make these saves synchronous.
+    pathways_persistence: The process runs with `ENABLE_PATHWAYS_PERSISTENCE=1`,
+      so the TPU workers write the checkpoints; turns OCDBT and Zarr3 off,
+      which they cannot write. A ValueError with
+      `colocated_python_checkpointing`.
     extra_flags: Extra MaxText config arguments, each `key=value` (a
       ValueError otherwise), appended last so they override the ones built
       here. Passing `rollout_backend=vllm_torch` also stops `rollout_mesh_tp`
@@ -676,12 +687,31 @@ def build_maxtext_config(
         if skip_step_on_nan
         else "skip_step_on_nan=False"
     )
-  # Pathways persistence: let the TPU workers write the checkpoint themselves
-  # The persistence handler rejects the OCDBT/zarr3 layout MaxText writes by
-  # default (see maxtext/common/checkpoint_context.py), so both must be off
-  if os.environ.get("ENABLE_PATHWAYS_PERSISTENCE", "") == "1":
+  if colocated_python_checkpointing and pathways_persistence:
+    raise ValueError(
+        "colocated_python_checkpointing and pathways_persistence cannot both"
+        " be set."
+    )
+  if colocated_python_checkpointing:
+    if not _pyconfig_supports_field(pyconfig, "colocated_python_checkpointing"):
+      raise ValueError(
+          "colocated_python_checkpointing requires a MaxText version that"
+          " defines 'colocated_python_checkpointing' on MaxTextConfig."
+      )
+    argv.extend([
+        "enable_single_controller=true",
+        "colocated_python_checkpointing=true",
+        "checkpoint_storage_use_ocdbt=true",
+        "checkpoint_storage_use_zarr3=false",
+    ])
+    if device_host_concurrent_gb is None:
+      argv.append("checkpoint_storage_device_host_concurrent_gb=None")
+  elif pathways_persistence:
+    # Pathways persistence: the TPU workers write the checkpoint themselves.
+    # Its handler rejects the OCDBT/zarr3 layout MaxText writes by default (see
+    # maxtext/common/checkpoint_context.py), so both must be off.
     logging.info(
-        "ENABLE_PATHWAYS_PERSISTENCE=1; disabling OCDBT/zarr3 so the Pathways "
+        "Pathways persistence: disabling OCDBT/zarr3 so the Pathways "
         "persistence handler can save directly from the TPU workers."
     )
     argv.extend([

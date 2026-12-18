@@ -1626,6 +1626,66 @@ class YamlGeneratorTest(parameterized.TestCase):
       ])
       return yaml_generator.render_template(template_text, args)
 
+  def test_colocated_python_sidecar_command(self):
+    sidecar_argv = ["--colocated_python_sidecar_image=tunix:v1"]
+
+    def render(extra_argv: list[str]) -> tuple[dict[str, Any], int]:
+      doc = yaml.safe_load(self._render_pathways_text(extra_argv))
+      pods = {
+          job["name"]: job["template"]["spec"]["template"]["spec"]
+          for job in doc["spec"]["replicatedJobs"]
+      }
+      (sidecar,) = [
+          c
+          for c in pods["pw-node"].get("initContainers", [])
+          if c["name"] == "colocated-python-sidecar"
+      ] or [{}]
+      return sidecar, pods["pw-node"]["terminationGracePeriodSeconds"]
+
+    self.assertEqual(render([]), ({}, 10))
+    # The image's own entrypoint, and the worker default grace period.
+    sidecar, grace = render(sidecar_argv)
+    self.assertNotIn("command", sidecar)
+    self.assertEqual(grace, 10)
+    sidecar, grace = render([
+        *sidecar_argv,
+        "--colocated_python_sidecar_command=/usr/local/bin/sidecar '--v=1 x'",
+        "--termination_grace_seconds=45",
+    ])
+    self.assertEqual(sidecar["command"], ["/usr/local/bin/sidecar", "--v=1 x"])
+    self.assertEqual(sidecar["image"], "tunix:v1")
+    self.assertEqual(grace, 45)
+    # A line break in an image reference would add fields to the manifest.
+    for flag in (
+        "--colocated_python_sidecar_image",
+        "--pathways_server_image",
+        "--pathways_proxy_server_image",
+        "--worker_container_image",
+    ):
+      for image in (
+          "tunix:v1\n  securityContext: {privileged: true}",
+          "\n---",
+          "tunix:v1\n",
+          "tunix\x00:v1",
+      ):
+        with self.subTest(flag=flag, image=image):
+          with self.assertRaisesRegex(ValueError, f"{flag} must not contain"):
+            render([f"{flag}={image}"])
+    # A command without a sidecar to run it is a mistake, not a no-op.
+    command = "--colocated_python_sidecar_command=/usr/local/bin/sidecar"
+    with self.assertRaisesRegex(
+        ValueError, "needs --colocated_python_sidecar_image"
+    ):
+      render([command])
+    with self.assertRaisesRegex(ValueError, "and a Pathways template"):
+      self._render_yaml(
+          _get_template_path("jobset.tpu.yaml"),
+          "--jobset_name=test-job",
+          "--tpu_slice=tpuv5e:4x4",
+          *sidecar_argv,
+          command,
+      )
+
   @parameterized.named_parameters(
       dict(
           testcase_name="persistence_defaults",

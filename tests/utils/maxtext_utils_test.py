@@ -645,6 +645,73 @@ class MaxTextUtilsTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "must be positive"):
       self._build_config_argv(device_host_concurrent_gb=0)
 
+  def test_colocated_python_checkpointing(self):
+    argv = self._build_config_argv(
+        colocated_python_checkpointing=True,
+        extra_flags=["checkpoint_storage_use_zarr3=true"],
+    )
+    colocated = [
+        "enable_single_controller=true",
+        "colocated_python_checkpointing=true",
+        "checkpoint_storage_use_ocdbt=true",
+        "checkpoint_storage_use_zarr3=false",
+        # No cap: MaxText's 8 GB default would make saves synchronous.
+        "checkpoint_storage_device_host_concurrent_gb=None",
+    ]
+    start = argv.index(colocated[0])
+    self.assertEqual(argv[start : start + len(colocated)], colocated)
+    # Extra flags come last, so they override the format.
+    self.assertEqual(argv[-1], "checkpoint_storage_use_zarr3=true")
+    capped = self._build_config_argv(
+        colocated_python_checkpointing=True, device_host_concurrent_gb=32
+    )
+    self.assertEqual(
+        [a for a in capped if "device_host_concurrent_gb" in a],
+        ["checkpoint_storage_device_host_concurrent_gb=32"],
+    )
+    self.assertEmpty([
+        a
+        for a in self._build_config_argv()
+        if a.split("=")[0] in {c.split("=")[0] for c in colocated}
+    ])
+
+  def test_pathways_persistence_turns_ocdbt_and_zarr3_off(self):
+    def storage_flags(**kwargs: bool) -> list[str]:
+      return [
+          a
+          for a in self._build_config_argv(**kwargs)
+          if a.startswith("checkpoint_storage_use_")
+      ]
+
+    self.assertEqual(
+        storage_flags(pathways_persistence=True),
+        ["checkpoint_storage_use_ocdbt=false", "checkpoint_storage_use_zarr3=false"],
+    )
+    # The environment is not read.
+    with mock.patch.dict("os.environ", {"ENABLE_PATHWAYS_PERSISTENCE": "1"}):
+      self.assertEmpty(storage_flags())
+    with self.assertRaisesRegex(ValueError, "cannot both be set"):
+      self._build_config_argv(
+          colocated_python_checkpointing=True, pathways_persistence=True
+      )
+
+  def test_colocated_python_needs_a_maxtext_with_the_field(self):
+    mock_pyconfig = mock.MagicMock()
+    mock_pyconfig.__file__ = "/fake/maxtext/configs/pyconfig.py"
+    mock_pyconfig.types.MaxTextConfig.model_fields = {"run_name": None}
+    with mock.patch.object(
+        maxtext_utils,
+        "maxtext_modules",
+        autospec=True,
+        return_value=(mock_pyconfig, mock.MagicMock(), mock.MagicMock()),
+    ), mock.patch("os.path.exists", autospec=True, return_value=True):
+      with self.assertRaisesRegex(
+          ValueError, "requires a MaxText version.*colocated_python_checkpointing"
+      ):
+        maxtext_utils.build_maxtext_config(
+            model_name="gemma2-9b", colocated_python_checkpointing=True
+        )
+
   def test_checkpoint_save_interval_positive_enables_saving(self):
     argv = self._build_config_argv(
         checkpoint_save_interval_steps=5,

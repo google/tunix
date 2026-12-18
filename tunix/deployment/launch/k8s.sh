@@ -139,14 +139,14 @@ fi
 # Manifest generator flags shared by the trainer and rollout JobSets: the
 # Raiden variables of the TPU containers, the TPU reservation, and the Pathways
 # worker, proxy and sidecar settings (`weight_sync_config.raiden`,
-# `cluster_config.k8s.tpu_reservation`, `cluster_config.pathways`).
+# `cluster_config.k8s.tpu_reservation`, `cluster_config.pathways`). Each role
+# passes its own sidecar image.
 TPU_JOBSET_GEN_ARGS=(
   "--raiden_data_nics=${WEIGHT_SYNC_RAIDEN_DATA_NICS}"
   "--raiden_broadcast_k=${WEIGHT_SYNC_RAIDEN_BROADCAST_K}"
   "--tpu_reservation=${K8S_TPU_RESERVATION}"
   "--pathways_worker_env_json=${K8S_PATHWAYS_WORKER_ENV_JSON}"
   "--pathways_proxy_extra_args=${K8S_PATHWAYS_PROXY_EXTRA_ARGS}"
-  "--colocated_python_sidecar_image=${K8S_PATHWAYS_SIDECAR_IMAGE}"
   "--colocated_python_sidecar_memory=${K8S_PATHWAYS_SIDECAR_MEMORY}"
   "--colocated_python_sidecar_memory_limit=${K8S_PATHWAYS_SIDECAR_MEMORY_LIMIT}"
 )
@@ -285,7 +285,7 @@ start_trainer() {
     $(bool_flag "${K8S_PREEMPTIBLE}" --preemptible) \
     ${K8S_PRIORITY_CLASS:+--priority_class="${K8S_PRIORITY_CLASS}"} \
     ${K8S_SERVICE_ACCOUNT:+--service_account="${K8S_SERVICE_ACCOUNT}"} \
-    ${K8S_TERMINATION_GRACE_SECONDS:+--termination_grace_seconds="${K8S_TERMINATION_GRACE_SECONDS}"} \
+    ${K8S_TRAINER_TERMINATION_GRACE_SECONDS:+--termination_grace_seconds="${K8S_TRAINER_TERMINATION_GRACE_SECONDS}"} \
     $(bool_flag "${K8S_TEARDOWN_GANG_ON_EXIT}" "--gang_id=${RUN_ID}") \
     $(bool_flag "${K8S_FAIL_FAST}" --fail_fast) \
     --startup_retries="${K8S_STARTUP_RETRIES}" \
@@ -310,6 +310,8 @@ start_trainer() {
     --ckpt_gcsfuse_mount_options="${K8S_PATHWAYS_CKPT_GCSFUSE_MOUNT_OPTIONS}" \
     --pathways_gcs_scratch_location="${K8S_GCS_SCRATCH_LOCATION}" \
     "${TPU_JOBSET_GEN_ARGS[@]}" \
+    --colocated_python_sidecar_image="${K8S_TRAINER_SIDECAR_IMAGE}" \
+    ${K8S_TRAINER_SIDECAR_COMMAND:+--colocated_python_sidecar_command="${K8S_TRAINER_SIDECAR_COMMAND}"} \
     --worker_container_image="${K8S_TUNIX_IMAGE}" \
     --worker_container_port="${TRAINER_PORT}" \
     --worker_startup_command="${startup_cmd}" \
@@ -442,6 +444,7 @@ render_rollout_yaml() {
     --pathways_worker_memory_limit="${K8S_PATHWAYS_SERVER_MEMORY_LIMIT}" \
     --pathways_gcs_scratch_location="${K8S_GCS_SCRATCH_LOCATION}" \
     "${TPU_JOBSET_GEN_ARGS[@]}" \
+    --colocated_python_sidecar_image="${K8S_PATHWAYS_SIDECAR_IMAGE}" \
     "${ray_torch_args[@]}" \
     --worker_container_image="${K8S_TUNIX_IMAGE}" \
     --worker_container_port="${ROLLOUT_PORT}" \

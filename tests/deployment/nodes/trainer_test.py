@@ -1005,6 +1005,46 @@ class MaxTextTrainerFactoryTest(absltest.TestCase):
         "dist_training_config.maxtext_extra_config.packing=true",
     )
     self.assertEqual(kwargs["device_host_concurrent_gb"], 16)
+    self.assertFalse(kwargs["colocated_python_checkpointing"])
+    mock_build_cfg.reset_mock()
+    colocated = self._build_kwargs(
+        mock_build_cfg,
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=tunix:v1",
+        "cluster_config.pathways.server_image=server:v1",
+        "cluster_config.pathways.proxy_image=proxy_server:v1",
+        "cluster_config.pathways.trainer.checkpoint_backend=colocated_python",
+    )
+    self.assertTrue(colocated["colocated_python_checkpointing"])
+    mock_build_cfg.reset_mock()
+    persistence = self._build_kwargs(
+        mock_build_cfg,
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=tunix:v1",
+        "cluster_config.pathways.trainer.checkpoint_backend=pathways_persistence",
+    )
+    self.assertFalse(persistence["colocated_python_checkpointing"])
+    # The variable the deployment sets decides, wherever the trainer runs.
+    self.assertFalse(persistence["pathways_persistence"])
+    for value, expected in (("1", True), ("0", False)):
+      mock_build_cfg.reset_mock()
+      with mock.patch.dict(os.environ, {"ENABLE_PATHWAYS_PERSISTENCE": value}):
+        self.assertEqual(
+            self._build_kwargs(mock_build_cfg)["pathways_persistence"], expected
+        )
+        # Colocated Python wins over a stray variable.
+        mock_build_cfg.reset_mock()
+        self.assertFalse(
+            self._build_kwargs(
+                mock_build_cfg,
+                "cluster_config.target=k8s",
+                "cluster_config.k8s.tunix_image=tunix:v1",
+                "cluster_config.pathways.server_image=server:v1",
+                "cluster_config.pathways.proxy_image=proxy_server:v1",
+                "cluster_config.pathways.trainer.checkpoint_backend="
+                "colocated_python",
+            )["pathways_persistence"]
+        )
     self.assertEqual(
         kwargs["extra_flags"],
         ["remat_policy=full", "sa_block_q=512", "packing=True"],
@@ -1130,6 +1170,7 @@ class MaxTextExtraConfigTest(absltest.TestCase):
       "context_parallel_load_balance",
       "convert_checkpoint_if_possible",
       "dtype",
+      "enable_single_controller",
       "enable_tensorboard",
       "grad_dtype",
       "init_weights_seed",
@@ -1158,7 +1199,6 @@ class MaxTextExtraConfigTest(absltest.TestCase):
         ),
         # The MaxText `base.yml` next to the fake `pyconfig`.
         mock.patch.object(os.path, "exists", return_value=True),
-        mock.patch.dict(os.environ, {"ENABLE_PATHWAYS_PERSISTENCE": "1"}),
     ):
       maxtext_utils.build_maxtext_config(
           model_name="qwen3-0.6b",
@@ -1172,6 +1212,7 @@ class MaxTextExtraConfigTest(absltest.TestCase):
           rollout_mesh_tp=1,
           adamw_options=trainer._maxtext_adamw_options(hp),
           device_host_concurrent_gb=8,
+          colocated_python_checkpointing=True,
           skip_step_on_spikes=True,
           skip_step_on_nan=True,
       )

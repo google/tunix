@@ -3635,6 +3635,9 @@ class LauncherSettingsTest(absltest.TestCase):
             "implicit-dirs,metadata-cache:negative-ttl-secs:0"
         ),
         "export K8S_ENABLE_PATHWAYS_PERSISTENCE=false",
+        "export K8S_TRAINER_SIDECAR_IMAGE=''",
+        "export K8S_TRAINER_SIDECAR_COMMAND=''",
+        "export K8S_TRAINER_TERMINATION_GRACE_SECONDS=''",
         "export K8S_ROLLOUT_ENABLE_PATHWAYS_PERSISTENCE=false",
         "export K8S_PATHWAYS_PROXY_MEMORY=16G",
         "export K8S_PATHWAYS_PROXY_MEMORY_LIMIT=190G",
@@ -3675,7 +3678,9 @@ class LauncherSettingsTest(absltest.TestCase):
             "cluster_config.pathways.trainer.checkpoint_gcsfuse.mount_options="
             "only-dir=a"
         ),
-        "cluster_config.pathways.trainer.persistence=true",
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=tunix:v1",
+        "cluster_config.pathways.trainer.checkpoint_backend=pathways_persistence",
         "cluster_config.pathways.rollout.persistence=true",
         "cluster_config.pathways.rm_memory.limit=''",
         "cluster_config.pathways.server_memory.limit=120G",
@@ -3740,9 +3745,9 @@ class LauncherSettingsTest(absltest.TestCase):
             r"must be null or an int in \[1, 2\*\*63 - 1\]",
         ),
         (
-            "cluster_config.pathways.trainer.persistence=1",
-            TypeError,
-            "pathways.trainer.persistence must be a bool",
+            "cluster_config.pathways.trainer.checkpoint_backend=true",
+            ValueError,
+            "pathways.trainer.checkpoint_backend must be one of",
         ),
         (
             "cluster_config.pathways.rollout.persistence=1",
@@ -3842,6 +3847,206 @@ class LauncherSettingsTest(absltest.TestCase):
       with self.subTest(override=override):
         with self.assertRaisesRegex(error, message):
           resolve_config.initialize([override])
+
+  def test_checkpoint_backend_applies_to_a_k8s_pathways_training_trainer(self):
+    k8s = ("cluster_config.target=k8s", "cluster_config.k8s.tunix_image=tunix:v1")
+    key = "cluster_config.pathways.trainer.checkpoint_backend"
+    for overrides, expected in (
+        ((*k8s,), None),
+        ((*k8s, f"{key}=pathways_persistence"), "pathways_persistence"),
+        (
+            (
+                *k8s,
+                *_MAXTEXT_TRAINING_OVERRIDES,
+                "cluster_config.pathways.server_image=server:v1",
+                "cluster_config.pathways.proxy_image=proxy_server:v1",
+                f"{key}=colocated_python",
+            ),
+            "colocated_python",
+        ),
+        ((f"{key}=pathways_persistence",), None),
+        ((*k8s, f"{key}=pathways_persistence", "run_mode=eval"), None),
+        (
+            (
+                *k8s,
+                f"{key}=pathways_persistence",
+                "cluster_config.k8s.trainer.jobset_yaml=jobset.tpu.yaml",
+            ),
+            None,
+        ),
+    ):
+      with self.subTest(overrides=overrides):
+        hp = resolve_config.initialize(list(overrides))
+        self.assertEqual(
+            resolve_config.effective_trainer_checkpoint_backend(hp), expected
+        )
+        self.assertIn(
+            "export K8S_ENABLE_PATHWAYS_PERSISTENCE="
+            f"{'true' if expected == 'pathways_persistence' else 'false'}\n",
+            resolve_config.render_bash_exports(hp),
+        )
+
+  def test_colocated_python_embeds_the_sidecar_unless_an_image_is_set(self):
+    colocated = (
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=tunix:v1",
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "cluster_config.pathways.server_image=server:v1",
+        "cluster_config.pathways.proxy_image=proxy_server:v1",
+        "cluster_config.pathways.trainer.checkpoint_backend=colocated_python",
+    )
+    embedded = (
+        "export K8S_TRAINER_SIDECAR_IMAGE=tunix:v1\n"
+        "export K8S_TRAINER_SIDECAR_COMMAND=/usr/local/bin/"
+        "pathways-colocated-sidecar\n"
+        "export K8S_TRAINER_TERMINATION_GRACE_SECONDS=120\n"
+    )
+    self.assertIn(embedded, self._exports(*colocated))
+    # The manifest generator treats a blank image as no image.
+    self.assertIn(
+        embedded,
+        self._exports(*colocated, "cluster_config.pathways.sidecar.image=' '"),
+    )
+    # A grace period from the config wins, and leaves the other roles' export.
+    grace = self._exports(
+        *colocated, "cluster_config.k8s.termination_grace_seconds=45"
+    )
+    self.assertIn("export K8S_TRAINER_TERMINATION_GRACE_SECONDS=45\n", grace)
+    self.assertIn("export K8S_TERMINATION_GRACE_SECONDS=45\n", grace)
+    self.assertIn(
+        "export K8S_TERMINATION_GRACE_SECONDS=''\n", self._exports(*colocated)
+    )
+    # A user's sidecar image runs its own entrypoint, under any backend, and
+    # its Pathways worker pods get the same time to stop.
+    own = (
+        "export K8S_TRAINER_SIDECAR_IMAGE=s:v1\n"
+        "export K8S_TRAINER_SIDECAR_COMMAND=''\n"
+        "export K8S_TRAINER_TERMINATION_GRACE_SECONDS=120\n"
+    )
+    own_image = "cluster_config.pathways.sidecar.image=s:v1"
+    for overrides in (colocated, colocated[:2]):
+      self.assertIn(own, self._exports(*overrides, own_image))
+    # A trainer on another template runs no sidecar.
+    self.assertIn(
+        "export K8S_TRAINER_TERMINATION_GRACE_SECONDS=''\n",
+        self._exports(
+            *colocated[:2],
+            own_image,
+            "cluster_config.k8s.trainer.jobset_yaml=jobset.tpu.yaml",
+        ),
+    )
+
+  def test_colocated_python_needs_pathways_images_pinned_to_one_tag(self):
+    colocated = (
+        "cluster_config.target=k8s",
+        "cluster_config.k8s.tunix_image=tunix:v1",
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "cluster_config.pathways.trainer.checkpoint_backend=colocated_python",
+    )
+    server = "cluster_config.pathways.server_image"
+    proxy = "cluster_config.pathways.proxy_image"
+    for images in (
+        (),  # The base config's `:latest`.
+        (f"{server}=reg:5000/server:v1", f"{proxy}=reg:5000/proxy_server:v2"),
+        (f"{server}=reg:5000/server:v1", f"{proxy}=reg:5000/proxy_server"),
+        (f"{server}=server:latest", f"{proxy}=proxy_server:latest"),
+        (f"{server}=server@sha256:ab", f"{proxy}=proxy_server@sha256:cd"),
+    ):
+      with self.subTest(images=images):
+        with self.assertRaisesRegex(ValueError, "pinned to the same tag"):
+          resolve_config.initialize([*colocated, *images])
+    overlay = self.create_tempfile(
+        content=(
+            'cluster_config:\n  pathways:\n    server_image: "a\\n/server:v1"\n'
+            '    proxy_image: "proxy_server:v1"\n'
+        )
+    )
+    with self.assertRaisesRegex(
+        ValueError, "server_image must not contain whitespace"
+    ):
+      resolve_config.initialize(
+          [*colocated, f"override_config_file={overlay.full_path}"]
+      )
+    resolve_config.initialize([
+        *colocated,
+        f"{server}=reg:5000/server:v1",
+        f"{proxy}=reg:5000/proxy_server:v1@sha256:ab",
+    ])
+    # Other backends take any images.
+    resolve_config.initialize([*colocated[:-1], f"{server}=server:v1"])
+
+  def test_checkpoint_backend_rejects_settings_it_cannot_run(self):
+    k8s = ("cluster_config.target=k8s", "cluster_config.k8s.tunix_image=tunix:v1")
+    key = "cluster_config.pathways.trainer.checkpoint_backend"
+    extra = "dist_training_config.maxtext_extra_config"
+    maxtext = (
+        *k8s,
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "cluster_config.pathways.server_image=server:v1",
+        "cluster_config.pathways.proxy_image=proxy_server:v1",
+    )
+    for overrides, message in (
+        ((*k8s, f"{key}=colocated_python"), "needs the MaxText trainer"),
+        (
+            (
+                *maxtext,
+                f"{key}=colocated_python",
+                f"{extra}.enable_single_controller=false",
+            ),
+            "enable_single_controller must stay true",
+        ),
+        (
+            # A quoted "false" is a truthy string that MaxText parses as false.
+            (
+                *maxtext,
+                f"{key}=colocated_python",
+                f"{extra}.enable_single_controller='false'",
+            ),
+            "enable_single_controller must stay true",
+        ),
+        (
+            (
+                *maxtext,
+                f"{key}=pathways_persistence",
+                f"{extra}.checkpoint_storage_use_ocdbt=true",
+            ),
+            "writes plain Zarr2 only; drop or set false .*use_ocdbt",
+        ),
+        (
+            (
+                *maxtext,
+                f"{key}=pathways_persistence",
+                f"{extra}.checkpoint_storage_use_zarr3=true",
+            ),
+            "writes plain Zarr2 only; drop or set false .*use_zarr3",
+        ),
+        (
+            (*maxtext, f"{extra}.colocated_python_checkpointing=true"),
+            "colocated_python_checkpointing .set cluster_config.pathways"
+            ".trainer.checkpoint_backend instead",
+        ),
+        (
+            (*k8s, "cluster_config.pathways.trainer.persistence=true"),
+            "moved to cluster_config.pathways.trainer.checkpoint_backend",
+        ),
+    ):
+      with self.subTest(overrides=overrides):
+        with self.assertRaisesRegex(ValueError, message):
+          resolve_config.initialize(list(overrides))
+    # What each backend accepts: OCDBT off under persistence, on otherwise.
+    resolve_config.initialize([
+        *maxtext,
+        f"{key}=pathways_persistence",
+        f"{extra}.checkpoint_storage_use_ocdbt=false",
+    ])
+    resolve_config.initialize([
+        *maxtext,
+        f"{key}=colocated_python",
+        f"{extra}.checkpoint_storage_use_zarr3=true",
+        f"{extra}.enable_single_controller=true",
+        # A cap is allowed: it trades asynchronous saves for less host memory.
+        "dist_training_config.ckpt_d2h_concurrent_gb=32",
+    ])
 
   def test_worker_env_values_pass_through_unchanged(self):
     # `k8s.sh` passes the variables to the manifest generator as JSON, so any

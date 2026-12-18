@@ -402,6 +402,13 @@ class RecipesTest(launcher_testing.LauncherTestCase):
     self.assertEqual(k8s["rollout"]["jobset_yaml"], "jobset.tpu.yaml")
     self.assertEqual(k8s["rollout"]["tpu_slice"], "tpuv5:2x2x1")
     self.assertEqual(config["cluster_config"]["rollout_replicas"], 12)
+    # The Tunix image's embedded sidecars write the trainer's checkpoints.
+    self.assertEqual(
+        config["cluster_config"]["pathways"]["trainer"]["checkpoint_backend"],
+        "colocated_python",
+    )
+    self.assertIn("/usr/local/bin/pathways-colocated-sidecar", run.stdout)
+    self.assertIn("cloud-pathways/server:20261209-jax_0.11.2", run.stdout)
     self.assertEqual(
         roles["trainer"]["env"]["RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER"], "0"
     )
