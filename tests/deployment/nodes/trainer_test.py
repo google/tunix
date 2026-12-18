@@ -37,6 +37,7 @@ from tunix.rl.train import peft_trainer_v2
 from tunix.rl.weight_sync import fs_synchronizer
 from tunix.sft import checkpoint_options
 from tunix.utils import maxtext_utils
+from tunix.utils import mesh as mesh_lib
 
 _OPT = "rl_training_config.actor_optimizer_config"
 _MAXTEXT_ARGV = (
@@ -483,7 +484,7 @@ class TrainerFactoryTest(absltest.TestCase):
     )
     self.mock_create_mesh = stack.enter_context(
         mock.patch.object(
-            node_utils, "create_mesh", return_value=mock.MagicMock(spec=Mesh)
+            mesh_lib, "create_mesh", return_value=mock.MagicMock(spec=Mesh)
         )
     )
     self.mock_load_model = stack.enter_context(
@@ -509,7 +510,9 @@ class TrainerFactoryTest(absltest.TestCase):
       factory, mesh = trainer._create_tunix_trainer_factory(hp)
       self.assertIs(mesh, self.mock_create_mesh.return_value)
       self.mock_create_mesh.assert_called_once_with(
-          hp, "actor_model_config", "Trainer"
+          (1, 2),
+          node_utils.MESH_AXIS_NAMES,
+          allow_split_physical_axes=True,
       )
       self.mock_load_model.assert_not_called()
 
