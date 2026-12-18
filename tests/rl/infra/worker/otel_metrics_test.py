@@ -416,6 +416,13 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         metrics["tunix.worker.vllm.preemptions.total"],
         [(0, None, {"worker_id": "rollout_0"})],
     )
+    for name in (
+        "tunix.worker.vllm.ttft.sum_sec",
+        "tunix.worker.vllm.ttft.count",
+        "tunix.worker.vllm.itl.sum_sec",
+        "tunix.worker.vllm.itl.count",
+    ):
+      self.assertNotIn(name, metrics)
 
     # Unavailable vLLM metrics stay Absent independently while others stay live.
     registry_w0.families[:] = [
@@ -630,8 +637,20 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         ["engine"],
         registry=registry,
     )
+    ttft = prometheus_client.Histogram(
+        "vllm:time_to_first_token_seconds",
+        "TTFT",
+        ["engine"],
+        registry=registry,
+    )
+    itl = prometheus_client.Histogram(
+        "vllm:inter_token_latency_seconds",
+        "ITL",
+        ["engine"],
+        registry=registry,
+    )
     prometheus_client.Histogram(
-        "vllm:time_to_first_token_seconds", "Unrelated", registry=registry
+        "vllm:e2e_request_latency_seconds", "Unrelated", registry=registry
     ).observe(0.2)
 
     running.labels(engine="0").set(5)
@@ -649,6 +668,12 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     prompt_by_source.labels(engine="0", source="local_cache_hit").inc(350)
     prompt_cached.labels(engine="0").inc(350)
     prompt_cached.labels(engine="1").inc(100)
+    ttft.labels(engine="0").observe(0.15)
+    ttft.labels(engine="0").observe(0.25)
+    ttft.labels(engine="1").observe(0.4)
+    itl.labels(engine="0").observe(0.02)
+    itl.labels(engine="1").observe(0.03)
+    itl.labels(engine="1").observe(0.05)
 
     reader = otel_metrics.VllmPrometheusStatsReader(registry=registry)
     self.assertEqual(reader.read_requests(), {"running": 8, "waiting": 6})
@@ -658,6 +683,14 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         reader.read_prefill_tokens(), {"computed": 1300, "cached": 450}
     )
     self.assertEqual(reader.read_preemptions_total(), 3)
+    ttft_totals = reader.read_ttft_totals()
+    itl_totals = reader.read_itl_totals()
+    self.assertIsNotNone(ttft_totals)
+    self.assertIsNotNone(itl_totals)
+    self.assertAlmostEqual(ttft_totals[0], 0.8)
+    self.assertEqual(ttft_totals[1], 3)
+    self.assertAlmostEqual(itl_totals[0], 0.1)
+    self.assertEqual(itl_totals[1], 3)
 
   def test_default_prometheus_registry_returns_none_when_package_missing(self):
     reader = otel_metrics.VllmPrometheusStatsReader()
@@ -667,6 +700,8 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
       self.assertIsNone(reader.read_decode_tokens_total())
       self.assertIsNone(reader.read_prefill_tokens())
       self.assertIsNone(reader.read_preemptions_total())
+      self.assertIsNone(reader.read_ttft_totals())
+      self.assertIsNone(reader.read_itl_totals())
 
   def test_vllm_prefill_tokens_dp_aggregation_restricted_scrape_and_restart(
       self,
@@ -1031,6 +1066,172 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         reader.read_memory_bytes_per_chip(),
         {"read": 2.5e12, "write": 5.0e10},
     )
+
+  def test_vllm_prometheus_reader_latency_counters_dp_sum_absent_and_restart(
+      self,
+  ):
+    def _latency_families(
+        *,
+        ttft_sum: Sequence[float] | None = None,
+        ttft_count: Sequence[float] | None = None,
+        itl_sum: Sequence[float] | None = None,
+        itl_count: Sequence[float] | None = None,
+    ) -> list[_Family]:
+      fams: list[_Family] = []
+      ttft_samples = tuple(
+          _Sample("vllm:time_to_first_token_seconds_sum", v)
+          for v in ttft_sum or ()
+      ) + tuple(
+          _Sample("vllm:time_to_first_token_seconds_count", v)
+          for v in ttft_count or ()
+      )
+      if ttft_samples:
+        fams.append(_Family("vllm:time_to_first_token_seconds", ttft_samples))
+      itl_samples = tuple(
+          _Sample("vllm:inter_token_latency_seconds_sum", v)
+          for v in itl_sum or ()
+      ) + tuple(
+          _Sample("vllm:inter_token_latency_seconds_count", v)
+          for v in itl_count or ()
+      )
+      if itl_samples:
+        fams.append(_Family("vllm:inter_token_latency_seconds", itl_samples))
+      return fams
+
+    registry = _FakeRegistry([])
+    reader = otel_metrics.VllmPrometheusStatsReader(registry=registry)
+    self.assertIsNone(reader.read_ttft_totals())
+    self.assertIsNone(reader.read_itl_totals())
+
+    # Initial zero histogram samples emit (0.0, 0) (always-on when log_stats is
+    # enabled, matching decode/preemption counters).
+    registry.families[:] = _latency_families(
+        ttft_sum=(0.0,), ttft_count=(0.0,), itl_sum=(0.0,), itl_count=(0.0,)
+    )
+    ttft_zero = reader.read_ttft_totals()
+    itl_zero = reader.read_itl_totals()
+    self.assertEqual(ttft_zero, (0.0, 0))
+    self.assertIsInstance(ttft_zero[0], float)
+    self.assertIsInstance(ttft_zero[1], int)
+    self.assertEqual(itl_zero, (0.0, 0))
+
+    # DP sum across engines and paired restricted_registry scoping.
+    registry.requested_name_sets.clear()
+    registry.families[:] = _latency_families(
+        ttft_sum=(0.5, 0.25),
+        ttft_count=(2.0, 1.0),
+        itl_sum=(0.12, 0.08),
+        itl_count=(6.0, 4.0),
+    )
+    ttft_dp = reader.read_ttft_totals()
+    itl_dp = reader.read_itl_totals()
+    self.assertAlmostEqual(ttft_dp[0], 0.75)
+    self.assertEqual(ttft_dp[1], 3)
+    self.assertAlmostEqual(itl_dp[0], 0.20)
+    self.assertEqual(itl_dp[1], 10)
+    self.assertEqual(
+        registry.requested_name_sets,
+        [
+            frozenset({
+                "vllm:time_to_first_token_seconds_sum",
+                "vllm:time_to_first_token_seconds_count",
+            }),
+            frozenset({
+                "vllm:inter_token_latency_seconds_sum",
+                "vllm:inter_token_latency_seconds_count",
+            }),
+        ],
+    )
+
+    # Invalid / missing sample degrades the whole pair to None without mutating
+    # offsets (perturbed partner values detect premature writes), while the
+    # other histogram stays live.
+    for case, fams, expect_ttft_none, expect_itl_none in (
+        (
+            "nan_ttft_sum",
+            _latency_families(
+                ttft_sum=(float("nan"),),
+                ttft_count=(1.0,),
+                itl_sum=(0.20,),
+                itl_count=(10.0,),
+            ),
+            True,
+            False,
+        ),
+        (
+            "neg_ttft_sum",
+            _latency_families(
+                ttft_sum=(-0.01,),
+                ttft_count=(1.0,),
+                itl_sum=(0.20,),
+                itl_count=(10.0,),
+            ),
+            True,
+            False,
+        ),
+        (
+            "missing_itl_count",
+            _latency_families(
+                ttft_sum=(0.75,),
+                ttft_count=(3.0,),
+                itl_sum=(9.99,),
+                itl_count=None,
+            ),
+            False,
+            True,
+        ),
+    ):
+      with self.subTest(case=case):
+        registry.families[:] = fams
+        self.assertEqual(reader.read_ttft_totals() is None, expect_ttft_none)
+        self.assertEqual(reader.read_itl_totals() is None, expect_itl_none)
+
+    # Backward wall-clock NTP step lowers raw_sum while raw_count grows: hold
+    # sum flat at its high-water mark (no spurious restart jump), then recover
+    # once raw_sum rises past it.
+    registry.families[:] = _latency_families(
+        ttft_sum=(0.55,), ttft_count=(4.0,)
+    )
+    ttft_ntp = reader.read_ttft_totals()
+    self.assertAlmostEqual(ttft_ntp[0], 0.75)
+    self.assertEqual(ttft_ntp[1], 4)
+
+    registry.families[:] = _latency_families(
+        ttft_sum=(0.90,), ttft_count=(5.0,)
+    )
+    ttft_recovered = reader.read_ttft_totals()
+    self.assertAlmostEqual(ttft_recovered[0], 0.90)
+    self.assertEqual(ttft_recovered[1], 5)
+
+    # Restart while raw_sum is depressed banks the high-water mark (0.90), not
+    # the depressed raw_sum (0.60), preserving monotonicity.
+    registry.families[:] = _latency_families(
+        ttft_sum=(0.60,), ttft_count=(6.0,)
+    )
+    self.assertAlmostEqual(reader.read_ttft_totals()[0], 0.90)
+    registry.families[:] = _latency_families(
+        ttft_sum=(0.15,), ttft_count=(1.0,)
+    )
+    ttft_post = reader.read_ttft_totals()
+    self.assertAlmostEqual(ttft_post[0], 1.05)
+    self.assertEqual(ttft_post[1], 7)
+
+    # Unscraped tail observed on the first callback right before a restart is
+    # banked for both sum and count, so the second callback after restart stays
+    # consistent without an offset tear.
+    registry.families[:] = _latency_families(itl_sum=(1.50,), itl_count=(50.0,))
+    itl_before = reader.read_itl_totals()
+    self.assertAlmostEqual(itl_before[0], 1.50)
+    self.assertEqual(itl_before[1], 50)
+    registry.families[:] = _latency_families(itl_sum=(0.05,), itl_count=(2.0,))
+    itl_after = reader.read_itl_totals()
+    self.assertAlmostEqual(itl_after[0], 1.55)
+    self.assertEqual(itl_after[1], 52)
+    # A second restart verifies offsets accumulate (`+=`) rather than overwrite.
+    registry.families[:] = _latency_families(itl_sum=(0.02,), itl_count=(1.0,))
+    itl_after_second = reader.read_itl_totals()
+    self.assertAlmostEqual(itl_after_second[0], 1.57)
+    self.assertEqual(itl_after_second[1], 53)
 
 
 class TrainerWorkerOtelMetricsDeviceDurationTest(absltest.TestCase):
