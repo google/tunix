@@ -1311,6 +1311,38 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
       )
     self.assertEqual(buf.reserved_bytes, 0)
 
+  async def test_reserve_watchdog_stalls_when_ready_and_pauses_when_syncing(
+      self,
+  ):
+    mgr, buf = self._make_staged_manager(max_bytes=1024)
+    buf._stall_timeout_s = 0.04  # pylint: disable=protected-access
+    held = await buf.reserve(buf.max_bytes)
+    gen_task: asyncio.Task[Any] | None = None
+    try:
+      mgr._traffic.transition_to_syncing()  # pylint: disable=protected-access
+      gen_task = asyncio.create_task(
+          mgr.generate(
+              datatypes.RolloutRequest(
+                  prompt="hi",
+                  prompt_id="p-stall",
+                  max_response_length=16,
+                  stage_routed_experts=True,
+              )
+          )
+      )
+      await asyncio.sleep(0.09)
+      self.assertFalse(gen_task.done())
+      mgr._traffic.reopen()  # pylint: disable=protected-access
+      with self.assertRaisesRegex(TimeoutError, "stalled"):
+        await asyncio.wait_for(gen_task, timeout=1.0)
+    finally:
+      if gen_task is not None and not gen_task.done():
+        gen_task.cancel()
+        with contextlib.suppress(BaseException):
+          await gen_task
+      held.cancel()
+      self.assertEqual(buf.reserved_bytes, 0)
+
   async def test_done_callback_reclaims_reservation_on_pre_step_and_mid_cancel(
       self,
   ):

@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import dataclasses
 import inspect
+import math
 import threading
 import types
 from typing import Any, List, Optional, TYPE_CHECKING, Union
@@ -348,6 +349,45 @@ class RolloutWorker(abstract_worker.Worker):
     finally:
       self._notify_stopped(abort)
 
+  async def drain(self, timeout_s: float | None = None) -> datatypes.Response:
+    """Closes admission and waits for in-flight rollouts to finish.
+
+    Transitions `state` to `DRAINING` (idempotent if already `DRAINING`),
+    waits up to `timeout_s` seconds (or indefinitely when `None`) for tracked
+    episodes to finish, and flushes `trajectory_store` once `remaining == 0`
+    (if configured and not concurrently stopped).
+
+    Args:
+      timeout_s: Optional maximum wait in seconds (`>= 0`, finite), or `None` to
+        wait until all in-flight tasks finish.
+
+    Returns:
+      A `Response` with `drained=(remaining == 0 and state != STOPPED)` and
+      `remaining` (count of still-active tasks). Note that `drained=True` only
+      confirms active episodes finished and `trajectory_store` flushed; it does
+      not cover pending response polls or staged `routed_experts` fetches.
+
+    Raises:
+      ValueError: If `timeout_s` is negative, non-finite, or a bool.
+      RuntimeError: If the worker cannot transition to `DRAINING` from its
+        current state.
+    """
+    if timeout_s is not None and (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s < 0.0
+    ):
+      raise ValueError(
+          f"timeout_s must be a finite float >= 0 or None, got {timeout_s!r}."
+      )
+    self.state = WorkerState.DRAINING
+    remaining = await self.manager.drain(timeout_s)
+    drained = remaining == 0 and self.state != WorkerState.STOPPED
+    if self._trajectory_store is not None and drained:
+      await asyncio.to_thread(self._trajectory_store.flush)
+    return self._response(drained=drained, remaining=remaining)
+
   def pause(self) -> datatypes.Response:
     self.manager.pause_all()
     return datatypes.Response()
@@ -513,12 +553,17 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Quiesces the worker; it stays SYNCING until post or abort."""
     self._ensure_initialized()
+    if self.state in (WorkerState.DRAINING, WorkerState.STOPPED):
+      raise RuntimeError(
+          f"Invalid transition from {self.state.name} to SYNCING"
+      )
     # TODO(b/577214994): Serialize weight-sync phases and make
     # RolloutManager.pre_weight_sync() drain() interruptible so a concurrent
     # abort_weight_sync() cannot reopen admission before a resuming pre pauses
     # collectors or the sampler.
     if await self._pre_already_handled(sync_request):
       return True
+    # Worker.state setter rejects DRAINING/STOPPED -> SYNCING without mutating.
     self.state = WorkerState.SYNCING
     t0 = self._otel.record_pre_weight_sync_start()
     self._record_round(sync_request, "idle")
@@ -584,6 +629,7 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Materializes the received weights; the worker stays SYNCING."""
     self._ensure_initialized()
+    # Worker.state setter rejects DRAINING/STOPPED -> SYNCING without mutating.
     self.state = WorkerState.SYNCING
     t0 = otel_metrics.perf_counter_s()
     result = await self.manager.weight_sync(sync_request, **kwargs)
@@ -602,7 +648,8 @@ class RolloutWorker(abstract_worker.Worker):
     mgr_version = self.manager._policy_version  # pylint: disable=protected-access
     if mgr_version > 0 or self._policy_version == 0:
       self._policy_version = mgr_version
-    self.state = WorkerState.READY
+    if self.state not in (WorkerState.DRAINING, WorkerState.STOPPED):
+      self.state = WorkerState.READY
     self._otel.record_post_weight_sync(t0)
     self._record_round(sync_request, "committed")
     return result
@@ -677,7 +724,8 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Discards the round and resumes serving the previous weights."""
     res = await self.manager.abort_weight_sync(sync_request, **kwargs)
-    self.state = WorkerState.READY
+    if self.state not in (WorkerState.DRAINING, WorkerState.STOPPED):
+      self.state = WorkerState.READY
     self._record_round(sync_request, "aborted")
     if self._sync_round["phase"] == "aborted":
       self._otel.record_abort_weight_sync()
