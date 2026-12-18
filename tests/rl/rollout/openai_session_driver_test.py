@@ -785,6 +785,8 @@ class OpenAISessionDriverTest(parameterized.TestCase):
       stored = store.get_trajectories([req.traj_id])[req.traj_id]
       self.assertLen(stored.steps, 5)
       self.assertEqual((stored.status, stored.total_reward), ("SUCCEEDED", 1.0))
+      assert stored.final_metrics is not None
+      self.assertEqual(stored.final_metrics.total_steps, 5)
       reconstructed = converter_lib.to_tunix_trajectory(stored)
       self.assertLen(reconstructed.steps, 2)
       self.assertEqual(reconstructed.steps[-1].reward, 1.0)

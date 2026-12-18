@@ -2878,7 +2878,9 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         final_metrics.total_completion_tokens,
         sum(len(step.assistant_tokens) for step in traj.steps),
     )
-    self.assertEqual(final_metrics.total_steps, 2)
+    # The task step plus an agent and an env step per turn, as stored.
+    self.assertEqual(final_metrics.total_steps, 5)
+    self.assertEqual(final_metrics.extra, {'num_turns': 2})
     self.assertEqual([step.reward for step in traj.steps], [1.0, 2.5])
     self.assertEqual(
         [step.reward for step in rehydrated_traj.steps],
@@ -2888,6 +2890,12 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         [step.mc_return for step in rehydrated_traj.steps],
         [step.mc_return for step in traj.steps],
     )
+    # Without its last step, the rollout reads as incomplete.
+    truncated = meta.create_trajectory(
+        steps=stored_traj.steps[:-1], strict=False
+    )
+    self.assertIsNone(truncated.status)
+    self.assertIsNone(truncated.total_reward)
 
   @mock.patch.object(utils, 'tokenize_and_generate_masks')
   def test_trajectory_store_syncs_policy_version_across_turns(
