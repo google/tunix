@@ -87,6 +87,7 @@ class FaultToleranceManager:
     self._lifecycle_driver = lifecycle_driver
     self._lock = threading.Lock()
     self._task_session_evictions_total = 0
+    self._weight_sync_evictions_total = 0
     self._promoted_total = 0
     self._peak_active_rollout_workers = 0
     self._below_min_workers_since: float | None = None
@@ -98,6 +99,12 @@ class FaultToleranceManager:
   def config(self) -> datatypes.FaultToleranceConfig:
     """Returns the active `FaultToleranceConfig`."""
     return self._config
+
+  @property
+  def weight_sync_evictions_total(self) -> int:
+    """Returns cumulative rollout evictions triggered by weight sync."""
+    with self._lock:
+      return self._weight_sync_evictions_total
 
   @property
   def peak_active_rollout_workers(self) -> int:
@@ -379,9 +386,9 @@ class FaultToleranceManager:
     rollout worker has reached `AdmissionStatus.ACTIVE`) and any Relay
     staging-slot floor installed via `set_staging_slot_floor`. Under
     `config.enabled=True`, starts monotonic grace timers on shortfall
-    (including at worker eviction via `on_worker_unreachable()`), resets them on
-    recovery, and raises `RolloutCapacityError` once
-    `config.min_active_rollout_grace_s` elapses.
+    (including at worker eviction via `on_worker_unreachable()` or
+    `on_weight_sync_destination_failed()`), resets them on recovery, and raises
+    `RolloutCapacityError` once `config.min_active_rollout_grace_s` elapses.
 
     Raises:
       RolloutCapacityError: If the active rollout worker count or staging-slot
@@ -426,3 +433,59 @@ class FaultToleranceManager:
     self._update_rollout_capacity_state()
     with self._lock:
       self._task_session_evictions_total += 1
+
+  def on_weight_sync_destination_failed(
+      self,
+      handle: remote_execution.ActorHandle,
+      reason: str,
+      allow_active: bool = True,
+  ) -> bool:
+    """Evicts an eligible failed weight-sync destination from `WorkerRegistry`.
+
+    Unpromoted `PENDING_WEIGHT_SYNC` newcomers are always evictable so a broken
+    late joiner cannot abort a healthy `ACTIVE` fleet even when
+    `config.enabled=False`. `ACTIVE` destinations are evictable only when
+    `config.enabled=True` and `allow_active=True` (transport faults and
+    delta-stale resets), keeping application and local validation errors
+    fail-fast on `ACTIVE` workers.
+
+    Args:
+      handle: The exact `ActorHandle` of the failed destination (ABA-safe).
+      reason: Human-readable failure reason logged on eviction.
+      allow_active: Whether this failure class is eligible to evict an `ACTIVE`
+        worker (True for transport errors and delta-stale resets; False for
+        application errors and local preflight/validation/registration errors).
+
+    Returns:
+      True if the handle was evicted or was already absent from the registry,
+      False if the handle is still registered with a disallowed status.
+    """
+    if self._config.enabled and allow_active:
+      allowed = (
+          worker_registry.AdmissionStatus.ACTIVE,
+          worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+      )
+    else:
+      allowed = (worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,)
+    worker_id = self._registry.unregister_handle(
+        handle,
+        allowed_statuses=allowed,
+        allowed_roles=(datatypes.Role.ROLLOUT,),
+    )
+    if worker_id is None:
+      return all(
+          registered_handle is not handle
+          for registered_handle in self._registry.handles(
+              role=None, statuses=None
+          )
+      )
+    logging.warning(
+        "Evicted failed rollout destination %r from WorkerRegistry"
+        " (weight_sync): %s",
+        worker_id,
+        reason,
+    )
+    self._update_rollout_capacity_state()
+    with self._lock:
+      self._weight_sync_evictions_total += 1
+    return True

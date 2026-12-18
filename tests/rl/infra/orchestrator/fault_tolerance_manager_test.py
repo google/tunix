@@ -587,6 +587,138 @@ class FaultToleranceManagerTest(absltest.TestCase):
       self.assertEqual(snap["ft/fleet/degraded_sec/min_workers"], 0.0)
       self.assertAlmostEqual(snap["ft/fleet/degraded_sec/staging_slots"], 16.0)
 
+  def test_on_weight_sync_destination_failed_eviction_policy_and_aba(self):
+    registry = worker_registry.WorkerRegistry()
+    active_h = self._register_rollout(registry, "r-active")
+    registered_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "r-registered", [datatypes.Role.ROLLOUT], registered_h
+    )
+    pending_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("r-pending", [datatypes.Role.ROLLOUT], pending_h)
+    worker_registry_testing.set_status(
+        registry,
+        "r-pending",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+
+    disabled_ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(enabled=False),
+    )
+    # Disabled FT refuses to evict ACTIVE, but still evicts PENDING_WEIGHT_SYNC.
+    self.assertFalse(
+        disabled_ftm.on_weight_sync_destination_failed(active_h, "boom")
+    )
+    self.assertIn("r-active", registry.worker_ids())
+    active_h.sync_close.assert_not_called()
+    self.assertEqual(disabled_ftm.weight_sync_evictions_total, 0)
+    self.assertTrue(
+        disabled_ftm.on_weight_sync_destination_failed(pending_h, "bad join")
+    )
+    self.assertNotIn("r-pending", registry.worker_ids())
+    self.assertEqual(disabled_ftm.weight_sync_evictions_total, 1)
+    # Already-absent handle returns True even when disabled (no extra count).
+    self.assertTrue(
+        disabled_ftm.on_weight_sync_destination_failed(pending_h, "retry")
+    )
+    self.assertEqual(disabled_ftm.weight_sync_evictions_total, 1)
+
+    now = [0.0]
+    enabled_ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_workers=1,
+            min_active_rollout_grace_s=10.0,
+        ),
+    )
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      enabled_ftm.check_rollout_capacity()
+      # REGISTERED handle is never eligible for eviction even when enabled=True.
+      self.assertFalse(
+          enabled_ftm.on_weight_sync_destination_failed(
+              registered_h, "not promoted"
+          )
+      )
+      self.assertIn("r-registered", registry.worker_ids())
+      registered_h.sync_close.assert_not_called()
+      self.assertEqual(enabled_ftm.weight_sync_evictions_total, 0)
+
+      # Non-rollout handle (e.g. ACTOR) is neither evicted nor treated absent.
+      actor_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+      registry.register_handle("a-0", [datatypes.Role.ACTOR], actor_h)
+      worker_registry_testing.set_status(
+          registry, "a-0", worker_registry.AdmissionStatus.ACTIVE
+      )
+      self.assertFalse(
+          enabled_ftm.on_weight_sync_destination_failed(actor_h, "wrong role")
+      )
+      self.assertIn("a-0", registry.worker_ids())
+      actor_h.sync_close.assert_not_called()
+      self.assertEqual(enabled_ftm.weight_sync_evictions_total, 0)
+
+      # True ABA test: register h1 under "r-aba", override with h2 under the
+      # same worker_id, then fail h1 -> returns True without evicting h2.
+      aba_h1 = self._register_rollout(registry, "r-aba")
+      aba_h2 = mock.MagicMock(spec=remote_execution.ActorHandle)
+      registry.register_handle(
+          "r-aba", [datatypes.Role.ROLLOUT], aba_h2, override=True
+      )
+      worker_registry_testing.set_status(
+          registry, "r-aba", worker_registry.AdmissionStatus.ACTIVE
+      )
+      self.assertTrue(
+          enabled_ftm.on_weight_sync_destination_failed(aba_h1, "stale handle")
+      )
+      self.assertIs(registry.handle("r-aba"), aba_h2)
+      self.assertEqual(enabled_ftm.weight_sync_evictions_total, 0)
+
+      # Non-transport / local validation error (allow_active=False) refuses
+      # ACTIVE eviction even when enabled=True, but still evicts PENDING.
+      pending2_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+      registry.register_handle(
+          "r-pending-2", [datatypes.Role.ROLLOUT], pending2_h
+      )
+      worker_registry_testing.set_status(
+          registry,
+          "r-pending-2",
+          worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+      )
+      self.assertFalse(
+          enabled_ftm.on_weight_sync_destination_failed(
+              active_h, "manifest mismatch", allow_active=False
+          )
+      )
+      self.assertIn("r-active", registry.worker_ids())
+      active_h.sync_close.assert_not_called()
+      self.assertEqual(enabled_ftm.weight_sync_evictions_total, 0)
+      self.assertTrue(
+          enabled_ftm.on_weight_sync_destination_failed(
+              pending2_h, "manifest mismatch", allow_active=False
+          )
+      )
+      self.assertNotIn("r-pending-2", registry.worker_ids())
+      self.assertEqual(enabled_ftm.weight_sync_evictions_total, 1)
+
+      # Evict both ACTIVE workers to drop below min_active_rollout_workers.
+      now[0] = 5.0
+      self.assertTrue(
+          enabled_ftm.on_weight_sync_destination_failed(aba_h2, "crashed")
+      )
+      self.assertTrue(
+          enabled_ftm.on_weight_sync_destination_failed(active_h, "crashed")
+      )
+      self.assertNotIn("r-active", registry.worker_ids())
+      self.assertNotIn("r-aba", registry.worker_ids())
+      self.assertEqual(enabled_ftm.weight_sync_evictions_total, 3)
+      # Eviction arms the min_workers grace timer immediately.
+      now[0] = 15.0
+      with self.assertRaises(fault_tolerance_manager.RolloutCapacityError):
+        enabled_ftm.check_rollout_capacity()
+
 
 if __name__ == "__main__":
   absltest.main()

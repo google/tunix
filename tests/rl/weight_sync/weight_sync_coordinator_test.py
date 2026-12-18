@@ -37,13 +37,16 @@ import unittest
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_registry
+from tunix.rl.infra.orchestrator import fault_tolerance_manager
 from tunix.rl.infra.orchestrator import worker_registry
+from tunix.rl.infra.worker import remote_execution
 from tunix.rl.weight_sync import basic_handler
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing
@@ -3012,6 +3015,7 @@ class OtelEventLogsTest(CoordinatorTestBase):
         self.make(FakeDestination("s1", []), otel_logger_provider=provider)
 
         class _StubHandle:
+          is_closed = False
 
           def __init__(self, reply):
             self._reply = reply
@@ -3440,6 +3444,796 @@ class RolloutMeshShapesAlignmentTest(CoordinatorTestBase):
               handler=handler,
               align_trainer_replicate_max_bytes=bad_bytes,
           )
+
+
+class PreTransferDestinationEvictionTest(
+    CoordinatorTestBase, parameterized.TestCase
+):
+  """Tests in-place pre-transfer eviction and post-transfer fail-closed rules."""
+
+  def _make_evicting(
+      self,
+      *destinations: FakeDestination,
+      pending_ids: set[str] | frozenset[str] = frozenset(),
+      ft_enabled: bool = True,
+      auto_h2d: bool = True,
+      align_trainer_sharding_to_rollout: bool = False,
+      handler: weight_sync.WeightSyncHandler | None = None,
+      sources=None,
+  ):
+    self.make(
+        *destinations, sources=sources, auto_h2d=auto_h2d, handler=handler
+    )
+    for wid in pending_ids:
+      worker_registry_testing.set_status(
+          self.registry,
+          wid,
+          worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+      )
+    self.ftm = fault_tolerance_manager.FaultToleranceManager(
+        self.registry,
+        config=datatypes.FaultToleranceConfig(enabled=ft_enabled),
+    )
+    self.coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=self.registry,
+        handler=self.handler,
+        controller_id="test-controller",
+        first_uuid=1,
+        timeouts=FAST_TIMEOUTS,
+        auto_h2d=auto_h2d,
+        align_trainer_sharding_to_rollout=align_trainer_sharding_to_rollout,
+        on_destination_failed=self.ftm.on_weight_sync_destination_failed,
+    )
+    return self.coordinator
+
+  def _inject_transport_error(
+      self, worker_id: str, method_name: str, exc: BaseException
+  ) -> None:
+    """Raises `exc` at the ActorHandle transport boundary for `method_name`."""
+    handle = self.registry.handle(worker_id)
+    orig_asubmit = handle.asubmit
+
+    async def _failing_asubmit(name, *args, **kwargs):
+      if name == method_name:
+        raise exc
+      return await orig_asubmit(name, *args, **kwargs)
+
+    handle.asubmit = _failing_asubmit
+
+  @parameterized.named_parameters(
+      ("bind_ft_disabled", "bind_weight_sync", False),
+      ("bind_ft_enabled", "bind_weight_sync", True),
+      ("metadata_ft_disabled", "get_weight_sync_metadata", False),
+      ("metadata_ft_enabled", "get_weight_sync_metadata", True),
+      ("pre_ft_disabled", "pre_weight_sync", False),
+      ("pre_ft_enabled", "pre_weight_sync", True),
+  )
+  def test_pending_newcomer_evicted_in_place_regardless_of_ft_enabled(
+      self, method_name: str, ft_enabled: bool
+  ):
+    good = FakeDestination("s-good", [])
+    bad = FakeDestination("s-pending", [])
+
+    async def _fail(*args, **kwargs):
+      del args, kwargs
+      raise ConnectionResetError(f"pending failed in {method_name}")
+
+    setattr(bad, method_name, _fail)
+    self._make_evicting(
+        good, bad, pending_ids={"s-pending"}, ft_enabled=ft_enabled
+    )
+    prepared = asyncio.Event()
+
+    result = self.sync(
+        policy_version=2,
+        destination_statuses=(
+            worker_registry.AdmissionStatus.ACTIVE,
+            worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+        ),
+        source_prepared=prepared,
+    )
+
+    self.assertTrue(result.success)
+    self.assertTrue(prepared.is_set())
+    self.assertEqual(good.serving, expected_pattern(2))
+    self.assertEqual(self.sources[0].prepare_calls, 1)
+    self.assertEqual(self.sources[0].release_calls, 1)
+    self.assertEqual(result.uuid, 1)
+    self.assertEqual([w.worker_id for w in result.workers], ["s-good"])
+    self.assertEqual([u.job_name for u in result.destination_units], ["s-good"])
+    self.assertNotIn("s-pending", self.registry.worker_ids())
+    self.assertIn("s-good", self.registry.worker_ids())
+
+  @parameterized.named_parameters(
+      ("manifest_mismatch", "manifest", True, "manifest_preflight:"),
+      ("auto_h2d_mismatch", "auto_h2d", False, "auto_h2d_preflight:"),
+      ("register_failure", "register", True, "register_work_unit:"),
+  )
+  def test_preflight_and_registration_failures_evict_single_bad_dest(
+      self, failure_kind: str, auto_h2d: bool, expected_phase_prefix: str
+  ):
+    good = FakeDestination("s-good", [], auto_h2d=auto_h2d)
+    bad = FakeDestination("s-bad", [], auto_h2d=True)
+    self._make_evicting(
+        good,
+        bad,
+        pending_ids={"s-bad"},
+        ft_enabled=False,
+        auto_h2d=auto_h2d,
+    )
+    if failure_kind == "manifest":
+      orig_meta = bad.get_weight_sync_metadata
+
+      async def _bad_manifest():
+        raw = await orig_meta()
+        return [dataclasses.replace(raw[0], global_shape=(8,)), *raw[1:]]
+
+      bad.get_weight_sync_metadata = _bad_manifest
+    elif failure_kind == "register":
+      orig_register = self.handler.register_work_unit
+
+      def _fail_bad_register(meta):
+        if meta.unit.job_name == "s-bad":
+          raise RuntimeError("controller rejected s-bad")
+        orig_register(meta)
+
+      self.handler.register_work_unit = _fail_bad_register
+
+    eviction_calls: list[tuple[str, bool]] = []
+    orig_cb = self.coordinator._on_destination_failed  # pylint: disable=protected-access
+    assert orig_cb is not None
+
+    def _spy_cb(handle, reason, allow_active=True):
+      eviction_calls.append((reason, allow_active))
+      return orig_cb(handle, reason, allow_active)
+
+    with mock.patch.object(
+        self.coordinator, "_on_destination_failed", side_effect=_spy_cb
+    ):
+      result = self.sync(
+          policy_version=1,
+          destination_statuses=(
+              worker_registry.AdmissionStatus.ACTIVE,
+              worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+          ),
+      )
+
+    self.assertTrue(result.success)
+    self.assertLen(eviction_calls, 1)
+    self.assertStartsWith(eviction_calls[0][0], expected_phase_prefix)
+    self.assertFalse(eviction_calls[0][1])
+    self.assertEqual(good.serving, expected_pattern(1))
+    self.assertNotIn("s-bad", self.registry.worker_ids())
+    self.assertEqual([w.worker_id for w in result.workers], ["s-good"])
+    self.assertEqual([u.job_name for u in result.destination_units], ["s-good"])
+
+  @parameterized.named_parameters(
+      ("cached_status_ft_enabled", "status", True),
+      ("cached_status_ft_disabled", "status", False),
+      ("pre_weight_sync_ft_enabled", "pre", True),
+      ("pre_weight_sync_ft_disabled", "pre", False),
+  )
+  def test_active_pre_transfer_failure_evicts_only_when_ft_enabled(
+      self, phase: str, ft_enabled: bool
+  ):
+    good = FakeDestination("s-good", [])
+    good._info = datatypes.WorkerInfo(  # pylint: disable=protected-access
+        worker_id="s-good",
+        instance_id="s-good-1",
+        roles=frozenset({datatypes.Role.ROLLOUT.value}),
+    )
+    dying = FakeDestination("s-dying", [])
+    dying._info = datatypes.WorkerInfo(  # pylint: disable=protected-access
+        worker_id="s-dying",
+        instance_id="s-dying-1",
+        roles=frozenset({datatypes.Role.ROLLOUT.value}),
+    )
+    self._make_evicting(good, dying, ft_enabled=ft_enabled, auto_h2d=True)
+
+    # Round 1 warms _ControlPlaneCache for both ACTIVE destinations.
+    r1 = self.sync(policy_version=1)
+    self.assertTrue(r1.success)
+
+    method = (
+        "get_weight_sync_status" if phase == "status" else "pre_weight_sync"
+    )
+    self._inject_transport_error(
+        "s-dying", method, ConnectionResetError(f"s-dying dead in {phase}")
+    )
+
+    if ft_enabled:
+      r2 = self.sync(policy_version=2)
+      self.assertTrue(r2.success)
+      self.assertEqual(good.serving, expected_pattern(2))
+      self.assertNotIn("s-good:abort", self.log)
+      self.assertEqual(self.sources[0].prepare_calls, 2)
+      self.assertEqual(self.sources[0].release_calls, 2)
+      self.assertNotIn("s-dying", self.registry.worker_ids())
+      self.assertNotIn("s-dying", self.coordinator._cache.dst_metadata)  # pylint: disable=protected-access
+      self.assertEqual([w.worker_id for w in r2.workers], ["s-good"])
+    else:
+      with self.assertRaises(weight_sync_coordinator.WeightSyncError):
+        self.sync(policy_version=2)
+      self.assertIn("s-dying", self.registry.worker_ids())
+      self.assertEqual(good.serving, expected_pattern(1))
+
+  def test_mixed_pending_and_active_failure_fails_closed_when_ft_disabled(self):
+    good = FakeDestination("s-good", [])
+    bad_active = FakeDestination("s-active-bad", [])
+    bad_pending = FakeDestination("s-pending-bad", [])
+    self._make_evicting(
+        good,
+        bad_active,
+        bad_pending,
+        pending_ids={"s-pending-bad"},
+        ft_enabled=False,
+    )
+    self._inject_transport_error(
+        "s-active-bad", "bind_weight_sync", ConnectionResetError("bind failed")
+    )
+    self._inject_transport_error(
+        "s-pending-bad", "bind_weight_sync", ConnectionResetError("bind failed")
+    )
+
+    with self.assertRaises(weight_sync_coordinator.WeightSyncError):
+      self.sync(
+          policy_version=1,
+          destination_statuses=(
+              worker_registry.AdmissionStatus.ACTIVE,
+              worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+          ),
+      )
+
+    # Un-evictable ACTIVE worker must stay registered and round must not commit.
+    self.assertIn("s-active-bad", self.registry.worker_ids())
+    self.assertIn("s-good", self.registry.worker_ids())
+    self.assertEqual(good.serving, [0.0, 0.0, 0.0, 0.0])
+
+  def test_all_destinations_failing_raises_without_evicting_fleet(self):
+    d0 = FakeDestination("s0", [])
+    d1 = FakeDestination("s1", [])
+    self._make_evicting(d0, d1, ft_enabled=True)
+    self._inject_transport_error(
+        "s0", "bind_weight_sync", ConnectionResetError("all dead")
+    )
+    self._inject_transport_error(
+        "s1", "bind_weight_sync", ConnectionResetError("all dead")
+    )
+
+    with self.assertRaises(weight_sync_coordinator.WeightSyncError):
+      self.sync(policy_version=1)
+
+    self.assertIn("s0", self.registry.worker_ids())
+    self.assertIn("s1", self.registry.worker_ids())
+
+  @parameterized.named_parameters(
+      ("transfer_failed", "transfer_failed", True),
+      ("transfer_outcome_unknown", "transfer_unknown", False),
+      ("post_transfer_pre_auto_h2d_false", "post_transfer_pre", False),
+      ("weight_sync_h2d", "weight_sync", True),
+      ("post_weight_sync", "post_weight_sync", True),
+  )
+  def test_failures_at_or_after_transfer_always_fail_closed(
+      self, failure_point: str, auto_h2d: bool
+  ):
+    good = FakeDestination("s-good", [], auto_h2d=auto_h2d)
+    bad = FakeDestination("s-bad", [], auto_h2d=auto_h2d)
+    self._make_evicting(good, bad, ft_enabled=True, auto_h2d=auto_h2d)
+
+    if failure_point == "transfer_failed":
+      self.handler.transfer = lambda *a, **kw: weight_sync.TransferResult(
+          req_id=kw.get("req_id", ""), success=False, message="transport failed"
+      )
+    elif failure_point == "transfer_unknown":
+
+      def _raise_unknown(*args, **kwargs):
+        del args, kwargs
+        raise weight_sync.TransferOutcomeUnknownError("STATUS_FAILED")
+
+      self.handler.transfer = _raise_unknown
+    elif failure_point == "post_transfer_pre":
+      self._inject_transport_error(
+          "s-bad",
+          "pre_weight_sync",
+          ConnectionResetError(f"failed at {failure_point}"),
+      )
+    elif failure_point == "weight_sync":
+      self._inject_transport_error(
+          "s-bad",
+          "weight_sync",
+          ConnectionResetError(f"failed at {failure_point}"),
+      )
+    elif failure_point == "post_weight_sync":
+      self._inject_transport_error(
+          "s-bad",
+          "post_weight_sync",
+          ConnectionResetError(f"failed at {failure_point}"),
+      )
+      self._inject_transport_error(
+          "s-bad",
+          "get_weight_sync_status",
+          ConnectionResetError(f"failed at {failure_point}"),
+      )
+
+    with self.assertRaises(weight_sync_coordinator.WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+
+    self.assertIn("s-bad", self.registry.worker_ids())
+    if failure_point == "transfer_unknown":
+      self.assertIs(
+          ctx.exception.result.state, RoundState.UNKNOWN_TRANSFER_STATE
+      )
+      self.assertIsNotNone(self.coordinator.poisoned)
+      self.assertEqual(self.sources[0].release_calls, 0)
+    elif failure_point == "post_weight_sync":
+      self.assertIs(ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART)
+      self.assertIsNotNone(self.coordinator.poisoned)
+
+  def test_releases_source_after_transfer_overlap_preserved_with_eviction(self):
+    good = FakeDestination("s-good", [])
+    bad = FakeDestination("s-bad", [])
+    release_started = asyncio.Event()
+    h2d_entered = asyncio.Event()
+    self._make_evicting(good, bad, ft_enabled=True)
+    self._inject_transport_error(
+        "s-bad", "bind_weight_sync", ConnectionResetError("s-bad bind failed")
+    )
+
+    orig_release = self.sources[0].release_weight_sync
+
+    async def _track_release(req):
+      release_started.set()
+      return await orig_release(req)
+
+    orig_h2d = good.weight_sync
+
+    async def _wait_for_overlap(req):
+      h2d_entered.set()
+      await asyncio.wait_for(release_started.wait(), timeout=2.0)
+      return await orig_h2d(req)
+
+    self.sources[0].release_weight_sync = _track_release
+    good.weight_sync = _wait_for_overlap
+
+    with mock.patch.object(
+        FakeHandler,
+        "releases_source_after_transfer",
+        new_callable=mock.PropertyMock,
+        return_value=True,
+    ):
+      result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertTrue(h2d_entered.is_set())
+    self.assertTrue(release_started.is_set())
+    self.assertNotIn("s-bad", self.registry.worker_ids())
+
+  def test_align_sources_evicts_dead_dest_before_prepare(self):
+    good = FakeDestination("s-good", [])
+    bad = FakeDestination("s-bad", [])
+
+    async def _good_shapes():
+      return {"w": [1, 1]}
+
+    good.get_weight_mesh_shapes = _good_shapes
+    self._make_evicting(
+        good, bad, ft_enabled=True, align_trainer_sharding_to_rollout=True
+    )
+    self._inject_transport_error(
+        "s-bad",
+        "get_weight_mesh_shapes",
+        ConnectionResetError("s-bad dead during mesh shape query"),
+    )
+
+    result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertNotIn("s-bad", self.registry.worker_ids())
+    self.assertEqual([w.worker_id for w in result.workers], ["s-good"])
+
+  @parameterized.named_parameters(
+      ("pre_quiesce_bind", "bind_weight_sync"),
+      ("pre_weight_sync", "pre_weight_sync"),
+  )
+  def test_transport_cancelled_error_evicts_while_caller_cancel_propagates(
+      self, method_name: str
+  ):
+    good = FakeDestination("s-good", [])
+    broken = FakeDestination("s-broken", [])
+    self._make_evicting(good, broken, ft_enabled=True)
+    broken_handle = self.registry.handle("s-broken")
+
+    async def _transport_cancel(*args, **kwargs):
+      del args, kwargs
+      raise asyncio.CancelledError("grpc channel closed")
+
+    setattr(broken, method_name, _transport_cancel)
+    with mock.patch.object(
+        remote_execution,
+        "is_transport_error",
+        autospec=True,
+        side_effect=lambda exc, *, handle=None: handle is broken_handle,
+    ):
+      result = self.sync(policy_version=1)
+    self.assertTrue(result.success)
+    self.assertNotIn("s-broken", self.registry.worker_ids())
+
+    # External task cancellation must propagate immediately without eviction.
+    good2 = FakeDestination("s-good2", [])
+    other = FakeDestination("s-other", [])
+    self._make_evicting(good2, other, ft_enabled=True)
+    setattr(other, method_name, _transport_cancel)
+    with self.assertRaises(asyncio.CancelledError):
+      self.sync(policy_version=1)
+    self.assertIn("s-other", self.registry.worker_ids())
+
+  @parameterized.named_parameters(
+      ("pre_quiesce_bind", "bind_weight_sync", RoundState.PREPARING),
+      ("pre_weight_sync", "pre_weight_sync", RoundState.ABORTED),
+  )
+  def test_transport_cancelled_raises_weight_sync_error_without_callback(
+      self, method_name: str, expected_state: RoundState
+  ):
+    good = FakeDestination("s-good", [])
+    broken = FakeDestination("s-broken", [])
+    self.make(good, broken)
+    broken_handle = self.registry.handle("s-broken")
+
+    async def _transport_cancel(*args, **kwargs):
+      del args, kwargs
+      raise asyncio.CancelledError("grpc channel closed")
+
+    setattr(broken, method_name, _transport_cancel)
+    with mock.patch.object(
+        remote_execution,
+        "is_transport_error",
+        autospec=True,
+        side_effect=lambda exc, *, handle=None: handle is broken_handle,
+    ):
+      with self.assertRaises(weight_sync_coordinator.WeightSyncError) as ctx:
+        self.sync(policy_version=1)
+    self.assertIs(ctx.exception.result.state, expected_state)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertTrue(
+        any("ClosedActorError" in f for f in ctx.exception.result.failures),
+        ctx.exception.result.failures,
+    )
+    self.assertIn("s-broken", self.registry.worker_ids())
+
+  def test_mixed_pre_failure_rolls_back_without_aborting_evicted_handle(self):
+    good = FakeDestination("s-good", [])
+    bad_pending = FakeDestination("s-pending", [])
+    bad_active = FakeDestination("s-active", [])
+
+    async def _fail_pending(*args, **kwargs):
+      del args, kwargs
+      raise ConnectionResetError("pending died in pre")
+
+    async def _closed_abort(*args, **kwargs):
+      del args, kwargs
+      self.log.append("s-pending:abort")
+      raise remote_execution.ClosedActorError("evicted handle closed")
+
+    async def _fail_active(*args, **kwargs):
+      del args, kwargs
+      raise RuntimeError("active transient error in pre")
+
+    bad_pending.pre_weight_sync = _fail_pending
+    bad_pending.abort_weight_sync = _closed_abort
+    bad_active.pre_weight_sync = _fail_active
+    self._make_evicting(
+        good,
+        bad_pending,
+        bad_active,
+        pending_ids={"s-pending"},
+        ft_enabled=False,
+    )
+
+    with self.assertRaises(weight_sync_coordinator.WeightSyncError) as ctx:
+      self.sync(
+          policy_version=1,
+          destination_statuses=(
+              worker_registry.AdmissionStatus.ACTIVE,
+              worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+          ),
+      )
+
+    self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertNotIn("s-pending:abort", self.log)
+    self.assertIn("s-good:abort", self.log)
+    self.assertNotIn("s-pending", self.registry.worker_ids())
+    self.assertNotIn(
+        "s-pending",
+        [u.job_name for u in ctx.exception.result.destination_units],
+    )
+    self.assertIn("s-active", self.registry.worker_ids())
+    self.assertIn("s-good", self.registry.worker_ids())
+
+  def test_caller_cancel_during_pre_after_earlier_eviction_stays_unpoisoned(
+      self,
+  ):
+    good = FakeDestination("s-good", [])
+    bad = FakeDestination("s-bad", [])
+
+    async def _closed_abort(*args, **kwargs):
+      del args, kwargs
+      self.log.append("s-bad:abort")
+      raise remote_execution.ClosedActorError("evicted handle closed")
+
+    bad.abort_weight_sync = _closed_abort
+    pre_entered = asyncio.Event()
+    release_pre = asyncio.Event()
+    orig_pre = good.pre_weight_sync
+
+    async def _blocking_pre(sync_request=None):
+      pre_entered.set()
+      await release_pre.wait()
+      return await orig_pre(sync_request)
+
+    good.pre_weight_sync = _blocking_pre
+    self._make_evicting(good, bad, ft_enabled=True)
+    self._inject_transport_error(
+        "s-bad", "bind_weight_sync", ConnectionResetError("s-bad dead in bind")
+    )
+
+    async def _run():
+      task = asyncio.create_task(self.coordinator.sync(policy_version=1))
+      await pre_entered.wait()
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+
+    asyncio.run(_run())
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertNotIn("s-bad:abort", self.log)
+    self.assertIn("s-good:abort", self.log)
+    self.assertNotIn("s-bad", self.registry.worker_ids())
+    self.assertIn("s-good", self.registry.worker_ids())
+
+  def test_caller_cancel_during_partial_eviction_rollback_skips_evicted(self):
+    good = FakeDestination("s-good", [])
+    bad_pending = FakeDestination("s-pending", [])
+    bad_active = FakeDestination("s-active", [])
+
+    async def _fail_pending(*args, **kwargs):
+      del args, kwargs
+      raise ConnectionResetError("pending died in pre")
+
+    async def _closed_abort(*args, **kwargs):
+      del args, kwargs
+      self.log.append("s-pending:abort")
+      raise remote_execution.ClosedActorError("evicted handle closed")
+
+    async def _fail_active(*args, **kwargs):
+      del args, kwargs
+      raise RuntimeError("active transient error in pre")
+
+    abort_entered = asyncio.Event()
+    orig_good_abort = good.abort_weight_sync
+    first_abort = True
+
+    async def _blocking_first_abort(sync_request=None):
+      nonlocal first_abort
+      if first_abort:
+        first_abort = False
+        abort_entered.set()
+        await asyncio.Event().wait()
+      return await orig_good_abort(sync_request)
+
+    bad_pending.pre_weight_sync = _fail_pending
+    bad_pending.abort_weight_sync = _closed_abort
+    bad_active.pre_weight_sync = _fail_active
+    good.abort_weight_sync = _blocking_first_abort
+    self._make_evicting(
+        good,
+        bad_pending,
+        bad_active,
+        pending_ids={"s-pending"},
+        ft_enabled=False,
+    )
+
+    async def _run():
+      task = asyncio.create_task(
+          self.coordinator.sync(
+              policy_version=1,
+              destination_statuses=(
+                  worker_registry.AdmissionStatus.ACTIVE,
+                  worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+              ),
+          )
+      )
+      await abort_entered.wait()
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+
+    asyncio.run(_run())
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertNotIn("s-pending:abort", self.log)
+    self.assertIn("s-good:abort", self.log)
+    self.assertNotIn("s-pending", self.registry.worker_ids())
+
+  def test_mixed_source_and_dest_registration_failure_does_not_evict(self):
+    good = FakeDestination("s-good", [])
+    bad = FakeDestination("s-bad", [])
+    self._make_evicting(good, bad, pending_ids={"s-bad"}, ft_enabled=True)
+    orig_reg = self.handler.register_work_unit
+
+    def _fail_src_and_bad(metadata):
+      if metadata.unit.job_name in ("trainer", "s-bad"):
+        raise RuntimeError(f"register boom on {metadata.unit.job_name}")
+      return orig_reg(metadata)
+
+    self.handler.register_work_unit = _fail_src_and_bad
+    with self.assertRaises(weight_sync_coordinator.WeightSyncError):
+      self.sync(
+          policy_version=1,
+          destination_statuses=(
+              worker_registry.AdmissionStatus.ACTIVE,
+              worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+          ),
+      )
+    self.assertIn("s-bad", self.registry.worker_ids())
+    self.assertIn("s-good", self.registry.worker_ids())
+
+  def test_on_destination_failed_exception_is_treated_as_declined(self):
+    good = FakeDestination("s-good", [])
+    bad = FakeDestination("s-bad", [])
+
+    self.make(good, bad)
+    self._inject_transport_error(
+        "s-bad", "pre_weight_sync", ConnectionResetError("s-bad dead in pre")
+    )
+
+    def _exploding_callback(handle, reason, allow_active=True):
+      del handle, reason, allow_active
+      raise RuntimeError("callback exploded")
+
+    self.coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=self.registry,
+        handler=self.handler,
+        controller_id="test-controller",
+        first_uuid=1,
+        timeouts=FAST_TIMEOUTS,
+        on_destination_failed=_exploding_callback,
+    )
+    with self.assertRaises(weight_sync_coordinator.WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertIn("s-good:abort", self.log)
+    failures_text = " ".join(ctx.exception.result.failures)
+    self.assertIn("s-bad dead in pre", failures_text)
+    self.assertNotIn("callback exploded", failures_text)
+    self.assertIn("s-bad", self.registry.worker_ids())
+    self.assertIn("s-good", self.registry.worker_ids())
+
+  def test_worker_phase_transport_cancel_during_reconcile_evicts_cleanly(self):
+    good = FakeDestination("s-good", [])
+    bad = FakeDestination("s-bad", [])
+
+    async def _fail_pre(*args, **kwargs):
+      del args, kwargs
+      raise ConnectionResetError("s-bad pre failed")
+
+    async def _cancel_status(*args, **kwargs):
+      del args, kwargs
+      raise asyncio.CancelledError("grpc channel closed during reconcile")
+
+    async def _closed_abort(*args, **kwargs):
+      del args, kwargs
+      raise remote_execution.ClosedActorError("evicted handle closed")
+
+    bad.pre_weight_sync = _fail_pre
+    bad.get_weight_sync_status = _cancel_status
+    bad.abort_weight_sync = _closed_abort
+    self._make_evicting(good, bad, ft_enabled=True)
+    bad_handle = self.registry.handle("s-bad")
+
+    with mock.patch.object(
+        remote_execution,
+        "is_transport_error",
+        autospec=True,
+        side_effect=lambda exc, *, handle=None: handle is bad_handle,
+    ):
+      result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertNotIn("s-bad", self.registry.worker_ids())
+    self.assertIn("s-good", self.registry.worker_ids())
+
+    # Genuine (non-transport) cancellation during reconciliation must propagate.
+    good2 = FakeDestination("s-good2", [])
+    other = FakeDestination("s-other", [])
+    other.pre_weight_sync = _fail_pre
+    other.get_weight_sync_status = _cancel_status
+    self._make_evicting(good2, other, ft_enabled=True)
+    with self.assertRaises(asyncio.CancelledError):
+      self.sync(policy_version=1)
+    self.assertIn("s-other", self.registry.worker_ids())
+
+  @parameterized.named_parameters(
+      ("pre_app_error", "pre_app", True),
+      ("bind_app_error", "bind_app", True),
+      ("manifest_mismatch", "manifest", True),
+      ("auto_h2d_mismatch", "auto_h2d", False),
+      ("register_failure", "register", True),
+  )
+  def test_active_non_transport_pre_transfer_failures_fail_closed_even_when_ft_enabled(
+      self, failure_kind: str, auto_h2d: bool
+  ):
+    good = FakeDestination("s-good", [], auto_h2d=auto_h2d)
+    bad = FakeDestination("s-bad", [], auto_h2d=True)
+    self._make_evicting(good, bad, ft_enabled=True, auto_h2d=auto_h2d)
+    if failure_kind == "pre_app":
+      async def _pre_app_err(*args, **kwargs):
+        del args, kwargs
+        raise remote_execution.RemoteCallError("sampler bug in pre")
+
+      bad.pre_weight_sync = _pre_app_err
+    elif failure_kind == "bind_app":
+      async def _bind_app_err(*args, **kwargs):
+        del args, kwargs
+        raise remote_execution.RemoteCallError("sampler bug in bind")
+
+      bad.bind_weight_sync = _bind_app_err
+    elif failure_kind == "manifest":
+      orig_meta = bad.get_weight_sync_metadata
+
+      async def _bad_manifest():
+        raw = await orig_meta()
+        return [dataclasses.replace(raw[0], global_shape=(8,))]
+
+      bad.get_weight_sync_metadata = _bad_manifest
+    elif failure_kind == "register":
+      orig_register = self.handler.register_work_unit
+
+      def _fail_bad_register(meta):
+        if meta.unit.job_name == "s-bad":
+          raise RuntimeError("controller rejected s-bad")
+        orig_register(meta)
+
+      self.handler.register_work_unit = _fail_bad_register
+
+    with self.assertRaises(weight_sync_coordinator.WeightSyncError):
+      self.sync(policy_version=1)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertIn("s-bad", self.registry.worker_ids())
+    self.assertIn("s-good", self.registry.worker_ids())
+
+  def test_manifest_preflight_evicts_empty_metadata_newcomer(self):
+    good = FakeDestination("s-good", [])
+    bad = FakeDestination("s-bad", [])
+    self._make_evicting(good, bad, pending_ids={"s-bad"}, ft_enabled=False)
+
+    async def _empty_meta():
+      return []
+
+    bad.get_weight_sync_metadata = _empty_meta
+    eviction_reasons: list[str] = []
+    orig_cb = self.coordinator._on_destination_failed  # pylint: disable=protected-access
+
+    def _spy(handle, reason, allow_active=True):
+      eviction_reasons.append(reason)
+      return orig_cb(handle, reason, allow_active)
+
+    self.coordinator._on_destination_failed = _spy  # pylint: disable=protected-access
+    result = self.sync(
+        policy_version=1,
+        destination_statuses=(
+            worker_registry.AdmissionStatus.ACTIVE,
+            worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+        ),
+    )
+    self.assertTrue(result.success)
+    self.assertNotIn("s-bad", self.registry.worker_ids())
+    self.assertIn("s-good", self.registry.worker_ids())
+    self.assertTrue(
+        any(r.startswith("manifest_preflight:") for r in eviction_reasons),
+        eviction_reasons,
+    )
 
 
 if __name__ == "__main__":

@@ -434,6 +434,9 @@ class ClusterOrchestrator:
           align_trainer_replicate_max_bytes=(
               self._weight_sync_replicate_max_bytes
           ),
+          on_destination_failed=(
+              self.fault_tolerance_manager.on_weight_sync_destination_failed
+          ),
       )
 
     return distributed_rl_engine.DistributedRLEngine(

@@ -496,22 +496,43 @@ class WorkerRegistry:
     handle.sync_close()
 
   def unregister_handle(
-      self, handle: remote_execution.ActorHandle
+      self,
+      handle: remote_execution.ActorHandle,
+      *,
+      allowed_statuses: Collection[AdmissionStatus] | None = None,
+      allowed_roles: Collection[datatypes.Role | str] | None = None,
   ) -> str | None:
     """Evicts the worker owning `handle` (if still registered) and closes it.
 
     Args:
       handle: The `ActorHandle` of the worker to evict.
+      allowed_statuses: Optional allowlist of `AdmissionStatus` values that may
+        be evicted. When set, a matching handle whose status is outside
+        `allowed_statuses` is left registered and `None` is returned.
+      allowed_roles: Optional allowlist of roles that may be evicted. When set,
+        a matching handle with no role in `allowed_roles` is left registered and
+        `None` is returned.
 
     Returns:
-      The evicted `worker_id`, or None if `handle` is not registered.
+      The evicted `worker_id`, or None if `handle` is not registered or falls
+      outside `allowed_statuses` / `allowed_roles`.
     """
+    allowed = None if allowed_statuses is None else frozenset(allowed_statuses)
+    roles = None if allowed_roles is None else frozenset(allowed_roles)
     with self._condition:
-      worker_id = next(
-          (wid for wid, e in self._entries.items() if e.handle is handle), None
+      entry = next(
+          (e for e in self._entries.values() if e.handle is handle), None
       )
-      if worker_id is None:
+      if (
+          entry is None
+          or (allowed is not None and entry.status not in allowed)
+          or (
+              roles is not None
+              and not any(r in roles for r in entry.info.roles)
+          )
+      ):
         return None
+      worker_id = entry.info.worker_id
       self._entries.pop(worker_id)
       self._condition.notify_all()
     handle.sync_close()
@@ -564,14 +585,14 @@ class WorkerRegistry:
 
   def handles(
       self,
-      role: datatypes.Role | str,
+      role: datatypes.Role | str | None = None,
       *,
       statuses: Collection[AdmissionStatus] | None = (AdmissionStatus.ACTIVE,),
   ) -> list[remote_execution.ActorHandle]:
     """Returns the (possibly empty) list of ActorHandles serving `role`.
 
     Args:
-      role: Role to look up.
+      role: Role to look up, or `None` to include all roles.
       statuses: Statuses to include. Defaults to `ACTIVE` only, so data-plane
         callers never route to workers that are not yet admitted; pass `None` to
         include every registered worker (e.g. before bring-up).

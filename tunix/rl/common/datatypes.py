@@ -297,16 +297,20 @@ class FaultToleranceConfig:
       `min_active_rollout_workers` is ignored). Known limitations when `True`:
       weight_sync: `TaskSession` long-polls every `ACTIVE` rollout worker,
         including idle ones, so a worker that dies between weight-sync rounds is
-        evicted once its poll fails past `effective_poll_retry_budget_s`, before
-        the next round starts. A worker that dies during a round, before its
-        failed poll is noticed, or while still `PENDING_WEIGHT_SYNC` (not yet
-        polled) still fails that round and aborts the program, as with
-        `enabled=False`. If the worker restarts and re-registers through
-        discovery before that round starts, it re-enters `REGISTERED` ->
-        `PENDING_WEIGHT_SYNC` and rejoins without failing the round (provided at
-        least one rollout worker is `ACTIVE` or `PENDING_WEIGHT_SYNC` when the
-        round starts). TODO(b/577214994): Add weight-sync fault tolerance after
-        the weight-sync redesign.
+        evicted once its poll fails past `effective_poll_retry_budget_s`. For a
+        worker that fails during a round before its poll is noticed (or while
+        still `PENDING_WEIGHT_SYNC`), pre-transfer rollout destination failures
+        evict only the failing destination(s) in-place and continue the round on
+        surviving workers (`ACTIVE` eviction is scoped to transport errors and
+        delta-stale resets, keeping application and local validation errors
+        fail-fast, while `PENDING_WEIGHT_SYNC` newcomers evict on any
+        pre-transfer failure). Pre-transfer RPCs are single-shot, so a single
+        transient gRPC `UNAVAILABLE` blip evicts that `ACTIVE` replica
+        permanently (see `live_evicted_workers`). Failures at or after
+        `handler.transfer()` stay fail-closed and abort the program.
+        TODO(b/577214994): Add bounded pre-transfer RPC retries for transient
+        transport errors and extend recovery to mid-transfer failures once
+        transport drain / fencing is available.
       sampler_errors: Detects worker failures only via transport errors (e.g.
         process exit or unreachability). If the worker process stays up, a hung
         generation is cut off once `episode_timeout` is spent (the rollout ends

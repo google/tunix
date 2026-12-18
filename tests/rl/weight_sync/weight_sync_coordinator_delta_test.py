@@ -37,6 +37,7 @@ from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_registry
+from tunix.rl.infra.orchestrator import fault_tolerance_manager
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.weight_sync import delta_round_policy
 from tunix.rl.weight_sync import weight_sync
@@ -1484,6 +1485,160 @@ class DeltaCoordinatorTest(parameterized.TestCase):
         logs.output,
     )
 
+  def test_delta_pre_transfer_eviction_commits_delta_then_rebases_cleanly(self):
+    self.make(interval=100, accepts_superset=True, auto_h2d=True)
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        self.registry,
+        config=datatypes.FaultToleranceConfig(enabled=True),
+    )
+    self.coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=self.registry,
+        handler=self.handler,
+        timeouts=_TIMEOUTS,
+        auto_h2d=True,
+        first_uuid=1,
+        delta_full_round_interval=100,
+        on_destination_failed=ftm.on_weight_sync_destination_failed,
+    )
+    rep_a, _ = self.replicas
+
+    # Round 1: FULL establishes confirmed delta base on [replica-a, replica-b].
+    r1 = self.sync(policy_version=1)
+    assert r1.delta_decision is not None
+    self.assertEqual(r1.delta_decision.kind, delta_round_policy.RoundKind.FULL)
+
+    # Round 2: replica-b passes cached status probe, then fails pre_weight_sync
+    # with a transport error (before handler.transfer under auto_h2d=True).
+    # Coordinator evicts replica-b in-place and completes the DELTA round on
+    # replica-a in the same (req_id, uuid) without rolling back replica-a or
+    # re-preparing source.
+    rep_b_handle = self.registry.handle("replica-b")
+    orig_asubmit = rep_b_handle.asubmit
+
+    async def _dead_pre_asubmit(name, *args, **kwargs):
+      if name == "pre_weight_sync":
+        raise ConnectionResetError("replica-b died in pre")
+      return await orig_asubmit(name, *args, **kwargs)
+
+    rep_b_handle.asubmit = _dead_pre_asubmit
+
+    r2 = self.sync(policy_version=2)
+    self.assertTrue(r2.success)
+    assert r2.delta_decision is not None
+    self.assertEqual(r2.delta_decision.kind, delta_round_policy.RoundKind.DELTA)
+    self.assertEqual([w.worker_id for w in r2.workers], ["replica-a"])
+    self.assertNotIn("replica-b", self.registry.worker_ids())
+    self.assertLen(self.source.requests, 2)
+    self.assertEqual(rep_a.serving_generation, r2.uuid)
+
+    # Evicted replica-b never confirmed round 2, so round 3 sends FULL to
+    # re-anchor DeltaRoundPolicy on [replica-a], and round 4 resumes DELTA.
+    r3 = self.sync(policy_version=3)
+    self.assertTrue(r3.success)
+    assert r3.delta_decision is not None
+    self.assertEqual(r3.delta_decision.kind, delta_round_policy.RoundKind.FULL)
+    self.assertEqual([w.worker_id for w in r3.workers], ["replica-a"])
+
+    r4 = self.sync(policy_version=4)
+    self.assertTrue(r4.success)
+    assert r4.delta_decision is not None
+    self.assertEqual(r4.delta_decision.kind, delta_round_policy.RoundKind.DELTA)
+
+  def test_delta_stale_cached_destination_evicted_in_place(self):
+    self.make(interval=100, accepts_superset=True, auto_h2d=False)
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        self.registry,
+        config=datatypes.FaultToleranceConfig(enabled=True),
+    )
+    self.coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=self.registry,
+        handler=self.handler,
+        timeouts=_TIMEOUTS,
+        auto_h2d=False,
+        first_uuid=1,
+        delta_full_round_interval=100,
+        on_destination_failed=ftm.on_weight_sync_destination_failed,
+    )
+    rep_a, rep_b = self.replicas
+
+    r1 = self.sync(policy_version=1)
+    assert r1.delta_decision is not None
+    self.assertEqual(r1.delta_decision.kind, delta_round_policy.RoundKind.FULL)
+
+    # Simulate silent in-place reset on replica-b before a DELTA round.
+    async def _stale_status():
+      return {"req_id": None, "uuid": -1, "phase": "idle", "policy_version": -1}
+
+    rep_b.get_weight_sync_status = _stale_status
+
+    r2 = self.sync(policy_version=2)
+    self.assertTrue(r2.success)
+    assert r2.delta_decision is not None
+    self.assertEqual(r2.delta_decision.kind, delta_round_policy.RoundKind.DELTA)
+    self.assertNotIn("replica-b", self.registry.worker_ids())
+    self.assertEqual([w.worker_id for w in r2.workers], ["replica-a"])
+    self.assertEqual(rep_a.serving_generation, r2.uuid)
+
+  def test_delta_validation_failure_evicts_pending_and_fails_closed_on_active(
+      self,
+  ):
+    valid_vars = _variables((2, 4), with_patch=True)
+    # Same names/shapes so manifest preflight passes, but non-contiguous
+    # layer_idx triggers ValueError in delta_validation only on replica-b.
+    bad_vars = tuple(
+        dataclasses.replace(v, layer_idx=99 if i == 0 else v.layer_idx)
+        for i, v in enumerate(valid_vars)
+    )
+    rep_a = _Replica("replica-a", with_patch=True)
+    rep_b = _Replica("replica-b", with_patch=True, custom_variables=bad_vars)
+    self.make(
+        replicas=[rep_a, rep_b],
+        interval=100,
+        accepts_superset=True,
+        auto_h2d=True,
+    )
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        self.registry,
+        config=datatypes.FaultToleranceConfig(enabled=True),
+    )
+    self.coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=self.registry,
+        handler=self.handler,
+        timeouts=_TIMEOUTS,
+        auto_h2d=True,
+        first_uuid=1,
+        delta_full_round_interval=100,
+        on_destination_failed=ftm.on_weight_sync_destination_failed,
+    )
+
+    # Local delta_validation error on an ACTIVE replica fails closed even when
+    # FT is enabled.
+    with self.assertRaises(weight_sync_coordinator.WeightSyncError):
+      self.sync(policy_version=1)
+    self.assertIn("replica-b", self.registry.worker_ids())
+
+    # Demoting replica-b to PENDING_WEIGHT_SYNC isolates the bad newcomer in
+    # place so surviving ACTIVE replica-a commits cleanly.
+    worker_registry_testing.set_status(
+        self.registry,
+        "replica-b",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    r1 = asyncio.run(
+        self.coordinator.sync(
+            policy_version=1,
+            destination_statuses=(
+                worker_registry.AdmissionStatus.ACTIVE,
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        )
+    )
+    self.assertTrue(r1.success)
+    self.assertNotIn("replica-b", self.registry.worker_ids())
+    self.assertEqual([w.worker_id for w in r1.workers], ["replica-a"])
+    self.assertEqual([u.job_name for u in r1.destination_units], ["replica-a"])
+    self.assertEqual(rep_a.serving_generation, r1.uuid)
+
 
 class _TrackingHandler(_Handler):
   """Handler with configurable capabilities and registration call log."""
@@ -2076,9 +2231,10 @@ class ControlPlaneSlimmingTest(parameterized.TestCase):
       for version in (1, 2, 3):
         asyncio.run(self.coordinator.sync(version))
 
-    # Rounds 2 and 3 hit the verified preflight cache, yet payload bytes are
-    # recorded accurately on every round.
-    self.assertEqual(preflight_spy.call_count, 1)
+    # Round 1 validates each replica individually (2 replicas); rounds 2 and 3
+    # hit the verified preflight cache, yet payload bytes are recorded on every
+    # round.
+    self.assertEqual(preflight_spy.call_count, 2)
     self.assertEqual(_read_bytes_total(reader), 3 * _FULL_BYTES)
 
   def test_delta_preflight_cache_hit_records_post_for_round_bytes(self):
@@ -2095,7 +2251,8 @@ class ControlPlaneSlimmingTest(parameterized.TestCase):
       asyncio.run(self.coordinator.sync(2))  # DELTA (preflight cache hit)
       asyncio.run(self.coordinator.sync(3))  # DELTA (preflight cache hit)
 
-    self.assertEqual(preflight_spy.call_count, 1)
+    # Round 1 checks each replica individually (2 replicas); rounds 2 and 3 hit.
+    self.assertEqual(preflight_spy.call_count, 2)
     self.assertEqual(_read_bytes_total(reader), _FULL_BYTES + 2 * _DELTA_BYTES)
 
   @parameterized.named_parameters(

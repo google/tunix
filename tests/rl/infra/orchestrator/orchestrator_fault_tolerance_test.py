@@ -968,6 +968,68 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
       for worker in harness.rollout_workers.values():
         self.assertEqual(worker.state, datatypes.WorkerState.READY)
 
+  def test_pre_weight_sync_crash_evicts_dead_worker_and_continues_training(
+      self,
+  ) -> None:
+    with fake_cluster.FakeClusterHarness(
+        num_rollout_workers=2,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_workers=1,
+        ),
+    ) as harness:
+      gate = fault_injection.FaultGate()
+      harness.injector.on(
+          "rollout_1",
+          "pre_weight_sync",
+          fault_injection.Block(gate),
+          times=1,
+      )
+      program = harness.build_program(
+          num_prompts=2, max_steps=1, sync_weights=True
+      )
+      future = harness.start_program(program)
+      self.assertTrue(gate.entered.wait(timeout=15.0))
+      harness.stop_worker_server("rollout_1", grace=0.0)
+      gate.release()
+      future.result(timeout=60.0)
+
+      self.assertEqual(harness.fake_trainer.step_count, 1)
+      self.assertNotIn("rollout_1", harness.orchestrator.registry.worker_ids())
+      self.assertIn("rollout_0", harness.orchestrator.registry.worker_ids())
+      self.assertEqual(harness.samplers["rollout_0"].policy_version, 1)
+      # 1 initial sync (with in-place pre-transfer eviction of rollout_1) +
+      # 1 post-step sync == 2 prepare/release pairs (not 3).
+      self.assertEqual(harness.fake_trainer.prepare_calls, 2)
+      self.assertEqual(harness.fake_trainer.release_calls, 2)
+
+  def test_idle_dead_worker_between_steps_evicted_on_next_weight_sync(
+      self,
+  ) -> None:
+    with fake_cluster.FakeClusterHarness(
+        num_rollout_workers=2,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_workers=1,
+        ),
+    ) as harness:
+      program = harness.build_program(
+          num_prompts=2, max_steps=1, sync_weights=True
+      )
+      future = harness.start_program(program)
+      future.result(timeout=60.0)
+      self.assertEqual(harness.samplers["rollout_0"].policy_version, 1)
+      self.assertEqual(harness.samplers["rollout_1"].policy_version, 1)
+
+      # Stop rollout_1's gRPC server while idle between steps; next weight sync
+      # hits _ControlPlaneCache status probe, evicts rollout_1 in-place, and
+      # commits on rollout_0.
+      harness.stop_worker_server("rollout_1", grace=0.0)
+      asyncio.run(program.engine.sync_weights())
+
+      self.assertNotIn("rollout_1", harness.orchestrator.registry.worker_ids())
+      self.assertEqual(harness.samplers["rollout_0"].policy_version, 2)
+
   # =========================================================================
   # Bug-Pinning Tests (@unittest.expectedFailure)
   # =========================================================================

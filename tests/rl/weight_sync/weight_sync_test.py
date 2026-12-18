@@ -35,6 +35,7 @@ import optax
 from tunix.generate import base_sampler
 from tunix.generate import utils as gen_utils
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import fault_tolerance_manager
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import abstract_worker
 from tunix.rl.infra.worker import rollout_worker
@@ -48,8 +49,8 @@ from tunix.rl.weight_sync import raiden_synchronizer
 from tunix.rl.weight_sync import raiden_weight_sync_delegate
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
-from tunix.tests.rl import worker_registry_testing
 from tunix.tests import test_common
+from tunix.tests.rl import worker_registry_testing
 from tunix.utils import reshard
 
 TrainingConfig = peft_trainer_v2.TrainingConfig
@@ -651,6 +652,12 @@ def _trainer_process_fn(
         conn.send(("ok", res))
       except Exception as e:  # pylint: disable=broad-exception-caught
         conn.send(("error", str(e)))
+    elif cmd == "set_embedding_fill":
+      val = float(msg[1])
+      toy_trainer_model.emb.embedding.value = (
+          jnp.ones_like(toy_trainer_model.emb.embedding.value) * val
+      )
+      conn.send(("ok", np.array(toy_trainer_model.emb.embedding.value)))
     elif cmd == "stop":
       break
     else:
@@ -662,9 +669,19 @@ def _rollout_process_fn(
     model_config_kwargs: dict[str, Any],
     sampler_type: str,
     adapter_config_kwargs: dict[str, Any],
+    server_id: str | None = None,
+    auto_h2d: bool = True,
 ):
   model_config = test_common.ModelConfig(**model_config_kwargs)
-  delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate()
+  if server_id is None:
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        auto_h2d=auto_h2d
+    )
+  else:
+    delegate = raiden_weight_sync_delegate.RaidenWeightSyncDelegate(
+        server_id=server_id,
+        auto_h2d=auto_h2d,
+    )
   adapter_config = RolloutConfig(**adapter_config_kwargs)
 
   if sampler_type == "vanilla":
@@ -673,7 +690,7 @@ def _rollout_process_fn(
         jnp.zeros((1, 4), dtype=jnp.int32), jnp.zeros((1, 4), dtype=jnp.int32)
     )
     adapter = vanilla_sampler.VanillaSampler(
-        server_id="vanilla_sampler_coord_0",
+        server_id=server_id or "vanilla_sampler_coord_0",
         transformer=vanilla_model,
         tokenizer=test_common.MockVocab(),
         config=adapter_config,
@@ -682,7 +699,7 @@ def _rollout_process_fn(
   else:
     mock_vllm_sampler = MockVllmSampler(model_config, rngs=nnx.Rngs(1))
     adapter = inprocess_vllm_sampler.InprocessVllmSampler(
-        server_id="vllm_sampler_coord_0",
+        server_id=server_id or "vllm_sampler_coord_0",
         tokenizer=test_common.MockVocab(),
         config=adapter_config,
         raiden_sync_delegate=delegate,
@@ -741,6 +758,8 @@ def _rollout_process_fn(
         conn.send(("error", str(e)))
     elif cmd == "is_bounded":
       conn.send(("ok", delegate.is_bounded()))
+    elif cmd == "get_embedding":
+      conn.send(("ok", np.array(adapter.transformer.emb.embedding.value)))
     elif cmd == "stop":
       break
     else:
@@ -947,12 +966,14 @@ class RemoteTrainerWorker(_RemoteWorkerProxy):
 
   def __init__(self, worker: _WorkerProcess):
     super().__init__(worker, datatypes.Role.ACTOR)
+    self.prepare_calls = 0
     self.release_calls = 0
 
   async def prepare_weight_sync(
       self, sync_request: Any = None, **kwargs: Any
   ) -> Sequence[weight_sync.WorkUnitMetadata]:
     del kwargs  # Unused.
+    self.prepare_calls += 1
     return self._worker.request("prepare_weight_sync", sync_request)
 
   async def release_weight_sync(
@@ -1210,7 +1231,6 @@ class WeightSyncE2ETest(absltest.TestCase):
       worker_registry_testing.set_status(
           registry, wid, worker_registry.AdmissionStatus.ACTIVE
       )
-
     # 4. Run real RaidenHandler and WeightSyncCoordinator across two rounds.
     self._assert_two_round_cached_raiden_sync(
         registry, trainer_worker_proxy, rollout_worker_proxy
@@ -1310,11 +1330,156 @@ class WeightSyncE2ETest(absltest.TestCase):
       worker_registry_testing.set_status(
           registry, wid, worker_registry.AdmissionStatus.ACTIVE
       )
-
     # 4. Run real RaidenHandler and WeightSyncCoordinator across two rounds.
     self._assert_two_round_cached_raiden_sync(
         registry, trainer_worker_proxy, rollout_worker_proxy
     )
+
+  @absltest.skipIf(
+      raiden_synchronizer._ws_lib is None,
+      "Requires TPU Raiden C++ extension (_ws_lib)",
+  )
+  def test_raiden_host_staged_sigkill_pre_quiesce_recovers_and_mid_transfer_fails_closed(
+      self,
+  ):
+    """Real Raiden multiprocess SIGKILL: pre-quiesce recovers; mid-transfer fails closed."""
+    model_config_dict = dataclasses.asdict(self.model_config)
+    adapter_config_dict = dataclasses.asdict(
+        RolloutConfig(kv_cache_size=64, weight_sync_mode=WeightSyncMode.RAIDEN)
+    )
+    rollout_0 = _WorkerProcess(
+        "rollout_proc_0",
+        _rollout_process_fn,
+        model_config_dict,
+        "vanilla",
+        adapter_config_dict,
+        "rollout_proc_0",
+        False,
+    )
+    self.addCleanup(rollout_0.shutdown)
+    rollout_1 = _WorkerProcess(
+        "rollout_proc_1",
+        _rollout_process_fn,
+        model_config_dict,
+        "vanilla",
+        adapter_config_dict,
+        "rollout_proc_1",
+        False,
+    )
+    self.addCleanup(rollout_1.shutdown)
+
+    target_state = rollout_0.request("get_target_state")
+    trainer_proc = _WorkerProcess(
+        "trainer_proc_0",
+        _trainer_process_fn,
+        model_config_dict,
+        "vanilla",
+        target_state,
+    )
+    self.addCleanup(trainer_proc.shutdown)
+
+    trainer_proxy = RemoteTrainerWorker(trainer_proc)
+    r0_proxy = RemoteRolloutWorker(rollout_0)
+    r1_proxy = RemoteRolloutWorker(rollout_1)
+
+    registry = worker_registry.WorkerRegistry()
+    self.addCleanup(registry.close)
+    for worker in (trainer_proxy, r0_proxy, r1_proxy):
+      registry.register(worker)
+    for wid in registry.worker_ids():
+      worker_registry_testing.set_status(
+          registry, wid, worker_registry.AdmissionStatus.ACTIVE
+      )
+    # Mirror GrpcRemoteActorHandle: raise a transport error at the handle
+    # boundary once the subprocess is SIGKILLed (InProcessActorHandle otherwise
+    # wraps inner proxy pipe errors into RemoteCallError).
+    r1_handle = registry.handle("rollout_proc_1")
+    orig_r1_asubmit = r1_handle.asubmit
+
+    async def _r1_transport_asubmit(name, *args, **kwargs):
+      if not rollout_1.process.is_alive():
+        raise ConnectionResetError("rollout_proc_1 process exited")
+      return await orig_r1_asubmit(name, *args, **kwargs)
+
+    r1_handle.asubmit = _r1_transport_asubmit
+
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(enabled=True),
+    )
+    handler = raiden_handler.RaidenHandler(
+        port=0,
+        transfer_options=raiden_handler.make_host_staged_transfer_options(),
+    )
+    self.addCleanup(handler.close)
+    coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=registry,
+        handler=handler,
+        auto_h2d=False,
+        timeouts=weight_sync_coordinator.PhaseTimeouts(
+            pre=30.0, transfer=30.0, h2d=30.0, post=30.0, abort=30.0
+        ),
+        on_destination_failed=ftm.on_weight_sync_destination_failed,
+    )
+
+    # Round 1 succeeds across both rollout workers (warming _ControlPlaneCache).
+    expected_v1 = trainer_proc.request("set_embedding_fill", 11.5)
+    r1 = asyncio.run(coordinator.sync(policy_version=1))
+    self.assertTrue(r1.success)
+    np.testing.assert_array_equal(
+        rollout_0.request("get_embedding"), expected_v1
+    )
+    np.testing.assert_array_equal(
+        rollout_1.request("get_embedding"), expected_v1
+    )
+
+    # Round 2: SIGKILL rollout_1 before sync (cached _ControlPlaneCache path).
+    # get_weight_sync_status fails on rollout_1 before transfer; coordinator
+    # evicts rollout_1 from WorkerRegistry + _ControlPlaneCache, keeps
+    # single-stage source weights, and commits round 2 cleanly on rollout_0.
+    expected_v2 = trainer_proc.request("set_embedding_fill", 42.25)
+    rollout_1.process.kill()
+    rollout_1.process.join(timeout=10)
+
+    r2 = asyncio.run(coordinator.sync(policy_version=2))
+
+    self.assertTrue(r2.success)
+    self.assertIsNone(coordinator.poisoned)
+    self.assertNotIn("rollout_proc_1", registry.worker_ids())
+    self.assertIn("rollout_proc_0", registry.worker_ids())
+    self.assertEqual(trainer_proxy.prepare_calls, 2)
+    self.assertEqual(trainer_proxy.release_calls, 2)
+    np.testing.assert_array_equal(
+        rollout_0.request("get_embedding"), expected_v2
+    )
+
+    # Round 3: SIGKILL rollout_0 right before RaidenHandler.transfer().
+    # Until tpu_raiden guarantees push-drain / TransferSession fencing,
+    # RaidenHandler fails closed with TransferOutcomeUnknownError, poisoning
+    # the coordinator and retaining source staging (no release_weight_sync).
+    trainer_proc.request("set_embedding_fill", 99.0)
+    orig_transfer = handler.transfer
+    killed = False
+
+    def _kill_then_transfer(*args: Any, **kwargs: Any) -> Any:
+      nonlocal killed
+      if not killed:
+        killed = True
+        rollout_0.process.kill()
+        rollout_0.process.join(timeout=10)
+      return orig_transfer(*args, **kwargs)
+
+    handler.transfer = _kill_then_transfer
+
+    with self.assertRaisesRegex(
+        weight_sync_coordinator.WeightSyncError,
+        "unknown_transfer_state",
+    ):
+      asyncio.run(coordinator.sync(policy_version=3))
+
+    self.assertIsNotNone(coordinator.poisoned)
+    self.assertEqual(trainer_proxy.prepare_calls, 3)
+    self.assertEqual(trainer_proxy.release_calls, 2)
 
 
 if __name__ == "__main__":
