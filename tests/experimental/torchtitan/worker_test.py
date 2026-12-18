@@ -2886,6 +2886,38 @@ class TorchTitanWorkerTest(absltest.TestCase):
     )
     self.assertTrue(resp.metadata["target_state_configured"])
 
+  def test_set_target_metadata_returns_configured(self):
+    cfg = TorchTitanEngineConfig(
+        model_name="qwen3",
+        flavor="debugmodel",
+        hf_assets_path=self.temp_dir,
+        dtype="float32",
+        learning_rate=1e-3,
+        device_type="cpu",
+        load_hf_weights=True,
+    )
+    engine = TorchTitanEngine(
+        config=cfg, dp_mesh=None, device=torch.device("cpu")
+    )
+    worker = TorchTitanTrainerWorker(engine=engine)
+    worker.start()
+
+    resp = worker.set_target_metadata(
+        datatypes.WeightSyncTargetMetadata(
+            state={
+                "w": datatypes.WeightSyncParamSpec(
+                    shape=(4, 4), dtype="bfloat16"
+                )
+            }
+        )
+    )
+    self.assertTrue(resp.metadata["target_metadata_configured"])
+
+    with self.assertRaisesRegex(
+        TypeError, "Expected metadata to be a WeightSyncTargetMetadata"
+    ):
+      worker.set_target_metadata({"w": None})  # pyrefly: ignore[bad-argument-type]
+
   def test_orchestrator_configure_worker_drives_torchtitan_worker(self):
     cfg = TorchTitanEngineConfig(
         model_name="qwen3",

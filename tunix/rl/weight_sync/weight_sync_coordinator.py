@@ -434,10 +434,7 @@ def _is_missing_rpc_error(exc: BaseException, method_name: str) -> bool:
         or f'Method "{method_name}" not found' in msg
     )
   if isinstance(exc, remote_execution.RemoteCallError):
-    return msg.startswith(
-        f"RemoteExecutionError [AttributeError]: Method '{method_name}'"
-        " not found"
-    )
+    return remote_execution.is_missing_method_error(exc, method_name)
   return False
 
 
