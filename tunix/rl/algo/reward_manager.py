@@ -70,7 +70,7 @@ def _sum_trajectory_rewards(
 # Summary metrics logged as `rewards/<name>`; a reward function with one of
 # these names would overwrite them with its own `rewards/<name>` series.
 _RESERVED_REWARD_FN_NAMES: frozenset[str] = frozenset(
-    {"sum", "mean", "std", "min", "max", "nonfinite_frac"}
+    {"sum", "mean", "unfiltered_mean", "std", "min", "max", "nonfinite_frac"}
 )
 
 

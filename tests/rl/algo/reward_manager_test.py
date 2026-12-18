@@ -331,7 +331,7 @@ class SequenceRewardManagerTest(parameterized.TestCase):
     npt.assert_allclose(res["rewards"], [3.0, 5.0])
     manager.close()
 
-  @parameterized.parameters("sum", "mean", "min", "max")
+  @parameterized.parameters("sum", "mean", "unfiltered_mean", "min", "max")
   def test_reward_fn_named_after_summary_metric_raises(self, name):
     def fn(prompts: List[str], completions: List[str]) -> List[float]:
       del prompts, completions

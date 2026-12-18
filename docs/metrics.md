@@ -75,9 +75,19 @@ the first `/` segment as the category prefix and inserting `<mode>` (`train` or
     also logs KL-adjusted sequence totals under
     `rewards/<mode>/reward/{mean,max,min}`). Trajectories whose total reward is
     not finite (for example a `NaN` environment reward) are excluded from
-    training and from these statistics.
+    training and from these statistics. When `drop_zero_variance_groups=True`,
+    `rewards/<mode>/{mean,std,max,min,sum}` (along with
+    `RLStepResult.reward_mean` and the step log line) stay kept-only (trained
+    batch), while `rewards/<mode>/unfiltered_mean` reports the **unfiltered**
+    mean across all valid finite rewards from both kept groups and dropped
+    tied-reward groups and `rollout/<mode>/tied_rewards_dropped_mean` reports
+    the dropped tied-group mean (when at least one dropped trajectory has a
+    valid finite reward).
 *   **`rewards/<mode>/nonfinite_frac`**: Fraction of scored trajectories
-    excluded because their total reward is not finite.
+    excluded because their total reward is not finite (kept groups only when
+    `drop_zero_variance_groups=True`; non-finite rewards in dropped tied groups
+    are still excluded from `rewards/<mode>/unfiltered_mean` and
+    `rollout/<mode>/tied_rewards_dropped_mean`).
 *   **`rewards/<mode>/score/mean`**, **`rewards/<mode>/score/max`**,
     **`rewards/<mode>/score/min`**: Statistics of the raw scores from the reward
     model or reward functions (before algorithm-specific modifications like KL

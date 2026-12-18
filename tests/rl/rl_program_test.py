@@ -1742,6 +1742,7 @@ class RLProgramTest(parameterized.TestCase):
         dispatched.append(prompt_id)
         group = _make_trajectory_group(
             prompt_id=prompt_id,
+            num_generations=dispatch_kwargs["num_generations"],
             policy_version=dispatch_kwargs["policy_version"],
         )
         if item_mutator is not None:
@@ -1757,13 +1758,18 @@ class RLProgramTest(parameterized.TestCase):
 
     self.mock_engine.dispatch_rollouts.side_effect = mock_dispatch
     self.mock_engine.poll_rollouts.side_effect = mock_poll
-    rewards_iter = iter(group_rewards)
     batch_config = kwargs.pop("batch_config", self.batch_config)
     assembler = kwargs.pop("assembler", self.assembler)
+    reward_fns = kwargs.pop("reward_fns", None)
+    if reward_fns is None and group_rewards is not None:
+      rewards_iter = iter(group_rewards)
+      reward_fns = [lambda prompts, completions, **_: next(rewards_iter)]
     program = rl_program.StandardRLProgram(
         algo_config=dataclasses.replace(
             self.algo_config,
-            drop_zero_variance_groups=True,
+            drop_zero_variance_groups=kwargs.pop(
+                "drop_zero_variance_groups", True
+            ),
             max_consecutive_filtered_groups=kwargs.pop(
                 "max_consecutive_filtered_groups", None
             ),
@@ -1773,12 +1779,26 @@ class RLProgramTest(parameterized.TestCase):
             "rollout_returns_routed_experts", False
         ),
         batch_config=batch_config,
-        reward_fns=[lambda prompts, completions, **_: next(rewards_iter)],
+        reward_fns=reward_fns,
         assembler=assembler,
         **kwargs,
     )
     self.addCleanup(program.close)
     return program, dispatched
+
+  async def _run_and_capture_metrics(
+      self, program: rl_program.StandardRLProgram
+  ) -> dict[tuple[str, int], float]:
+    logged: dict[tuple[str, int], float] = {}
+    log_metric = program._log_metric
+
+    def _record(name, value, step, **kwargs):
+      logged[(name, step)] = value
+      log_metric(name, value, step, **kwargs)
+
+    program._log_metric = _record
+    await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+    return logged
 
   def test_zero_variance_group_is_dropped_and_replaced(self):
     async def _run():
@@ -1798,9 +1818,9 @@ class RLProgramTest(parameterized.TestCase):
       dropped_groups = []
       drop_filtered_group = program._drop_filtered_group
 
-      def _record_drop(group, *, reason):
+      def _record_drop(group, *, reason, rewards=()):
         dropped_groups.append((group, reason))
-        drop_filtered_group(group, reason=reason)
+        drop_filtered_group(group, reason=reason, rewards=rewards)
 
       program._drop_filtered_group = _record_drop
 
@@ -1817,12 +1837,22 @@ class RLProgramTest(parameterized.TestCase):
       self.mock_create_trainer_payloads.assert_called_once()
       self.assertEmpty(program._filtered_drops.groups_by_reason)
       self.assertEqual(program._filtered_drops.trajectories, 0)
+      self.assertEqual(program._filtered_drops.tied_reward_sum, 0.0)
+      self.assertEqual(program._filtered_drops.tied_reward_count, 0)
       # It freed its dispatch slot for `prompt_1`, which is the only group
       # trained.
       self.assertEqual(dispatched, ["prompt_0", "prompt_1"])
       self.assertEqual(program.step, 1)
       self.mock_engine.train_step.assert_called_once()
-      self.assertEqual(program.last_step_result.reward_mean, 0.5)
+      # `rewards/mean` stays kept-only (0.5), `rewards/unfiltered_mean` tracks
+      # dropped `[1.0, 1.0]` + kept `[0.0, 1.0]` = 0.75, and
+      # `rollout/tied_rewards_dropped_mean` tracks dropped groups (1.0).
+      self.assertAlmostEqual(program.last_step_result.reward_mean, 0.5)
+      self.assertAlmostEqual(logged[("rewards/mean", 0)], 0.5)
+      self.assertAlmostEqual(logged[("rewards/unfiltered_mean", 0)], 0.75)
+      self.assertAlmostEqual(
+          logged[("rollout/tied_rewards_dropped_mean", 0)], 1.0
+      )
       # The dropped group is counted with the step's other filtered groups.
       self.assertEqual(
           logged[("rollout/tied_rewards_dropped_groups_count", 0)], 1.0
@@ -2118,6 +2148,222 @@ class RLProgramTest(parameterized.TestCase):
       self.assertEqual(
           logged[("rollout/tied_rewards_dropped_groups_count", 0)], 0.0
       )
+      self.assertNotIn(("rollout/tied_rewards_dropped_mean", 0), logged)
+      self.assertAlmostEqual(logged[("rewards/mean", 0)], 0.0)
+      self.assertAlmostEqual(logged[("rewards/unfiltered_mean", 0)], 0.0)
+
+    asyncio.run(_run())
+
+  def test_zero_variance_unfiltered_reward_metrics_reset_across_steps(self):
+    async def _run():
+      # Step 0: two all-1.0 dropped + kept [0.0, 1.0] -> mean=5/6, dropped=1.0.
+      # Step 1: one all-0.2 dropped + kept [0.2, 0.8] -> mean=0.35, dropped=0.2.
+      # Step 2: zero dropped + kept [0.4, 0.6] -> mean=0.5, dropped omitted.
+      program, _ = self._zero_variance_program(
+          [
+              [1.0, 1.0],
+              [1.0, 1.0],
+              [0.0, 1.0],
+              [0.2, 0.2],
+              [0.2, 0.8],
+              [0.4, 0.6],
+          ],
+          dataset=[f"prompt_{i}" for i in range(6)],
+          max_steps=3,
+      )
+      logged = await self._run_and_capture_metrics(program)
+
+      self.assertEqual(program.step, 3)
+      self.assertAlmostEqual(logged[("rewards/mean", 0)], 0.5)
+      self.assertAlmostEqual(logged[("rewards/unfiltered_mean", 0)], 5.0 / 6.0)
+      self.assertAlmostEqual(
+          logged[("rollout/tied_rewards_dropped_mean", 0)], 1.0
+      )
+      self.assertAlmostEqual(logged[("rewards/mean", 1)], 0.5)
+      self.assertAlmostEqual(logged[("rewards/unfiltered_mean", 1)], 0.35)
+      self.assertAlmostEqual(
+          logged[("rollout/tied_rewards_dropped_mean", 1)], 0.2
+      )
+      self.assertAlmostEqual(logged[("rewards/mean", 2)], 0.5)
+      self.assertAlmostEqual(logged[("rewards/unfiltered_mean", 2)], 0.5)
+      self.assertNotIn(("rollout/tied_rewards_dropped_mean", 2), logged)
+      self.assertEqual(program._filtered_drops.tied_reward_sum, 0.0)
+      self.assertEqual(program._filtered_drops.tied_reward_count, 0)
+
+    asyncio.run(_run())
+
+  def test_zero_variance_tied_drop_during_final_train_attributed_to_next_step(
+      self,
+  ):
+    async def _run():
+      program, _ = self._zero_variance_program(
+          [[0.0, 1.0], [0.2, 0.8]],
+          dataset=["prompt_0", "prompt_1"],
+          max_steps=2,
+          max_staleness=1,
+      )
+      train_calls = 0
+
+      async def _train_step_with_concurrent_drop(*args, **kwargs):
+        del args, kwargs
+        nonlocal train_calls
+        train_calls += 1
+        if train_calls == 1:
+          # Simulate a next-step tied drop arriving while step 0 awaits
+          # `_drain_pending_trains` on its final group.
+          tied_group = _make_trajectory_group(
+              prompt_id="prompt_next_tied",
+              num_generations=2,
+          )
+          program._drop_filtered_group(
+              tied_group,
+              reason=otel_events.FILTER_REASON_TIED_REWARDS,
+              rewards=[1.0, 1.0],
+          )
+        return "step_done"
+
+      self.mock_engine.train_step.side_effect = _train_step_with_concurrent_drop
+      logged = await self._run_and_capture_metrics(program)
+
+      self.assertEqual(program.step, 2)
+      self.assertEqual(
+          logged[("rollout/tied_rewards_dropped_groups_count", 0)], 0.0
+      )
+      self.assertNotIn(("rollout/tied_rewards_dropped_mean", 0), logged)
+      self.assertAlmostEqual(logged[("rewards/mean", 0)], 0.5)
+      self.assertAlmostEqual(logged[("rewards/unfiltered_mean", 0)], 0.5)
+
+      self.assertEqual(
+          logged[("rollout/tied_rewards_dropped_groups_count", 1)], 1.0
+      )
+      self.assertAlmostEqual(
+          logged[("rollout/tied_rewards_dropped_mean", 1)], 1.0
+      )
+      self.assertAlmostEqual(logged[("rewards/mean", 1)], 0.5)
+      self.assertAlmostEqual(logged[("rewards/unfiltered_mean", 1)], 0.75)
+      self.assertEqual(program._filtered_drops.tied_reward_sum, 0.0)
+      self.assertEqual(program._filtered_drops.tied_reward_count, 0)
+
+    asyncio.run(_run())
+
+  def test_zero_variance_unfiltered_reward_metrics_ignore_invalid_and_nonfinite(
+      self,
+  ):
+    async def _run():
+      self.algo_config = algorithm_config.GRPOConfig(
+          num_generations=3,
+          beta=0.0,
+          reward_mode="env",
+          drop_zero_variance_groups=True,
+      )
+      self.mock_create_trainer_payloads.return_value = [
+          self.mock_create_trainer_payloads.return_value[0]
+      ] * 3
+      # prompt_0 (dropped): [1, 1, nan] -> sum=2, count=2.
+      # prompt_1 (dropped): [1, 1, 0] w/ 3rd invalid -> sum=2, count=2.
+      # prompt_2 (kept): [0, 0.4, nan] -> sum=0.4, count=2.
+      rewards_by_prompt = {
+          "prompt_0": [1.0, 1.0, float("nan")],
+          "prompt_1": [1.0, 1.0, 0.0],
+          "prompt_2": [0.0, 0.4, float("nan")],
+      }
+
+      def _mutate(prompt_id, group):
+        for idx, (item, rew) in enumerate(
+            zip(group, rewards_by_prompt[prompt_id], strict=True)
+        ):
+          item.traj["trajectory_reward"] = rew
+          if prompt_id == "prompt_1" and idx == 2:
+            item.is_valid = False
+
+      program, _ = self._zero_variance_program(
+          None,
+          dataset=["prompt_0", "prompt_1", "prompt_2"],
+          max_steps=1,
+          item_mutator=_mutate,
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=3,
+              mini_batch_size=1,
+              max_packed_len=24,
+          ),
+      )
+      logged = await self._run_and_capture_metrics(program)
+
+      self.assertAlmostEqual(logged[("rewards/mean", 0)], 0.2)
+      self.assertAlmostEqual(program.last_step_result.reward_mean, 0.2)
+      self.assertAlmostEqual(
+          logged[("rollout/tied_rewards_dropped_mean", 0)], 1.0
+      )
+      self.assertAlmostEqual(logged[("rewards/unfiltered_mean", 0)], 4.4 / 6.0)
+
+    asyncio.run(_run())
+
+  def test_drop_zero_variance_groups_false_omits_unfiltered_reward_metrics(
+      self,
+  ):
+    async def _run():
+      program, _ = self._zero_variance_program(
+          [[1.0, 1.0]],
+          dataset=["prompt_0"],
+          max_steps=1,
+          drop_zero_variance_groups=False,
+      )
+      logged = await self._run_and_capture_metrics(program)
+
+      self.assertAlmostEqual(logged[("rewards/mean", 0)], 1.0)
+      self.assertNotIn(("rewards/unfiltered_mean", 0), logged)
+      self.assertNotIn(("rollout/tied_rewards_dropped_mean", 0), logged)
+
+    asyncio.run(_run())
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="with_dropped_group",
+          group_rewards=[[1.0, 1.0]],
+          dataset=["prompt_0", "prompt_1"],
+          invalid_prompt="prompt_1",
+          expected_unfiltered_mean=1.0,
+      ),
+      dict(
+          testcase_name="without_dropped_group",
+          group_rewards=[],
+          dataset=["prompt_0"],
+          invalid_prompt="prompt_0",
+          expected_unfiltered_mean=None,
+      ),
+  )
+  def test_zero_variance_unfiltered_reward_metrics_when_kept_group_all_invalid(
+      self, group_rewards, dataset, invalid_prompt, expected_unfiltered_mean
+  ):
+    async def _run():
+      def _invalidate(prompt_id, group):
+        if prompt_id == invalid_prompt:
+          for item in group:
+            item.is_valid = False
+
+      program, _ = self._zero_variance_program(
+          group_rewards,
+          dataset=dataset,
+          max_steps=1,
+          item_mutator=_invalidate,
+      )
+      logged = await self._run_and_capture_metrics(program)
+
+      self.assertNotIn(("rewards/mean", 0), logged)
+      self.assertAlmostEqual(program.last_step_result.reward_mean, 0.0)
+      self.assertAlmostEqual(program.last_step_result.reward_std, 0.0)
+      if expected_unfiltered_mean is None:
+        self.assertNotIn(("rewards/unfiltered_mean", 0), logged)
+        self.assertNotIn(("rollout/tied_rewards_dropped_mean", 0), logged)
+      else:
+        self.assertAlmostEqual(
+            logged[("rewards/unfiltered_mean", 0)], expected_unfiltered_mean
+        )
+        self.assertAlmostEqual(
+            logged[("rollout/tied_rewards_dropped_mean", 0)],
+            expected_unfiltered_mean,
+        )
 
     asyncio.run(_run())
 
@@ -9859,7 +10105,7 @@ class RLProgramTest(parameterized.TestCase):
           "p_stale", policy_version=0, rewards=[1.0, 0.0, 0.5]
       )
       tied_group = self._make_lineage_group(
-          "p_tied", policy_version=2, rewards=[0.5, 0.5, 0.5]
+          "p_tied", policy_version=2, rewards=[1.0, 1.0, 1.0]
       )
       train_group = self._make_lineage_group(
           "p_train",
@@ -9970,6 +10216,11 @@ class RLProgramTest(parameterized.TestCase):
         self.assertEqual(
             metrics["rollout/tied_rewards_dropped_groups_count"], 1.0
         )
+        self.assertAlmostEqual(
+            metrics["rollout/tied_rewards_dropped_mean"], 1.0
+        )
+        self.assertAlmostEqual(metrics["rewards/mean"], 0.5)
+        self.assertAlmostEqual(metrics["rewards/unfiltered_mean"], 0.8)
       finally:
         program.close()
 
