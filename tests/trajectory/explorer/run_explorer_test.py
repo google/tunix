@@ -357,6 +357,11 @@ class DamagedRunTest(parameterized.TestCase):
     run = file_store.FileTrajectoryStore(self.root_dir, run_id="my_run")
     self.addCleanup(run.close)
     self.metadata_path = run.get_trajectory_metadata_path("traj_p1_g2")
+    self.step_paths = sorted(
+        path
+        for path in run.get_trajectory_dir("traj_p1_g2").iterdir()
+        if path.name.startswith("step")
+    )
 
   def _run_cli(self, *args: str) -> tuple[int, str, str]:
     """Runs the CLI on the run; returns its exit code, stdout and stderr."""
@@ -405,6 +410,56 @@ class DamagedRunTest(parameterized.TestCase):
     self.assertEqual(exit_code, 0)
     self.assertIn(expected, stdout)
     self.assertEmpty(stderr)
+
+  @parameterized.named_parameters(
+      ("summary", ["summary"], "Trajectories: 3\n"),
+      ("find", ["find"], "Matched: 3 of 3 trajectories\n"),
+      # The damaged rollout's metadata says SUCCEEDED, but it is read without
+      # a status, so it does not match.
+      (
+          "find_by_status",
+          ["find", "--where", "status=SUCCEEDED"],
+          "Matched: 2 of 3 trajectories\n",
+      ),
+      (
+          "show",
+          ["show", "--trajectory_id", "traj_p1_g2"],
+          "Status: -\nReward: -\n",
+      ),
+      # The damaged rollout is not valid without its status and reward.
+      (
+          "show_group",
+          ["show", "--trajectory_id", "traj_p1_g0", "--show_group"],
+          ", valid 2/3)\n",
+      ),
+  )
+  def test_a_truncated_step_file_is_read_around(
+      self, args: list[str], expected: str
+  ) -> None:
+    self.step_paths[-1].write_text('{"step_id":')
+
+    exit_code, stdout, stderr = self._run_cli(*args)
+
+    self.assertEqual(exit_code, 0)
+    self.assertIn(expected, stdout)
+    self.assertEqual(
+        stderr,
+        "trajectory-explore: warning: 1 trajectory incomplete in the store,"
+        " read only in part: traj_p1_g2\n",
+    )
+
+  def test_truncated_metadata_exits_1_with_a_one_line_error(self) -> None:
+    self.metadata_path.write_text('{"trajectory_id":"traj_p1_g2","age')
+
+    exit_code, stdout, stderr = self._run_cli("summary")
+
+    self.assertEqual(exit_code, 1)
+    self.assertEmpty(stdout)
+    self.assertRegex(
+        stderr,
+        r"\Atrajectory-explore: error: unreadable TrajectoryMetadata in the"
+        r" store: Invalid JSON: .*\n\Z",
+    )
 
 
 class MainTest(absltest.TestCase):
