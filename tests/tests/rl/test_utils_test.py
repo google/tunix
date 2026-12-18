@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 from absl.testing import absltest
@@ -482,6 +483,72 @@ class FakeTrainerTest(absltest.TestCase):
     callback_trainer = test_utils.FakeTrainer()
     with self.assertRaisesRegex(ValueError, "with_fwd_only_fn"):
       callback_trainer.fwd_only(scoring_payload)
+
+  def test_sample_gate_supports_gate_and_callable_selector(self):
+    entered = asyncio.Event()
+    released = asyncio.Event()
+
+    class _AsyncGate:
+
+      async def wait_async(self) -> None:
+        entered.set()
+        await released.wait()
+
+    gate = _AsyncGate()
+    sampler = test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        sample_gate=lambda reqs: (
+            gate if any(r.request_id == "gated" for r in reqs) else None
+        ),
+    )
+
+    async def _run():
+      unmatched = await sampler.sample(
+          sampler_lib.SamplingRequest(request_id="free", prompt="hi")
+      )
+      self.assertEqual(unmatched.request_id, "free")
+      self.assertFalse(entered.is_set())
+
+      task = asyncio.create_task(
+          sampler.sample(
+              sampler_lib.SamplingRequest(request_id="gated", prompt="hi")
+          )
+      )
+      await asyncio.wait_for(entered.wait(), timeout=2.0)
+      self.assertFalse(task.done())
+      released.set()
+      resp = await asyncio.wait_for(task, timeout=2.0)
+      self.assertEqual(resp.request_id, "gated")
+
+    asyncio.run(_run())
+
+  def test_fwd_bwd_gate_blocks_until_released(self):
+    entered = threading.Event()
+    released = threading.Event()
+
+    class _SyncGate:
+
+      def wait_sync(self, timeout: float = 5.0) -> None:
+        entered.set()
+        if not released.wait(timeout=timeout):
+          raise TimeoutError("gate not released")
+
+    trainer = test_utils.FakeTrainer(fwd_bwd_gate=_SyncGate())
+    payload = self._make_payload(None)
+    done = threading.Event()
+
+    def _run_fwd():
+      trainer.fwd_bwd(payload)
+      done.set()
+
+    t = threading.Thread(target=_run_fwd, daemon=True)
+    t.start()
+    self.assertTrue(entered.wait(timeout=2.0))
+    self.assertFalse(done.is_set())
+    released.set()
+    self.assertTrue(done.wait(timeout=2.0))
+    t.join(timeout=2.0)
+    self.assertEqual(trainer.fwd_bwd_calls, 1)
 
 
 class WaitUntilTest(absltest.TestCase):
