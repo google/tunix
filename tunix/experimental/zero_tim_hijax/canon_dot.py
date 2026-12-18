@@ -37,11 +37,13 @@ from jax import lax
 from jax import numpy as jnp
 from jax.experimental import hijax
 from jax.experimental import xla_metadata
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 from tunix.experimental.zero_tim_hijax.utils import common
 from tunix.experimental.zero_tim_hijax.utils import sharding_utils
 from tunix.experimental.zero_tim_hijax.utils import sum_utils
+from tunix.experimental.zero_tim_kernel import autotuned_matmul
 from tunix.experimental.zero_tim_kernel import pallas_matmul
 
 _LANES = 128
@@ -869,6 +871,14 @@ def _k_blocks(k: int) -> int | None:
   return None
 
 
+def _default_dot_k() -> int:
+  """Returns the hardware MXU contraction width (falls back to `BK` on CPU)."""
+  try:
+    return int(pltpu.get_tpu_info().mxu_column_size)
+  except (RuntimeError, ValueError):
+    return pallas_matmul.BK
+
+
 def _local_dot(
     x: jax.Array,
     w: jax.Array,
@@ -924,34 +934,19 @@ def _local_dot(
   # weights once multi-lead / `padded_matmul` support lands.
   w_2d = w if w.ndim == 2 else jnp.moveaxis(w, -2, 0).reshape(k, -1)
 
-  # Select `(block_m, block_n, block_k, dot_k)` for `pallas_matmul.matmul`.
-  # `dot_k` depends only on `group_size` (invariant across TP); unaligned
-  # `group_size % 128 != 0` shapes (e.g. Gemma 4 `K=2816/1536`) are stitched in
-  # VMEM inside `pallas_matmul` without an HBM K-padding copy.
-  group_size = k // num_blocks
-  group_size_pad = -(-group_size // _LANES) * _LANES
-  dot_k = pallas_matmul.BK if group_size_pad % pallas_matmul.BK == 0 else _LANES
-  max_block_k = 512 if op_dtype.itemsize >= 4 else 1024
-  align_target = group_size if group_size % _LANES == 0 else k
-  block_k = dot_k
-  for mult in (4, 2):
-    if dot_k * mult <= max_block_k and align_target % (dot_k * mult) == 0:
-      block_k = dot_k * mult
-      break
-  _, block_m = pallas_matmul.adaptive_row_bucket(m)
-  block_n = pallas_matmul.BN
+  # `dot_k` is fixed to the hardware MXU contraction width (invariant across
+  # `M`, `N`, and `TP` on a given TPU generation); numerics-neutral tile sizes
+  # (`block_m`, `block_n`, `block_k`) are chosen by `autotuned_matmul`.
+  dot_k = _default_dot_k()
   matmul_out_dt = (
       out_dt
       if out_dt in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
       else jnp.dtype(jnp.float32)
   )
 
-  out = pallas_matmul.matmul(
+  out = autotuned_matmul.matmul(
       x,
       w_2d,
-      block_m=block_m,
-      block_n=block_n,
-      block_k=block_k,
       dot_k=dot_k,
       k_groups=num_blocks,
       out_dtype=matmul_out_dt,
