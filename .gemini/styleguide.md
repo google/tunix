@@ -95,6 +95,26 @@ When training, inference, alignment, or distributed orchestration logic changes:
 *   Confirm unit tests run fast and deterministically with minimal synthetic
     configs/weights and clean skips when optional hardware/backends are absent.
 
+### Post-Gate Additive Pass: Necessity, Abstraction Level & Simplification Pushback
+
+*   **Additive Only (Never Override Gates 1–5)**: Run strictly *after*
+    completing Gates 1–5 so architectural pushback never displaces correctness,
+    JAX/NNX, numerical, CI, or test verification.
+*   **Scope Trigger & Clean-CL Restraint**: Skip silently (`0` comments) on
+    small bug fixes, mechanical renames, doc fixes, or PRs/CLs already at their
+    essential complexity floor. Trigger only when a change introduces a new
+    subsystem, abstraction layer, state machine, config knob, wrapper, or
+    non-trivial mechanism.
+*   **Two-Step Internal Pushback & Verified Alternatives**: First ask *"Is this
+    change really needed? Can it be simplified? Are the abstractions at the
+    right level?"*, then push back once more on your own first answer—*"Can this
+    be simplified even further without losing essential requirements (e.g.,
+    collapsing a layer, knob, or mechanism into an existing
+    boundary/invariant)?"* Emit at most 0–2 concrete, source- and
+    caller-verified simplification proposals (never vague rhetorical questions,
+    code-golf, or merging independent change axes). In interactive reviews,
+    offer iterative pushback when the author opts in.
+
 ---
 
 ## 3. Concise Review Budget & Severity Tiers
