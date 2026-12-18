@@ -115,8 +115,11 @@ class DeviceIdleTracker:
     self._free_at: float = clock()
     self._last_device_done_s: float = float("-inf")
     self._armed: bool = armed
+    self._armed_at: float | None = self._free_at if armed else None
+    self._closed_at: float | None = None
     self._phase: str = initial_phase
     self._sync_busy: int = 0
+    self._async_device_busy: int = 0
     self._async_in_flight: int = 0
     self._banked_idle_by_phase: dict[str, float] = {}
     self._idle_times: list[float] = []
@@ -154,7 +157,7 @@ class DeviceIdleTracker:
           not self._armed
           or self._closed
           or self._sync_busy > 0
-          or self._async_in_flight > 0
+          or self._async_device_busy > 0
       ):
         return IdleSnapshot(
             armed=self._armed,
@@ -170,9 +173,29 @@ class DeviceIdleTracker:
           total_sec=banked + open_idle_s,
       )
 
+  def elapsed_sec(self) -> tuple[float, float] | None:
+    """Returns monotonic `(wall_elapsed_s, active_busy_s)`, or None unarmed."""
+    with self._lock:
+      if not self._armed or self._armed_at is None:
+        return None
+      now = (
+          self._closed_at
+          if self._closed and self._closed_at is not None
+          else self._clock()
+      )
+      wall_s = max(0.0, now - self._armed_at)
+      is_idle = (
+          not self._closed
+          and self._sync_busy == 0
+          and self._async_device_busy == 0
+      )
+      open_idle = max(0.0, now - self._free_at) if is_idle else 0.0
+      total_idle = sum(self._banked_idle_by_phase.values()) + open_idle
+      return wall_s, max(0.0, wall_s - total_idle)
+
   def _bank_open_idle_locked(self, t: float) -> float:
     """Banks open idle up to `t` if idle; caller must hold `self._lock`."""
-    if self._sync_busy > 0 or self._async_in_flight > 0:
+    if self._sync_busy > 0 or self._async_device_busy > 0:
       return 0.0
     idle_s = max(0.0, t - self._free_at)
     if self._armed and not self._closed:
@@ -430,7 +453,9 @@ class DeviceIdleTracker:
     with self._lock:
       thread = self._thread
       if not self._closed:
-        self._bank_open_idle_locked(self._clock())
+        t = self._clock()
+        self._bank_open_idle_locked(t)
+        self._closed_at = t
         self._closed = True
         if thread is not None:
           if not wait:
@@ -460,6 +485,7 @@ class DeviceIdleTracker:
       if self._closed:
         return False
       t_dispatch = self._clock()
+      self._async_device_busy += 1
       self._async_in_flight += 1
       self._sync_busy -= 1
       self._ensure_thread_locked()
@@ -526,6 +552,8 @@ class DeviceIdleTracker:
     with self._lock:
       t = self._clock()
       self._bank_open_idle_locked(t)
+      if self._armed_at is None:
+        self._armed_at = t
       self._armed = True
       self._free_at = max(self._free_at, t)
       self._switch_phase_locked(next_phase, t)
@@ -541,16 +569,22 @@ class DeviceIdleTracker:
       on_start: Callable[[float], None] | None = None,
       on_done: Callable[[DeviceWindow], None] | None = None,
   ) -> None:
-    decremented = False
+    device_busy_done = False
+    in_flight_done = False
     try:
       with self._lock:
         short_circuited = self._error is not None
         t_start = max(t_enter, self._last_device_done_s)
+        t_done = max(t_start, t_dispatch)
+        if short_circuited:
+          self._free_at = max(self._free_at, t_dispatch, self._clock())
+          self._last_device_done_s = max(self._last_device_done_s, t_done)
+          self._async_device_busy -= 1
+          device_busy_done = True
       if short_circuited:
         # Short-circuited microbatches never ran `wait_until_done()`, so report
         # `device_tracked=False` and run callbacks before decrementing
         # `_async_in_flight` so `wait_for_pending()` observes all emissions.
-        t_done = max(t_start, t_dispatch)
         if on_start is not None:
           _run_callback(on_start, t_start)
         if on_done is not None:
@@ -565,10 +599,8 @@ class DeviceIdleTracker:
               ),
           )
         with self._lock:
-          self._free_at = max(self._free_at, t_dispatch)
-          self._last_device_done_s = max(self._last_device_done_s, t_done)
           self._async_in_flight -= 1
-          decremented = True
+          in_flight_done = True
         return
       self._idle_times.append(idle_s)
       if on_start is not None:
@@ -578,19 +610,21 @@ class DeviceIdleTracker:
         wait_until_done()
       except Exception as exc:  # pylint: disable=broad-exception-caught
         caught = exc
-      # Sample `t_done` and advance `_free_at` BEFORE invoking `on_done` so
-      # callback I/O cannot shift idle tracking, while keeping
-      # `_async_in_flight` elevated until `on_done` finishes so
-      # `wait_for_pending()` never returns before event emission completes.
+      # Sample `t_done`, advance `_free_at`, and clear `_async_device_busy`
+      # atomically BEFORE invoking `on_done` so live scrapes during callback
+      # I/O stay monotonic while `_async_in_flight` keeps `wait_for_pending()`
+      # blocked until event emission completes.
       with self._lock:
         if caught is not None:
           self._error = caught
         t_done = max(t_start, self._clock())
         self._free_at = max(self._free_at, t_dispatch, t_done)
         self._last_device_done_s = max(self._last_device_done_s, t_done)
+        self._async_device_busy -= 1
+        device_busy_done = True
         if on_done is None:
           self._async_in_flight -= 1
-          decremented = True
+          in_flight_done = True
       if on_done is not None:
         _run_callback(
             on_done,
@@ -604,11 +638,12 @@ class DeviceIdleTracker:
         )
         with self._lock:
           self._async_in_flight -= 1
-          decremented = True
+          in_flight_done = True
     finally:
-      if not decremented:
+      if not device_busy_done or not in_flight_done:
         with self._lock:
-          self._async_in_flight -= 1
+          self._async_device_busy -= int(not device_busy_done)
+          self._async_in_flight -= int(not in_flight_done)
 
   def _flush(self, next_phase: str | None) -> tuple[float, ...]:
     """Drains per-microbatch idle waits and applies `next_phase` on success."""

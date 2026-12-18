@@ -42,7 +42,9 @@ from tunix.rl.infra.worker import abstract_worker
 from tunix.rl.infra.worker import otel_events as worker_otel_events
 from tunix.rl.infra.worker import otel_metrics
 from tunix.rl.train import abstract_trainer
+from tunix.sft import flops_spec
 from tunix.sft import utils as sft_utils
+from tunix.utils import topology
 
 if TYPE_CHECKING:
   from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
@@ -313,6 +315,7 @@ class TrainerWorker(abstract_worker.Worker):
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
       otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
       idle_clock: Callable[[], float] | None = None,
+      allocated_chips: int | None = None,
   ):
     """Initializes the TrainerWorker.
 
@@ -331,6 +334,8 @@ class TrainerWorker(abstract_worker.Worker):
         testing; defaults to the global LoggerProvider when None.
       idle_clock: Optional monotonic clock override for device idle tracking in
         tests.
+      allocated_chips: Optional physical chip count from `ProcessContext`, used
+        to compute hardware peak bf16 TFLOP/s for MFU telemetry.
     """
     self._execution_context = execution_context
     self._trainer_factory = trainer_factory
@@ -343,6 +348,7 @@ class TrainerWorker(abstract_worker.Worker):
     self._logps_micro_batch_size = logps_micro_batch_size
     self._is_running = False
     self._worker_id = worker_id
+    self._allocated_chips = allocated_chips
     self._state = WorkerState.PENDING
     self._last_error: str | None = None
     # Set when `stop()` failed to close the trainer; later stops re-raise it.
@@ -406,6 +412,22 @@ class TrainerWorker(abstract_worker.Worker):
             trainer.with_gen_model_input_fn(self._pending_gen_model_input_fn)
             self._pending_gen_model_input_fn = None
           self._trainer = trainer
+      self._otel.configure_mfu(flops_model=None, peak_bf16_tflops=None)
+      if isinstance(self._trainer, flops_spec.SupportsFlopsSpec):
+        try:
+          spec = flops_spec.ModelFlopsSpec.from_like(self._trainer.flops_spec())
+          self._otel.configure_mfu(
+              flops_model=spec,
+              peak_bf16_tflops=topology.total_peak_bf16_tflops(
+                  jax.devices(), allocated_chips=self._allocated_chips
+              ),
+          )
+        except Exception:  # pylint: disable=broad-exception-caught
+          logging.warning(
+              "[%s] Failed to configure MFU telemetry; disabling.",
+              self._worker_id,
+              exc_info=True,
+          )
       self._last_error = None
       self._otel.reset_idle()
       return self._response(initialized=True)
@@ -706,6 +728,11 @@ class TrainerWorker(abstract_worker.Worker):
   def fwd_bwd(self, request: datatypes.TrainRequest) -> datatypes.Response:
     """Executes one forward/backward pass."""
     token_counts = otel_metrics.extract_payload_tokens(request.payload)
+    num_sequences = (
+        otel_metrics.extract_payload_num_sequences(request.payload)
+        if token_counts is not None
+        else 1
+    )
     req_metadata = dict(request.metadata) if request.metadata else {}
     lineage_ctx = lineage.extract_lineage(req_metadata)
     trainer = self._ensure_ready()
@@ -733,6 +760,12 @@ class TrainerWorker(abstract_worker.Worker):
         token = trainer.fwd_bwd(request.payload)
         if token is not None:
           track_device(set_device_wait, token.block_until_ready)
+      if token_counts is not None:
+        self._otel.record_batch_flops(
+            valid_tokens=token_counts[0],
+            num_sequences=num_sequences,
+            op="fwd_bwd",
+        )
       self._last_error = None
       resp = self._response(queued=True, **req_metadata)
       resp.request_id = request.request_id
@@ -931,6 +964,13 @@ class TrainerWorker(abstract_worker.Worker):
           )
           outs.append(trainer.fwd_only(payload))
         result = np.asarray(jnp.concatenate(outs, axis=0), dtype=np.float32)
+      self._otel.record_logps_flops(
+          prompt,
+          completion,
+          seg_ids,
+          token_mask=token_mask,
+          pad_id=int(items.pad_id),
+      )
       self._last_error = None
       return datatypes.LogprobsResponse(
           request_id=items.request_id,
