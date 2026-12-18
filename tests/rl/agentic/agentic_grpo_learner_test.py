@@ -380,6 +380,10 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
           ),
           reward_fns=[lambda prompts, completions, **_: [0.0] * len(prompts)],
       )
+    with self.assertRaisesRegex(ValueError, "drop_zero_variance_groups=True"):
+      agentic_grpo_learner.GRPOConfig(
+          num_generations=2, adaptive_sampling_round_sizes=(2, 2)
+      )
 
   def test_num_iterations_greater_than_1(self):
     vocab = test_common.MockVocab()

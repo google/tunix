@@ -29,6 +29,37 @@ set `cluster_config.k8s.{orchestrator,trainer,rollout}_id` to run several
 experiments at once. Pass `--dry-run` to print the resolved config and JobSets
 without deploying, and `stop` with the same arguments to tear the run down.
 
+### Adaptive Sampling (Reinforce-Ada)
+
+To enable multi-round Reinforce-Ada adaptive sampling on top of the 35B recipe,
+use the `mlperf_35b_128_v5p_adaptive_sampling.sh` wrapper with the same per-run
+arguments (or pass the three overrides directly to `mlperf_35b_128_v5p.sh`):
+
+```bash
+bash tunix/experimental/examples/recipes/mlperf_35b_128_v5p_adaptive_sampling.sh start \
+  cluster_config.k8s.tunix_image=<IMAGE> \
+  actor_model_config.model_path=<MaxText checkpoint gs:// path> \
+  data_config.dataset_path=<dataset gs:// path> \
+  ...
+```
+
+The wrapper defaults to `agentic_grpo_config.drop_zero_variance_groups=true`,
+`agentic_grpo_config.adaptive_sampling_round_sizes=[8,8,16]` (probing with 8
+rollouts, dropping all-positive prompts early, and expanding hard prompts up to
+32 before balanced-downsampling back to trained `num_generations=16`), and
+`agentic_grpo_config.adaptive_sampling_min_per_class=1` (Reinforce-Ada-pos).
+Trailing arguments override these defaults:
+
+- Early in training when most tied drops are all-negative, pass
+  `agentic_grpo_config.adaptive_sampling_round_sizes="[16,16]"` to skip the
+  round-0-to-1 barrier on prompts that already mix within 16 rollouts while
+  still giving all-negative prompts a second round of 16.
+- For Reinforce-Ada-balance, pass
+  `agentic_grpo_config.adaptive_sampling_min_per_class=8` (`num_generations / 2`).
+- Use `agentic_grpo_config.adaptive_sampling_reward_threshold` and
+  `agentic_grpo_config.adaptive_sampling_seed` to customize the positive-reward
+  cutoff and downsampling RNG seed.
+
 ## MLPerf 397B DeepSWE Recipe
 
 `mlperf_397b_256_v7x.sh` runs the MLPerf 397B DeepSWE recipe

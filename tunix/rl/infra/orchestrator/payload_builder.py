@@ -129,30 +129,69 @@ def _extract_old_topk(
   return ids[0], logps[0]
 
 
+def _validate_selected_indices(
+    selected_indices: Sequence[int], group_size: int
+) -> list[int]:
+  """Validates `selected_indices` as unique integers in `[0, group_size)`."""
+  if isinstance(selected_indices, (str, bytes)):
+    raise TypeError(
+        "selected_indices must be a sequence of ints, got"
+        f" {type(selected_indices).__name__}."
+    )
+  indices: list[int] = []
+  seen: set[int] = set()
+  for raw_idx in selected_indices:
+    if isinstance(raw_idx, bool) or not isinstance(raw_idx, (int, np.integer)):
+      raise TypeError(
+          "selected_indices entries must be ints, got"
+          f" {type(raw_idx).__name__}."
+      )
+    idx = int(raw_idx)
+    if not 0 <= idx < group_size:
+      raise ValueError(
+          f"selected_indices entry {idx} is out of range for group size"
+          f" {group_size}."
+      )
+    if idx in seen:
+      raise ValueError(f"selected_indices contains duplicate index {idx}.")
+    seen.add(idx)
+    indices.append(idx)
+  return indices
+
+
 def create_trainer_payloads(
     group: Sequence[datatypes.TrajectoryItem],
     rewards: Sequence[float] | np.ndarray,
     *,
     algo_config: algorithm_config.AlgorithmConfig,
+    selected_indices: Sequence[int] | None = None,
 ) -> list[datatypes.RLTrainerPayload]:
   """Packages one prompt group of scored trajectories into trainer payloads.
 
   Args:
-    group: The `G` trajectories sampled for one prompt, in rollout order.
+    group: The trajectories sampled for one prompt, in rollout order. May be
+      larger or smaller than `algo_config.num_generations` when sampled and
+      trained group sizes are decoupled; group-relative advantages are always
+      computed over `len(group)`.
     rewards: One scalar reward per trajectory, aligned with `group`.
     algo_config: Algorithm configuration. `advantage_estimator` selects the
-      advantage math and `num_generations` is the group size handed to it;
-      `use_rollout_logps` controls whether each rollout's `old_logprobs` are
-      attached as `old_per_token_logps`; `score_centering` attaches the first
-      `score_centering_top_k` sampler top-k ids and log probs; the
-      `routed_experts_*` fields control how captured MoE routing is encoded.
+      advantage math; `use_rollout_logps` controls whether each rollout's
+      `old_logprobs` are attached as `old_per_token_logps`; `score_centering`
+      attaches the first `score_centering_top_k` sampler top-k ids and log
+      probs; the `routed_experts_*` fields control how captured MoE routing is
+      encoded.
+    selected_indices: Optional sequence of unique indices into `group` naming
+      the trajectories to materialize into `RLTrainerPayload`s after computing
+      advantages over the full `group`. When `None`, every trajectory in `group`
+      is materialized in order.
 
   Returns:
-    One unbatched `RLTrainerPayload` per trajectory, in `group` order. Invalid
+    One unbatched `RLTrainerPayload` per selected trajectory (or per trajectory
+    in `group` when `selected_indices` is `None`), in order. Invalid
     trajectories (`TrajectoryItem.is_valid` is False or a non-finite reward) get
     a zero advantage and a zeroed `completion_mask`, so they neither shape the
-    group baseline nor contribute to the loss, while the static `[G]` batch
-    dimension is kept.
+    group baseline nor contribute to the loss, while preserving the caller's
+    batch dimension.
   """
   r = np.asarray(rewards, dtype=np.float32).reshape(-1)
   if r.shape[0] != len(group):
@@ -160,6 +199,13 @@ def create_trainer_payloads(
         "rewards must hold one entry per trajectory; got"
         f" {r.shape[0]} rewards for {len(group)} trajectories."
     )
+  indices = (
+      list(range(len(group)))
+      if selected_indices is None
+      else _validate_selected_indices(selected_indices, len(group))
+  )
+  if not group:
+    return []
   valid_mask = np.array(
       [item.is_valid for item in group], dtype=bool
   ) & np.isfinite(r)
@@ -187,7 +233,7 @@ def create_trainer_payloads(
     advs = np.asarray(
         advantage_estimator(
             rewards=r,
-            num_generations=algo_config.num_generations,
+            num_generations=len(group),
             valid_mask=valid_mask,
         ),
         dtype=np.float32,
@@ -200,7 +246,8 @@ def create_trainer_payloads(
     returns = None
 
   payloads = []
-  for i, item in enumerate(group):
+  for i in indices:
+    item = group[i]
     p_arr, c_arr, act_arr = _extract_tokens_and_masks(item)
     if not valid_mask[i]:
       # While collector-filtered rollouts (`overlong_filter=True`) already

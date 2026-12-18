@@ -27,6 +27,7 @@ _RECIPE = (
     pathlib.Path(resolve_config.__file__).parents[2]
     / "experimental/examples/recipes/mlperf_35b_128_v5p.sh"
 )
+_ADAPTIVE_RECIPE = _RECIPE.parent / "mlperf_35b_128_v5p_adaptive_sampling.sh"
 
 
 class Mlperf35bRecipeTest(launcher_testing.LauncherTestCase):
@@ -148,6 +149,45 @@ class Mlperf35bRecipeTest(launcher_testing.LauncherTestCase):
         "actor_model_config.model_path=gs://test-bucket/ckpt",
     )
     self.assertIn("kubectl delete jobset testuser-orch", run.stdout)
+
+  def test_adaptive_sampling_recipe_defaults_and_overrides(self):
+    run = self.dry_run(
+        str(_ADAPTIVE_RECIPE),
+        "cluster_config.k8s.tunix_image=test-image",
+        "actor_model_config.model_path=gs://test-bucket/ckpt",
+        "data_config.dataset_path=gs://test-bucket/data",
+    )
+    grpo = run.resolve().config["agentic_grpo_config"]
+    self.assertTrue(grpo["drop_zero_variance_groups"])
+    self.assertEqual(grpo["num_generations"], 16)
+    self.assertEqual(grpo["adaptive_sampling_round_sizes"], [8, 8, 16])
+    self.assertEqual(grpo["adaptive_sampling_min_per_class"], 1)
+
+    jobset_count = 0
+    for section in run.stdout.split("\n---\n")[1:]:
+      for doc in yaml.safe_load_all(section):
+        if doc and doc.get("kind") == "JobSet":
+          jobset_count += 1
+    self.assertEqual(jobset_count, 18)
+
+    override_run = self.dry_run(
+        str(_ADAPTIVE_RECIPE),
+        "cluster_config.k8s.tunix_image=test-image",
+        "actor_model_config.model_path=gs://test-bucket/ckpt",
+        "data_config.dataset_path=gs://test-bucket/data",
+        "agentic_grpo_config.adaptive_sampling_round_sizes=[16,16]",
+        "agentic_grpo_config.adaptive_sampling_min_per_class=8",
+    )
+    override_grpo = override_run.resolve().config["agentic_grpo_config"]
+    self.assertEqual(override_grpo["adaptive_sampling_round_sizes"], [16, 16])
+    self.assertEqual(override_grpo["adaptive_sampling_min_per_class"], 8)
+
+    stop_run = self.dry_run(
+        str(_ADAPTIVE_RECIPE),
+        "stop",
+        "actor_model_config.model_path=gs://test-bucket/ckpt",
+    )
+    self.assertIn("kubectl delete jobset testuser-orch", stop_run.stdout)
 
 
 if __name__ == "__main__":

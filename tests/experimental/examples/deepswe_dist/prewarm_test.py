@@ -337,6 +337,27 @@ class PrewarmSandboxesTest(absltest.TestCase):
         initial_lookahead_steps=1,
     )
 
+  def test_prompt_items_context_uses_peak_adaptive_round_size(self):
+    hp = resolve_config.initialize([
+        "batch_size=4",
+        "agentic_grpo_config.num_generations=8",
+        "agentic_grpo_config.drop_zero_variance_groups=true",
+        "agentic_grpo_config.adaptive_sampling_round_sizes=[4,12,16]",
+    ])
+    with mock.patch.object(
+        prewarm, "prewarm_sandboxes", autospec=True
+    ) as prewarm_fn:
+      prewarm.prompt_items_context(hp, self.prompt_items)
+    prewarm_fn.assert_called_once_with(
+        self.prompt_items,
+        batch_size=4,
+        num_generations=16,
+        max_staleness=0,
+        env_kwargs=hp.config_mapping("env_kwargs"),
+        max_concurrency=1024,
+        max_warmpool_replicas=16,
+    )
+
   def test_prompt_items_context_eval_noop_when_agent_sandbox_disabled(self):
     del os.environ["ORCHESTRATOR_ID"]
     hp = resolve_config.initialize([

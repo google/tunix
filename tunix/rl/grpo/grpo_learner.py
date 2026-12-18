@@ -91,6 +91,12 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
         ... }
       data_shuffle_seed: The seed used to shuffle the training data.
     """  # fmt: skip
+    if algo_config.adaptive_sampling_round_sizes is not None:
+      raise ValueError(
+          "adaptive_sampling_round_sizes is only supported by the distributed"
+          " StandardRLProgram; non-distributed GRPOLearner does not support"
+          " adaptive sampling."
+      )
     if (
         algo_config.drop_zero_variance_groups
         and not self._allow_unimplemented_drop_zero_variance

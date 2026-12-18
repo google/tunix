@@ -42,6 +42,7 @@ from typing import Any, Literal, TYPE_CHECKING, TypeAlias, get_args
 
 from absl import logging
 import numpy as np
+from tunix.rl.algo import adaptive_sampling
 from tunix.rl.algo import advantages as advantages_lib
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
@@ -104,6 +105,23 @@ RewardLogMetrics = Mapping[
     str, tuple[np.ndarray | float | np.number, RewardLogMetricAggFn]
 ]
 
+
+def _concatenate_reward_log_metrics(
+    groups: Sequence[RewardLogMetrics],
+) -> dict[str, tuple[np.ndarray, RewardLogMetricAggFn]]:
+  """Concatenates per-group or per-round `(values, agg_fn)` entries by name."""
+  accum: dict[str, tuple[RewardLogMetricAggFn, list[np.ndarray]]] = {}
+  for group_metrics in groups:
+    for name, (value, agg_fn) in group_metrics.items():
+      if name not in accum:
+        accum[name] = (agg_fn, [])
+      accum[name][1].append(np.atleast_1d(value))
+  return {
+      name: (np.concatenate(values), agg_fn)
+      for name, (agg_fn, values) in accum.items()
+  }
+
+
 # Maximum number of microbatch `train_step` tasks allowed in flight concurrently
 # in `StandardRLProgram.train_stage`. Depth 2 double-buffers microbatch dispatch
 # so the next microbatch's serialization, network transfer, and server-side
@@ -131,6 +149,24 @@ _DispatchedPromptItem: TypeAlias = (
 _PendingPrompt: TypeAlias = tuple[
     Hashable, Mapping[str, int], _DispatchedPromptItem
 ]
+
+
+@dataclasses.dataclass(kw_only=True)
+class _PendingAdaptivePrompt:
+  """Per-prompt state accumulated across Reinforce-Ada rollout rounds."""
+
+  prompt_item: _DispatchedPromptItem
+  round_idx: int
+  dispatched_count: int
+  expected_round_size: int
+  items: list[datatypes.TrajectoryItem] = dataclasses.field(
+      default_factory=list
+  )
+  rewards: list[float] = dataclasses.field(default_factory=list)
+  reward_log_metrics: list[RewardLogMetrics] = dataclasses.field(
+      default_factory=list
+  )
+  critique_time_s: float = 0.0
 
 
 def _normalize_prompt_item(
@@ -721,6 +757,30 @@ class StandardRLProgram(RLProgram):
         )
     )
     self.num_generations = self.algo_config.num_generations
+    self._adaptive_round_sizes = self.algo_config.adaptive_sampling_round_sizes
+    self._initial_num_generations = (
+        self._adaptive_round_sizes[0]
+        if self._adaptive_round_sizes is not None
+        else self.num_generations
+    )
+    self._max_sampled_generations = (
+        sum(self._adaptive_round_sizes)
+        if self._adaptive_round_sizes is not None
+        else self.num_generations
+    )
+    self._adaptive_prompts: dict[str, _PendingAdaptivePrompt] = {}
+    self._adaptive_rng = np.random.default_rng(
+        self.algo_config.adaptive_sampling_seed
+    )
+    self._rollout_activity = asyncio.Event()
+    self._adaptive_sampled_trajectories = 0
+    self._adaptive_discarded_trajectories = 0
+    self._adaptive_emitted_by_round: collections.Counter[int] = (
+        collections.Counter()
+    )
+    self._adaptive_dropped_by_round: collections.Counter[int] = (
+        collections.Counter()
+    )
     self.mini_batch_size = self.batch_config.mini_batch_size
     if self.mini_batch_size <= 0 or self.num_generations <= 0:
       raise ValueError("mini_batch_size and num_generations must be positive.")
@@ -927,6 +987,11 @@ class StandardRLProgram(RLProgram):
           max_staleness=max_staleness,
           max_version_span=max_version_span,
           current_policy_version=lambda: self.trainer_policy_version,
+          group_fn=(
+              self._adaptive_group_fn
+              if self._adaptive_round_sizes is not None
+              else None
+          ),
           on_group_filtered=self._on_raw_group_filtered,
       )
     # Streaming OpenTelemetry metrics for step progress, phase durations, and
@@ -1034,6 +1099,12 @@ class StandardRLProgram(RLProgram):
       filter_reason: str = otel_events.FILTER_REASON_VERSION_WINDOW,
   ) -> None:
     """Notifies `dispatch_window`, emits drop lineage, and frees staged refs."""
+    if self._adaptive_round_sizes is not None and group:
+      pending = self._adaptive_prompts.pop(str(group[0].prompt_id), None)
+      if pending is not None:
+        if pending.items and self._relay is not None:
+          self._relay.release_dropped_refs(pending.items)
+        self._rollout_activity.set()
     self.dispatch_window.on_group_filtered(group)
     self._otel_event_logs.record_filtered_group(
         group,
@@ -1143,6 +1214,44 @@ class StandardRLProgram(RLProgram):
         self.dispatch_window.dataset_skip_count,
     )
 
+  def _adaptive_group_fn(
+      self,
+      buckets: dict[Hashable, list[datatypes.TrajectoryItem]],
+      item: datatypes.TrajectoryItem,
+  ) -> list[datatypes.TrajectoryItem] | None:
+    """Flushes a prompt bucket once its current adaptive round completes."""
+    key = trajectory_queue_manager.default_key_fn(item)
+    bucket = buckets[key]
+    bucket.append(item)
+    state = self._adaptive_prompts[str(key)]
+    if len(bucket) == state.expected_round_size:
+      del buckets[key]
+      return bucket
+    return None
+
+  async def _dispatch_prompt_rollouts(
+      self,
+      prompts: Sequence[_DispatchedPromptItem],
+      *,
+      num_generations: int,
+      policy_version: int,
+      group_index_offset: int = 0,
+  ) -> None:
+    """Dispatches `num_generations` rollouts per prompt and updates tracking."""
+    assert self.engine is not None
+    self._in_flight_rollouts += len(prompts) * num_generations
+    self._rollout_activity.set()
+    kwargs: dict[str, Any] = {
+        "num_generations": num_generations,
+        "policy_version": policy_version,
+    }
+    if group_index_offset > 0:
+      kwargs["group_index_offset"] = group_index_offset
+    if self._relay is not None:
+      kwargs["stage_routed_experts"] = True
+      kwargs["max_response_length"] = self.max_response_length
+    await self.engine.dispatch_rollouts(prompts, **kwargs)
+
   async def _dispatch_wave(self, pending: Sequence[_PendingPrompt]) -> None:
     """Logs, accounts, and dispatches one coalesced wave of admitted prompts."""
     assert self.engine is not None
@@ -1168,22 +1277,20 @@ class StandardRLProgram(RLProgram):
         batch_version,
         next_batch,
     )
+    if self._adaptive_round_sizes is not None:
+      for prompt_id, _, prompt_item in pending:
+        self._adaptive_prompts[str(prompt_id)] = _PendingAdaptivePrompt(
+            prompt_item=prompt_item,
+            round_idx=0,
+            dispatched_count=self._initial_num_generations,
+            expected_round_size=self._initial_num_generations,
+        )
     prompts = [prompt_item for _, _, prompt_item in pending]
-    self._in_flight_rollouts += len(prompts) * self.num_generations
-    if self._relay is not None:
-      await self.engine.dispatch_rollouts(
-          prompts,
-          num_generations=self.num_generations,
-          policy_version=batch_version,
-          stage_routed_experts=True,
-          max_response_length=self.max_response_length,
-      )
-    else:
-      await self.engine.dispatch_rollouts(
-          prompts,
-          num_generations=self.num_generations,
-          policy_version=batch_version,
-      )
+    await self._dispatch_prompt_rollouts(
+        prompts,
+        num_generations=self._initial_num_generations,
+        policy_version=batch_version,
+    )
 
   async def rollout_dispatch_stage(self) -> None:
     """Stage 1A: Dispatches rollout requests across workers asynchronously.
@@ -1244,12 +1351,24 @@ class StandardRLProgram(RLProgram):
         await self._dispatch_wave(pending)
     finally:
       self._dispatch_done.set()
+      self._rollout_activity.set()
 
   async def polling_stage(self) -> None:
     """Stage 1B: Long-polls completed worker rollout responses into the queue."""
     assert self.engine is not None
     try:
-      while not self._dispatch_done.is_set() or self._in_flight_rollouts > 0:
+      while (
+          not self._dispatch_done.is_set()
+          or self._in_flight_rollouts > 0
+          or self._adaptive_prompts
+      ):
+        if (
+            self._adaptive_round_sizes is not None
+            and self._in_flight_rollouts == 0
+        ):
+          await self._rollout_activity.wait()
+          self._rollout_activity.clear()
+          continue
         completed = await self.engine.poll_rollouts()
         if isinstance(completed, list) and completed:
           self._in_flight_rollouts -= len(completed)
@@ -1320,6 +1439,58 @@ class StandardRLProgram(RLProgram):
         # RolloutFacts).
     )
 
+  def _build_scored_group(
+      self,
+      group: Sequence[datatypes.TrajectoryItem],
+      rewards: Sequence[float],
+      *,
+      rollout_ready_mono: float | None,
+      critique_start: float,
+      reward_log_metrics: RewardLogMetrics,
+      prior_critique_time_s: float = 0.0,
+      selected_indices: Sequence[int] | None = None,
+  ) -> ScoredGroup:
+    """Builds `RLTrainerPayload`s (over `selected_indices`) and `ScoredGroup`."""
+    payload_kwargs: dict[str, Any] = {
+        "rewards": rewards,
+        "algo_config": self.algo_config,
+    }
+    if selected_indices is not None:
+      payload_kwargs["selected_indices"] = selected_indices
+    payloads = payload_builder.create_trainer_payloads(group, **payload_kwargs)
+    kept_group = (
+        group
+        if selected_indices is None
+        else [group[i] for i in selected_indices]
+    )
+    kept_rewards = (
+        rewards
+        if selected_indices is None
+        else [rewards[i] for i in selected_indices]
+    )
+    if len(payloads) != len(kept_group):
+      raise ValueError(
+          f"create_trainer_payloads returned {len(payloads)} payloads"
+          f" for a group of {len(kept_group)} items."
+      )
+    items = [
+        self._build_scored_item(src_item, payload, reward_val)
+        for src_item, payload, reward_val in zip(
+            kept_group, payloads, kept_rewards
+        )
+    ]
+    phase_dt = time.monotonic() - critique_start
+    self._otel_metrics.record_phase_time("critique", phase_dt)
+    self._otel_event_logs.record_scored_group(items, kept_rewards)
+    return ScoredGroup(
+        payloads=tuple(payloads),
+        items=tuple(items),
+        rewards=tuple(kept_rewards),
+        rollout_ready_mono=rollout_ready_mono,
+        critique_time_s=prior_critique_time_s + phase_dt,
+        reward_log_metrics=reward_log_metrics,
+    )
+
   def _critique_group(
       self,
       group: Sequence[datatypes.TrajectoryItem],
@@ -1350,31 +1521,132 @@ class StandardRLProgram(RLProgram):
           "critique", time.monotonic() - critique_start
       )
       return None
-    payloads = payload_builder.create_trainer_payloads(
+    return self._build_scored_group(
         group,
-        rewards=rewards,
-        algo_config=self.algo_config,
-    )
-    if len(payloads) != len(group):
-      raise ValueError(
-          f"create_trainer_payloads returned {len(payloads)} payloads"
-          f" for a group of {len(group)} items."
-      )
-    items = [
-        self._build_scored_item(src_item, payload, reward_val)
-        for src_item, payload, reward_val in zip(group, payloads, rewards)
-    ]
-    critique_time_s = time.monotonic() - critique_start
-    self._otel_metrics.record_phase_time("critique", critique_time_s)
-    self._otel_event_logs.record_scored_group(items, rewards)
-    return ScoredGroup(
-        payloads=tuple(payloads),
-        items=tuple(items),
-        rewards=tuple(rewards),
+        rewards,
         rollout_ready_mono=rollout_ready_mono,
-        critique_time_s=critique_time_s,
+        critique_start=critique_start,
         reward_log_metrics=group_reward_log_metrics,
     )
+
+  async def _handle_adaptive_round(
+      self,
+      round_items: list[datatypes.TrajectoryItem],
+      rollout_ready_mono: float | None,
+  ) -> tuple[ScoredGroup, list[datatypes.TrajectoryItem]] | None:
+    """Scores one Reinforce-Ada round and expands, drops, or emits the prompt."""
+    assert self._adaptive_round_sizes is not None
+    pid = str(round_items[0].prompt_id)
+    state = self._adaptive_prompts[pid]
+    if len(round_items) != state.expected_round_size:
+      raise ValueError(
+          f"raw_q returned {len(round_items)} items for prompt_id={pid!r};"
+          f" expected expected_round_size={state.expected_round_size}."
+      )
+
+    score_start = time.monotonic()
+    new_rewards, new_metrics = await asyncio.to_thread(
+        score_group,
+        round_items,
+        reward_manager=self.reward_manager,
+        mode=self.mode,
+    )
+    score_dt = time.monotonic() - score_start
+    state.items.extend(round_items)
+    state.rewards.extend(new_rewards)
+    if new_metrics:
+      state.reward_log_metrics.append(new_metrics)
+    state.critique_time_s += score_dt
+    self._adaptive_sampled_trajectories += len(round_items)
+
+    # Check the combined pool against staleness and version span once multiple
+    # rounds have accumulated (`raw_q` only inspected the newest round).
+    valid_items = [item for item in state.items if item.is_valid]
+    if state.round_idx > 0 and valid_items:
+      in_window = trajectory_queue_manager.is_group_within_version_window(
+          valid_items,
+          max_staleness=self.max_staleness,
+          policy_version_fn=lambda: self.trainer_policy_version,
+          span_limit=self.max_version_span,
+      )
+      if not in_window:
+        self._adaptive_prompts.pop(pid)
+        self._rollout_activity.set()
+        self._otel_metrics.record_phase_time("critique", score_dt)
+        self._on_raw_group_filtered(state.items)
+        return None
+
+    decision = adaptive_sampling.decide_round(
+        state.rewards,
+        [item.is_valid for item in state.items],
+        round_idx=state.round_idx,
+        round_sizes=self._adaptive_round_sizes,
+        target_group_size=self.num_generations,
+        min_per_class=self.algo_config.adaptive_sampling_min_per_class,
+        reward_threshold=self.algo_config.adaptive_sampling_reward_threshold,
+        rng=self._adaptive_rng,
+    )
+    if decision.action == "expand":
+      self._otel_metrics.record_phase_time("critique", score_dt)
+      offset = state.dispatched_count
+      state.round_idx += 1
+      state.dispatched_count += decision.extra_generations
+      state.expected_round_size = decision.extra_generations
+      logging.info(
+          "[pipeline] EXPAND prompt_id=%s round=%d extra=%d total=%d"
+          " reason=%s pos=%d neg=%d invalid=%d",
+          pid,
+          state.round_idx,
+          decision.extra_generations,
+          state.dispatched_count,
+          decision.reason,
+          decision.pos_count,
+          decision.neg_count,
+          decision.invalid_count,
+      )
+      await self._dispatch_prompt_rollouts(
+          [state.prompt_item],
+          num_generations=decision.extra_generations,
+          policy_version=self.policy_version,
+          group_index_offset=offset,
+      )
+      return None
+
+    self._adaptive_prompts.pop(pid)
+    self._rollout_activity.set()
+    if decision.action == "drop":
+      self._otel_metrics.record_phase_time("critique", score_dt)
+      self._adaptive_dropped_by_round[state.round_idx] += 1
+      self._drop_tied_group(
+          state.items, round_idx=state.round_idx, decision=decision
+      )
+      return None
+
+    selected = decision.selected_indices
+    selected_set = set(selected)
+    kept_items = [state.items[i] for i in selected]
+    discarded_items = [
+        item for i, item in enumerate(state.items) if i not in selected_set
+    ]
+    self._adaptive_emitted_by_round[state.round_idx] += 1
+    self._adaptive_discarded_trajectories += len(discarded_items)
+    scored_group = await asyncio.to_thread(
+        self._build_scored_group,
+        state.items,
+        state.rewards,
+        rollout_ready_mono=rollout_ready_mono,
+        critique_start=time.monotonic(),
+        # Concatenate across all accumulated rounds (before downsampling) so
+        # `rewards/mean` matches the full pool used for advantage estimation.
+        reward_log_metrics=_concatenate_reward_log_metrics(
+            state.reward_log_metrics
+        ),
+        prior_critique_time_s=state.critique_time_s,
+        selected_indices=selected,
+    )
+    if discarded_items and self._relay is not None:
+      self._relay.release_dropped_refs(discarded_items)
+    return scored_group, kept_items
 
   def _record_phase_time(
       self,
@@ -1400,7 +1672,13 @@ class StandardRLProgram(RLProgram):
     yield
     self._record_phase_time(step_times, phase, time.monotonic() - start)
 
-  def _drop_tied_group(self, group: list[datatypes.TrajectoryItem]) -> None:
+  def _drop_tied_group(
+      self,
+      group: list[datatypes.TrajectoryItem],
+      *,
+      round_idx: int | None = None,
+      decision: adaptive_sampling.RoundDecision | None = None,
+  ) -> None:
     """Drops a tied-reward group so a replacement prompt can be dispatched.
 
     Frees the group's dispatch slot and staged MoE routing refs via
@@ -1409,14 +1687,34 @@ class StandardRLProgram(RLProgram):
 
     Args:
       group: Raw trajectory items of the dropped prompt group.
+      round_idx: Zero-based adaptive sampling round index when dropped by
+        Reinforce-Ada.
+      decision: Adaptive sampling `RoundDecision` providing reason and class
+        counts for logging when dropped by Reinforce-Ada.
 
     Raises:
       RuntimeError: If `algo_config.max_consecutive_filtered_groups` groups in
         a row were dropped.
     """
-    logging.info(
-        "[pipeline] DROP reason=tied_rewards prompt_id=%s", group[0].prompt_id
-    )
+    if decision is not None:
+      if round_idx is None:
+        raise ValueError("round_idx is required when decision is provided.")
+      logging.info(
+          "[pipeline] DROP reason=tied_rewards prompt_id=%s round=%d total=%d"
+          " adaptive_reason=%s pos=%d neg=%d invalid=%d",
+          group[0].prompt_id,
+          round_idx,
+          len(group),
+          decision.reason,
+          decision.pos_count,
+          decision.neg_count,
+          decision.invalid_count,
+      )
+    else:
+      logging.info(
+          "[pipeline] DROP reason=tied_rewards prompt_id=%s",
+          group[0].prompt_id,
+      )
     self._on_raw_group_filtered(
         group, filter_reason=otel_events.FILTER_REASON_TIED_REWARDS
     )
@@ -1483,18 +1781,26 @@ class StandardRLProgram(RLProgram):
         break
       group, rollout_ready_mono = timed_group
 
-      if len(group) != self.num_generations:
-        raise ValueError(
-            f"raw_q returned a group of {len(group)} items; expected"
-            f" num_generations={self.num_generations}."
+      if self._adaptive_round_sizes is not None:
+        adaptive_result = await self._handle_adaptive_round(
+            group, rollout_ready_mono
         )
+        if adaptive_result is None:
+          continue
+        scored_group, group = adaptive_result
+      else:
+        if len(group) != self.num_generations:
+          raise ValueError(
+              f"raw_q returned a group of {len(group)} items; expected"
+              f" num_generations={self.num_generations}."
+          )
 
-      scored_group = await asyncio.to_thread(
-          self._critique_group, group, rollout_ready_mono
-      )
-      if scored_group is None:
-        self._drop_tied_group(group)
-        continue
+        scored_group = await asyncio.to_thread(
+            self._critique_group, group, rollout_ready_mono
+        )
+        if scored_group is None:
+          self._drop_tied_group(group)
+          continue
       self._notify_group_prompt_finished(group)
       self._consecutive_tied_groups = 0
       if self._relay is not None:
@@ -1779,17 +2085,11 @@ class StandardRLProgram(RLProgram):
     # `rewards/{mean,std,min,max,sum}`, `rewards/<reward_fn>` and `rewards/env`)
     # across all valid trajectories in the step with its own aggregation
     # function. The reward manager only scores valid trajectories.
-    reward_metrics_accum: dict[
-        str, tuple[RewardLogMetricAggFn, list[np.ndarray]]
-    ] = {}
-    for group_reward_metrics in reward_log_metrics:
-      for name, (value, agg_fn) in group_reward_metrics.items():
-        if name not in reward_metrics_accum:
-          reward_metrics_accum[name] = (agg_fn, [])
-        reward_metrics_accum[name][1].append(np.atleast_1d(value))
     step_reward_metrics: dict[str, float] = {
-        name: float(agg_fn(np.concatenate(values)))
-        for name, (agg_fn, values) in reward_metrics_accum.items()
+        name: float(agg_fn(values))
+        for name, (values, agg_fn) in _concatenate_reward_log_metrics(
+            reward_log_metrics
+        ).items()
     }
     for name, val in step_reward_metrics.items():
       log_metric(name, val, log_step)
@@ -2605,6 +2905,32 @@ class StandardRLProgram(RLProgram):
               float(tied_dropped_groups_count),
               current_step,
           )
+        if self._adaptive_round_sizes is not None:
+          step_log_metric(
+              "rollout/adaptive_sampling/sampled_trajectories_count",
+              float(self._adaptive_sampled_trajectories),
+              current_step,
+          )
+          step_log_metric(
+              "rollout/adaptive_sampling/discarded_trajectories_count",
+              float(self._adaptive_discarded_trajectories),
+              current_step,
+          )
+          for r_idx in range(len(self._adaptive_round_sizes)):
+            step_log_metric(
+                f"rollout/adaptive_sampling/emitted_round_{r_idx}_count",
+                float(self._adaptive_emitted_by_round[r_idx]),
+                current_step,
+            )
+            step_log_metric(
+                f"rollout/adaptive_sampling/dropped_round_{r_idx}_count",
+                float(self._adaptive_dropped_by_round[r_idx]),
+                current_step,
+            )
+          self._adaptive_sampled_trajectories = 0
+          self._adaptive_discarded_trajectories = 0
+          self._adaptive_emitted_by_round.clear()
+          self._adaptive_dropped_by_round.clear()
         filtered_groups = await self._drain_filtered_groups()
         if self._relay is not None:
           await self._relay.flush_releases()
@@ -2741,7 +3067,7 @@ class StandardRLProgram(RLProgram):
           batch_config=self.batch_config,
           max_staleness=self.max_staleness,
           full_batch_size=self.full_batch_size,
-          num_generations=self.num_generations,
+          num_generations=self._max_sampled_generations,
       )
 
     tasks: list[asyncio.Task[Any]] = []
@@ -2806,6 +3132,16 @@ class StandardRLProgram(RLProgram):
       self._tied_dropped_trajectories_count = 0
       self._tied_dropped_trajectory_ids.clear()
       self._consecutive_tied_groups = 0
+      if self._adaptive_prompts:
+        if self._relay is not None:
+          for pending in self._adaptive_prompts.values():
+            if pending.items:
+              self._relay.release_dropped_refs(pending.items)
+        self._adaptive_prompts.clear()
+      self._adaptive_sampled_trajectories = 0
+      self._adaptive_discarded_trajectories = 0
+      self._adaptive_emitted_by_round.clear()
+      self._adaptive_dropped_by_round.clear()
       if self._relay is not None:
         await self._relay.teardown(suppress_errors=not completed_cleanly)
 

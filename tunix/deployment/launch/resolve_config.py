@@ -1800,6 +1800,81 @@ def _validate_drop_zero_variance_settings(grpo: Mapping[str, Any]) -> None:
       )
 
 
+def _validate_adaptive_sampling_settings(grpo: Mapping[str, Any]) -> None:
+  """Validates `agentic_grpo_config` Reinforce-Ada adaptive sampling fields."""
+  min_per_class = grpo["adaptive_sampling_min_per_class"]
+  if not _is_int(min_per_class):
+    raise TypeError(
+        "agentic_grpo_config.adaptive_sampling_min_per_class must be an int,"
+        f" got {min_per_class!r}."
+    )
+  if int(min_per_class) < 1:
+    raise ValueError(
+        "agentic_grpo_config.adaptive_sampling_min_per_class must be >= 1, got"
+        f" {min_per_class}."
+    )
+  threshold = grpo["adaptive_sampling_reward_threshold"]
+  if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+    raise TypeError(
+        "agentic_grpo_config.adaptive_sampling_reward_threshold must be a"
+        f" number, got {threshold!r}."
+    )
+  if not math.isfinite(float(threshold)):
+    raise ValueError(
+        "agentic_grpo_config.adaptive_sampling_reward_threshold must be finite,"
+        f" got {threshold!r}."
+    )
+  seed = grpo["adaptive_sampling_seed"]
+  if not _is_int(seed):
+    raise TypeError(
+        "agentic_grpo_config.adaptive_sampling_seed must be an int, got"
+        f" {seed!r}."
+    )
+  raw_sizes = grpo["adaptive_sampling_round_sizes"]
+  if raw_sizes is None:
+    return
+  if isinstance(raw_sizes, (str, bytes)) or not isinstance(raw_sizes, Sequence):
+    raise TypeError(
+        "agentic_grpo_config.adaptive_sampling_round_sizes must be a list of"
+        f" positive ints or null, got {raw_sizes!r}."
+    )
+  sizes: list[int] = []
+  for entry in raw_sizes:
+    if not _is_int(entry):
+      raise TypeError(
+          "agentic_grpo_config.adaptive_sampling_round_sizes entries must be"
+          f" ints, got {entry!r}."
+      )
+    if int(entry) <= 0:
+      raise ValueError(
+          "agentic_grpo_config.adaptive_sampling_round_sizes entries must be"
+          f" positive, got {entry}."
+      )
+    sizes.append(int(entry))
+  if len(sizes) < 2:
+    raise ValueError(
+        "agentic_grpo_config.adaptive_sampling_round_sizes must contain at"
+        f" least 2 rounds, got {sizes!r}."
+    )
+  if not grpo["drop_zero_variance_groups"]:
+    raise ValueError(
+        "agentic_grpo_config.adaptive_sampling_round_sizes requires"
+        " agentic_grpo_config.drop_zero_variance_groups=true."
+    )
+  num_generations = int(grpo["num_generations"])
+  if sum(sizes) < num_generations:
+    raise ValueError(
+        f"sum(agentic_grpo_config.adaptive_sampling_round_sizes)={sum(sizes)}"
+        f" must be >= num_generations={num_generations}."
+    )
+  if int(min_per_class) > num_generations // 2:
+    raise ValueError(
+        "agentic_grpo_config.adaptive_sampling_min_per_class="
+        f"{min_per_class} must be <= num_generations // 2"
+        f" ({num_generations // 2})."
+    )
+
+
 def _validate_score_centering_settings(hp: cli_config.HyperParameters) -> None:
   """Validates `num_logprobs` and `score_centering*` invariants."""
   rollout = hp.config_mapping("rollout_config")
@@ -1944,6 +2019,7 @@ def _validate_dist_invariants(
           " trajectory_group_order='trajectory_completion'."
       )
   _validate_drop_zero_variance_settings(grpo)
+  _validate_adaptive_sampling_settings(grpo)
   ws = hp.config_mapping("weight_sync_config")
   if (
       not ws["raiden"]["auto_h2d"]
