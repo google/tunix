@@ -307,7 +307,7 @@ class RelayCoordinator:
   async def log_staging_metrics(
       self,
       log_step: int,
-      log_fn: Callable[[str, float, int], None],
+      log_fn: Callable[[str, float, int], object],
   ) -> None:
     """Queries RolloutWorkers and logs aggregated staging buffer watermarks."""
     if self._engine is None:
