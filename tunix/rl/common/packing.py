@@ -28,6 +28,7 @@ wakes only the active worker slots (can also be overridden programmatically via
 from __future__ import annotations
 
 import dataclasses
+import itertools
 from typing import Iterable, Mapping, Sequence, overload
 
 import numpy as np
@@ -512,6 +513,10 @@ class PackItem:
   # sampled token (`p + c - 1`), which remains `UNSET_ROUTED_EXPERT` in the
   # packed output.
   routed_experts: np.ndarray | None = None
+  # Completion-aligned `[c, top_k]` sampler top-k token ids (`int32`) and log
+  # probs (`float32`, `-inf` padded) for Score Centering. Must be set together.
+  old_topk_token_ids: np.ndarray | None = None
+  old_topk_logps: np.ndarray | None = None
 
   def __post_init__(self):
     for name, expected_dtype in (
@@ -591,6 +596,37 @@ class PackItem:
             "routed_experts",
             np.ascontiguousarray(routed, dtype=np.int16),
         )
+    if (self.old_topk_token_ids is None) != (self.old_topk_logps is None):
+      raise ValueError(
+          "PackItem.old_topk_token_ids and old_topk_logps must be set together."
+      )
+    if self.old_topk_token_ids is not None and self.old_topk_logps is not None:
+      for name, expected_dtype in (
+          ("old_topk_token_ids", np.int32),
+          ("old_topk_logps", np.float32),
+      ):
+        arr = getattr(self, name)
+        if (
+            not isinstance(arr, np.ndarray)
+            or arr.ndim != 2
+            or arr.shape[0] != c
+            or arr.shape[1] < 1
+        ):
+          raise ValueError(
+              f"PackItem.{name} must be a 2D numpy array of shape ({c}, k)"
+              f" with k >= 1, got {type(arr).__name__} with shape"
+              f" {getattr(arr, 'shape', None)}."
+          )
+        if arr.dtype != expected_dtype or not arr.flags.c_contiguous:
+          object.__setattr__(
+              self, name, np.ascontiguousarray(arr, dtype=expected_dtype)
+          )
+      if self.old_topk_token_ids.shape != self.old_topk_logps.shape:
+        raise ValueError(
+            "PackItem.old_topk_token_ids shape"
+            f" {self.old_topk_token_ids.shape} does not match old_topk_logps"
+            f" shape {self.old_topk_logps.shape}."
+        )
 
   @property
   def num_tokens(self) -> int:
@@ -615,6 +651,10 @@ class PackedRow:
   # uint10 mode), unset wherever no routing was captured (padding, alignment
   # gaps, and routing-less items).
   routed_experts: np.ndarray | None = None
+  # Completion-aligned `[budget, top_k]` sampler top-k ids (`int32`, `0`
+  # padded) and log probs (`float32`, `-inf` padded) for Score Centering.
+  old_topk_token_ids: np.ndarray | None = None
+  old_topk_logps: np.ndarray | None = None
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -633,6 +673,10 @@ class PackedChunk(Sequence[PackedRow]):
   # `[n_bins, budget, num_layers, top_k]` int16 or uint8 (or 5D uint10); see
   # `PackedRow.routed_experts`.
   routed_experts: np.ndarray | None = None
+  # `[n_bins, budget, top_k]` sampler top-k ids and log probs; see
+  # `PackedRow.old_topk_token_ids`.
+  old_topk_token_ids: np.ndarray | None = None
+  old_topk_logps: np.ndarray | None = None
 
   def __len__(self) -> int:
     return int(self.ids.shape[0])
@@ -673,6 +717,14 @@ class PackedChunk(Sequence[PackedRow]):
         routed_experts=(
             None if self.routed_experts is None else self.routed_experts[index]
         ),
+        old_topk_token_ids=(
+            None
+            if self.old_topk_token_ids is None
+            else self.old_topk_token_ids[index]
+        ),
+        old_topk_logps=(
+            None if self.old_topk_logps is None else self.old_topk_logps[index]
+        ),
     )
 
 
@@ -692,6 +744,33 @@ def carried_per_token_fields(items: Sequence[PackItem]) -> tuple[str, ...]:
           f" indices {missing})."
       )
   return tuple(carried)
+
+
+def topk_width(items: Sequence[PackItem]) -> int | None:
+  """Returns the shared Score Centering top-k width if all items carry top-k."""
+  if not items:
+    return None
+  widths = [
+      None
+      if item.old_topk_token_ids is None
+      else int(item.old_topk_token_ids.shape[1])
+      for item in items
+  ]
+  present = [w for w in widths if w is not None]
+  if not present:
+    return None
+  if len(present) != len(widths):
+    missing = [i for i, w in enumerate(widths) if w is None]
+    raise ValueError(
+        "Some but not all items have top-k logprobs (missing at indices"
+        f" {missing})."
+    )
+  unique = set(present)
+  if len(unique) != 1:
+    raise ValueError(
+        f"Items disagree on top-k logprobs width: {sorted(unique)}."
+    )
+  return unique.pop()
 
 
 def routed_experts_shape(
@@ -883,9 +962,8 @@ def pack_chunk(
       segment_alignment_boundary=segment_alignment_boundary,
   )
   n_bins = len(bins)
-  routed_shape = routed_experts_shape(
-      [item for bin_items in bins for item in bin_items]
-  )
+  flat_items = list(itertools.chain.from_iterable(bins))
+  routed_shape = routed_experts_shape(flat_items)
   if _packing_ext is not None:
     (
         ids,
@@ -896,6 +974,8 @@ def pack_chunk(
         segment_positions,
         per_token,
         routed,
+        topk_ids,
+        topk_logps,
     ) = _packing_ext.pack_chunk_fast(
         bins,
         list(carried),
@@ -920,7 +1000,11 @@ def pack_chunk(
         ),
         num_real_segments=tuple(len(bin_items) for bin_items in bins),
         routed_experts=routed,
+        old_topk_token_ids=topk_ids,
+        old_topk_logps=topk_logps,
     )
+
+  topk_k = topk_width(flat_items)
 
   ids = np.full((n_bins, budget), pad_id, dtype=np.int32)
   prompt_mask = np.zeros((n_bins, budget), dtype=np.float32)
@@ -931,6 +1015,12 @@ def pack_chunk(
   per_token = {
       name: np.zeros((n_bins, budget), dtype=np.float32) for name in carried
   }
+  if topk_k is None:
+    topk_ids: np.ndarray | None = None
+    topk_logps: np.ndarray | None = None
+  else:
+    topk_ids = np.zeros((n_bins, budget, topk_k), dtype=np.int32)
+    topk_logps = np.full((n_bins, budget, topk_k), -np.inf, dtype=np.float32)
   all_routed: list[np.ndarray] = []
   for bin_items in bins:
     for item in bin_items:
@@ -981,6 +1071,11 @@ def pack_chunk(
       advantages[b, comp] = item.advantages
       for name in carried:
         per_token[name][b, comp] = item.per_token[name]
+      if topk_ids is not None and topk_logps is not None:
+        assert item.old_topk_token_ids is not None
+        assert item.old_topk_logps is not None
+        topk_ids[b, comp] = item.old_topk_token_ids
+        topk_logps[b, comp] = item.old_topk_logps
       if routed is not None and item.routed_experts is not None:
         # Prefix-aligned to `seq`: a token's captured experts land on the
         # position the token itself does, and any uncaptured trailing tokens in
@@ -1017,6 +1112,8 @@ def pack_chunk(
       policy_versions=tuple(policy_versions),
       num_real_segments=tuple(num_real_segments),
       routed_experts=routed,
+      old_topk_token_ids=topk_ids,
+      old_topk_logps=topk_logps,
   )
 
 
@@ -1113,6 +1210,8 @@ def pack_chunks_with_bins_fast(
       segment_positions,
       per_token,
       routed,
+      topk_ids,
+      topk_logps,
       bin_indices,
   ) in raw_chunks:
     chunk = PackedChunk(
@@ -1129,6 +1228,8 @@ def pack_chunks_with_bins_fast(
         ),
         num_real_segments=tuple(len(b_idxs) for b_idxs in bin_indices),
         routed_experts=routed,
+        old_topk_token_ids=topk_ids,
+        old_topk_logps=topk_logps,
     )
     out.append((chunk, bin_indices))
   return out, leftover_indices
@@ -1183,6 +1284,8 @@ def pack_core(
         pad_align=resolved_pad_align,
     )
     return [chunk for chunk, _ in chunks_with_bins]
+
+  topk_width(items)
 
   chunks = []
   remaining = list(items)

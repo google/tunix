@@ -1710,6 +1710,16 @@ class AttentionTest(parameterized.TestCase):
       self.assertEqual(
           attention_lib._tokamax_splash_libs(), (fake_kernel, fake_mask)
       )
+    real_import = __import__
+
+    def _raise_missing_tokamax(name, *args, **kwargs):
+      if name.startswith('tokamax'):
+        raise ModuleNotFoundError("No module named 'tokamax'", name='tokamax')
+      return real_import(name, *args, **kwargs)
+
+    with mock.patch('builtins.__import__', side_effect=_raise_missing_tokamax):
+      with self.assertRaisesRegex(ImportError, 'pip install tokamax'):
+        attention_lib._tokamax_splash_libs()
     with mock.patch.dict(
         'sys.modules',
         {
@@ -1717,7 +1727,33 @@ class AttentionTest(parameterized.TestCase):
             'tokamax._src.ops.experimental.tpu.splash_attention': None,
         },
     ):
-      with self.assertRaisesRegex(ImportError, 'tokamax'):
+      with self.assertRaisesRegex(ImportError, 'pip install tokamax'):
+        attention_lib._tokamax_splash_libs()
+
+    def _raise_transitive_primary(name, *args, **kwargs):
+      if name == 'tokamax._src.ops.splash_attention':
+        raise ModuleNotFoundError('missing dep', name='unrelated_dep')
+      return real_import(name, *args, **kwargs)
+
+    with mock.patch(
+        'builtins.__import__', side_effect=_raise_transitive_primary
+    ):
+      with self.assertRaisesRegex(ModuleNotFoundError, 'missing dep'):
+        attention_lib._tokamax_splash_libs()
+
+    def _raise_transitive_fallback(name, *args, **kwargs):
+      if name == 'tokamax._src.ops.splash_attention':
+        raise ModuleNotFoundError(
+            'no splash', name='tokamax._src.ops.splash_attention'
+        )
+      if name == 'tokamax._src.ops.experimental.tpu.splash_attention':
+        raise ModuleNotFoundError('missing fallback dep', name='unrelated_dep')
+      return real_import(name, *args, **kwargs)
+
+    with mock.patch(
+        'builtins.__import__', side_effect=_raise_transitive_fallback
+    ):
+      with self.assertRaisesRegex(ModuleNotFoundError, 'missing fallback dep'):
         attention_lib._tokamax_splash_libs()
 
 

@@ -1,8 +1,12 @@
 """SQL-backed implementation for Trajectory Store."""
 
+from __future__ import annotations
+
 import collections
 from collections.abc import Callable, Collection, Mapping, Sequence
+import dataclasses
 import datetime
+import json
 import threading
 from typing import Any, ClassVar, Final, TypeVar
 
@@ -14,6 +18,7 @@ from tunix.trajectory import async_writer
 from tunix.trajectory import base_store as store
 from tunix.trajectory import db_engine
 from tunix.trajectory import schema
+from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import trajectory as trajectory_lib
 
 MetadataT = TypeVar("MetadataT", bound=trajectory_lib.TrajectoryMetadata)
@@ -32,6 +37,27 @@ _MAX_CACHED_TRAJECTORIES: Final[int] = 4_096
 # Process-local lock serializing concurrent schema initialization across threads
 # within a single process (e.g. shared SQLite StaticPool engines).
 _SCHEMA_INIT_LOCK: Final[threading.Lock] = threading.Lock()
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _MetricsUpsert:
+  """Pending trajectory metrics row awaiting dialect-specific upsert."""
+
+  run_id: str
+  trajectory_id: str
+  metrics: trajectory_lib.TrajectoryMetrics
+  created_at: datetime.datetime
+  updated_at: datetime.datetime
+
+  def to_row(self) -> dict[str, Any]:
+    """Returns a SQL row dict with a pre-serialized RFC 8259 JSON payload."""
+    return {
+        "run_id": self.run_id,
+        "trajectory_id": self.trajectory_id,
+        "payload": db_engine.RawJson(self.metrics.model_dump_json()),
+        "created_at": self.created_at,
+        "updated_at": self.updated_at,
+    }
 
 # Deterministic 64-bit signed integer key for PostgreSQL `pg_advisory_xact_lock`
 # during cold-start schema DDL initialization (derived from SHA-256 of
@@ -106,6 +132,11 @@ def _build_postgres_metrics_merge_payload(
   )
 
 
+def _json_text(column: sa.Column[Any]) -> sa.Label[str]:
+  """Casts a JSON column to raw SQL text labeled with its column name."""
+  return sa.cast(column, sa.Text).label(column.name)
+
+
 class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
   """Asynchronously writes trajectory metadata, step, and metrics records.
 
@@ -119,24 +150,27 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
     3. Post-Commit Run & Trajectory Metadata Caching:
        Caches committed `run_id -> agent_name` registrations in
        `_run_agent_by_id` and a bounded post-commit `OrderedDict` LRU cache of
-       committed `metadata_payload` dicts in `_trajectories_by_run`, evicting
-       the oldest 50% LRU chunk when capacity is reached to eliminate redundant
+       committed `RawJson` payloads in `_trajectories_by_run`, evicting the
+       oldest 50% LRU chunk when capacity is reached to eliminate redundant
        database roundtrips and PostgreSQL MVCC/index bloat.
     4. Unified 3-Stage Transactional Pipeline (Single Task & Multi-Row Batch):
-       Both single-task steady-state writes (`_process_task`) and contention
-       batches (`_process_batch`) execute `_execute_batch_transaction`:
+       Both `_process_batch` (steady-state and multi-row batches) and
+       `_process_task` (per-task fallback replay) execute
+       `_execute_batch_transaction`:
          a. In-memory normalization and cache filtering per table.
          b. Foreign-key-ordered multi-row `INSERT ... ON CONFLICT` statements
             inside a single transaction (`runs` -> `trajectories` -> `steps`
             and `trajectory_metrics`).
          c. Post-commit cache updates once the transaction commits.
-       Non-batchable bulk errors fall back to `super()._process_batch` to
-       isolate the failing task and persist the remaining valid tasks.
+       Non-retryable bulk errors fall back to per-task replay in
+       `AsyncWriter._try_process_batch` to isolate the failing task and persist
+       the remaining valid tasks.
     5. Best-Effort Fault Tolerance:
-       Persistence errors (transient database disconnections, lock timeouts)
-       are logged with full traceback via `_log_task_error` (or at the batch
-       level when a bulk contention error aborts a batch) and suppressed to
-       prevent crashing training loops.
+       Retryable persistence errors (transient database disconnections, lock
+       timeouts) step up `_batch_wait_s` and route unpersisted tasks to
+       `_on_batch_failed`. Non-retryable task errors are logged via
+       `_log_task_error`. All errors are suppressed to prevent crashing training
+       loops.
     6. Caller-Owned Status:
        Trajectory status is only ever reported by the caller. This writer never
        infers one; a row it creates starts at UNKNOWN, and a write that states
@@ -150,6 +184,8 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
       batching: async_writer.BatchConfig | None = None,
       copy_step: bool = False,
       exclude_step_arrays: Collection[str] = (),
+      backend: str = "sql",
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ):
     """Initializes _AsyncSqlWriter without starting the background worker.
 
@@ -162,8 +198,10 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
         multi-row SQL transactions.
       copy_step: If True, deep copies step objects before enqueuing. Defaults to
         False (zero-copy step handover) to avoid synchronous GIL contention.
-      exclude_step_arrays: Step array fields dropped before queueing step
-        writes (see `AsyncWriter`).
+      exclude_step_arrays: Step array fields dropped before queueing step writes
+        (see `AsyncWriter`).
+      backend: Backend label forwarded to the telemetry factory.
+      telemetry: Optional explicit `StoreTelemetry` adapter.
 
     Raises:
       ValueError: If the engine uses an unsupported database dialect, or if
@@ -175,6 +213,8 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
         batching=batching,
         copy_step=copy_step,
         exclude_step_arrays=exclude_step_arrays,
+        backend=backend,
+        telemetry=telemetry,
     )
     if max_cached_trajectories < 0:
       raise ValueError("max_cached_trajectories must be non-negative.")
@@ -183,11 +223,11 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
     # Post-commit cache mapping committed run_id -> agent_name (empty until
     # non-empty metadata arrives) to skip repeat `runs` upserts.
     self._run_agent_by_id: dict[str, str] = {}
-    # Bounded post-commit LRU cache of {trajectory_id: metadata_payload} per
+    # Bounded post-commit LRU cache of {trajectory_id: RawJson} per
     # run to skip repeat `trajectories` upserts.
     self._max_cached_trajectories = max_cached_trajectories
     self._trajectories_by_run: dict[
-        str, collections.OrderedDict[str, dict[str, Any]]
+        str, collections.OrderedDict[str, db_engine.RawJson]
     ] = {}
 
     # Dialect-specific insert statement constructor for ON CONFLICT DO UPDATE.
@@ -280,7 +320,7 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
       self,
       run_id: str,
       traj_id: str,
-      metadata_payload: dict[str, Any],
+      metadata_payload: db_engine.RawJson,
   ) -> None:
     """Caches a committed trajectory metadata payload in the per-run LRU cache.
 
@@ -291,7 +331,7 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
     Args:
       run_id: Committed run identifier.
       traj_id: Committed trajectory identifier.
-      metadata_payload: Serialized JSON-compatible trajectory metadata dict.
+      metadata_payload: Pre-serialized JSON trajectory metadata payload.
     """
     if self._max_cached_trajectories <= 0:
       return
@@ -309,39 +349,24 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
     metadata_by_traj[traj_id] = metadata_payload
     metadata_by_traj.move_to_end(traj_id)
 
-  def _should_batch_on_error(self, exc: BaseException) -> bool:
-    """Returns True for database lock contention or pool timeout errors."""
-    return isinstance(
+  def _is_retryable_error(self, exc: BaseException) -> bool:
+    """Returns True for transient SQL connection, lock, or timeout errors."""
+    if isinstance(
         exc,
         (
             sa.exc.OperationalError,
             sa.exc.TimeoutError,
+            sa.exc.DisconnectionError,
         ),
-    )
+    ):
+      return True
+    if isinstance(exc, sa.exc.DBAPIError) and exc.connection_invalidated:
+      return True
+    return super()._is_retryable_error(exc)
 
   def _process_batch(self, tasks: Sequence[async_writer.WriteTask]) -> None:
-    """Upserts a batch in one transaction, falling back per task on data error."""
-    if len(tasks) <= 1:
-      super()._process_batch(tasks)
-      return
-
-    try:
-      self._execute_batch_transaction(tasks)
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-      if self._should_batch_on_error(exc):
-        raise
-      logging.warning(
-          "%s bulk transaction failed for %d tasks; falling back to per-task"
-          " replay.",
-          self._thread_name,
-          len(tasks),
-          exc_info=True,
-      )
-    else:
-      self._decrease_batch_wait()
-      return
-
-    super()._process_batch(tasks)
+    """Upserts a batch in one transaction; AsyncWriter handles failure routing."""
+    self._execute_batch_transaction(tasks)
 
   def _process_task(self, task: async_writer.WriteTask) -> None:
     """Persists a single write task through the unified transaction pipeline."""
@@ -377,7 +402,7 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
           async_writer.TrajectoryBatch[async_writer.WriteTask]
       ],
       now_dt: datetime.datetime,
-  ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+  ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], db_engine.RawJson]]:
     """Returns deduplicated trajectory rows and post-commit cache entries."""
     latest_status_by_key: dict[tuple[str, str], str] = {}
     for task in tasks:
@@ -390,7 +415,7 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
         latest_status_by_key[(task.run_id, task.trajectory_id)] = status
 
     trajectory_rows: list[dict[str, Any]] = []
-    committed_metadata_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    committed_metadata_by_key: dict[tuple[str, str], db_engine.RawJson] = {}
     for batch in trajectory_batches:
       meta_task = batch.latest_metadata_task
       if (
@@ -400,8 +425,8 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
       ):
         continue
       traj_key = (batch.run_id, batch.trajectory_id)
-      metadata_payload = meta_task.metadata.model_dump(
-          mode="json", exclude_none=True
+      metadata_payload = db_engine.RawJson(
+          meta_task.metadata.model_dump_json(exclude_none=True)
       )
       committed_metadata_by_key[traj_key] = metadata_payload
       resolved_status = latest_status_by_key.get(
@@ -430,10 +455,10 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
           async_writer.TrajectoryBatch[async_writer.WriteTask]
       ],
       now_dt: datetime.datetime,
-  ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Returns deduplicated step and metrics row dicts across trajectories."""
+  ) -> tuple[list[dict[str, Any]], list[_MetricsUpsert]]:
+    """Returns deduplicated step row dicts and pending metrics upserts."""
     step_rows: list[dict[str, Any]] = []
-    metrics_rows: list[dict[str, Any]] = []
+    metrics_rows: list[_MetricsUpsert] = []
     for batch in trajectory_batches:
       if batch.run_id is None:
         continue
@@ -447,7 +472,9 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
             "run_id": batch.run_id,
             "trajectory_id": batch.trajectory_id,
             "step_id": step.step_id,
-            "payload": step.model_dump(mode="json", exclude_none=True),
+            "payload": db_engine.RawJson(
+                step.model_dump_json(exclude_none=True)
+            ),
             "created_at": _to_utc_timestamp(step.timestamp),
         })
       merged_metrics_task = batch.merged_queued_metrics_task
@@ -455,13 +482,15 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
           merged_metrics_task is not None
           and merged_metrics_task.metrics is not None
       ):
-        metrics_rows.append({
-            "run_id": batch.run_id,
-            "trajectory_id": batch.trajectory_id,
-            "payload": merged_metrics_task.metrics.model_dump(mode="json"),
-            "created_at": now_dt,
-            "updated_at": now_dt,
-        })
+        metrics_rows.append(
+            _MetricsUpsert(
+                run_id=batch.run_id,
+                trajectory_id=batch.trajectory_id,
+                metrics=merged_metrics_task.metrics,
+                created_at=now_dt,
+                updated_at=now_dt,
+            )
+        )
     return step_rows, metrics_rows
 
   def _execute_batch_transaction(
@@ -576,12 +605,12 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
   def _upsert_metrics_rows(
       self,
       conn: sa.Connection,
-      metrics_rows: Sequence[dict[str, Any]],
+      metrics_rows: Sequence[_MetricsUpsert],
       now_dt: datetime.datetime,
   ) -> None:
     """Upserts trajectory metrics rows with shallow top-level `extra` merge."""
     insert_only_rows = [
-        row for row in metrics_rows if row["payload"]["extra"] is None
+        item.to_row() for item in metrics_rows if item.metrics.extra is None
     ]
     if insert_only_rows:
       conn.execute(
@@ -590,16 +619,16 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
           .on_conflict_do_nothing(index_elements=["run_id", "trajectory_id"])
       )
 
-    merge_rows = [
-        row for row in metrics_rows if row["payload"]["extra"] is not None
+    merge_items = [
+        item for item in metrics_rows if item.metrics.extra is not None
     ]
-    if not merge_rows:
+    if not merge_items:
       return
 
     if self._engine.dialect.name == db_engine.Dialect.POSTGRESQL:
       metrics_insert = postgresql.insert(
           schema.TRAJECTORY_METRICS_TABLE
-      ).values(merge_rows)
+      ).values([item.to_row() for item in merge_items])
       stored_payload = schema.TRAJECTORY_METRICS_TABLE.c.payload
       merged_payload = _build_postgres_metrics_merge_payload(metrics_insert)
       conn.execute(
@@ -614,16 +643,17 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
       )
       return
 
-    for row in merge_rows:
-      self._upsert_sqlite_metrics_row(conn, row, now_dt)
+    for item in merge_items:
+      self._upsert_sqlite_metrics_row(conn, item, now_dt)
 
   def _upsert_sqlite_metrics_row(
       self,
       conn: sa.Connection,
-      row: Mapping[str, Any],
+      item: _MetricsUpsert,
       now_dt: datetime.datetime,
   ) -> None:
     """Upserts one SQLite trajectory metrics row with non-None `extra`."""
+    row = item.to_row()
     insert_result = conn.execute(
         self._insert_fn(schema.TRAJECTORY_METRICS_TABLE)
         .values(**row)
@@ -632,27 +662,32 @@ class _AsyncSqlWriter(async_writer.AsyncWriter[async_writer.WriteTask]):
     if insert_result.rowcount:
       return
 
-    run_id = row["run_id"]
-    traj_id = row["trajectory_id"]
-    metrics_payload = row["payload"]
     existing_payload = conn.execute(
         sa.select(schema.TRAJECTORY_METRICS_TABLE.c.payload).where(
-            schema.TRAJECTORY_METRICS_TABLE.c.run_id == run_id,
-            schema.TRAJECTORY_METRICS_TABLE.c.trajectory_id == traj_id,
+            schema.TRAJECTORY_METRICS_TABLE.c.run_id == item.run_id,
+            schema.TRAJECTORY_METRICS_TABLE.c.trajectory_id
+            == item.trajectory_id,
         )
     ).scalar_one()
     existing_extra = existing_payload["extra"]
-    merged_extra = {**(existing_extra or {}), **metrics_payload["extra"]}
+    incoming_extra = json.loads(row["payload"].text)["extra"]
+    merged_extra = {**(existing_extra or {}), **incoming_extra}
     if merged_extra == existing_extra:
       return
+    merged_payload = db_engine.RawJson(
+        item.metrics.model_copy(
+            update={"extra": merged_extra}
+        ).model_dump_json()
+    )
     conn.execute(
         sa.update(schema.TRAJECTORY_METRICS_TABLE)
         .where(
-            schema.TRAJECTORY_METRICS_TABLE.c.run_id == run_id,
-            schema.TRAJECTORY_METRICS_TABLE.c.trajectory_id == traj_id,
+            schema.TRAJECTORY_METRICS_TABLE.c.run_id == item.run_id,
+            schema.TRAJECTORY_METRICS_TABLE.c.trajectory_id
+            == item.trajectory_id,
         )
         .values(
-            payload={**metrics_payload, "extra": merged_extra},
+            payload=merged_payload,
             updated_at=now_dt,
         )
     )
@@ -716,6 +751,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       batching: async_writer.BatchConfig | None = None,
       copy_step: bool = False,
       exclude_step_arrays: Collection[str] = (),
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ) -> None:
     """Initializes SqlTrajectoryStore.
 
@@ -738,9 +774,11 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       exclude_step_arrays: Heavy step array fields to drop before steps are
         queued and written, e.g. `("assistant_tokens", "logprobs")` for
         observability-only runs. Names must be declared in
-        `EXCLUDABLE_ARRAY_FIELDS` by the step classes of the bound metadata
-        type (checked on the first write, or at startup via a schema-bound
+        `EXCLUDABLE_ARRAY_FIELDS` by the step classes of the bound metadata type
+        (checked on the first write, or at startup via a schema-bound
         `from_config`). Defaults to keeping all arrays.
+      telemetry: Optional `StoreTelemetry` adapter; when None, uses the
+        process-wide factory registered via `telemetry.set_telemetry_factory`.
 
     Raises:
       ValueError: If `run_id` or `db_url` is empty, None, or whitespace, or if
@@ -761,6 +799,8 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
           batching=batching,
           copy_step=copy_step,
           exclude_step_arrays=exclude_step_arrays,
+          backend=self.BACKEND,
+          telemetry=telemetry,
       )
     except Exception:
       self._engine_handle.release()
@@ -899,6 +939,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
     """Returns the configured run identifier."""
     return self._run_id
 
+  @telemetry_lib.timed_store_call("enqueue")
   def add_step(
       self,
       step: trajectory_lib.Step,
@@ -932,6 +973,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
         run_id=self._run_id, metadata=metadata, step=step
     )
 
+  @telemetry_lib.timed_store_call("enqueue")
   def update_metadata(
       self,
       metadata: MetadataT,
@@ -961,6 +1003,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
         run_id=self._run_id, metadata=metadata, step=None
     )
 
+  @telemetry_lib.timed_store_call("enqueue")
   def update_metrics(
       self,
       trajectory_id: str,
@@ -1015,6 +1058,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
     finally:
       self._engine_handle.release()
 
+  @telemetry_lib.timed_store_call("read")
   def get_trajectories_metadata(
       self,
       trajectory_ids: Sequence[str] | None = None,
@@ -1044,7 +1088,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       statement = (
           sa.select(
               schema.TRAJECTORIES_TABLE.c.trajectory_id,
-              schema.TRAJECTORIES_TABLE.c.trajectory_metadata,
+              _json_text(schema.TRAJECTORIES_TABLE.c.trajectory_metadata),
           )
           .where(schema.TRAJECTORIES_TABLE.c.run_id == self._run_id)
           .order_by(
@@ -1065,7 +1109,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
 
     statement = sa.select(
         schema.TRAJECTORIES_TABLE.c.trajectory_id,
-        schema.TRAJECTORIES_TABLE.c.trajectory_metadata,
+        _json_text(schema.TRAJECTORIES_TABLE.c.trajectory_metadata),
     ).where(
         schema.TRAJECTORIES_TABLE.c.run_id == self._run_id,
         schema.TRAJECTORIES_TABLE.c.trajectory_id.in_(trajectory_ids),
@@ -1085,6 +1129,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       ordered_metadata[trajectory_id] = metadata_by_trajectory_id[trajectory_id]
     return ordered_metadata
 
+  @telemetry_lib.timed_store_call("read")
   def get_trajectories(
       self,
       trajectory_ids: Sequence[str],
@@ -1119,7 +1164,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
 
     metadata_statement = sa.select(
         schema.TRAJECTORIES_TABLE.c.trajectory_id,
-        schema.TRAJECTORIES_TABLE.c.trajectory_metadata,
+        _json_text(schema.TRAJECTORIES_TABLE.c.trajectory_metadata),
     ).where(
         schema.TRAJECTORIES_TABLE.c.run_id == self._run_id,
         schema.TRAJECTORIES_TABLE.c.trajectory_id.in_(trajectory_ids),
@@ -1127,7 +1172,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
     steps_statement = (
         sa.select(
             schema.STEPS_TABLE.c.trajectory_id,
-            schema.STEPS_TABLE.c.payload,
+            _json_text(schema.STEPS_TABLE.c.payload),
         )
         .where(
             schema.STEPS_TABLE.c.run_id == self._run_id,
@@ -1141,12 +1186,12 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
 
     with self._engine.connect() as conn:
       metadata_rows = conn.execute(metadata_statement)
-      metadata_by_trajectory_id = {
+      metadata_by_trajectory_id: dict[str, str] = {
           trajectory_id: payload for trajectory_id, payload in metadata_rows
       }
       step_rows = conn.execute(steps_statement)
-      steps_by_trajectory_id: dict[str, list[dict[str, Any]]] = (
-          collections.defaultdict(list)
+      steps_by_trajectory_id: dict[str, list[str]] = collections.defaultdict(
+          list
       )
       for trajectory_id, payload in step_rows:
         steps_by_trajectory_id[trajectory_id].append(payload)
@@ -1160,7 +1205,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       meta = self._load_metadata(metadata_by_trajectory_id[trajectory_id])
       steps, is_incomplete = store.parse_raw_steps(
           steps_by_trajectory_id.get(trajectory_id, ()),
-          trajectory_lib.Step.model_validate,
+          trajectory_lib.Step.model_validate_json,
           strict=strict,
           trajectory_id=trajectory_id,
       )
@@ -1172,6 +1217,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
 
     return trajectories
 
+  @telemetry_lib.timed_store_call("read")
   def get_trajectories_metrics(
       self, trajectory_ids: Sequence[str] | None = None
   ) -> dict[str, trajectory_lib.TrajectoryMetrics]:
@@ -1194,7 +1240,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       statement = (
           sa.select(
               schema.TRAJECTORY_METRICS_TABLE.c.trajectory_id,
-              schema.TRAJECTORY_METRICS_TABLE.c.payload,
+              _json_text(schema.TRAJECTORY_METRICS_TABLE.c.payload),
           )
           .where(schema.TRAJECTORY_METRICS_TABLE.c.run_id == self._run_id)
           .order_by(
@@ -1204,8 +1250,10 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       )
       with self._engine.connect() as conn:
         return {
-            row.trajectory_id: trajectory_lib.TrajectoryMetrics.model_validate(
-                row.payload
+            row.trajectory_id: (
+                trajectory_lib.TrajectoryMetrics.model_validate_json(
+                    row.payload
+                )
             )
             for row in conn.execute(statement)
         }
@@ -1215,15 +1263,15 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
 
     statement = sa.select(
         schema.TRAJECTORY_METRICS_TABLE.c.trajectory_id,
-        schema.TRAJECTORY_METRICS_TABLE.c.payload,
+        _json_text(schema.TRAJECTORY_METRICS_TABLE.c.payload),
     ).where(
         schema.TRAJECTORY_METRICS_TABLE.c.run_id == self._run_id,
         schema.TRAJECTORY_METRICS_TABLE.c.trajectory_id.in_(trajectory_ids),
     )
     with self._engine.connect() as conn:
       metrics_by_id = {
-          row.trajectory_id: trajectory_lib.TrajectoryMetrics.model_validate(
-              row.payload
+          row.trajectory_id: (
+              trajectory_lib.TrajectoryMetrics.model_validate_json(row.payload)
           )
           for row in conn.execute(statement)
       }
@@ -1235,7 +1283,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       result[trajectory_id] = metrics_by_id[trajectory_id]
     return result
 
-  def _load_metadata(self, payload: dict[str, Any]) -> MetadataT:
-    """Rehydrates a stored base-ATIF metadata payload."""
-    base_meta = trajectory_lib.TrajectoryMetadata.model_validate(payload)
+  def _load_metadata(self, payload: str) -> MetadataT:
+    """Rehydrates a stored base-ATIF metadata JSON payload."""
+    base_meta = trajectory_lib.TrajectoryMetadata.model_validate_json(payload)
     return self._rehydrate_metadata(base_meta)

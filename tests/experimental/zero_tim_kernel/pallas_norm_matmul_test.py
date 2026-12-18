@@ -279,7 +279,12 @@ class NormMatmulTest(parameterized.TestCase):
         jnp.concatenate(got_decode, axis=1), want_decode
     )
     want_bk128 = _two_kernel_chain(
-        x[:8], gamma, jnp.concatenate(ys, axis=1), block_m=8, block_k=128
+        x[:8],
+        gamma,
+        jnp.concatenate(ys, axis=1),
+        block_m=8,
+        block_k=128,
+        dot_k=128,
     )
     got_bk128 = pallas_norm_matmul.norm_matmul_parts(
         x[:8],

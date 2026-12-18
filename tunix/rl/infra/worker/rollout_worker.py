@@ -293,7 +293,6 @@ class RolloutWorker(abstract_worker.Worker):
     self._ensure_initialized()
     try:
       await self.sampler.start()
-      await self.manager.bind_weight_sync()
       self._jax_cache_syncer.sync(wait=False)
       return self._response(started=True)
     except Exception:
@@ -374,6 +373,11 @@ class RolloutWorker(abstract_worker.Worker):
     """Returns rollout-side target-state skeleton for trainer-side conversion."""
     self._ensure_initialized()
     return self.manager.get_target_state()
+
+  async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
+    """Returns rollout-side per-weight mesh shapes for trainer ICI alignment."""
+    self._ensure_initialized()
+    return await self.manager.get_weight_mesh_shapes()
 
   def _stamp_worker_lineage(
       self,
@@ -649,9 +653,16 @@ class RolloutWorker(abstract_worker.Worker):
     """Returns current RolloutWorker staging telemetry metrics."""
     return self._staging_buffer.metrics()
 
-  async def bind_weight_sync(self, **kwargs) -> Any:
+  async def bind_weight_sync(
+      self,
+      *,
+      delta_layers: Mapping[str, Mapping[str, object]] | None = None,
+      **kwargs: Any,
+  ) -> Any:
     """Binds the destination-side transport via the manager."""
     self._ensure_initialized()
+    if delta_layers is not None:
+      kwargs["delta_layers"] = delta_layers
     return await self.manager.bind_weight_sync(**kwargs)
 
   async def get_weight_sync_metadata(self, **kwargs) -> Any:

@@ -3069,5 +3069,378 @@ class OtelEventLogsTest(CoordinatorTestBase):
     mock_span.assert_not_called()
 
 
+class _AlignableSource(FakeSource):
+  """FakeSource with `set_rollout_mesh_shapes` recording calls and ordering."""
+
+  def __init__(
+      self,
+      worker_id: str,
+      wire: Wire,
+      log: list[str],
+      *,
+      configured: bool = True,
+      side_effect: Exception | None = None,
+      align_delay_s: float = 0.0,
+      instance_id: str = "src-inst-0",
+  ):
+    super().__init__(worker_id, wire, log)
+    self._info = datatypes.WorkerInfo(
+        worker_id=worker_id,
+        roles=frozenset({datatypes.Role.ACTOR.value}),
+        instance_id=instance_id,
+    )
+    self._configured = configured
+    self._side_effect = side_effect
+    self._align_delay_s = align_delay_s
+    self.align_calls: list[dict[str, Any]] = []
+
+  async def set_rollout_mesh_shapes(self, **kwargs: Any) -> datatypes.Response:
+    if self._align_delay_s:
+      await asyncio.sleep(self._align_delay_s)
+    self._log.append(f"{self._info.worker_id}:align")
+    if self._side_effect is not None:
+      raise self._side_effect
+    self.align_calls.append(dict(kwargs))
+    return datatypes.Response(
+        metadata={"rollout_mesh_shapes_configured": self._configured}
+    )
+
+
+class _MeshShapesDestination(FakeDestination):
+  """FakeDestination exposing `get_weight_mesh_shapes`."""
+
+  def __init__(
+      self,
+      worker_id: str,
+      log: list[str],
+      *,
+      mesh_shapes: Mapping[str, list[int]] | None = None,
+      side_effect: Exception | None = None,
+      delay_s: float = 0.0,
+  ):
+    super().__init__(worker_id, log)
+    self._mesh_shapes = mesh_shapes
+    self._side_effect = side_effect
+    self._delay_s = delay_s
+    self.mesh_shape_calls = 0
+
+  async def get_weight_mesh_shapes(self) -> Mapping[str, list[int]] | None:
+    if self._delay_s:
+      await asyncio.sleep(self._delay_s)
+    self.mesh_shape_calls += 1
+    self._log.append(f"{self._info.worker_id}:mesh_shapes")
+    if self._side_effect is not None:
+      raise self._side_effect
+    return self._mesh_shapes
+
+
+class RolloutMeshShapesAlignmentTest(CoordinatorTestBase):
+  """Tests trainer-to-rollout ICI sharding alignment in WeightSyncCoordinator."""
+
+  def _make_aligned(
+      self,
+      *destinations: FakeDestination,
+      sources: Sequence[FakeSource],
+      align: bool = True,
+      replicate_max_bytes: int | None = None,
+  ) -> weight_sync_coordinator.WeightSyncCoordinator:
+    self.make(*destinations, sources=list(sources))
+    self.coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=self.registry,
+        handler=self.handler,
+        controller_id="test-controller",
+        timeouts=FAST_TIMEOUTS,
+        align_trainer_sharding_to_rollout=align,
+        align_trainer_replicate_max_bytes=replicate_max_bytes,
+    )
+    return self.coordinator
+
+  def test_disabled_by_default_makes_no_mesh_shape_rpcs(self):
+    src = _AlignableSource("trainer", Wire(), [])
+    dst = _MeshShapesDestination("s1", [], mesh_shapes={"w": [8, 1]})
+    self._make_aligned(dst, sources=[src], align=False)
+
+    self.assertFalse(self.coordinator.align_trainer_sharding_to_rollout)
+    self.assertIsNone(self.coordinator.align_trainer_replicate_max_bytes)
+    res = self.sync(policy_version=1)
+    self.assertIs(res.state, RoundState.COMMITTED)
+    self.assertEqual(dst.mesh_shape_calls, 0)
+    self.assertEmpty(src.align_calls)
+
+  def test_aligns_all_sources_once_before_prepare_and_realigns_on_restart(self):
+    shapes = {"decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1]}
+    src0 = _AlignableSource("trainer-0", Wire(), [], instance_id="t0-a")
+    src1 = _AlignableSource("trainer-1", Wire(), [], instance_id="t1-a")
+    dst0 = _MeshShapesDestination("s0", [], mesh_shapes=shapes)
+    dst1 = _MeshShapesDestination("s1", [], mesh_shapes=shapes)
+    self._make_aligned(dst0, dst1, sources=[src0, src1], align=True)
+
+    # Round 0: queries all destinations, pushes to all sources (omitting
+    # replicate_max_bytes when None) before prepare_weight_sync.
+    self.assertIs(self.sync(policy_version=1).state, RoundState.COMMITTED)
+    self.assertEqual(dst0.mesh_shape_calls, 1)
+    self.assertEqual(dst1.mesh_shape_calls, 1)
+    self.assertEqual(src0.align_calls, [{"mesh_shapes": shapes}])
+    self.assertEqual(src1.align_calls, [{"mesh_shapes": shapes}])
+    self.assertLess(
+        self.log.index("trainer-0:align"), self.log.index("trainer-0:prepare")
+    )
+    self.assertLess(
+        self.log.index("s0:mesh_shapes"), self.log.index("trainer-0:align")
+    )
+
+    # Round 1: already aligned -> no extra RPCs.
+    self.assertIs(self.sync(policy_version=2).state, RoundState.COMMITTED)
+    self.assertEqual(dst0.mesh_shape_calls, 1)
+    self.assertEqual(dst1.mesh_shape_calls, 1)
+    self.assertLen(src0.align_calls, 1)
+
+    # Replacing trainer-0 with a new incarnation re-aligns only trainer-0.
+    src0_new = _AlignableSource(
+        "trainer-0", self.wire, self.log, instance_id="t0-b"
+    )
+    self.registry.unregister("trainer-0")
+    self.registry.register(src0_new)
+    worker_registry_testing.set_status(
+        self.registry, "trainer-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertIs(self.sync(policy_version=3).state, RoundState.COMMITTED)
+    self.assertEqual(dst0.mesh_shape_calls, 2)
+    self.assertEqual(src0_new.align_calls, [{"mesh_shapes": shapes}])
+    self.assertLen(src1.align_calls, 1)
+
+    # reset_after_recovery() clears alignment cache so all sources re-align.
+    self.coordinator.reset_after_recovery()
+    self.assertIs(self.sync(policy_version=4).state, RoundState.COMMITTED)
+    self.assertLen(src0_new.align_calls, 2)
+    self.assertLen(src1.align_calls, 2)
+
+  def test_forwards_explicit_replicate_max_bytes_including_zero(self):
+    for threshold in (0, 4 * 1024 * 1024):
+      with self.subTest(threshold=threshold):
+        src = _AlignableSource("trainer", Wire(), [])
+        dst = _MeshShapesDestination("s1", [], mesh_shapes={"w": [4, 2]})
+        self._make_aligned(
+            dst, sources=[src], align=True, replicate_max_bytes=threshold
+        )
+        self.assertIs(self.sync(policy_version=1).state, RoundState.COMMITTED)
+        self.assertEqual(
+            src.align_calls,
+            [{"mesh_shapes": {"w": [4, 2]}, "replicate_max_bytes": threshold}],
+        )
+
+  def test_conflicting_destination_shapes_fail_before_consuming_round(self):
+    for pair in (
+        ({"w": [4, 2]}, {"w": [2, 4]}),
+        ({"w": [4, 2]}, None),
+        (None, {"w": [4, 2]}),
+    ):
+      with self.subTest(pair=pair):
+        src = _AlignableSource("trainer", Wire(), [])
+        dst0 = _MeshShapesDestination("s0", [], mesh_shapes=pair[0])
+        dst1 = _MeshShapesDestination("s1", [], mesh_shapes=pair[1])
+        self._make_aligned(dst0, dst1, sources=[src], align=True)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "conflicting weight mesh shapes"
+        ):
+          self.sync(policy_version=1)
+        self.assertEqual(self.coordinator.round_index, 0)
+        self.assertEqual(src.prepare_calls, 0)
+        self.assertEqual(src.release_calls, 0)
+        self.assertEmpty(src.align_calls)
+
+  def test_unsupported_workers_warn_once_and_mark_sources_handled(self):
+    # 1. All destinations return None -> warns once, round 2 skips query.
+    src_empty = _AlignableSource("trainer", Wire(), [])
+    dst_empty = _MeshShapesDestination("s1", [], mesh_shapes=None)
+    self._make_aligned(dst_empty, sources=[src_empty], align=True)
+    with self.assertLogs(level="WARNING") as logs:
+      self.assertIs(self.sync(policy_version=1).state, RoundState.COMMITTED)
+    self.assertIn("no weight mesh shapes", "\n".join(logs.output))
+    self.assertEmpty(src_empty.align_calls)
+    self.assertIs(self.sync(policy_version=2).state, RoundState.COMMITTED)
+    self.assertEqual(dst_empty.mesh_shape_calls, 1)
+
+    # 2. Missing rollout RPC (plain FakeDestination without method triggers
+    # real RemoteExecutionServer RemoteCallError) warns once and marks handled.
+    src_no_dst_rpc = _AlignableSource("trainer", Wire(), [])
+    dst_no_rpc = FakeDestination("s1", [])
+    self._make_aligned(dst_no_rpc, sources=[src_no_dst_rpc], align=True)
+    with self.assertLogs(level="WARNING") as logs:
+      self.assertIs(self.sync(policy_version=1).state, RoundState.COMMITTED)
+    self.assertIn("get_weight_mesh_shapes", "\n".join(logs.output))
+    self.assertEmpty(src_no_dst_rpc.align_calls)
+    with self.assertNoLogs(level="WARNING"):
+      self.assertIs(self.sync(policy_version=2).state, RoundState.COMMITTED)
+
+    # 3. Missing trainer RPC (plain FakeSource triggers real RemoteCallError)
+    # and rollout_mesh_shapes_configured=False warn once and mark handled.
+    for src, pattern in (
+        (FakeSource("trainer", Wire(), []), "set_rollout_mesh_shapes"),
+        (
+            _AlignableSource("trainer", Wire(), [], configured=False),
+            "does not support rollout mesh shape alignment",
+        ),
+    ):
+      with self.subTest(pattern=pattern, src_type=type(src).__name__):
+        dst = _MeshShapesDestination("s1", [], mesh_shapes={"w": [4, 2]})
+        self._make_aligned(dst, sources=[src], align=True)
+        with self.assertLogs(level="WARNING") as logs:
+          self.assertIs(self.sync(policy_version=1).state, RoundState.COMMITTED)
+        self.assertIn(pattern, "\n".join(logs.output))
+        self.assertEqual(dst.mesh_shape_calls, 1)
+        self.assertIs(self.sync(policy_version=2).state, RoundState.COMMITTED)
+        self.assertEqual(dst.mesh_shape_calls, 1)
+
+    # 4. Direct AttributeError from a custom handle missing the method also
+    # degrades cleanly, while unrelated AttributeError is rejected.
+    self.assertTrue(
+        weight_sync_coordinator._is_missing_rpc_error(  # pylint: disable=protected-access
+            AttributeError(
+                "'LegacyWorker' object has no attribute"
+                " 'get_weight_mesh_shapes'"
+            ),
+            "get_weight_mesh_shapes",
+        )
+    )
+    self.assertFalse(
+        weight_sync_coordinator._is_missing_rpc_error(  # pylint: disable=protected-access
+            AttributeError("'NoneType' object has no attribute 'shape'"),
+            "get_weight_mesh_shapes",
+        )
+    )
+
+  def test_unrelated_attribute_errors_propagate_loudly(self):
+    # Internal AttributeError bugs inside worker methods (wrapped by
+    # RemoteExecutionServer as RemoteCallError [AttributeError]) must never be
+    # masked as missing-method fallbacks.
+    bad_errors = (
+        AttributeError("'NoneType' object has no attribute 'shape'"),
+        AttributeError(
+            "'InnerHelper' object has no attribute 'get_weight_mesh_shapes'"
+        ),
+    )
+    for exc in bad_errors:
+      with self.subTest(side="destination", exc=str(exc)):
+        src = _AlignableSource("trainer", Wire(), [])
+        dst = _MeshShapesDestination("s1", [], side_effect=exc)
+        self._make_aligned(dst, sources=[src], align=True)
+        with self.assertRaisesRegex(Exception, "has no attribute"):
+          self.sync(policy_version=1)
+        self.assertEqual(self.coordinator.round_index, 0)
+        self.assertEqual(src.prepare_calls, 0)
+
+      with self.subTest(side="source", exc=str(exc)):
+        src = _AlignableSource("trainer", Wire(), [], side_effect=exc)
+        dst = _MeshShapesDestination("s1", [], mesh_shapes={"w": [4, 2]})
+        self._make_aligned(dst, sources=[src], align=True)
+        with self.assertRaisesRegex(Exception, "has no attribute"):
+          self.sync(policy_version=1)
+        self.assertEqual(self.coordinator.round_index, 0)
+        self.assertEqual(src.prepare_calls, 0)
+
+  def test_mixed_destination_errors_re_raise_real_error_and_reject_mixed_fleet(
+      self,
+  ):
+    # A fast missing-RPC error on s0 must wait for s1 and re-raise s1's real
+    # error without marking sources aligned.
+    src_err = _AlignableSource("trainer", Wire(), [])
+    dst_no_rpc = FakeDestination("s0", [])
+    dst_boom = _MeshShapesDestination(
+        "s1", [], side_effect=RuntimeError("rpc boom"), delay_s=0.05
+    )
+    self._make_aligned(dst_no_rpc, dst_boom, sources=[src_err], align=True)
+    with self.assertRaisesRegex(Exception, "rpc boom"):
+      self.sync(policy_version=1)
+    self.assertEqual(dst_boom.mesh_shape_calls, 1)
+    self.assertEqual(self.coordinator.round_index, 0)
+    self.assertEqual(src_err.prepare_calls, 0)
+    self.assertEmpty(self.coordinator._aligned_sources)  # pylint: disable=protected-access
+
+    # Mixed-version fleet (missing-RPC + responding worker) fails loudly.
+    for peer_shapes in ({"w": [4, 2]}, None):
+      with self.subTest(peer_shapes=peer_shapes):
+        src_mix = _AlignableSource("trainer", Wire(), [])
+        dst_old = FakeDestination("s0", [])
+        dst_new = _MeshShapesDestination(
+            "s1", [], mesh_shapes=peer_shapes, delay_s=0.05
+        )
+        self._make_aligned(dst_old, dst_new, sources=[src_mix], align=True)
+        with self.assertRaisesRegex(RuntimeError, "Mixed rollout fleet"):
+          self.sync(policy_version=1)
+        self.assertEqual(dst_new.mesh_shape_calls, 1)
+        self.assertEqual(self.coordinator.round_index, 0)
+        self.assertEqual(src_mix.prepare_calls, 0)
+        self.assertEmpty(src_mix.align_calls)
+        self.assertEmpty(self.coordinator._aligned_sources)  # pylint: disable=protected-access
+
+  def test_multi_source_partial_failure_settles_siblings_before_returning(self):
+    shapes = {"w": [4, 2]}
+    src_fail = _AlignableSource(
+        "trainer-0",
+        Wire(),
+        [],
+        side_effect=RuntimeError("src0 boom"),
+        instance_id="t0",
+    )
+    src_slow = _AlignableSource(
+        "trainer-1", Wire(), [], align_delay_s=0.05, instance_id="t1"
+    )
+    dst = _MeshShapesDestination("s1", [], mesh_shapes=shapes)
+    self._make_aligned(dst, sources=[src_fail, src_slow], align=True)
+
+    async def _run():
+      with self.assertRaisesRegex(Exception, "src0 boom"):
+        await self.coordinator.sync(policy_version=1)
+      # Sibling must have settled before sync() returned, so no orphaned task
+      # can mutate _aligned_sources after return or reset_after_recovery().
+      self.assertEqual(src_slow.align_calls, [{"mesh_shapes": shapes}])
+      self.assertEqual(self.coordinator.round_index, 0)
+      self.assertEqual(src_fail.prepare_calls, 0)
+      self.assertEqual(src_slow.prepare_calls, 0)
+      self.assertLen(self.coordinator._aligned_sources, 1)  # pylint: disable=protected-access
+      self.coordinator.reset_after_recovery()
+      await asyncio.sleep(0.08)
+      self.assertEmpty(self.coordinator._aligned_sources)  # pylint: disable=protected-access
+
+    asyncio.run(_run())
+
+  def test_empty_destinations_skips_without_marking_sources_aligned(self):
+    src = _AlignableSource("trainer", Wire(), [])
+    dst = _MeshShapesDestination("s1", [], mesh_shapes={"w": [4, 2]})
+    self._make_aligned(dst, sources=[src], align=True)
+    source_targets = self.coordinator._targets(datatypes.Role.ACTOR.value)  # pylint: disable=protected-access
+    asyncio.run(
+        self.coordinator._maybe_align_sources_to_rollout(source_targets, [])  # pylint: disable=protected-access
+    )
+    self.assertEmpty(src.align_calls)
+    self.assertEmpty(self.coordinator._aligned_sources)  # pylint: disable=protected-access
+
+  def test_validation_rejects_invalid_alignment_options(self):
+    registry = worker_registry.WorkerRegistry()
+    handler = weight_sync_coordinator.NullHandler()
+    bad_align: Any = "true"
+    with self.assertRaisesRegex(
+        TypeError, "align_trainer_sharding_to_rollout must be a bool"
+    ):
+      weight_sync_coordinator.WeightSyncCoordinator(
+          registry=registry,
+          handler=handler,
+          align_trainer_sharding_to_rollout=bad_align,
+      )
+    for bad_bytes in (True, False, -1, 1.5):
+      with self.subTest(bad_bytes=bad_bytes):
+        with self.assertRaisesRegex(
+            ValueError,
+            "align_trainer_replicate_max_bytes must be a non-negative int",
+        ):
+          weight_sync_coordinator.WeightSyncCoordinator(
+              registry=registry,
+              handler=handler,
+              align_trainer_replicate_max_bytes=bad_bytes,
+          )
+
+
 if __name__ == "__main__":
   absltest.main()

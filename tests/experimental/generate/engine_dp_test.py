@@ -23,7 +23,6 @@ import numpy as np
 
 from tunix.common import routing
 from tunix.experimental.generate import testing_utils
-from tunix.experimental.generate import utils
 
 # The DP ranks need 4 devices.
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
@@ -110,19 +109,13 @@ class EngineDPTest(parameterized.TestCase):
 
     engine.step()
 
-    pages = utils.stitch_physical_pages(
-        engine.mesh,
-        [c.get_physical_pages() for c in engine._dp_coordinators],
-    )["layer_0"]
-    # One rank's pages on each device.
+    pages = engine._model_runner.kv_caches["layer_0"]
+    # One rank's pages on each device, owned by ModelRunner as one global view.
     self.assertEqual(
         pages.sharding.shard_shape(pages.shape)[0],
         pages.shape[0] // _NUM_RANKS,
     )
-    for coordinator in engine._dp_coordinators:
-      self.assertFalse(
-          coordinator.get_physical_pages()["layer_0"].is_deleted()
-      )
+    self.assertFalse(pages.is_deleted())
 
   def test_each_rank_has_its_own_dp_coordinator(self):
     engine = testing_utils.make_engine(dp_mesh=_dp_mesh())
@@ -131,29 +124,16 @@ class EngineDPTest(parameterized.TestCase):
 
   def test_rank_pages_are_a_block_of_the_pages_on_its_device(self):
     engine = testing_utils.make_engine(dp_mesh=_dp_mesh())
-    pages = utils.stitch_physical_pages(
-        engine.mesh,
-        [c.get_physical_pages() for c in engine._dp_coordinators],
-    )["layer_0"]
+    pages = engine._model_runner.kv_caches["layer_0"]
     num_rank_pages = pages.shape[0] // _NUM_RANKS
 
-    for r, coordinator in enumerate(engine._dp_coordinators):
-      (rank_shard,) = coordinator.get_physical_pages()[
-          "layer_0"
-      ].addressable_shards
+    for r, device in enumerate(engine.mesh.devices.flat):
       (shard,) = [
-          shard
-          for shard in pages.addressable_shards
-          if shard.device == rank_shard.device
+          shard for shard in pages.addressable_shards if shard.device == device
       ]
       self.assertEqual(
           shard.index[0],
           slice(r * num_rank_pages, (r + 1) * num_rank_pages),
-      )
-      # The rank's host transfers address the memory it allocated.
-      self.assertEqual(
-          shard.data.unsafe_buffer_pointer(),
-          rank_shard.data.unsafe_buffer_pointer(),
       )
 
   def test_routes_by_route_key(self):

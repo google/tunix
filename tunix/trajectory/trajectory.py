@@ -42,12 +42,26 @@ class Source(enum.StrEnum):
 # per-element recursion: one C-level scan of `map(type, ...)` vets the whole
 # sequence. Any other element type, including subclasses such as `StrEnum` and
 # NumPy scalars, takes the recursive path, which also returns it unchanged.
-_JSON_SCALAR_TYPES: Final[frozenset[type[object]]] = frozenset(
-    {bool, float, int, str, type(None)}
+_NON_FLOAT_SCALAR_TYPES: Final[frozenset[type[object]]] = frozenset(
+    {bool, int, str, type(None)}
 )
+_JSON_SCALAR_TYPES: Final[frozenset[type[object]]] = _NON_FLOAT_SCALAR_TYPES | {
+    float
+}
 
 
-class _JsonCompatibleDict(dict[str, Any]):
+class _PackedExtensionsDict(dict[str, Any]):
+  """A dict of already-converted subclass fields packed under `extra`.
+
+  Marks `extra[EXTENSIONS_KEY]` payloads so `_to_json_compatible` skips
+  non-finite float sanitization on typed subclass fields even when a packed
+  entry contains nested lists.
+  """
+
+  __slots__ = ()
+
+
+class _JsonCompatibleDict(_PackedExtensionsDict):
   """A dict whose values `_pack_subclass_values_into_extra` already converted.
 
   Projecting a subclass model to base ATIF stores its serialized extension
@@ -59,15 +73,32 @@ class _JsonCompatibleDict(dict[str, Any]):
   or `deep_copy()`.
 
   Only `_pack_subclass_values_into_extra` creates instances; if any packed list
-  holds nested containers, it stores a plain `dict` instead. A plain `dict` with
-  the same keys that a caller builds by hand also takes the regular conversion
-  path, so unconverted arrays or tuples in it are still serialized correctly.
+  holds nested containers, it stores a `_PackedExtensionsDict` instead. A plain
+  `dict` with the same keys that a caller builds by hand also takes the regular
+  conversion path, so unconverted arrays or tuples in it are still serialized
+  correctly.
   """
 
   __slots__ = ()
 
 
-def _to_json_compatible(value: Any) -> Any:
+def _copy_json_compatible_dict(value: _JsonCompatibleDict) -> dict[str, Any]:
+  """Copies a pre-converted extension dict and its flat scalar lists."""
+  out: dict[str, Any] = {}
+  for key, element in value.items():
+    element_type = type(element)
+    if element_type is list:
+      out[key] = element.copy()
+    elif element_type in _JSON_SCALAR_TYPES:
+      out[key] = element
+    else:
+      out[key] = _to_json_compatible(element)
+  return out
+
+
+def _to_json_compatible(
+    value: Any, *, sanitize_nonfinite_floats: bool = False
+) -> Any:
   """Recursively converts NumPy arrays and tuples nested in `value` to lists.
 
   Every `list` and `dict` in the result is a new object, so the output of
@@ -75,42 +106,57 @@ def _to_json_compatible(value: Any) -> Any:
 
   Args:
     value: The value to convert.
+    sanitize_nonfinite_floats: If True, replaces non-finite floats in plain
+      dicts, lists, and float/object ndarrays with None while keeping packed
+      `_PackedExtensionsDict` extension payloads untouched.
 
   Returns:
     The JSON-compatible equivalent of `value`.
   """
   value_type = type(value)
   if isinstance(value, np.ndarray):
-    return value.tolist()
+    as_list = value.tolist()
+    if sanitize_nonfinite_floats and value.dtype.kind in ("f", "O"):
+      return _to_json_compatible(as_list, sanitize_nonfinite_floats=True)
+    return as_list
   if value_type is _JsonCompatibleDict:
-    # Already converted when packed; copy flat scalar lists in one C call.
-    out: dict[str, Any] = {}
-    for key, element in value.items():
-      element_type = type(element)
-      if element_type is list:
-        out[key] = element.copy()
-      elif element_type in _JSON_SCALAR_TYPES:
-        out[key] = element
-      else:
-        out[key] = _to_json_compatible(element)
-    return out
-  if isinstance(value, dict):
+    return _copy_json_compatible_dict(value)
+  if value_type is _PackedExtensionsDict:
     return {k: _to_json_compatible(v) for k, v in value.items()}
+  if sanitize_nonfinite_floats and isinstance(value, float):
+    return value if math.isfinite(value) else None
+  if isinstance(value, dict):
+    return {
+        k: _to_json_compatible(
+            v, sanitize_nonfinite_floats=sanitize_nonfinite_floats
+        )
+        for k, v in value.items()
+    }
   if isinstance(value, (list, tuple)):
     # Caller-supplied token or ID lists in `extra` are common; vet scalar-only
     # sequences with one C-level scan and copy them without a Python call per
     # element.
-    if _JSON_SCALAR_TYPES.issuperset(map(type, value)):
+    fast_types = (
+        _NON_FLOAT_SCALAR_TYPES
+        if sanitize_nonfinite_floats
+        else _JSON_SCALAR_TYPES
+    )
+    if fast_types.issuperset(map(type, value)):
       return list(value)
-    return [_to_json_compatible(v) for v in value]
+    return [
+        _to_json_compatible(
+            v, sanitize_nonfinite_floats=sanitize_nonfinite_floats
+        )
+        for v in value
+    ]
   return value
 
 
 def _serialize_dict(value: dict[str, Any] | None) -> dict[str, Any] | None:
-  """Recursively converts any nested NumPy arrays within a dictionary to lists."""
+  """Recursively converts nested NumPy arrays to lists and non-finite floats to None."""
   if value is None:
     return None
-  return _to_json_compatible(value)
+  return _to_json_compatible(value, sanitize_nonfinite_floats=True)
 
 
 # Marks a key missing from a `dict.get` lookup.
@@ -436,9 +482,12 @@ def _pack_subclass_values_into_extra(
   if subclass_values_by_field:
     extensions_key = subclass_model.EXTENSIONS_KEY
     # Caller-supplied extensions are converted here so that everything stored
-    # in the packed dict is JSON-compatible; `_JsonCompatibleDict` is used only
-    # when every top-level list is a flat list of JSON scalars.
-    existing_extensions = _to_json_compatible(extra.get(extensions_key) or {})
+    # in the packed dict is JSON-compatible. `_JsonCompatibleDict` marks flat
+    # scalar-list payloads for C-level list copying; `_PackedExtensionsDict`
+    # preserves typed subclass floats when any packed list is nested.
+    existing_extensions = _to_json_compatible(
+        extra.get(extensions_key) or {}, sanitize_nonfinite_floats=True
+    )
     packed = existing_extensions | subclass_values_by_field
     scalar_list_fields = type(subclass_model).SCALAR_LIST_FIELDS
     is_flat = all(
@@ -449,7 +498,10 @@ def _pack_subclass_values_into_extra(
         or _JSON_SCALAR_TYPES.issuperset(map(type, value))
         for key, value in packed.items()
     )
-    extra[extensions_key] = _JsonCompatibleDict(packed) if is_flat else packed
+    packed_dict_cls = (
+        _JsonCompatibleDict if is_flat else _PackedExtensionsDict
+    )
+    extra[extensions_key] = packed_dict_cls(packed)
   if extra:
     base_values_by_field[_EXTRA_FIELD] = extra
   return base_values_by_field
@@ -983,6 +1035,8 @@ class Observation(pydantic.BaseModel):
 class Metrics(pydantic.BaseModel):
   """LLM operational and confidence data for a step."""
 
+  model_config = pydantic.ConfigDict(ser_json_inf_nan="strings")
+
   # Fields whose `list` values hold only JSON scalars once validated, so
   # `deep_copy` copies them with one `list.copy()` instead of a per-element
   # scan. Populated from `model_fields` for `Metrics` and its subclasses.
@@ -1032,6 +1086,8 @@ Metrics.SCALAR_LIST_FIELDS = _scalar_list_fields(Metrics)
 
 class FinalMetrics(pydantic.BaseModel):
   """Aggregate statistics for the entire trajectory."""
+
+  model_config = pydantic.ConfigDict(ser_json_inf_nan="strings")
 
   total_prompt_tokens: int | None = pydantic.Field(
       default=None,
@@ -1127,7 +1183,10 @@ def _validate_subclass_extensions_key(cls: type[pydantic.BaseModel]) -> None:
 class Step(pydantic.BaseModel):
   """A single turn/interaction step."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
+  model_config = pydantic.ConfigDict(
+      extra="forbid",
+      ser_json_inf_nan="strings",
+  )
 
   # Key in `extra` under which subclass-specific fields are packed when
   # projecting to base ATIF. Subclasses must define this ClassVar.
@@ -1346,7 +1405,10 @@ def _rehydrate_sequence(
 class TrajectoryMetadata(pydantic.BaseModel):
   """Metadata for a trajectory (excluding steps and subagents)."""
 
-  model_config = pydantic.ConfigDict(extra="forbid")
+  model_config = pydantic.ConfigDict(
+      extra="forbid",
+      ser_json_inf_nan="strings",
+  )
 
   # Key in `extra` under which subclass-specific fields are packed when
   # projecting to base ATIF. Subclasses must define this ClassVar.
@@ -1970,6 +2032,7 @@ class TunixAgentStep(Step):
   model_config = pydantic.ConfigDict(
       arbitrary_types_allowed=True,
       extra="forbid",
+      ser_json_inf_nan="strings",
   )
 
   EXTENSIONS_KEY: ClassVar[str] = TUNIX_EXTENSIONS_KEY
@@ -2122,6 +2185,7 @@ class TunixEnvStep(Step):
   model_config = pydantic.ConfigDict(
       arbitrary_types_allowed=True,
       extra="forbid",
+      ser_json_inf_nan="strings",
   )
 
   EXTENSIONS_KEY: ClassVar[str] = TUNIX_EXTENSIONS_KEY

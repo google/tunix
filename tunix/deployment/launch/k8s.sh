@@ -349,7 +349,7 @@ render_rollout_yaml() {
   if (( ROLLOUT_REPLICAS > 1 )); then
     # The node appends the index to `cluster_config.k8s.rollout_id`
     # (`node_utils.worker_id`), so it registers as `target_id`.
-    env_prefix+=" DIST_RL_ROLLOUT_REPLICA=${replica}"
+    env_prefix+=" TUNIX_ROLLOUT_REPLICA=${replica}"
   fi
   if [[ -n "${HF_TOKEN:-}" ]]; then
     env_prefix="HF_TOKEN=$(printf '%q' "${HF_TOKEN}") ${env_prefix}"

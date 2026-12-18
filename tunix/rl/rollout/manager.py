@@ -21,7 +21,7 @@ import logging
 import threading
 import time
 import types
-from typing import Any, Callable, Dict, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Optional, Sequence, TypedDict, Union
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.common import datatypes
@@ -41,6 +41,13 @@ TrajectoryOrError = Union[
     datatypes.TrajectoryItem,
     trajectory_lib.TrajectoryError,
 ]
+
+
+class RolloutWeightSyncResult(TypedDict):
+  """Structured `RolloutManager.weight_sync` reply carrying receiver metrics."""
+
+  policy_version: int
+  weight_sync_metrics: Mapping[str, float]
 
 
 class RolloutManager:
@@ -535,13 +542,29 @@ class RolloutManager:
       self,
       sync_request: sampler_lib.WeightSyncRequest,
       **kwargs,
-  ) -> int:
+  ) -> int | RolloutWeightSyncResult:
     """Phase 3 Barrier 2: Installs the staged weights.
 
-    Returns the round's policy version. `post_weight_sync` records it once the
-    weights go live.
+    `post_weight_sync` records the policy version once the weights go live.
+
+    Args:
+      sync_request: Weight-sync request carrying `policy_version` and round
+        metadata.
+      **kwargs: Additional transport keyword arguments forwarded to the sampler.
+
+    Returns:
+      The round's `policy_version`, or a `RolloutWeightSyncResult` carrying
+      `policy_version` and `weight_sync_metrics` when the sampler reports
+      per-round receiver latencies.
     """
-    await self.sampler.weight_sync(sync_request, **kwargs)
+    sampler_res = await self.sampler.weight_sync(sync_request, **kwargs)
+    if isinstance(sampler_res, Mapping):
+      weight_sync_metrics = sampler_res.get("weight_sync_metrics")
+      if isinstance(weight_sync_metrics, Mapping) and weight_sync_metrics:
+        return {
+            "policy_version": sync_request.policy_version,
+            "weight_sync_metrics": dict(weight_sync_metrics),
+        }
     return sync_request.policy_version
 
   async def post_weight_sync(
@@ -587,8 +610,15 @@ class RolloutManager:
     """Reopens rollout admission after an aborted round."""
     return self._traffic.reopen()
 
-  async def bind_weight_sync(self, **kwargs) -> Any:
+  async def bind_weight_sync(
+      self,
+      *,
+      delta_layers: Mapping[str, Mapping[str, object]] | None = None,
+      **kwargs: Any,
+  ) -> Any:
     """Binds the sampler's destination-side transport for this round."""
+    if delta_layers is not None:
+      kwargs["delta_layers"] = delta_layers
     return await self.sampler.bind_weight_sync(**kwargs)
 
   async def get_weight_sync_metadata(self, **kwargs) -> Any:
@@ -598,3 +628,7 @@ class RolloutManager:
   def get_target_state(self) -> Any:
     """Returns the sampler target-state skeleton used for trainer conversion."""
     return self.sampler.get_target_state()
+
+  async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
+    """Returns rollout per-weight mesh shapes for trainer ICI alignment."""
+    return await self.sampler.get_weight_mesh_shapes()

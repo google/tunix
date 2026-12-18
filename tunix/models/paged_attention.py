@@ -324,7 +324,7 @@ def _paged_attention(
   # Backends are imported lazily so the TPU path only loads Pallas/Mosaic on
   # TPU and the GPU path only loads triton and jax_triton on GPU.
   # pylint: disable=g-import-not-at-top
-  if backend == "tpu":
+  if backend == 'tpu':
     if is_zero_tim:
       from tunix.experimental.zero_tim_hijax.tokamax.batched_rpa import wrapper as batched_rpa_wrapper
 

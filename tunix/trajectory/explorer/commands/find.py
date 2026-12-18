@@ -14,24 +14,19 @@
 
 """Lists the trajectories of a run that meet every condition."""
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import json
 import sys
-from typing import Any
 
 import simple_parsing
 from tunix.trajectory import store
-from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory.explorer.commands import base
+from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.diagnostics import conditions
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import stats
 from tunix.trajectory.explorer.diagnostics import table
-
-# How many trajectories are loaded at a time, so that a condition on step
-# values, which loads the whole run, holds only this many in memory.
-_LOAD_CHUNK_SIZE = 64
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -72,6 +67,8 @@ class FindCommand(base.BaseCommand):
     run, a trajectory that starts to match afterwards is missed. Every
     condition then applies to the rows of the loaded trajectories.
 
+    A trajectory whose metadata is not written yet is not listed.
+
     Args:
       reader: The trajectory store reader backend.
       output_json: Whether to format output as machine-readable JSON.
@@ -90,7 +87,9 @@ class FindCommand(base.BaseCommand):
     # As in `summary`, a record without an ID is not counted.
     metadata = {
         trajectory_id: record
-        for trajectory_id, record in reader.get_trajectories_metadata().items()
+        for trajectory_id, record in reader.get_trajectories_metadata(
+            ignore_missing=True
+        ).items()
         if record.trajectory_id is not None
     }
     if not metadata:
@@ -101,7 +100,7 @@ class FindCommand(base.BaseCommand):
       return 0
     ids_to_load = conditions.metadata_matches(metadata, parsed, diagnostics)
     run_stats = stats.RunStats.from_trajectories(
-        _load(reader, ids_to_load), diagnostics=diagnostics
+        loading.load_trajectories(reader, ids_to_load), diagnostics=diagnostics
     )
     keep = conditions.matches(run_stats.df, parsed)
     if output_json:
@@ -115,15 +114,6 @@ class FindCommand(base.BaseCommand):
       print(table.render_trajectory_table(run_stats, diagnostics, rows=keep))
       print(f"Matched: {keep.sum()} of {len(metadata)} trajectories")
     return 0
-
-
-def _load(
-    reader: store.TrajectoryReader, ids: Sequence[str]
-) -> Iterator[trajectory_lib.Trajectory[Any]]:
-  """Yields the trajectories `ids`, loading `_LOAD_CHUNK_SIZE` at a time."""
-  for start in range(0, len(ids), _LOAD_CHUNK_SIZE):
-    chunk = ids[start : start + _LOAD_CHUNK_SIZE]
-    yield from reader.get_trajectories(chunk).values()
 
 
 def _print_json(

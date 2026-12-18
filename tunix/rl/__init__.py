@@ -23,14 +23,8 @@ from typing import Final, TYPE_CHECKING
 # Deprecated `tunix.rl.<name>` modules that now alias their new homes. Code that
 # only ran `import tunix` can still read `tunix.rl.<name>` for these names.
 _SHIMMED_SUBMODULES: Final[frozenset[str]] = frozenset({
-    "advantages",
-    "algo_core",
-    "algorithm_config",
     "common",
     "function_registry",
-    "packing",
-    "reshard",
-    "reward_manager",
 })
 
 

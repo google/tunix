@@ -46,64 +46,15 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
   def test_k_blocks(self, k: int, expected: int | None):
     self.assertEqual(canon_dot._k_blocks(k), expected)
 
-  def test_block_n(self):
-    self.assertEqual(canon_dot._block_n(128, 256), 128)
-    self.assertEqual(canon_dot._block_n(1536, 256), 512)
-    self.assertEqual(canon_dot._block_n(2048, 256), 2048)
-    self.assertIsNone(canon_dot._block_n(128, 32768))
-    # w_nk with num_blocks > 1 uses divisor=6 only when k % 128 == 0.
-    self.assertEqual(canon_dot._block_n(2048, 1024), 2048)
-    self.assertEqual(
-        canon_dot._block_n(2048, 1024, w_nk=False, num_blocks=2), 2048
+  def test_local_dot_empty_returns_zeros(self):
+    out_m0 = canon_dot._local_dot(
+        jnp.zeros((0, 256), jnp.bfloat16),
+        jnp.zeros((256, 128), jnp.bfloat16),
+        jnp.bfloat16,
     )
-    self.assertEqual(
-        canon_dot._block_n(2048, 1024, w_nk=True, num_blocks=1), 2048
-    )
-    self.assertEqual(
-        canon_dot._block_n(2048, 1024, w_nk=True, num_blocks=2), 1024
-    )
-    self.assertEqual(
-        canon_dot._block_n(2048, 1008, w_nk=True, num_blocks=2), 2048
-    )
-
-  def test_block_n_aligns_to_mxu_column_size(self):
-    tpu_info_256 = mock.Mock(
-        mxu_column_size=256, vmem_capacity_bytes=32 << 20
-    )
-    with (
-        mock.patch.object(jax, 'default_backend', return_value='tpu'),
-        mock.patch.object(
-            canon_dot.pltpu, 'get_tpu_info', return_value=tpu_info_256
-        ),
-    ):
-      self.assertEqual(canon_dot._n_align(), 256)
-      self.assertIsNone(canon_dot._block_n(128, 256))
-      self.assertIsNone(canon_dot._block_n(384, 256))
-      self.assertEqual(canon_dot._block_n(256, 256), 256)
-      self.assertEqual(canon_dot._block_n(512, 256), 512)
-      self.assertEqual(canon_dot._block_n(1536, 256), 512)
-
-    tpu_info_128 = mock.Mock(
-        mxu_column_size=128, vmem_capacity_bytes=16 << 20
-    )
-    with (
-        mock.patch.object(jax, 'default_backend', return_value='tpu'),
-        mock.patch.object(
-            canon_dot.pltpu, 'get_tpu_info', return_value=tpu_info_128
-        ),
-    ):
-      self.assertEqual(canon_dot._n_align(), 128)
-      self.assertEqual(canon_dot._block_n(128, 256), 128)
-      self.assertEqual(canon_dot._block_n(384, 256), 128)
-
-  def test_split_k_partials_sum_empty_batch_returns_zeros(self):
-    x = jnp.zeros((2, 0, 128), jnp.bfloat16)
-    w = jnp.zeros((1, 2, 128, 128), jnp.bfloat16)
-    out = canon_dot._split_k_partials_sum(x, w, jnp.bfloat16, block_n=128)
-    self.assertEqual(out.shape, (0, 128))
-    self.assertEqual(out.dtype, jnp.bfloat16)
-    # Zero contracting dimension returns zeros directly without Pallas,
-    # preserving leading weight dims and out_dtype != x.dtype.
+    self.assertEqual(out_m0.shape, (0, 128))
+    self.assertEqual(out_m0.dtype, jnp.bfloat16)
+    np.testing.assert_array_equal(out_m0, jnp.zeros((0, 128), jnp.bfloat16))
     out_k0 = canon_dot._local_dot(
         jnp.zeros((4, 0), jnp.bfloat16),
         jnp.zeros((3, 0, 8), jnp.bfloat16),
@@ -121,29 +72,171 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
     self.assertEqual(out_k0_nk.shape, (4, 8))
     np.testing.assert_array_equal(out_k0_nk, jnp.zeros((4, 8), jnp.bfloat16))
 
-  def test_split_k_partials_sum_validation_errors(self):
-    x = jnp.zeros((3, 16, 128), jnp.bfloat16)
-    w = jnp.zeros((1, 3, 128, 128), jnp.bfloat16)
-    with self.assertRaisesRegex(ValueError, 'power-of-two'):
-      canon_dot._split_k_partials_sum(x, w, jnp.bfloat16, block_n=128)
-    with self.assertRaisesRegex(ValueError, 'divide evenly'):
-      canon_dot._split_k_partials_sum(
-          jnp.zeros((16, 250), jnp.bfloat16),
-          jnp.zeros((1, 128, 250), jnp.bfloat16),
-          jnp.bfloat16,
-          block_n=128,
-          w_nk=True,
-          num_splits=4,
+  def test_local_dot_validation_errors(self):
+    x = jnp.zeros((16, 256), jnp.bfloat16)
+    w = jnp.zeros((256, 128), jnp.bfloat16)
+    with self.assertRaisesRegex(ValueError, 'needs'):
+      canon_dot._local_dot(
+          x, jnp.zeros((2, 128, 256), jnp.bfloat16), jnp.bfloat16, w_nk=True
       )
-    with self.assertRaisesRegex(ValueError, 'leading dim'):
-      canon_dot._split_k_partials_sum(
-          jnp.zeros((16, 256), jnp.bfloat16),
-          jnp.zeros((2, 128, 64), jnp.bfloat16),
-          jnp.bfloat16,
-          block_n=128,
-          w_nk=True,
-          num_splits=4,
+    with self.assertRaisesRegex(ValueError, 'does not admit'):
+      canon_dot._local_dot(x, w, jnp.bfloat16)  # CPU backend rejected.
+    with mock.patch.object(jax, 'default_backend', return_value='tpu'):
+      with self.assertRaisesRegex(ValueError, 'does not admit'):
+        canon_dot._local_dot(x, w, jnp.bfloat16, num_blocks=3)
+      with self.assertRaisesRegex(ValueError, 'does not admit'):
+        canon_dot._local_dot(
+            jnp.zeros((16, 250), jnp.bfloat16),
+            jnp.zeros((250, 128), jnp.bfloat16),
+            jnp.bfloat16,
+            num_blocks=4,
+        )
+
+  def test_local_dot_adapter_padding_and_lead_dims(self):
+    rng = np.random.default_rng(42)
+    calls = []
+    orig_matmul = canon_dot.pallas_matmul.matmul
+
+    def interpret_matmul(lhs, rhs, **kwargs):
+      calls.append((lhs.shape, rhs.shape, lhs.dtype, kwargs))
+      return orig_matmul(lhs, rhs, interpret=True, **kwargs)
+
+    with (
+        mock.patch.object(jax, 'default_backend', return_value='tpu'),
+        mock.patch.object(
+            canon_dot.pallas_matmul,
+            'matmul',
+            autospec=True,
+            side_effect=interpret_matmul,
+        ),
+    ):
+      # 1. w_nk=True, unaligned group_k (352 // 2 = 176 -> 256), M=10, ragged N.
+      x_nt = jnp.asarray(rng.standard_normal((10, 352)) * 0.1, jnp.bfloat16)
+      w_nt = jnp.asarray(rng.standard_normal((160, 352)) * 0.1, jnp.bfloat16)
+      out_nt = canon_dot._local_dot(
+          x_nt, w_nt, jnp.bfloat16, num_blocks=2, w_nk=True
       )
+      # 2. w_nk=False, per-group unaligned K (192 // 2 = 96 -> 128), dot_k=128,
+      # and tile_policy promotion (N=512 -> block_n=512).
+      x_odd = jnp.asarray(rng.standard_normal((8, 192)) * 0.1, jnp.bfloat16)
+      w_odd = jnp.asarray(rng.standard_normal((192, 512)) * 0.1, jnp.bfloat16)
+      out_odd = canon_dot._local_dot(x_odd, w_odd, jnp.bfloat16, num_blocks=2)
+      # 3. Leading weight dims [*L, K, N] with ragged_n=False and f32 output.
+      x_lead = jnp.asarray(rng.standard_normal((8, 256)) * 0.1, jnp.bfloat16)
+      w_lead = jnp.asarray(
+          rng.standard_normal((2, 256, 128)) * 0.1, jnp.bfloat16
+      )
+      out_lead = canon_dot._local_dot(x_lead, w_lead, jnp.float32, num_blocks=1)
+      # 4. f32 inputs preserved; f16 inputs promoted to f32; block_k widening
+      #    (group_k=1024 -> block_k=1024 for bf16, 512 for f32).
+      x_f32 = jnp.asarray(rng.standard_normal((8, 1024)) * 0.1, jnp.float32)
+      w_f32 = jnp.asarray(rng.standard_normal((1024, 256)) * 0.1, jnp.float32)
+      out_f32 = canon_dot._local_dot(x_f32, w_f32, jnp.float32, num_blocks=1)
+      out_f16 = canon_dot._local_dot(
+          x_f32.astype(jnp.float16),
+          w_f32.astype(jnp.float16),
+          jnp.float32,
+          num_blocks=1,
+      )
+      out_wide_bk = canon_dot._local_dot(
+          x_f32.astype(jnp.bfloat16),
+          w_f32.astype(jnp.bfloat16),
+          jnp.bfloat16,
+          num_blocks=1,
+      )
+      # 5. N=640: rounding `n_tiled` to BN (768) avoids selecting block_n=640.
+      x_640 = jnp.asarray(rng.standard_normal((8, 256)) * 0.1, jnp.bfloat16)
+      w_640 = jnp.asarray(rng.standard_normal((256, 640)) * 0.1, jnp.bfloat16)
+      out_640 = canon_dot._local_dot(x_640, w_640, jnp.bfloat16, num_blocks=1)
+      # 6. Pin `align_target` branches:
+      #    - Unaligned K=1536, num_blocks=8 (group_size=192): widens via K -> block_k=512.
+      #    - Aligned K=768, num_blocks=2 (group_size=384): stays at block_k=128
+      #      (must not widen via K=768 -> 256 and leave the aligned path).
+      x_1536 = jnp.asarray(rng.standard_normal((8, 1536)) * 0.1, jnp.bfloat16)
+      w_1536 = jnp.asarray(rng.standard_normal((1536, 256)) * 0.1, jnp.bfloat16)
+      _ = canon_dot._local_dot(x_1536, w_1536, jnp.bfloat16, num_blocks=8)
+      x_768 = jnp.asarray(rng.standard_normal((8, 768)) * 0.1, jnp.bfloat16)
+      w_768 = jnp.asarray(rng.standard_normal((768, 256)) * 0.1, jnp.bfloat16)
+      _ = canon_dot._local_dot(x_768, w_768, jnp.bfloat16, num_blocks=2)
+
+    np.testing.assert_allclose(
+        np.asarray(out_nt, np.float32),
+        np.asarray(
+            lax.dot_general(
+                x_nt.astype(jnp.float32),
+                w_nt.astype(jnp.float32),
+                (((1,), (1,)), ((), ())),
+            ),
+            np.float32,
+        ),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_odd, np.float32),
+        np.asarray(
+            x_odd.astype(jnp.float32) @ w_odd.astype(jnp.float32), np.float32
+        ),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_lead, np.float32),
+        np.asarray(
+            jnp.einsum(
+                'mk,gkn->mgn',
+                x_lead.astype(jnp.float32),
+                w_lead.astype(jnp.float32),
+            ),
+            np.float32,
+        ),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    self.assertEqual(out_lead.dtype, jnp.float32)
+    self.assertEqual(out_f32.dtype, jnp.float32)
+    self.assertEqual(out_f16.dtype, jnp.float32)
+    self.assertEqual(out_wide_bk.dtype, jnp.bfloat16)
+    self.assertEqual(out_640.dtype, jnp.bfloat16)
+    ref_f32 = np.asarray(x_f32 @ w_f32, np.float32)
+    np.testing.assert_allclose(np.asarray(out_f32, np.float32), ref_f32, atol=1e-2)
+    np.testing.assert_allclose(np.asarray(out_f16, np.float32), ref_f32, atol=2e-2)
+    np.testing.assert_allclose(
+        np.asarray(out_wide_bk, np.float32), ref_f32, atol=5e-2
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_640, np.float32),
+        np.asarray(
+            x_640.astype(jnp.float32) @ w_640.astype(jnp.float32), np.float32
+        ),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+    # Verify forwarded shapes and tile kwargs (K=352 is passed unpadded).
+    self.assertEqual(calls[0][:2], ((16, 352), (160, 352)))
+    self.assertEqual(
+        {k: calls[0][3][k] for k in ('block_m', 'block_n', 'block_k', 'dot_k', 'k_groups', 'ragged_n', 'rhs_transposed')},
+        dict(block_m=16, block_n=256, block_k=256, dot_k=256, k_groups=2, ragged_n=True, rhs_transposed=True),
+    )
+    self.assertEqual(calls[1][:2], ((8, 192), (192, 512)))
+    self.assertEqual(
+        {k: calls[1][3][k] for k in ('block_m', 'block_n', 'block_k', 'dot_k', 'k_groups', 'ragged_n', 'rhs_transposed')},
+        dict(block_m=8, block_n=512, block_k=128, dot_k=128, k_groups=2, ragged_n=False, rhs_transposed=False),
+    )
+    self.assertEqual(calls[2][:2], ((8, 256), (256, 256)))
+    self.assertFalse(calls[2][3]['ragged_n'])
+    self.assertFalse(calls[2][3]['rhs_transposed'])
+    self.assertEqual(calls[3][2], jnp.dtype(jnp.float32))
+    self.assertEqual(calls[3][3]['block_k'], 512)
+    self.assertEqual(calls[4][2], jnp.dtype(jnp.float32))
+    self.assertEqual(calls[5][3]['block_k'], 1024)
+    self.assertEqual(calls[6][3]['block_n'], 256)
+    self.assertTrue(calls[6][3]['ragged_n'])
+    self.assertEqual(calls[7][3]['block_k'], 512)
+    self.assertEqual(calls[7][3]['dot_k'], 256)
+    self.assertEqual(calls[8][3]['block_k'], 128)
+    self.assertEqual(calls[8][3]['dot_k'], 128)
 
 
 class CanonDotReduceCpuTest(absltest.TestCase):
@@ -182,8 +275,7 @@ class CanonDotPlanCpuTest(absltest.TestCase):
 
   def test_plan_keeps_n_sharding_when_lane_aligned(self):
     mesh = AbstractMesh((4,), ('tp',), axis_types=(jax.sharding.AxisType.Auto,))
-    # N=6144 over 4 chips -> 1536 per chip (multiple of 128), even though
-    # 1536 is not a multiple of _block_n(6144, 1536)=2048.
+    # N=6144 over 4 chips -> 1536 per chip (kept sharded on N via `ragged_n`).
     plan = canon_dot._plan(
         mesh, (64, 1536), (1536, 6144), P(None, None), P(None, 'tp'), w_nk=False
     )
@@ -769,39 +861,41 @@ class CanonDotDispatchCpuTest(absltest.TestCase):
 
     seen_dtypes = []
 
-    def fake_pallas(*args, **kwargs):
-      del args, kwargs
-      def _call(x_in, w_in):
-        seen_dtypes.append((x_in.dtype, w_in.dtype))
-        return jnp.zeros((x_in.shape[1], 128), jnp.bfloat16)
-      return _call
+    def fake_matmul(lhs, rhs, **kwargs):
+      seen_dtypes.append((lhs.dtype, rhs.dtype))
+      return jnp.zeros((lhs.shape[0], rhs.shape[1]), kwargs['out_dtype'])
 
     with (
+        mock.patch.object(jax, 'default_backend', return_value='tpu'),
         mock.patch.object(
-            canon_dot, '_has_native_fp8', autospec=True, return_value=True
-        ),
-        mock.patch.object(
-            canon_dot.pl, 'pallas_call', autospec=True, side_effect=fake_pallas
+            canon_dot.pallas_matmul,
+            'matmul',
+            autospec=True,
+            side_effect=fake_matmul,
         ),
     ):
-      canon_dot._split_k_partials_sum(
-          jnp.zeros((1, 16, 16), jnp.float8_e4m3fn),
-          jnp.zeros((1, 1, 16, 128), jnp.float8_e4m3fn),
+      canon_dot._local_dot(
+          jnp.zeros((8, 16), jnp.float8_e4m3fn),
+          jnp.zeros((16, 128), jnp.float8_e4m3fn),
           jnp.bfloat16,
-          block_n=128,
       )
-      # Mixed (bf16, fp8) with k_block=16 must also upcast to bf16.
-      canon_dot._split_k_partials_sum(
-          jnp.zeros((1, 16, 16), jnp.bfloat16),
-          jnp.zeros((1, 1, 16, 128), jnp.float8_e4m3fn),
+      # Mixed (bf16, fp8) upcasts to bf16; mixed (fp8, f32) preserves f32.
+      canon_dot._local_dot(
+          jnp.zeros((8, 16), jnp.bfloat16),
+          jnp.zeros((16, 128), jnp.float8_e4m3fn),
           jnp.bfloat16,
-          block_n=128,
+      )
+      canon_dot._local_dot(
+          jnp.zeros((8, 16), jnp.float8_e4m3fn),
+          jnp.zeros((16, 128), jnp.float32),
+          jnp.float32,
       )
     self.assertEqual(
         seen_dtypes,
         [
             (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.bfloat16)),
             (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.bfloat16)),
+            (jnp.dtype(jnp.float32), jnp.dtype(jnp.float32)),
         ],
     )
 

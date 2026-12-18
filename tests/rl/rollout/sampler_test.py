@@ -14,8 +14,10 @@
 
 """Tests for Sampler requests and responses in rollout/sampler.py."""
 
+import asyncio
 import importlib
 import sys
+import typing
 from unittest import mock
 
 from absl.testing import absltest
@@ -23,6 +25,7 @@ from absl.testing import parameterized
 import cloudpickle
 import numpy as np
 
+from tunix.rl.common import datatypes
 from tunix.rl.rollout import sampler as base_sampler_lib
 
 
@@ -575,6 +578,54 @@ class SamplerTest(parameterized.TestCase):
     self.assertIs(sampler.supports_stop_strings, False)
     self.assertIs(sampler.supports_sampling_overrides, False)
     self.assertIs(sampler.routed_experts_excludes_last_token, False)
+    self.assertIsNone(asyncio.run(sampler.get_weight_mesh_shapes()))
+
+  @parameterized.named_parameters(
+      ("stop", "stop", None, None),
+      ("length", "length", None, None),
+      ("tool_calls", "tool_calls", None, None),
+      ("abort", "abort", None, "finish_reason='abort'"),
+      ("aborted_upper", " ABORTED ", None, "finish_reason=' ABORTED '"),
+      ("canceled_us", "canceled", None, "finish_reason='canceled'"),
+      ("cancelled_uk", "cancelled", None, "finish_reason='cancelled'"),
+      ("error_finish_reason", "error", None, "finish_reason='error'"),
+      (
+          "error_info",
+          "stop",
+          datatypes.ErrorInfo(error_type="RuntimeError", message="boom"),
+          "Sampler returned error (RuntimeError): boom",
+      ),
+  )
+  def test_sampling_response_error_message(
+      self,
+      finish_reason: str,
+      error: datatypes.ErrorInfo | None,
+      expected_substr: str | None,
+  ) -> None:
+    resp = base_sampler_lib.SamplingResponse(
+        request_id="req",
+        text="",
+        finish_reason=finish_reason,
+        error=error,
+    )
+    msg = base_sampler_lib.sampling_response_error_message(resp)
+    if expected_substr is None:
+      self.assertIsNone(msg)
+    else:
+      self.assertIsNotNone(msg)
+      assert msg is not None
+      self.assertIn(expected_substr, msg)
+
+  def test_sampling_response_error_message_rejects_non_str_finish_reason(
+      self,
+  ) -> None:
+    resp = base_sampler_lib.SamplingResponse(
+        request_id="req",
+        text="",
+        finish_reason=typing.cast(typing.Any, None),
+    )
+    with self.assertRaises(AttributeError):
+      base_sampler_lib.sampling_response_error_message(resp)
 
 
 if __name__ == "__main__":

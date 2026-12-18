@@ -13,9 +13,26 @@ from typing import Any
 import sqlalchemy as sa
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class RawJson:
+  """Wraps an already-serialized JSON string for SQLAlchemy JSON columns.
+
+  Attributes:
+    text: Pre-serialized JSON string passed through without `json.dumps`
+      traversal while still applying PostgreSQL NUL-escape sanitization.
+  """
+
+  text: str
+
+
 def _serialize_json(value: Any) -> str:
   """Serializes JSON payloads and strips NUL escapes rejected by PostgreSQL JSONB."""
-  dumped = json.dumps(value)
+  # Accept pre-serialized payloads verbatim so callers do not build and dump an
+  # intermediate dict, while unconfigured json.dumps() fails fast on this type.
+  if isinstance(value, RawJson):
+    dumped = value.text
+  else:
+    dumped = json.dumps(value)
   idx = dumped.find("\\u0000")
   if idx == -1:
     return dumped

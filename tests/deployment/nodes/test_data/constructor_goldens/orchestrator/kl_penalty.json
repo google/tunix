@@ -63,7 +63,7 @@
           "backend_kwargs": {},
           "flush_every_n_steps": 1,
           "log_dir": "/artifacts/metrics",
-          "project_name": "tunix-dist-rl",
+          "project_name": "tunix-rl",
           "run_name": ""
         }
       }
@@ -74,7 +74,7 @@
           "backend_kwargs": {},
           "flush_every_n_steps": 1,
           "log_dir": "/artifacts/metrics",
-          "project_name": "tunix-dist-rl",
+          "project_name": "tunix-rl",
           "run_config": "<resolve_config.plain_config(hp)>",
           "run_name": ""
         }
@@ -108,7 +108,7 @@
           "enabled": true,
           "max_task_retries": 1,
           "min_active_rollout_grace_s": 900.0,
-          "min_active_rollout_ratio": 0.5,
+          "min_active_rollout_workers": 1,
           "poll_retry_budget_s": null
         }
       }
@@ -118,7 +118,9 @@
         "kwargs": {
           "fault_tolerance_config": "<tunix.rl.common.datatypes.FaultToleranceConfig()>",
           "trajectory_store_config": null,
+          "weight_sync_align_trainer_sharding": false,
           "weight_sync_auto_h2d": true,
+          "weight_sync_delta_full_round_interval": null,
           "weight_sync_mode": "none",
           "weight_sync_timeouts": "<tunix.rl.weight_sync.weight_sync_coordinator.PhaseTimeouts()>"
         }
@@ -164,6 +166,7 @@
           "max_steps": 1,
           "max_version_span": null,
           "metrics_logging_options": "<tunix.sft.metrics_logger.MetricsLoggerOptions()#2>",
+          "on_prompt_finished": null,
           "opd_config": null,
           "precompile_trainer": true,
           "reward_fns": [],

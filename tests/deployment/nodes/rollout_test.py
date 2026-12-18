@@ -21,7 +21,6 @@ import dataclasses
 import functools
 import json
 import os
-import types
 from typing import Any
 from unittest import mock
 
@@ -33,16 +32,13 @@ from tunix.deployment.nodes import rollout
 from tunix.generate import mappings as mappings_lib
 from tunix.models import automodel
 from tunix.rl.agentic.parser.chat_template_parser import parser
-from tunix.rl.common import datatypes
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import otel_setup
-from tunix.rl.infra.worker import rollout_worker
 from tunix.rl.rollout import inprocess_vllm_sampler
 from tunix.rl.rollout import vanilla_sampler
 from tunix.rl.rollout import vllm_sampler
 from tunix.rl.weight_sync import weight_sync as weight_sync_lib
-from tunix.tests.rl import test_utils as mocks
 from tunix.utils import maxtext_utils
 
 # A MaxText rollout gets real weights only from a MaxText trainer over Raiden.
@@ -1314,84 +1310,7 @@ class EngineKwargsTest(absltest.TestCase):
     )
 
 
-def _resolve_scanned_checkpoint(path: str | os.PathLike[str]) -> object:
-  """Signature of MaxText's `scanned_checkpoint_loader` function."""
-  raise NotImplementedError(path)
-
-
-def _load_scanned_checkpoint(
-    path: str | os.PathLike[str],
-    target: object,
-    maxtext_config: Mapping[str, object],
-    *,
-    base_config_path: str | os.PathLike[str] | None = None,
-) -> None:
-  """Signature of MaxText's `scanned_checkpoint_loader` function."""
-  raise NotImplementedError(path, target, maxtext_config, base_config_path)
-
-
-@dataclasses.dataclass(frozen=True)
-class _FakeScannedCheckpointLoader:
-  """Autospecced stand-ins for MaxText's `scanned_checkpoint_loader`."""
-
-  resolve_scanned_checkpoint: mock.MagicMock
-  load_scanned_checkpoint: mock.MagicMock
-
-
-def _fake_scanned_checkpoint_loader() -> tuple[
-    _FakeScannedCheckpointLoader, dict[str, types.ModuleType]
-]:
-  """Returns a fake MaxText `scanned_checkpoint_loader` to install.
-
-  `rollout._load_eval_checkpoint` imports the loader when it runs, so the fake
-  stands in for it once in `sys.modules`, and MaxText need not be installed
-  (the OSS CPU tests run without it). Its functions are autospecced from the
-  MaxText signatures, so a call that does not match them fails.
-
-  Returns:
-    The fake loader's functions, and the `sys.modules` entries that install it.
-  """
-  fake = _FakeScannedCheckpointLoader(
-      resolve_scanned_checkpoint=mock.create_autospec(
-          _resolve_scanned_checkpoint
-      ),
-      load_scanned_checkpoint=mock.create_autospec(_load_scanned_checkpoint),
-  )
-  loader = types.ModuleType("scanned_checkpoint_loader")
-  for name in ("resolve_scanned_checkpoint", "load_scanned_checkpoint"):
-    setattr(loader, name, getattr(fake, name))
-  package = types.ModuleType("vllm")
-  setattr(package, "scanned_checkpoint_loader", loader)
-  return fake, {
-      "maxtext.src.maxtext.integration.vllm": package,
-      "maxtext.src.maxtext.integration.vllm.scanned_checkpoint_loader": loader,
-      "maxtext.integration.vllm": package,
-      "maxtext.integration.vllm.scanned_checkpoint_loader": loader,
-  }
-
-
-class LoadEvalCheckpointTest(absltest.TestCase):
-
-  def setUp(self):
-    super().setUp()
-    self.loader, modules = _fake_scanned_checkpoint_loader()
-    self.enter_context(mock.patch.dict("sys.modules", modules))
-    self.enter_context(
-        mock.patch.object(inprocess_vllm_sampler, "_get_vllm_sampler_cls")
-    )
-
-  def _worker(
-      self, sampler: rollout.sampler_lib.Sampler
-  ) -> rollout_worker.RolloutWorker:
-    return rollout_worker.RolloutWorker(
-        worker_id="rollout-0",
-        config=rollout_worker.RolloutConfig(),
-        sampler=sampler,
-        env_name="mock_env",
-        agent_name="mock_agent",
-        tokenizer="mock",
-        chat_parser="mock",
-    )
+class EvalCheckpointConfigTest(absltest.TestCase):
 
   def _inprocess_sampler(
       self, *argv: str
@@ -1403,88 +1322,98 @@ class LoadEvalCheckpointTest(absltest.TestCase):
         config=_inprocess_vllm_rollout_config(*argv),
     )
 
-  def test_loads_the_checkpoint_into_the_initialized_sampler(self):
-    hp = _hp(*_EVAL_CHECKPOINT_ARGV)
-    sampler = self._inprocess_sampler(*_EVAL_CHECKPOINT_ARGV)
-    worker = self._worker(sampler)
-    worker_states = []
-    self.loader.load_scanned_checkpoint.side_effect = (
-        lambda *unused_args: worker_states.append(worker.state)
-    )
-
-    rollout._load_eval_checkpoint(hp, worker, "/runs/1/checkpoints/20")
-
-    self.loader.resolve_scanned_checkpoint.assert_called_once_with(
-        "/runs/1/checkpoints/20"
-    )
-    self.loader.load_scanned_checkpoint.assert_called_once()
-    checkpoint_path, target, maxtext_config = (
-        self.loader.load_scanned_checkpoint.call_args.args
-    )
-    self.assertEqual(checkpoint_path, "/runs/1/checkpoints/20")
-    self.assertIs(target, sampler)
-    # The MaxText config the rollout model was built from.
-    self.assertEqual(maxtext_config["model_name"], "qwen3-30b-a3b")
-    self.assertFalse(maxtext_config["scan_layers"])
-    # The sampler was initialized before the load.
-    self.assertEqual(worker_states, [datatypes.WorkerState.READY])
-
-  def test_restores_with_the_engine_kwargs_maxtext_overrides(self):
+  def test_maps_eval_checkpoint_into_inprocess_vllm_additional_config(self):
     argv = (
         *_EVAL_CHECKPOINT_ARGV,
-        "vllm_config.engine_kwargs.additional_config.maxtext_config"
-        ".use_multimodal=false",
+        (
+            "vllm_config.engine_kwargs.additional_config.maxtext_config"
+            ".use_multimodal=false"
+        ),
     )
-    sampler = self._inprocess_sampler(*argv)
-
-    rollout._load_eval_checkpoint(
-        _hp(*argv), self._worker(sampler), "/runs/1/checkpoints/20"
-    )
-
-    _, _, maxtext_config = self.loader.load_scanned_checkpoint.call_args.args
-    additional_config = sampler.vllm_additional_config()
+    additional_config = self._inprocess_sampler(*argv).vllm_additional_config()
     assert additional_config is not None
-    self.assertEqual(maxtext_config, additional_config["maxtext_config"])
-    self.assertIs(maxtext_config["use_multimodal"], False)
+    maxtext_config = additional_config["maxtext_config"]
     self.assertEqual(maxtext_config["model_name"], "qwen3-30b-a3b")
+    self.assertFalse(maxtext_config["scan_layers"])
+    self.assertIs(maxtext_config["use_multimodal"], False)
+    self.assertEqual(
+        maxtext_config["load_scanned_parameters_path"], "/runs/1/checkpoints/20"
+    )
 
-  def test_rejects_a_sampler_that_cannot_load_a_checkpoint(self):
-    hp = _hp(*_EVAL_CHECKPOINT_ARGV)
-    worker = self._worker(mocks.MockBaseSamplerImpl(sampler_name="mock"))
+  def test_maps_eval_checkpoint_into_vllm_engine_kwargs(self):
+    argv = (
+        *_EVAL_CHECKPOINT_ARGV,
+        "rollout_engine=vllm",
+        (
+            "vllm_config.engine_kwargs.additional_config.maxtext_config"
+            ".fp8_moe=true"
+        ),
+    )
+    maxtext_config = _vllm_engine_kwargs(*argv)["additional_config"][
+        "maxtext_config"
+    ]
+    self.assertEqual(maxtext_config["model_name"], "qwen3-30b-a3b")
+    self.assertIs(maxtext_config["fp8_moe"], True)
+    self.assertEqual(
+        maxtext_config["load_scanned_parameters_path"], "/runs/1/checkpoints/20"
+    )
 
-    with self.assertRaisesRegex(
-        TypeError, "needs a MaxText inprocess_vllm rollout"
-    ):
-      rollout._load_eval_checkpoint(hp, worker, "/runs/1/checkpoints/20")
-
-    self.assertEqual(worker.state, datatypes.WorkerState.PENDING)
-    self.loader.load_scanned_checkpoint.assert_not_called()
-
-  def test_rejects_an_inprocess_sampler_without_a_maxtext_model(self):
-    hp = _hp(*_EVAL_CHECKPOINT_ARGV)
-    # A Hugging Face `inprocess_vllm` rollout has no MaxText config.
-    worker = self._worker(self._inprocess_sampler())
-
-    with self.assertRaisesRegex(
-        TypeError, "needs a MaxText inprocess_vllm rollout"
-    ):
-      rollout._load_eval_checkpoint(hp, worker, "/runs/1/checkpoints/20")
-
-    self.assertEqual(worker.state, datatypes.WorkerState.PENDING)
-    self.loader.load_scanned_checkpoint.assert_not_called()
-
-  def test_rejects_a_ray_multihost_worker(self):
-    hp = _hp(*_EVAL_CHECKPOINT_ARGV)
-    worker = self._worker(self._inprocess_sampler(*_EVAL_CHECKPOINT_ARGV))
-
+  def test_accepts_a_ray_multihost_worker(self):
     with mock.patch.dict(os.environ, {"TPU_MULTIHOST_BACKEND": "ray"}):
-      with self.assertRaisesRegex(
-          ValueError, "does not support TPU_MULTIHOST_BACKEND='ray'"
+      for extra_argv in ((), ("rollout_engine=vllm",)):
+        with self.subTest(extra_argv=extra_argv):
+          rollout._validate_rollout_config(
+              _hp(*_EVAL_CHECKPOINT_ARGV, *extra_argv)
+          )
+      hp = _hp(*_EVAL_CHECKPOINT_ARGV)
+      config = _inprocess_vllm_rollout_config(*_EVAL_CHECKPOINT_ARGV)
+      with (
+          mock.patch.object(rollout, "_import_vllm_sampler"),
+          mock.patch.object(
+              rollout.node_utils, "create_mesh"
+          ) as mock_create_mesh,
+          mock.patch(
+              "tunix.rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler"
+          ) as mock_sampler_cls,
       ):
-        rollout._load_eval_checkpoint(hp, worker, "/runs/1/checkpoints/20")
+        rollout._create_inprocess_vllm_sampler(
+            hp, "rollout-0", mock.MagicMock(), config
+        )
+      mock_create_mesh.assert_not_called()
+      kwargs = mock_sampler_cls.call_args.kwargs
+      self.assertIsNone(kwargs["mesh"])
+      self.assertIsNone(kwargs["raiden_sync_delegate"])
+      self.assertIs(kwargs["config"], config)
 
-    self.assertEqual(worker.state, datatypes.WorkerState.PENDING)
-    self.loader.load_scanned_checkpoint.assert_not_called()
+  def test_eval_checkpoint_forbids_override_and_omits_when_unset(self):
+    for engine in ("vllm", "inprocess_vllm"):
+      with self.subTest(engine=engine):
+        forbidden_hp = _hp(
+            f"rollout_engine={engine}",
+            *_EVAL_CHECKPOINT_ARGV,
+            (
+                "vllm_config.engine_kwargs.additional_config.maxtext_config"
+                ".load_scanned_parameters_path=/other/ckpt"
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "load_scanned_parameters_path"):
+          rollout._validate_rollout_config(forbidden_hp)
+    self.assertNotIn(
+        "load_scanned_parameters_path",
+        _vllm_engine_kwargs(*_MAXTEXT_ROLLOUT_ARGV)["additional_config"][
+            "maxtext_config"
+        ],
+    )
+    unscanned_kwargs = _vllm_engine_kwargs(
+        *_MAXTEXT_ROLLOUT_ARGV,
+        "run_mode=eval",
+        "vllm_config.engine_kwargs.additional_config.maxtext_config"
+        ".load_parameters_path=/ckpt/unscanned/0/items",
+    )
+    self.assertNotIn(
+        "load_scanned_parameters_path",
+        unscanned_kwargs["additional_config"]["maxtext_config"],
+    )
 
 
 class RolloutMainTest(absltest.TestCase):
@@ -1560,7 +1489,10 @@ class RolloutMainTest(absltest.TestCase):
           )
       )
       setup_metrics = stack.enter_context(
-          mock.patch.object(otel_setup, "setup_metrics", return_value=False)
+          mock.patch.object(otel_setup, "setup_metrics", return_value=True)
+      )
+      shutdown_metrics = stack.enter_context(
+          mock.patch.object(otel_setup, "shutdown_metrics")
       )
       rollout.main(
           [*_TASK_ARGV, "cluster_config.run_id=run_1"], context=mock.Mock()
@@ -1580,6 +1512,7 @@ class RolloutMainTest(absltest.TestCase):
         jsonl_flush_interval_ms=otel_setup.DEFAULT_JSONL_FLUSH_INTERVAL_MS,
     )
     serve_worker.assert_awaited_once()
+    shutdown_metrics.assert_called_once_with()
 
   def test_main_serves_with_the_config_fingerprint(self):
     argv = [*_TASK_ARGV, "cluster_config.run_id=run_1"]
@@ -1600,100 +1533,17 @@ class RolloutMainTest(absltest.TestCase):
               node_utils, "serve_worker", new_callable=mock.AsyncMock
           )
       )
+      shutdown_metrics = stack.enter_context(
+          mock.patch.object(otel_setup, "shutdown_metrics")
+      )
       rollout.main(argv, context=mock.Mock())
 
     serve_worker.assert_awaited_once()
+    shutdown_metrics.assert_not_called()
     self.assertEqual(
         serve_worker.call_args.kwargs["config_sha256"],
         resolve_config.config_fingerprint(resolve_config.initialize(argv)),
     )
-
-  def _checkpoint_loads_and_serves(
-      self, *argv: str
-  ) -> tuple[mock.MagicMock, mock.MagicMock]:
-    """Runs `main`; returns its load and serve calls, and the worker."""
-    worker_service = mock.MagicMock(trajectory_store=None)
-    calls = mock.MagicMock()
-    with contextlib.ExitStack() as stack:
-      # `main` sets environment defaults; restore the test's environment.
-      stack.enter_context(mock.patch.dict(os.environ))
-      stack.enter_context(mock.patch.object(rollout.importlib, "import_module"))
-      stack.enter_context(mock.patch.object(gcs_cache, "restore_jax_cache"))
-      stack.enter_context(mock.patch.object(node_utils, "load_hf_tokenizer"))
-      stack.enter_context(
-          mock.patch.object(
-              rollout, "_create_rollout_worker", return_value=worker_service
-          )
-      )
-      calls.attach_mock(
-          stack.enter_context(
-              mock.patch.object(rollout, "_load_eval_checkpoint")
-          ),
-          "load_eval_checkpoint",
-      )
-      calls.attach_mock(
-          stack.enter_context(
-              mock.patch.object(
-                  node_utils, "serve_worker", new_callable=mock.AsyncMock
-              )
-          ),
-          "serve_worker",
-      )
-      rollout.main([*_TASK_ARGV, *argv], context=mock.Mock())
-    return calls, worker_service
-
-  def test_main_loads_the_eval_checkpoint_before_serving(self):
-    calls, worker_service = self._checkpoint_loads_and_serves(
-        *_EVAL_CHECKPOINT_ARGV
-    )
-
-    self.assertEqual(
-        [name for name, _, _ in calls.mock_calls],
-        ["load_eval_checkpoint", "serve_worker"],
-    )
-    _, worker, checkpoint_path = calls.load_eval_checkpoint.call_args.args
-    self.assertIs(worker, worker_service)
-    self.assertEqual(checkpoint_path, "/runs/1/checkpoints/20")
-
-  def test_main_stops_the_engine_when_the_checkpoint_load_fails(self):
-    worker_service = mock.MagicMock(trajectory_store=None)
-    worker_service.sampler.stop = mock.AsyncMock()
-    with contextlib.ExitStack() as stack:
-      stack.enter_context(mock.patch.dict(os.environ))
-      stack.enter_context(mock.patch.object(rollout.importlib, "import_module"))
-      stack.enter_context(mock.patch.object(gcs_cache, "restore_jax_cache"))
-      stack.enter_context(mock.patch.object(node_utils, "load_hf_tokenizer"))
-      stack.enter_context(
-          mock.patch.object(
-              rollout, "_create_rollout_worker", return_value=worker_service
-          )
-      )
-      stack.enter_context(
-          mock.patch.object(
-              rollout,
-              "_load_eval_checkpoint",
-              side_effect=ValueError("layout mismatch"),
-          )
-      )
-      serve_worker = stack.enter_context(
-          mock.patch.object(
-              node_utils, "serve_worker", new_callable=mock.AsyncMock
-          )
-      )
-      with self.assertRaisesRegex(ValueError, "layout mismatch"):
-        rollout.main([*_TASK_ARGV, *_EVAL_CHECKPOINT_ARGV], context=mock.Mock())
-
-    worker_service.stop.assert_called_once_with()
-    worker_service.sampler.stop.assert_awaited_once_with()
-    serve_worker.assert_not_awaited()
-
-  def test_main_loads_no_checkpoint_without_one_to_evaluate(self):
-    for argv in ((), ("run_mode=eval",)):
-      with self.subTest(argv=argv):
-        calls, _ = self._checkpoint_loads_and_serves(*argv)
-
-        calls.load_eval_checkpoint.assert_not_called()
-        calls.serve_worker.assert_awaited_once()
 
   def test_drain_stops_the_sampler_even_when_the_worker_stop_raises(self):
     worker_service = mock.MagicMock(trajectory_store=None)
@@ -1814,7 +1664,7 @@ class RolloutMainTest(absltest.TestCase):
     )
     with contextlib.ExitStack() as stack:
       stack.enter_context(
-          mock.patch.dict(os.environ, {"DIST_RL_WORKER_PORT": "41234"})
+          mock.patch.dict(os.environ, {"TUNIX_WORKER_PORT": "41234"})
       )
       stack.enter_context(mock.patch.object(rollout.importlib, "import_module"))
       mock_restore = stack.enter_context(
@@ -1848,7 +1698,7 @@ class RolloutMainTest(absltest.TestCase):
     ctx_torch = mock.Mock()
     with contextlib.ExitStack() as stack:
       stack.enter_context(
-          mock.patch.dict(os.environ, {"DIST_RL_WORKER_PORT": "41234"})
+          mock.patch.dict(os.environ, {"TUNIX_WORKER_PORT": "41234"})
       )
       stack.enter_context(mock.patch.object(rollout.importlib, "import_module"))
       mock_restore_torch = stack.enter_context(

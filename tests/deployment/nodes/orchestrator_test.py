@@ -33,6 +33,9 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import grain
 import jax
+from opentelemetry import _logs as otel_logs
+from opentelemetry.sdk import _logs as sdk_logs
+from opentelemetry.sdk._logs import export as sdk_logs_export
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
 from tunix.deployment.nodes import orchestrator
@@ -46,9 +49,11 @@ from tunix.rl.distillation import on_policy
 from tunix.rl.distillation import teacher
 from tunix.rl.distillation import teacher_engines
 from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import dataset_utils
 from tunix.rl.infra.orchestrator import eval_program
 from tunix.rl.infra.orchestrator import health_monitor
 from tunix.rl.infra.orchestrator import orchestrator as cluster_orchestrator
+from tunix.rl.infra.orchestrator import otel_events
 from tunix.rl.infra.orchestrator import rl_engine_interface
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
@@ -208,6 +213,7 @@ class _FakeCluster(cluster_orchestrator.ClusterOrchestrator):
       *,
       trajectory_store_config: dict[str, object] | None = None,
       on_run: Callable[[], None] | None = None,
+      step_result: rl_program.RLStepResult | None = None,
   ) -> None:
     self.calls: list[str] = []
     registry = worker_registry.WorkerRegistry()
@@ -223,6 +229,7 @@ class _FakeCluster(cluster_orchestrator.ClusterOrchestrator):
     self.run_kwargs: dict[str, object] = {}
     self._run_error = run_error
     self._on_run = on_run
+    self._step_result = step_result
 
   def bring_up_workers(
       self,
@@ -245,6 +252,8 @@ class _FakeCluster(cluster_orchestrator.ClusterOrchestrator):
     self.calls.append("run")
     self.programs.append(program)
     self.run_kwargs = {"bring_up": bring_up, **kwargs}
+    if self._step_result is not None:
+      program.last_step_result = self._step_result
     if self._on_run is not None:
       self._on_run()
     if self._run_error is not None:
@@ -269,24 +278,39 @@ def _close_keeping_workers(
 class _PromptItemsWrapperSpy:
   """`PromptItemsContext` test spy recording calls and context lifecycle."""
 
-  def __init__(self, log: list[str]) -> None:
+  def __init__(
+      self,
+      log: list[str],
+      *,
+      on_prompt_finished: Callable[[int], None] | None = None,
+  ) -> None:
     self.log = log
     self.calls: list[dict[str, object]] = []
     self.items: list[dict[str, object]] = [{"prompt": "wrapped"}]
+    self.on_prompt_finished = on_prompt_finished
 
   @contextlib.contextmanager
   def __call__(
       self,
       hp: resolve_config.DistHyperParameters,
       prompt_items: grain.MapDataset[dict[str, object]],
-  ) -> Iterator[Iterable[dict[str, object]]]:
+  ) -> Iterator[
+      Iterable[dict[str, object]]
+      | dataset_utils.PromptItemsScope[dict[str, object]]
+  ]:
     self.calls.append({
         "prompt_items": prompt_items,
         "batch_size": hp.config["batch_size"],
     })
     self.log.append("wrapper.enter")
     try:
-      yield self.items
+      if self.on_prompt_finished is not None:
+        yield dataset_utils.PromptItemsScope(
+            items=self.items,
+            on_prompt_finished=self.on_prompt_finished,
+        )
+      else:
+        yield self.items
     finally:
       self.log.append("wrapper.exit")
 
@@ -626,7 +650,7 @@ class BuildersTest(parameterized.TestCase):
     ):
       opts_default.create_backends()
       mock_wandb.assert_called_once_with(
-          project="tunix-dist-rl", name="", config=opts_default.run_config
+          project="tunix-rl", name="", config=opts_default.run_config
       )
       mock_entry_points.assert_not_called()
 
@@ -766,7 +790,7 @@ class BuildersTest(parameterized.TestCase):
             {role.ACTOR: 1, role.ROLLOUT: 3, role.REFERENCE: 0},
         )
 
-  def test_required_workers_uses_min_rollout_replicas_when_set(self):
+  def test_required_workers_uses_startup_min_rollout_replicas_when_set(self):
     role = datatypes.Role
     for target_overrides in (
         ("cluster_config.target=k8s",),
@@ -780,7 +804,7 @@ class BuildersTest(parameterized.TestCase):
             *target_overrides,
             "agentic_grpo_config.beta=0.0",
             "cluster_config.rollout_replicas=4",
-            "cluster_config.min_rollout_replicas=2",
+            "cluster_config.startup_min_rollout_replicas=2",
         )
         self.assertEqual(
             orchestrator.required_workers(hp),
@@ -1192,7 +1216,16 @@ class BuildOPDTest(absltest.TestCase):
     self.assertEqual(scorer.teacher_url, "http://teacher:8000/v1/completions")
 
 
-class ClusterTest(absltest.TestCase):
+_MAXTEXT_VLLM_RAIDEN_OVERRIDES = (
+    "model_config.model_source=maxtext",
+    "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+    "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+    "rollout_engine=vllm",
+    "weight_sync_config.mode=raiden",
+)
+
+
+class ClusterTest(parameterized.TestCase):
 
   def _cluster(
       self, hp: resolve_config.DistHyperParameters
@@ -1219,8 +1252,12 @@ class ClusterTest(absltest.TestCase):
         weight_sync_mode="in_memory",
         trajectory_store_config=None,
         weight_sync_timeouts=phase_timeouts,
-        fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=True),
+        fault_tolerance_config=datatypes.FaultToleranceConfig(
+            enabled=True, min_active_rollout_workers=1
+        ),
         weight_sync_auto_h2d=True,
+        weight_sync_delta_full_round_interval=None,
+        weight_sync_align_trainer_sharding=False,
     )
     self.assertTrue(cluster.fault_tolerance_manager.config.enabled)
     # Workers register later, in `run_program`.
@@ -1243,16 +1280,23 @@ class ClusterTest(absltest.TestCase):
         weight_sync_mode="raiden",
         trajectory_store_config=None,
         weight_sync_timeouts=phase_timeouts,
-        fault_tolerance_config=datatypes.FaultToleranceConfig(enabled=True),
+        fault_tolerance_config=datatypes.FaultToleranceConfig(
+            enabled=True, min_active_rollout_workers=1
+        ),
         weight_sync_auto_h2d=False,
+        weight_sync_delta_full_round_interval=None,
+        weight_sync_align_trainer_sharding=False,
     )
 
     disabled_cluster = self._cluster(
         _config(
+            "cluster_config.target=k8s",
+            "agentic_grpo_config.beta=0.0",
+            "cluster_config.rollout_replicas=4",
             "cluster_config.fault_tolerance.enabled=false",
             "cluster_config.fault_tolerance.max_task_retries=3",
             "cluster_config.fault_tolerance.poll_retry_budget_s=42.5",
-            "cluster_config.fault_tolerance.min_active_rollout_ratio=0.75",
+            "cluster_config.fault_tolerance.min_active_rollout_workers=3",
             "cluster_config.fault_tolerance.min_active_rollout_grace_s=120",
         )
     )
@@ -1262,17 +1306,85 @@ class ClusterTest(absltest.TestCase):
             enabled=False,
             max_task_retries=3,
             poll_retry_budget_s=42.5,
-            min_active_rollout_ratio=0.75,
+            min_active_rollout_workers=3,
             min_active_rollout_grace_s=120.0,
         ),
     )
 
     unguarded_cluster = self._cluster(
-        _config("cluster_config.fault_tolerance.min_active_rollout_ratio=null")
+        _config("cluster_config.fault_tolerance.min_active_rollout_workers=0")
     )
     self.assertIsNone(
-        unguarded_cluster.fault_tolerance_manager.config.min_active_rollout_ratio
+        unguarded_cluster.fault_tolerance_manager.config.min_active_rollout_workers
     )
+
+  @parameterized.named_parameters(
+      (
+          "delta_only",
+          (
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "cluster_config.local.trainer_pathways=true",
+              "weight_sync_config.raiden.delta.full_round_interval=8",
+          ),
+          8,
+          False,
+      ),
+      (
+          "align_only",
+          (
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+          ),
+          None,
+          True,
+      ),
+      (
+          "delta_and_align",
+          (
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "cluster_config.local.trainer_pathways=true",
+              "weight_sync_config.raiden.delta.full_round_interval=12",
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+          ),
+          12,
+          True,
+      ),
+      (
+          "eval_resets_both",
+          (
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "rollout_engine=inprocess_vllm",
+              "weight_sync_config.raiden.delta.full_round_interval=8",
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+              "run_mode=eval",
+              "eval_config.checkpoint_dir=/runs/1/checkpoints",
+              "eval_config.checkpoint_step=20",
+          ),
+          None,
+          False,
+      ),
+  )
+  def test_create_cluster_forwards_delta_and_alignment_settings(
+      self, overrides, expected_interval, expected_align
+  ):
+    phase_timeouts = weight_sync_coordinator.PhaseTimeouts()
+    with mock.patch.object(
+        cluster_orchestrator,
+        "ClusterOrchestrator",
+        wraps=cluster_orchestrator.ClusterOrchestrator,
+    ) as cluster_cls:
+      cluster = orchestrator.create_cluster(
+          _config(*overrides), weight_sync_timeouts=phase_timeouts
+      )
+    self.addCleanup(_close_keeping_workers, cluster)
+    kwargs = cluster_cls.call_args.kwargs
+    self.assertEqual(
+        kwargs["weight_sync_delta_full_round_interval"], expected_interval
+    )
+    self.assertEqual(
+        kwargs["weight_sync_align_trainer_sharding"], expected_align
+    )
+    self.assertNotIn("weight_sync_replicate_max_bytes", kwargs)
 
   def test_wait_for_workers_registers_with_rpc_timeout(self):
     hp = _config("agentic_grpo_config.beta=0.0")
@@ -1326,12 +1438,12 @@ class ClusterTest(absltest.TestCase):
         cluster.registry.handles(datatypes.Role.ROLLOUT, statuses=None), 2
     )
 
-  def test_wait_for_workers_unblocks_at_min_rollout_replicas(self):
+  def test_wait_for_workers_unblocks_at_startup_min_rollout_replicas(self):
     hp = _config(
         "cluster_config.target=k8s",
         "agentic_grpo_config.beta=0.0",
         "cluster_config.rollout_replicas=3",
-        "cluster_config.min_rollout_replicas=1",
+        "cluster_config.startup_min_rollout_replicas=1",
         "cluster_config.init_timeout_s=0.5",
     )
     sha = resolve_config.config_fingerprint(hp)
@@ -1713,7 +1825,7 @@ class ProgramTest(absltest.TestCase):
     self.assertEqual(cluster.calls, ["bring_up_workers", "run"])
 
 
-class MainTest(absltest.TestCase):
+class MainTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -1789,8 +1901,11 @@ rl_training_config:
         mock.patch.object(
             otel_setup, "setup_metrics", return_value=True
         ) as setup_metrics,
+        mock.patch.object(otel_setup, "shutdown_metrics") as shutdown_metrics,
     ):
       orchestrator.main(argv, _FakeProcessContext(discovery))
+
+    shutdown_metrics.assert_called_once_with()
 
     setup_metrics.assert_called_once_with(
         service_name="tunix-orchestrator",
@@ -1853,12 +1968,15 @@ rl_training_config:
         ),
         mock.patch.object(orchestrator, "create_cluster", return_value=cluster),
         mock.patch.object(otel_setup, "setup_metrics", return_value=False),
+        mock.patch.object(otel_setup, "shutdown_metrics") as shutdown_metrics,
     ):
       # No trainer registers.
       orchestrator.main(
           argv,
           _FakeProcessContext(_FakeDiscovery(["rollout"], config_sha256=sha)),
       )
+
+    shutdown_metrics.assert_not_called()
 
     self.assertEqual(
         cluster.calls, ["bring_up_workers", "run", "shutdown", "monitor.close"]
@@ -1872,7 +1990,13 @@ rl_training_config:
     ]
     self.assertEqual(list(rewards), [4.0])
 
-  def _run_with_wrapper(self, cluster: _FakeCluster) -> _PromptItemsWrapperSpy:
+  def _run_with_wrapper(
+      self,
+      cluster: _FakeCluster,
+      *,
+      on_prompt_finished: Callable[[int], None] | None = None,
+      extra_argv: Sequence[str] = (),
+  ) -> _PromptItemsWrapperSpy:
     # A dotted-module `data_module` whose `prompt_items_context` calls the spy.
     tmp_dir = self.create_tempdir()
     tmp_dir.create_file(
@@ -1890,9 +2014,12 @@ rl_training_config:
         "data_module=context_task_data",
         "cluster_config.run_id=run_1",
         "batch_size=2",
+        *extra_argv,
     ]
     sha = resolve_config.config_fingerprint(resolve_config.initialize(argv))
-    wrapper = _PromptItemsWrapperSpy(cluster.calls)
+    wrapper = _PromptItemsWrapperSpy(
+        cluster.calls, on_prompt_finished=on_prompt_finished
+    )
     # `main` imports the same module, so it sees the spy.
     importlib.import_module("context_task_data").__dict__["spy"] = wrapper
     orig_close = rl_program.StandardRLProgram.close
@@ -1967,6 +2094,27 @@ rl_training_config:
         ],
     )
     self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
+
+    finished_cb = lambda idx: None
+    scope_cluster = _FakeCluster()
+    scope_wrapper = self._run_with_wrapper(
+        scope_cluster, on_prompt_finished=finished_cb
+    )
+    scope_program = scope_cluster.programs[0]
+    assert isinstance(scope_program, rl_program.StandardRLProgram)
+    self.assertIs(scope_program.dataset, scope_wrapper.items)
+    self.assertIs(scope_program.on_prompt_finished, finished_cb)
+
+    eval_cluster = _FakeCluster()
+    eval_wrapper = self._run_with_wrapper(
+        eval_cluster,
+        on_prompt_finished=finished_cb,
+        extra_argv=("run_mode=eval",),
+    )
+    eval_prog = eval_cluster.programs[0]
+    assert isinstance(eval_prog, eval_program.EvalProgram)
+    self.assertIs(eval_prog.prompt_items, eval_wrapper.items)
+    self.assertIs(eval_prog.on_prompt_finished, finished_cb)
 
   def test_runs_on_policy_distillation_from_the_config(self):
     argv = [
@@ -2267,6 +2415,211 @@ rl_training_config:
     )
     self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
     self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="train_success",
+          extra_argv=(),
+          roles=("trainer", "rollout"),
+          expected_mode="train",
+          create_cluster_side_effect=None,
+          run_error=None,
+          sigterm_during_run=False,
+          expected_exc=None,
+          expected_end=("finished", 0, 5, None),
+      ),
+      dict(
+          testcase_name="eval_success",
+          extra_argv=("run_mode=eval", "eval_config.data_config.split=test"),
+          roles=("rollout",),
+          expected_mode="eval",
+          create_cluster_side_effect=None,
+          run_error=None,
+          sigterm_during_run=False,
+          expected_exc=None,
+          expected_end=("finished", 0, None, None),
+      ),
+      dict(
+          testcase_name="runtime_error",
+          extra_argv=(),
+          roles=("trainer", "rollout"),
+          expected_mode="train",
+          create_cluster_side_effect=None,
+          run_error=RuntimeError("boom"),
+          sigterm_during_run=False,
+          expected_exc=RuntimeError,
+          expected_end=("failed", 1, 5, "RuntimeError"),
+      ),
+      dict(
+          testcase_name="startup_failure",
+          extra_argv=(),
+          roles=("trainer", "rollout"),
+          expected_mode="train",
+          create_cluster_side_effect=RuntimeError("cluster init boom"),
+          run_error=None,
+          sigterm_during_run=False,
+          expected_exc=RuntimeError,
+          expected_end=("failed", 1, None, "RuntimeError"),
+      ),
+      dict(
+          testcase_name="sigterm_during_run",
+          extra_argv=(),
+          roles=("trainer", "rollout"),
+          expected_mode="train",
+          create_cluster_side_effect=None,
+          run_error=None,
+          sigterm_during_run=True,
+          expected_exc=SystemExit,
+          expected_end=("failed", 128 + signal.SIGTERM, None, "SystemExit"),
+      ),
+      dict(
+          testcase_name="sigterm_during_startup",
+          extra_argv=(),
+          roles=("trainer", "rollout"),
+          expected_mode="train",
+          create_cluster_side_effect=lambda *_, **__: signal.raise_signal(
+              signal.SIGTERM
+          ),
+          run_error=None,
+          sigterm_during_run=False,
+          expected_exc=SystemExit,
+          expected_end=("failed", 128 + signal.SIGTERM, None, "SystemExit"),
+      ),
+  )
+  def test_emits_otel_run_start_and_end_events(
+      self,
+      extra_argv: tuple[str, ...],
+      roles: tuple[str, ...],
+      expected_mode: str,
+      create_cluster_side_effect: object,
+      run_error: Exception | None,
+      sigterm_during_run: bool,
+      expected_exc: type[BaseException] | None,
+      expected_end: tuple[str, int, int | None, str | None],
+  ):
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    argv = [
+        f"override_config_file={self._recipe()}",
+        "cluster_config.run_id=run_otel_1",
+        "task_name=gsm8k",
+        *extra_argv,
+    ]
+    sha = resolve_config.config_fingerprint(resolve_config.initialize(argv))
+    step_result = rl_program.RLStepResult(
+        step=5,
+        policy_version=2,
+        num_rollouts=8,
+        num_microbatches=2,
+        reward_mean=0.75,
+        reward_std=0.1,
+    )
+    exporter = sdk_logs_export.InMemoryLogRecordExporter()
+    provider = sdk_logs.LoggerProvider()
+    provider.add_log_record_processor(
+        sdk_logs_export.BatchLogRecordProcessor(
+            exporter, schedule_delay_millis=60_000
+        )
+    )
+    self.addCleanup(provider.shutdown)
+    start_seen_during_run: list[str | None] = []
+
+    def _on_run() -> None:
+      start_seen_during_run.extend(
+          r.log_record.event_name for r in exporter.get_finished_logs()
+      )
+      if sigterm_during_run:
+        signal.raise_signal(signal.SIGTERM)
+
+    cluster = _FakeCluster(
+        run_error=run_error,
+        on_run=_on_run,
+        step_result=(
+            step_result
+            if expected_mode == "train" and not sigterm_during_run
+            else None
+        ),
+    )
+    if create_cluster_side_effect is not None:
+      create_cluster_patch = mock.patch.object(
+          orchestrator,
+          "create_cluster",
+          side_effect=create_cluster_side_effect,
+          autospec=True,
+      )
+    else:
+      create_cluster_patch = mock.patch.object(
+          orchestrator,
+          "create_cluster",
+          return_value=cluster,
+          autospec=True,
+      )
+    exc_ctx = (
+        contextlib.nullcontext()
+        if expected_exc is None
+        else self.assertRaises(expected_exc)
+    )
+    with (
+        mock.patch.object(
+            node_utils,
+            "load_hf_tokenizer",
+            return_value=_FakeTokenizer(pad_token_id=0, eos_token_id=1),
+            autospec=True,
+        ),
+        create_cluster_patch,
+        mock.patch.object(
+            otel_setup, "setup_metrics", return_value=False, autospec=True
+        ),
+        mock.patch.object(
+            otel_logs,
+            "get_logger_provider",
+            return_value=provider,
+            autospec=True,
+        ),
+        exc_ctx,
+    ):
+      orchestrator.main(
+          argv,
+          _FakeProcessContext(_FakeDiscovery(list(roles), config_sha256=sha)),
+      )
+
+    self.assertEqual(signal.getsignal(signal.SIGTERM), prev_sigterm)
+    if create_cluster_side_effect is None:
+      self.assertEqual(
+          start_seen_during_run, [otel_events.RUN_START_EVENT_NAME]
+      )
+    lifecycle = [
+        r.log_record
+        for r in exporter.get_finished_logs()
+        if r.log_record.event_name in (
+            otel_events.RUN_START_EVENT_NAME,
+            otel_events.RUN_END_EVENT_NAME,
+        )
+    ]
+    self.assertEqual(
+        [r.event_name for r in lifecycle],
+        [otel_events.RUN_START_EVENT_NAME, otel_events.RUN_END_EVENT_NAME],
+    )
+    start_body, end_body = lifecycle[0].body, lifecycle[1].body
+    end_attrs = lifecycle[1].attributes
+    if not isinstance(start_body, dict) or not isinstance(end_body, dict):
+      self.fail(f"Expected dict bodies, got {start_body!r} and {end_body!r}")
+    if end_attrs is None:
+      self.fail("Expected non-None attributes on run.end record.")
+    self.assertEqual(
+        (start_body["mode"], start_body["run_id"], start_body["tags"]),
+        (expected_mode, "run_otel_1", ["gsm8k"]),
+    )
+    self.assertEqual(
+        (
+            end_body["mode"],
+            end_body["status"],
+            end_body["exit_code"],
+            end_body.get("final_step"),
+            end_body.get("error_type"),
+        ),
+        (expected_mode, *expected_end),
+    )
+    self.assertEqual(end_attrs.get("tunix.error_type"), expected_end[3])
 
 
 if __name__ == "__main__":

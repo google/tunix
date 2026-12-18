@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# OpenTelemetry Collector (contrib) config for dist_rl runs across all recipes
+# OpenTelemetry Collector (contrib) config for distributed RL runs across all
+# recipes
 # (math_gsm8k_dist, deepswe_dist, frozenlake_dist, etc.), on a single host or
 # as the standalone in-cluster Service of `jobset.otel.yaml`.
 #
@@ -129,7 +130,7 @@ exporters:
       instrumentation_library_labels: false
       cumulative_normalization: true
     log:
-      default_log_name: tunix-dist-rl-events
+      default_log_name: tunix-rl-events
       # Copy the per-process identity (`tunix.role`, `tunix.worker_id`,
       # `tunix.run_id`) onto every log entry as labels, so event logs can be
       # filtered to one run the way metrics are.

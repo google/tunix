@@ -17,11 +17,9 @@
 # ==============================================================================
 # Standalone GKE evaluation recipe (`run_mode=eval`, no trainer) layered on
 # `../../../examples/rl/deepswe/k8s_launcher.sh` (`../../../examples/rl/deepswe/deepswe.yaml`):
-# - Rollout: 8 Pathways slices (`8 x tpu7x:2x2x2`, 64 chips / 128 devices;
-#   16 devices per slice with EP=16, TP=1) running MaxText `inprocess_vllm`
-#   with `cluster_config.pathways.rollout.persistence=true` so plain Zarr v2
-#   scanned checkpoints stream directly onto TPU workers instead of staging
-#   740+ GiB through controller host RAM.
+# - Rollout: 16 single-host TPU slices (`16 x tpu7x:2x2x1`, 64 chips / 128
+#   devices; 8 devices per slice with EP=8, TP=1, `fp8_moe`) running MaxText
+#   `vllm` on `jobset.tpu.yaml` without Pathways.
 # - Orchestrator: runs `EvalProgram` (with `env_kwargs.use_agent_sandbox=true`),
 #   evaluating 4 attempts per prompt at `temperature=0.1` (`top_p=0.95`, 30
 #   turns).
@@ -54,12 +52,14 @@ readonly ROLLOUT_LIBTPU
 exec "${DIR}/../../../examples/rl/deepswe/k8s_launcher.sh" \
   run_mode=eval \
   weight_sync_config.mode=none \
+  rollout_engine="vllm" \
   rollout_model_config.model_name="Qwen3.5-397B-A17B" \
   rollout_model_config.model_id="Qwen/Qwen3.5-397B-A17B" \
   rollout_model_config.model_source="maxtext" \
   rollout_model_config.kwargs.maxtext_model_name="qwen3.5-397b-a17b" \
   tokenizer_config.tokenizer_path="Qwen/Qwen3.5-397B-A17B" \
-  rollout_model_config.mesh.shape="(1,16)" \
+  rollout_model_config.mesh.shape="(1,1,8)" \
+  rollout_model_config.mesh.axis_names="('fsdp','tp','expert')" \
   rollout_model_config.kwargs.float32_gate_logits=true \
   rollout_model_config.kwargs.float32_logits=true \
   rollout_config.max_prompt_length=8192 \
@@ -69,10 +69,10 @@ exec "${DIR}/../../../examples/rl/deepswe/k8s_launcher.sh" \
   vllm_config.max_num_seqs=16 \
   vllm_config.max_num_batched_tokens=2048 \
   vllm_config.async_scheduling=true \
-  vllm_config.hbm_utilization=0.84 \
+  vllm_config.hbm_utilization=0.9 \
   vllm_config.enable_prefix_caching=true \
   vllm_config.skip_jax_precompile=false \
-  'vllm_config.engine_kwargs={"mamba_cache_mode":"align","block_size":256,"limit_mm_per_prompt":{"image":0,"video":0},"additional_config":{"sharding":{"sharding_strategy":{"expert_parallelism":16,"tensor_parallelism":1}},"custom_mamba_cache_multiplier":16,"maxtext_config":{"per_device_batch_size":0.0,"checkpoint_storage_concurrent_gb":64}}}' \
+  'vllm_config.engine_kwargs={"mamba_cache_mode":"align","block_size":256,"language_model_only":true,"limit_mm_per_prompt":{"image":0,"video":0},"additional_config":{"sharding":{"sharding_strategy":{"expert_parallelism":8,"tensor_parallelism":1,"enable_dp_attention":false}},"custom_mamba_cache_multiplier":16,"maxtext_config":{"fp8_moe":true,"use_multimodal":false,"per_device_batch_size":0.0,"checkpoint_storage_concurrent_gb":64}}}' \
   eval_config.attempts_per_prompt=4 \
   eval_config.temperature=0.1 \
   agentic_grpo_config.max_turns=30 \
@@ -82,18 +82,14 @@ exec "${DIR}/../../../examples/rl/deepswe/k8s_launcher.sh" \
   env_kwargs.step_timeout=60 \
   env_kwargs.reward_timeout=60 \
   env_kwargs.use_agent_sandbox=true \
-  cluster_config.rollout_replicas=8 \
+  cluster_config.rollout_replicas=16 \
   cluster_config.rpc_timeout_s=10800 \
   cluster_config.init_timeout_s=7200 \
   cluster_config.k8s.use_dynamic_slicing=true \
   cluster_config.k8s.cpu_machine="c3d-standard-60" \
-  cluster_config.k8s.rollout.jobset_yaml="jobset.pathways.yaml" \
-  cluster_config.k8s.rollout.tpu_slice="tpu7x:2x2x2" \
-  cluster_config.pathways.rollout.persistence=true \
-  cluster_config.roles.rollout.memory.limit="120G" \
-  "cluster_config.pathways.proxy_extra_args=${ROLLOUT_LIBTPU}" \
+  cluster_config.k8s.rollout.jobset_yaml="jobset.tpu.yaml" \
+  cluster_config.k8s.rollout.tpu_slice="tpu7x:2x2x1" \
   "cluster_config.roles.rollout.env.LIBTPU_INIT_ARGS=${ROLLOUT_LIBTPU}" \
-  'cluster_config.roles.rollout.env.VLLM_TPU_USING_PATHWAYS="1"' \
   'cluster_config.roles.rollout.env.HF_HOME="/dev/shm/hf"' \
   'cluster_config.roles.rollout.env.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="1800"' \
   'cluster_config.roles.rollout.env.NUM_PRECOMPILE_WORKERS="8"' \

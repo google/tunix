@@ -31,7 +31,14 @@ import urllib.parse
 
 Kind = Literal["counter", "histogram", "gauge"]
 Role = Literal[
-    "rollout", "trainer", "fault_tolerance", "weight_sync", "orchestrator"
+    "cluster",
+    "rollout",
+    "trainer",
+    "fault_tolerance",
+    "weight_sync",
+    "orchestrator",
+    "traj_store",
+    "env",
 ]
 Aligner = Literal["ALIGN_RATE", "ALIGN_DELTA", "ALIGN_MEAN", "ALIGN_MAX"]
 Reducer = Literal[
@@ -69,6 +76,18 @@ WeightSyncPhase = Literal[
     "release",
     "total",
 ]
+WeightSyncRoundMode = Literal["full", "delta"]
+WeightSyncBreakdownStage = Literal[
+    "d2h",
+    "h2h_recv_span",
+    "h2d_active",
+    "h2d_span",
+    "h2d_work",
+    "h2d_tail",
+    "delta_validate",
+    "delta_apply",
+    "delta_h2d",
+]
 OrchestratorMode = Literal["train", "eval"]
 OrchestratorPhase = Literal[
     "exposed_generation",
@@ -82,6 +101,10 @@ OrchestratorPhase = Literal[
     "weight_sync",
 ]
 OrchestratorQueue = Literal["raw_partial", "raw_ready", "scored"]
+TrajStoreBackend = Literal["file", "sql"]
+TrajStoreCallerOp = Literal["enqueue", "flush", "read", "close"]
+TrajStoreLostReason = Literal["queue_full", "write_error", "close_timeout"]
+TrajStoreRecordType = Literal["step", "metadata", "metrics"]
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
@@ -93,9 +116,25 @@ VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
 TRAINER_IDLE_PHASES: tuple[TrainerIdlePhase, ...] = get_args(TrainerIdlePhase)
 WEIGHT_SYNC_MODES: tuple[WeightSyncMode, ...] = get_args(WeightSyncMode)
 WEIGHT_SYNC_PHASES: tuple[WeightSyncPhase, ...] = get_args(WeightSyncPhase)
+WEIGHT_SYNC_ROUND_MODES: tuple[WeightSyncRoundMode, ...] = get_args(
+    WeightSyncRoundMode
+)
+WEIGHT_SYNC_BREAKDOWN_STAGES: tuple[WeightSyncBreakdownStage, ...] = get_args(
+    WeightSyncBreakdownStage
+)
 ORCHESTRATOR_MODES: tuple[OrchestratorMode, ...] = get_args(OrchestratorMode)
 ORCHESTRATOR_PHASES: tuple[OrchestratorPhase, ...] = get_args(OrchestratorPhase)
 ORCHESTRATOR_QUEUES: tuple[OrchestratorQueue, ...] = get_args(OrchestratorQueue)
+TRAJ_STORE_BACKENDS: tuple[TrajStoreBackend, ...] = get_args(TrajStoreBackend)
+TRAJ_STORE_CALLER_OPS: tuple[TrajStoreCallerOp, ...] = get_args(
+    TrajStoreCallerOp
+)
+TRAJ_STORE_LOST_REASONS: tuple[TrajStoreLostReason, ...] = get_args(
+    TrajStoreLostReason
+)
+TRAJ_STORE_RECORD_TYPES: tuple[TrajStoreRecordType, ...] = get_args(
+    TrajStoreRecordType
+)
 
 VALID_AGGREGATIONS: Mapping[Kind, frozenset[tuple[Aligner, Reducer]]] = {
     "counter": frozenset({("ALIGN_RATE", "REDUCE_SUM")}),
@@ -118,11 +157,14 @@ DEFAULT_AGGREGATIONS: Mapping[Kind, tuple[tuple[Aligner, Reducer], ...]] = {
 }
 
 ROLE_TITLES: Mapping[Role, str] = {
+    "cluster": "Cluster Capacity",
     "rollout": "Rollout Worker",
     "trainer": "Trainer Worker",
     "fault_tolerance": "Fault Tolerance",
     "weight_sync": "Weight Sync",
     "orchestrator": "Orchestrator",
+    "traj_store": "Trajectory Store",
+    "env": "Environment",
 }
 
 
@@ -132,7 +174,23 @@ def dashboard_url(
     project: str,
     run_id: str | None = None,
 ) -> str:
-  """Builds a Cloud Monitoring dashboard URL, optionally filtered to `run_id`."""
+  """Builds a Cloud Monitoring dashboard URL, optionally filtered to `run_id`.
+
+  When `run_id` is set, the URL binds `var:tunix_run_id` to match the
+  `templateVariable: "tunix_run_id"` dashboard filter rendered by
+  `otel_dashboard.py`. Pinned custom or pre-existing dashboards passed via
+  `otel_config.dashboard_id` (where `--ensure` is skipped) must define
+  `templateVariable: "tunix_run_id"` and `${tunix_run_id}` references—or be
+  refreshed with `otel_dashboard --ensure`—for the URL filter to apply.
+
+  Args:
+    dashboard_id: Cloud Monitoring dashboard ID.
+    project: Target GCP project ID.
+    run_id: Optional `tunix_run_id` filter value; omit for an unfiltered URL.
+
+  Returns:
+    The formatted Cloud Monitoring dashboard builder URL.
+  """
   base = (
       "https://console.cloud.google.com/monitoring/dashboards/builder/"
       + urllib.parse.quote(dashboard_id, safe="")
@@ -142,13 +200,16 @@ def dashboard_url(
         run_id.replace("\\", "\\\\").replace(",", "\\,").replace("+", "\\+")
     )
     encoded_run = urllib.parse.quote(escaped, safe="-._~")
-    base += f";filters=type:mlabel,key:tunix_run_id,val:{encoded_run}"
+    base += (
+        f";filters=type:mlabel,key:tunix_run_id,val:{encoded_run}"
+        ",var:tunix_run_id"
+    )
   return base + "?project=" + urllib.parse.quote(project, safe="")
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class InstrumentSpec:
-  """Canonical definition of one streaming dist_rl OpenTelemetry instrument.
+  """Canonical definition of one streaming RL OpenTelemetry instrument.
 
   Attributes:
     name: OpenTelemetry instrument name (for example
@@ -574,10 +635,9 @@ FT_FLEET_DEGRADED_SEC_SPEC = register(
         unit="s",
         description=(
             "Elapsed seconds rollout capacity has remained below a configured"
-            " floor (active_ratio, min_workers, or staging_slots) before"
-            " RolloutCapacityError triggers; 0 when healthy or fault tolerance"
-            " is disabled, and resets on the next capacity check (poll or"
-            " weight sync)."
+            " floor (min_workers or staging_slots) before RolloutCapacityError"
+            " triggers; 0 when healthy or fault tolerance is disabled, and"
+            " resets on the next capacity check (poll or weight sync)."
         ),
         y_label="seconds",
         group_by=("reason",),
@@ -643,6 +703,24 @@ WEIGHT_SYNC_BYTES_TOTAL_SPEC = register(
         y_label="bytes/s",
     )
 )
+WEIGHT_SYNC_BREAKDOWN_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.perf.weight_sync.breakdown_sec",
+        kind="histogram",
+        role="weight_sync",
+        unit="s",
+        description=(
+            "Per-round worker-reported weight-sync sub-phase latency (max"
+            " across reporting workers per round: d2h from source staging,"
+            " h2h_recv_span/h2d_active/h2d_span/h2d_work/h2d_tail and"
+            " delta_validate/delta_apply/delta_h2d from rollout workers)."
+            " Split by round_mode ('full' or 'delta'). Omitted when workers do"
+            " not report a sub-phase."
+        ),
+        group_by=("mode", "auto_h2d", "round_mode", "subphase"),
+        y_label="seconds",
+    )
+)
 ORCHESTRATOR_PHASE_TIME_SPEC = register(
     InstrumentSpec(
         name="tunix.orchestrator.phase.time_sec",
@@ -704,5 +782,193 @@ ORCHESTRATOR_STEP_SPEC = register(
         ),
         y_label="step",
         aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+)
+TRAJ_STORE_CALLER_STALL_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.caller_stall_sec",
+        kind="histogram",
+        role="traj_store",
+        unit="s",
+        description=(
+            "Caller-thread wall seconds spent in TrajectoryStore operations"
+            " (enqueue, flush, read, close)."
+        ),
+        group_by=("tunix_role", "backend", "op"),
+        y_label="seconds",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+)
+TRAJ_STORE_WRITE_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.write_sec",
+        kind="histogram",
+        role="traj_store",
+        unit="s",
+        description=(
+            "Background AsyncWriter batch processing duration (serialization"
+            " and storage persistence)."
+        ),
+        group_by=("backend",),
+        y_label="seconds",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+)
+TRAJ_STORE_QUEUE_DEPTH_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.queue_depth",
+        kind="gauge",
+        role="traj_store",
+        unit="{task}",
+        description=(
+            "Pending write tasks buffered in TrajectoryStore AsyncWriter"
+            " queues."
+        ),
+        group_by=("backend",),
+        y_label="tasks",
+        aggregations=(("ALIGN_MAX", "REDUCE_MAX"),),
+    )
+)
+TRAJ_STORE_LOST_TASKS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.lost_tasks_total",
+        kind="counter",
+        role="traj_store",
+        unit="{task}",
+        description=(
+            "Cumulative TrajectoryStore write tasks dropped on queue capacity"
+            " limits, persistence errors, or close drain timeouts."
+        ),
+        group_by=("backend", "reason"),
+        y_label="tasks/s",
+        plot_type="STACKED_BAR",
+    )
+)
+TRAJ_STORE_TASKS_WRITTEN_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.tasks_written_total",
+        kind="counter",
+        role="traj_store",
+        unit="{task}",
+        description=(
+            "Cumulative TrajectoryStore write tasks successfully persisted by"
+            " AsyncWriter."
+        ),
+        group_by=("backend",),
+        y_label="tasks/s",
+    )
+)
+TRAJ_STORE_BYTES_WRITTEN_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.traj_store.bytes_written_total",
+        kind="counter",
+        role="traj_store",
+        unit="By",
+        description=(
+            "Cumulative estimated TrajectoryStore payload bytes written by"
+            " AsyncWriter across backends and record types (step, metadata,"
+            " metrics)."
+        ),
+        group_by=("backend", "record_type"),
+        y_label="bytes/s",
+        plot_type="STACKED_AREA",
+    )
+)
+CLUSTER_ALLOCATED_CHIPS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.cluster.allocated_chips",
+        kind="gauge",
+        role="cluster",
+        unit="{chip}",
+        description=(
+            "Live Orchestrator-managed physical accelerator chips by canonical"
+            " compute role (plus deduplicated 'all') and post-bring-up"
+            " admission status."
+        ),
+        group_by=("role", "status"),
+        y_label="chips",
+    )
+)
+# Generic sandbox / environment instruments emitted by external environment
+# backends into the host process's OpenTelemetry MeterProvider.
+ENV_ACQUIRE_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.env.acquire_sec",
+        kind="histogram",
+        role="env",
+        unit="s",
+        description=(
+            "Latency to acquire a sandbox pod or claim (including transient"
+            " retries), grouped by warm-pool hit classification."
+        ),
+        group_by=("warm",),
+        y_label="seconds",
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+)
+ENV_ACQUIRES_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.env.acquires.total",
+        kind="counter",
+        role="env",
+        unit="{acquire}",
+        description=(
+            "Cumulative sandbox acquire requests by outcome (warm, cold,"
+            " unknown, failed)."
+        ),
+        group_by=("outcome",),
+        y_label="acquires/s",
+        plot_type="STACKED_AREA",
+    )
+)
+ENV_WARMPOOL_REPLICAS_SPEC = register(
+    InstrumentSpec(
+        name="tunix.env.warmpool.replicas",
+        kind="gauge",
+        role="env",
+        unit="{sandbox}",
+        description=(
+            "Run-wide sandbox warm-pool replica counts by state (demand vs."
+            " ready)."
+        ),
+        group_by=("state",),
+        y_label="sandboxes",
+        aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
+    )
+)
+ENV_ACTIVE_LEASES_SPEC = register(
+    InstrumentSpec(
+        name="tunix.env.active_leases",
+        kind="gauge",
+        role="env",
+        unit="{lease}",
+        description="Number of sandbox leases currently held by this worker.",
+        group_by=(),
+        y_label="leases",
+        aggregations=(("ALIGN_MEAN", "REDUCE_SUM"),),
+    )
+)
+ENV_PREMATURE_ENDS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.env.premature_ends.total",
+        kind="counter",
+        role="env",
+        unit="{event}",
+        description=(
+            "Cumulative sandboxes that terminated before episode close, grouped"
+            " by reason."
+        ),
+        group_by=("reason",),
+        y_label="events/s",
+        plot_type="STACKED_BAR",
     )
 )

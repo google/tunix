@@ -346,9 +346,7 @@ def run_oh_editor_locally(
     _write(file_path, new_file_content)
     _add_history(file_path, file_content)
     start_line = max(0, replacement_line - context_window)
-    end_line = (
-        replacement_line + context_window + actual_new_str.count("\n")
-    )
+    end_line = replacement_line + context_window + actual_new_str.count("\n")
     snippet = _read(file_path, start_line=start_line + 1, end_line=end_line)
     return (
         f"The file {file_path} has been edited. "
@@ -364,8 +362,7 @@ def run_oh_editor_locally(
       raise _invalid(
           "insert_line",
           insert_line,
-          "It should be within the range of allowed values:"
-          f" {[0, num_lines]}",
+          f"It should be within the range of allowed values: {[0, num_lines]}",
       )
     new_str_lines = new_str.split("\n")
     with open(file_path, "r", encoding="utf-8", errors="replace") as f:
@@ -668,27 +665,17 @@ done
 """.strip()
 
 _CLEANUP_CONTAINER0_PROCESSES_CMD = (
-    "_self=$$; _ppid=$PPID; "
-    "for _p in /proc/[0-9]*; do "
-    '  _pid="${_p#/proc/}"; '
-    '  [ "$_pid" = "1" ] || [ "$_pid" = "$_self" ] || [ "$_pid" = "$_ppid" ] && continue; '
-    '  _cmd=$(tr "\\0" " " < "$_p/cmdline" 2>/dev/null || true); '
-    '  case "$_cmd" in '
-    "    *openhands-agent-server*|*agent-server*|*tini*) continue ;; "
-    "  esac; "
-    '  kill -TERM "$_pid" 2>/dev/null || true; '
-    "done; "
-    "sleep 0.2; "
-    "for _p in /proc/[0-9]*; do "
-    '  _pid="${_p#/proc/}"; '
-    '  [ "$_pid" = "1" ] || [ "$_pid" = "$_self" ] || [ "$_pid" = "$_ppid" ] && continue; '
-    '  _cmd=$(tr "\\0" " " < "$_p/cmdline" 2>/dev/null || true); '
-    '  case "$_cmd" in '
-    "    *openhands-agent-server*|*agent-server*|*tini*) continue ;; "
-    "  esac; "
-    '  kill -KILL "$_pid" 2>/dev/null || true; '
-    "done; "
-    "rm -rf /dev/shm/* /dev/shm/.[!.]* /dev/shm/..?* 2>/dev/null || true"
+    '_self=$$; _ppid=$PPID; for _p in /proc/[0-9]*; do   _pid="${_p#/proc/}";  '
+    ' [ "$_pid" = "1" ] || [ "$_pid" = "$_self" ] || [ "$_pid" = "$_ppid" ] &&'
+    ' continue;   _cmd=$(tr "\\0" " " < "$_p/cmdline" 2>/dev/null || true);  '
+    ' case "$_cmd" in     *openhands-agent-server*|*agent-server*|*tini*)'
+    ' continue ;;   esac;   kill -TERM "$_pid" 2>/dev/null || true; done; sleep'
+    ' 0.2; for _p in /proc/[0-9]*; do   _pid="${_p#/proc/}";   [ "$_pid" = "1"'
+    ' ] || [ "$_pid" = "$_self" ] || [ "$_pid" = "$_ppid" ] && continue;  '
+    ' _cmd=$(tr "\\0" " " < "$_p/cmdline" 2>/dev/null || true);   case "$_cmd"'
+    " in     *openhands-agent-server*|*agent-server*|*tini*) continue ;;  "
+    ' esac;   kill -KILL "$_pid" 2>/dev/null || true; done; rm -rf /dev/shm/*'
+    " /dev/shm/.[!.]* /dev/shm/..?* 2>/dev/null || true"
 )
 
 
@@ -743,31 +730,197 @@ def _exec_in_sandbox(target: Any, cmd: str, timeout: float = 60.0) -> Any:
   return None
 
 
+class SandboxInfraError(RuntimeError):
+  """Sandbox command failed due to infrastructure or transport error."""
+
+
+_EXIT_CODE_MSG_RE = re.compile(r"^Error:\s*Exit code\s+(-?\d+)$")
+
+
+def _parse_exit_code(code: Any) -> int:
+  """Parses integer or `r2egym`-style `'Error: Exit code N'` exit codes."""
+  if code is None or isinstance(code, bool):
+    return -1
+  if isinstance(code, int):
+    return code
+  code_str = str(code).strip()
+  try:
+    return int(code_str)
+  except ValueError:
+    pass
+  if m := _EXIT_CODE_MSG_RE.match(code_str):
+    return int(m.group(1))
+  return -1
+
+
 def _unpack_exec_output(res: Any) -> tuple[str, int]:
   """Normalizes output and exit code from workspace.execute_command or runtime.run."""
   if res is None:
     return "", -1
   if isinstance(res, tuple) and len(res) == 2:
     out, code = res
-    code_str = str(code).strip()
-    return str(out or ""), (0 if code_str == "0" else -1)
+    return str(out or ""), _parse_exit_code(code)
   exit_code = getattr(res, "exit_code", 0)
-  try:
-    exit_code_int = int(exit_code)
-  except (TypeError, ValueError):
-    exit_code_int = 0 if str(exit_code).strip() == "0" else -1
+  exit_code_int = _parse_exit_code(exit_code)
   stdout = getattr(res, "stdout", None)
   if stdout is None:
     stdout = ""
   return str(stdout), exit_code_int
 
 
+def _unpack_checked_exec_output(res: Any, *, context: str) -> tuple[str, int]:
+  """Unpacks exec output and raises on transport or timeout failures."""
+  if res is None:
+    raise SandboxInfraError(f"{context}: sandbox returned no result")
+  if not (isinstance(res, tuple) and len(res) == 2) and not hasattr(
+      res, "exit_code"
+  ):
+    raise SandboxInfraError(
+        f"{context}: sandbox returned malformed result {type(res).__name__}"
+    )
+  stdout, exit_code = _unpack_exec_output(res)
+  stderr = getattr(res, "stderr", None) or ""
+  detail = f"{stdout}\n{stderr}".strip() if stderr else stdout
+  timeout_occurred = getattr(res, "timeout_occurred", False)
+  if isinstance(timeout_occurred, bool) and timeout_occurred:
+    raise TimeoutError(
+        f"{context}: sandbox command timed out (exit={exit_code}): {detail}"
+    )
+  if exit_code < 0:
+    lowered = detail.lower()
+    if "timed out" in lowered or "took too long" in lowered:
+      raise TimeoutError(
+          f"{context}: sandbox command timed out (exit={exit_code}): {detail}"
+      )
+    raise SandboxInfraError(
+        f"{context}: sandbox transport/infra failure (exit={exit_code}):"
+        f" {detail}"
+    )
+  return stdout, exit_code
+
+
 _GIT_EXCLUDE_R2E_AND_OH_CMD = (
-    "(if [ -d /testbed/.git/info ]; then "
-    "printf '\\n/bash_events\\n/bash_events/\\n/conversations\\n/conversations/\\n"
-    "/install.sh\\n/run_tests.sh\\n/r2e_tests\\n/r2e_tests/\\n' "
-    ">> /testbed/.git/info/exclude; fi) 2>/dev/null || true"
+    "(if [ -d /testbed/.git/info ]; then printf"
+    " '\\n/bash_events\\n/bash_events/\\n/conversations\\n/conversations/\\n/install.sh\\n/run_tests.sh\\n/r2e_tests\\n/r2e_tests/\\n'"
+    " >> /testbed/.git/info/exclude; fi) 2>/dev/null || true"
 )
+
+
+# Task images are built with `git clone` + `git checkout <base_commit>`, so
+# branches, tags, remote-tracking refs, reflogs, and objects for commits after
+# base_commit (including the gold fix and its tests) remain in /testbed.
+def _deep_reset_cmd(base_ref: str, orig_branch: str) -> str:
+  """Single-pass batched reset to BASE via `for-each-ref --no-merged`."""
+  return (
+      f"BASE=$(git rev-parse --verify {base_ref}) && "
+      f"ORIG_BRANCH={orig_branch} && "
+      'echo "Base commit: $BASE, restoring branch: $ORIG_BRANCH" && '
+      # Detach so the current branch can be moved safely.
+      'git checkout --force --detach "$BASE" && '
+      # Reset local branches not merged into BASE back to BASE.
+      'branch_updates=$(git for-each-ref --no-merged="$BASE" '
+      '--format="update %(refname) $BASE" refs/heads) && '
+      # Delete non-branch refs not merged into BASE (descendant/diverged tags,
+      # remote-tracking refs, stash, notes).
+      'non_head_unmerged=$(git for-each-ref --no-merged="$BASE" '
+      '--format="%(refname)" refs) && '
+      # Delete non-branch refs that do not peel to a commit (blob/tree tags,
+      # symbolic refs), which `--no-merged` skips.
+      "non_commit_refs=$(git for-each-ref "
+      '--format="%(if)%(symref)%(then)%(refname)%(else)'
+      "%(if:equals=commit)%(objecttype)%(then)%(else)"
+      "%(if:equals=commit)%(*objecttype)%(then)%(else)%(refname)"
+      '%(end)%(end)%(end)" refs) && '
+      "updates=$({ "
+      '[ -n "$branch_updates" ] && printf "%s\\n" "$branch_updates"; '
+      'printf "%s\\n" "$non_head_unmerged" "$non_commit_refs" '
+      "| while IFS= read -r ref; do "
+      '[ -z "$ref" ] && continue; '
+      'case "$ref" in refs/heads/*) continue ;; esac; '
+      'printf "delete %s\\n" "$ref"; '
+      "done; "
+      "} | sort -u) && "
+      'if [ -n "$updates" ]; then '
+      'printf "%s\\n" "$updates" | git update-ref --no-deref --stdin; '
+      "fi && "
+      "git_dir=$(git rev-parse --git-dir) && "
+      'rm -f "$git_dir"/FETCH_HEAD "$git_dir"/ORIG_HEAD '
+      '"$git_dir"/MERGE_HEAD "$git_dir"/CHERRY_PICK_HEAD '
+      '"$git_dir"/REVERT_HEAD "$git_dir"/BISECT_HEAD '
+      '"$git_dir"/AUTO_MERGE && '
+      'git checkout -B "$ORIG_BRANCH" "$BASE" && '
+      "git reflog expire --expire=now --expire-unreachable=now --all && "
+      "git repack -ad && "
+      "git prune --expire=now"
+  )
+
+
+def _format_exec_error(res: Any, stdout: str) -> str:
+  """Combines stdout and stderr for non-zero sandbox command diagnostics."""
+  stderr = getattr(res, "stderr", None) or ""
+  if stderr and stdout:
+    return f"{stdout}\n{stderr}"
+  return stderr or stdout
+
+
+def deep_reset_to_base_commit(
+    target: Any, base_commit: str, repo_path: str = "/testbed"
+) -> None:
+  """Removes git history not reachable from `base_commit`.
+
+  Removes remotes, captures the original branch, runs a single-pass batched
+  reset via `git for-each-ref --no-merged` + `git update-ref --no-deref
+  --stdin`, and leaves HEAD on the original branch at `base_commit` with reflogs
+  expired and unreachable objects pruned.
+
+  Args:
+    target: OpenHands workspace or R2E-Gym environment to run commands in.
+    base_commit: Task base commit. Falls back to the current HEAD if empty.
+    repo_path: Path of the task repository inside the container.
+
+  Raises:
+    RuntimeError: If removing git remotes or the batched reset fails.
+  """
+  if target is None:
+    return
+  clean_base = (base_commit or "").strip()
+  base_ref = shlex.quote(f"{clean_base or 'HEAD'}^{{commit}}")
+  quoted_repo = shlex.quote(repo_path)
+  cd = f"cd {quoted_repo} && "
+
+  def _run(cmd: str, timeout: float) -> tuple[str, int]:
+    res = _exec_in_sandbox(target, cd + cmd, timeout)
+    out, code = _unpack_exec_output(res)
+    if code != 0:
+      out = _format_exec_error(res, out)
+    return out, code
+
+  # Ensure dubious-ownership checks never cause git commands to fail, remove
+  # all remotes, and capture the original branch in a single pre-reset command.
+  out, code = _run(
+      "{ git config --global --add safe.directory"
+      f" {quoted_repo} 2>/dev/null || true; }} && "
+      "remotes=$(git remote) && "
+      'printf "%s\\n" "$remotes" | while IFS= read -r remote_name; do '
+      '[ -z "$remote_name" ] && continue; '
+      'git remote remove "$remote_name" || exit $?; '
+      "done && "
+      "(git symbolic-ref --short -q HEAD || echo main)",
+      timeout=600.0,
+  )
+  if code != 0:
+    raise RuntimeError(f"[SWEEnv] Failed to remove git remotes: {out}")
+
+  orig_branch_name = (
+      out.strip().splitlines()[-1].strip() if out.strip() else "main"
+  )
+  orig_branch = shlex.quote(orig_branch_name)
+
+  out, code = _run(_deep_reset_cmd(base_ref, orig_branch), timeout=600.0)
+  if code != 0:
+    raise RuntimeError(
+        f"[SWEEnv] deep_reset_cmd failed (exit_code={code}): {out}"
+    )
 
 
 def hide_r2e_tests_for_rollout(
@@ -792,6 +945,7 @@ def hide_r2e_tests_for_rollout(
           entry["base_commit"] = lines[-1]
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.warning("[SWEEnv] Failed to hide R2E tests for rollout: %s", e)
+  deep_reset_to_base_commit(target, resolve_base_commit(entry))
 
 
 def setup_openhands_workspace(
@@ -813,7 +967,10 @@ def setup_openhands_workspace(
       return
 
   setup_cmds = [
-      "rm -f /var/tmp/.oh_cwd /var/tmp/.oh_editor_history.json 2>/dev/null || true",
+      (
+          "rm -f /var/tmp/.oh_cwd /var/tmp/.oh_editor_history.json 2>/dev/null"
+          " || true"
+      ),
       "git config --global user.email 'openhands@agent.sandbox'",
       "git config --global user.name 'OpenHands Agent'",
       'git config --global core.pager ""',
@@ -837,10 +994,6 @@ def setup_openhands_workspace(
           " 2>/dev/null || true; fi; done; fi"
       ),
       "git -C /testbed reset --hard 2>/dev/null || true",
-      (
-          "(for r in $(git -C /testbed remote 2>/dev/null); do"
-          ' git -C /testbed remote remove "$r" 2>/dev/null || true; done)'
-      ),
       _HIDE_R2E_TESTS_CMD,
       _GIT_EXCLUDE_R2E_AND_OH_CMD,
       "git -C /testbed rev-parse HEAD 2>/dev/null || true",
@@ -870,6 +1023,7 @@ def setup_openhands_workspace(
             entry["base_commit"] = lines[-1]
   except Exception as e:  # pylint: disable=broad-exception-caught
     logging.warning("[SWEEnv] Failed to set up repository in workspace: %s", e)
+  deep_reset_to_base_commit(workspace, resolve_base_commit(entry))
 
 
 def restore_r2e_tests_for_reward(target: Any) -> None:
@@ -895,35 +1049,29 @@ def extract_agent_patch(
   commit_ref = base_commit.strip() if base_commit else "HEAD"
   quoted_commit_ref = shlex.quote(commit_ref)
   extract_cmd = (
-      f"cd {shlex.quote(workspace_path)} && "
-      "{ "
-      'git config --global core.pager ""; '
-      'find . -type d -name .git -not -path "./.git" -exec rm -rf {} + 2>/dev/null; '
-      "git add -A; "
-      f"git reset {quoted_commit_ref} -- bash_events conversations install.sh run_tests.sh r2e_tests 2>/dev/null || true; "
-      f"{REMOVE_BINARY_FILES_CMD}; "
-      "} >/dev/null 2>&1 && "
-      f"git diff --no-color --cached {quoted_commit_ref} 2>/dev/null"
+      f"cd {shlex.quote(workspace_path)} && {{ git config --global core.pager"
+      ' ""; find . -type d -name .git -not -path "./.git" -exec rm -rf {} +'
+      f" 2>/dev/null; git add -A; git reset {quoted_commit_ref} -- bash_events"
+      " conversations install.sh run_tests.sh r2e_tests 2>/dev/null || true;"
+      f" {REMOVE_BINARY_FILES_CMD}; }} >/dev/null 2>&1 && git diff --no-color"
+      f" --cached {quoted_commit_ref} 2>/dev/null"
   )
-  try:
-    res = _exec_in_sandbox(target, extract_cmd, timeout=timeout)
-    raw_patch, exit_code = _unpack_exec_output(res)
-    if exit_code != 0:
-      logging.warning(
-          "[SWEEnv] Failed to extract git patch from rollout container"
-          " (exit=%s)",
-          exit_code,
-      )
-      return ""
-    cleaned = remove_binary_diffs(raw_patch)
-    if not cleaned or not cleaned.strip():
-      return ""
-    if not cleaned.endswith("\n"):
-      cleaned += "\n"
-    return cleaned
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    logging.warning("[SWEEnv] Exception extracting agent patch: %s", e)
+  res = _exec_in_sandbox(target, extract_cmd, timeout=timeout)
+  raw_patch, exit_code = _unpack_checked_exec_output(
+      res, context="[SWEEnv] extract_agent_patch"
+  )
+  if exit_code != 0:
+    logging.warning(
+        "[SWEEnv] Failed to extract git patch from rollout container (exit=%s)",
+        exit_code,
+    )
     return ""
+  cleaned = remove_binary_diffs(raw_patch)
+  if not cleaned or not cleaned.strip():
+    return ""
+  if not cleaned.endswith("\n"):
+    cleaned += "\n"
+  return cleaned
 
 
 def cleanup_rollout_container_processes(
@@ -974,7 +1122,9 @@ def _parse_patch_sections(patch: str) -> list[tuple[str, Optional[str]]]:
 
   def _flush() -> None:
     if current_lines:
-      sections.append(("".join(current_lines), new_path if saw_new_file else None))
+      sections.append(
+          ("".join(current_lines), new_path if saw_new_file else None)
+      )
 
   for line in patch.splitlines(keepends=True):
     if line.startswith("diff --git "):
@@ -1006,7 +1156,7 @@ def _find_existing_paths_in_container(
     repo_path: str,
     paths: list[str],
     chunk_max_bytes: int = 49152,
-) -> Optional[list[str]]:
+) -> list[str]:
   """Returns sorted subset of `paths` that already exist in `runtime`."""
   if not paths:
     return []
@@ -1031,17 +1181,39 @@ def _find_existing_paths_in_container(
         "done"
     )
     check_res = runtime.run(f"/bin/sh -c {shlex.quote(check_cmd)}", timeout=30)
-    check_output, check_exit = _unpack_exec_output(check_res)
+    check_output, check_exit = _unpack_checked_exec_output(
+        check_res, context="[SWEEnv] _find_existing_paths_in_container"
+    )
     if check_exit != 0:
       logging.warning(
-          "[SWEEnv] Failed to check existing patch paths in eval container: %s",
+          "[SWEEnv] Failed to check existing patch paths in eval container"
+          " (exit=%s): %s",
+          check_exit,
           check_output,
       )
-      return None
+      raise SandboxInfraError(
+          "[SWEEnv] Failed to check existing patch paths in eval container"
+          f" (exit={check_exit}): {check_output}"
+      )
     excluded_set.update(
         f.strip() for f in check_output.splitlines() if f.strip()
     )
   return sorted(excluded_set)
+
+
+def _cleanup_eval_temp_files(runtime: Any, *paths: str) -> None:
+  """Best-effort removal of temporary files in the eval container."""
+  if not paths:
+    return
+  quoted_paths = " ".join(shlex.quote(p) for p in paths)
+  try:
+    runtime.run(f"rm -f {quoted_paths}", timeout=15)
+  except Exception as cleanup_err:  # pylint: disable=broad-exception-caught
+    logging.debug(
+        "[SWEEnv] Best-effort cleanup of %s failed: %s",
+        quoted_paths,
+        cleanup_err,
+    )
 
 
 def _write_file_in_chunks(
@@ -1049,7 +1221,7 @@ def _write_file_in_chunks(
     dest_path: str,
     content: str,
     chunk_size: int = 49152,
-) -> bool:
+) -> None:
   """Writes `content` to `dest_path` in `runtime` via chunked base64 writes."""
   b64_content = base64.b64encode(content.encode("utf-8")).decode("ascii")
   b64_tmp_path = f"{dest_path}.b64"
@@ -1059,39 +1231,53 @@ def _write_file_in_chunks(
     inner_chunk = (
         f"printf '%s' {shlex.quote(chunk)} {redir} {shlex.quote(b64_tmp_path)}"
     )
-    chunk_res = runtime.run(f"/bin/sh -c {shlex.quote(inner_chunk)}", timeout=30)
-    chunk_out, chunk_exit = _unpack_exec_output(chunk_res)
+    chunk_res = runtime.run(
+        f"/bin/sh -c {shlex.quote(inner_chunk)}", timeout=30
+    )
+    chunk_out, chunk_exit = _unpack_checked_exec_output(
+        chunk_res, context="[SWEEnv] _write_file_in_chunks(write)"
+    )
     if chunk_exit != 0:
       logging.warning(
-          "[SWEEnv] Failed to write %s chunk in eval container: %s",
+          "[SWEEnv] Failed to write %s chunk in eval container (exit=%s): %s",
           dest_path,
+          chunk_exit,
           chunk_out,
       )
-      runtime.run(f"rm -f {shlex.quote(b64_tmp_path)}", timeout=15)
-      return False
+      _cleanup_eval_temp_files(runtime, b64_tmp_path)
+      raise SandboxInfraError(
+          f"[SWEEnv] Failed to write {dest_path} in eval container"
+          f" (exit={chunk_exit}): {chunk_out}"
+      )
   decode_cmd = (
       f"base64 -d {shlex.quote(b64_tmp_path)} > {shlex.quote(dest_path)} && "
       f"rm -f {shlex.quote(b64_tmp_path)}"
   )
   decode_res = runtime.run(f"/bin/sh -c {shlex.quote(decode_cmd)}", timeout=30)
-  decode_out, decode_exit = _unpack_exec_output(decode_res)
+  decode_out, decode_exit = _unpack_checked_exec_output(
+      decode_res, context="[SWEEnv] _write_file_in_chunks(decode)"
+  )
   if decode_exit != 0:
     logging.warning(
-        "[SWEEnv] Failed to decode %s in eval container: %s",
+        "[SWEEnv] Failed to decode %s in eval container (exit=%s): %s",
         dest_path,
+        decode_exit,
         decode_out,
     )
-    runtime.run(
-        f"rm -f {shlex.quote(b64_tmp_path)} {shlex.quote(dest_path)}",
-        timeout=15,
+    _cleanup_eval_temp_files(runtime, b64_tmp_path, dest_path)
+    raise SandboxInfraError(
+        f"[SWEEnv] Failed to write {dest_path} in eval container"
+        f" (decode exit={decode_exit}): {decode_out}"
     )
-    return False
-  return True
 
 
 def _sandbox_infra_error_types() -> tuple[type[BaseException], ...]:
   """Returns infrastructure error types that must propagate out of grading."""
-  error_types: list[type[BaseException]] = []
+  error_types: list[type[BaseException]] = [
+      SandboxInfraError,
+      TimeoutError,
+      ConnectionError,
+  ]
   try:
     from agent_sandbox_rl import SandboxLostError  # pylint: disable=g-import-not-at-top  # pyrefly: ignore[missing-import]
 
@@ -1113,6 +1299,9 @@ def _sandbox_infra_error_types() -> tuple[type[BaseException], ...]:
   return tuple(error_types)
 
 
+_STAGE_FAILURE_EXIT_CODE = 250
+
+
 def evaluate_patch_in_fresh_container(
     eval_env: Any,
     patch: str,
@@ -1126,7 +1315,9 @@ def evaluate_patch_in_fresh_container(
     return 0.0
 
   if eval_env is None:
-    return 0.0
+    raise SandboxInfraError(
+        "[SWEEnv] Missing eval environment for fresh container evaluation."
+    )
 
   from tunix.experimental.examples.deepswe_dist import sandbox_utils  # pylint: disable=g-import-not-at-top
 
@@ -1149,9 +1340,9 @@ def evaluate_patch_in_fresh_container(
   try:
     runtime = getattr(eval_env, "runtime", None)
     if runtime is None or not hasattr(runtime, "run"):
-      if orig_compute_reward is not None:
-        return float(orig_compute_reward(*args, **kwargs))
-      return 0.0
+      raise SandboxInfraError(
+          "[SWEEnv] Missing runtime for fresh container evaluation."
+      )
 
     repo_path = getattr(runtime, "repo_path", "/testbed") or "/testbed"
     sections = _parse_patch_sections(patch)
@@ -1162,8 +1353,6 @@ def evaluate_patch_in_fresh_container(
     excluded_files = _find_existing_paths_in_container(
         runtime, repo_path, new_file_paths
     )
-    if excluded_files is None:
-      return 0.0
     if excluded_files:
       excluded_set = set(excluded_files)
       patch = "".join(
@@ -1174,24 +1363,31 @@ def evaluate_patch_in_fresh_container(
       patch_path = "/tmp/model.patch"
       b64_patch = base64.b64encode(patch.encode("utf-8")).decode("ascii")
       if len(b64_patch) <= 65536:
-        inner_apply = (
-            f"printf '%s' {shlex.quote(b64_patch)} | base64 -d > {patch_path}"
-            f" && cd {shlex.quote(repo_path)} && "
-            f"git apply --whitespace=fix {patch_path}; "
-            f"_rc=$?; rm -f {patch_path}; exit $_rc"
+        stage_cmd = (
+            f"printf '%s' {shlex.quote(b64_patch)}"
+            f" | base64 -d > {patch_path}"
+            f" && cd {shlex.quote(repo_path)}"
         )
       else:
-        if not _write_file_in_chunks(runtime, patch_path, patch):
-          return 0.0
-        inner_apply = (
-            f"cd {shlex.quote(repo_path)} && "
-            f"git apply --whitespace=fix {patch_path}; "
-            f"_rc=$?; rm -f {patch_path}; exit $_rc"
-        )
+        _write_file_in_chunks(runtime, patch_path, patch)
+        stage_cmd = f"cd {shlex.quote(repo_path)}"
+      inner_apply = (
+          f"if ! {{ {stage_cmd}; }}; then"
+          f" rm -f {patch_path}; exit {_STAGE_FAILURE_EXIT_CODE}; fi; "
+          f"git apply --whitespace=fix {patch_path}; "
+          f"_rc=$?; rm -f {patch_path}; exit $_rc"
+      )
       apply_cmd = f"/bin/sh -c {shlex.quote(inner_apply)}"
 
       apply_res = runtime.run(apply_cmd, timeout=60)
-      apply_output, apply_exit = _unpack_exec_output(apply_res)
+      apply_output, apply_exit = _unpack_checked_exec_output(
+          apply_res, context="[SWEEnv] evaluate_patch_in_fresh_container(apply)"
+      )
+      if apply_exit == _STAGE_FAILURE_EXIT_CODE:
+        raise SandboxInfraError(
+            f"[SWEEnv] Failed to stage {patch_path} or enter {repo_path} in"
+            f" eval container: {apply_output}"
+        )
       if apply_exit != 0:
         logging.warning(
             "[SWEEnv] Failed to apply patch in eval container: %s",
@@ -1255,8 +1451,8 @@ _OBSERVATION_TRUNCATED_MARKER = (
     "\n[... Observation truncated due to length ...]\n"
 )
 _BASH_TIMEOUT_MESSAGE = (
-    "You may wait longer to see additional output by sending empty command '',"
-    " send other commands to interact with the current process, send keys"
+    "You may wait longer to see additional output by sending empty command"
+    " '', send other commands to interact with the current process, send keys"
     ' ("C-c", "C-z", "C-d") to interrupt/kill the previous command before'
     " sending your new command, or use the timeout parameter in execute_bash"
     " for future commands."
@@ -1459,9 +1655,7 @@ def step_openhands(
       content = "# Task List\n\n"
       for i, item in enumerate(task_list, 1):
         if isinstance(item, dict):
-          status_icon = status_icons.get(
-              str(item.get("status", "todo")), "⏳"
-          )
+          status_icon = status_icons.get(str(item.get("status", "todo")), "⏳")
           title = item.get("title", "")
           notes = item.get("notes", "")
           content += f"{i}. {status_icon} {title}\n{notes}\n"
@@ -1524,11 +1718,7 @@ def step_openhands(
       raise ValueError("Environment and workspace are not initialized")
 
   if action_obj.function_name in ("execute_ipython_cell", "python", "ipython"):
-    code = (
-        params.get("code")
-        or params.get("command")
-        or params.get("cell")
-    )
+    code = params.get("code") or params.get("command") or params.get("cell")
     if not code:
       return EnvStepResult(
           observation="ERROR: No code specified for execute_ipython_cell.",

@@ -360,7 +360,7 @@ class _AuthenticatedTcpServer:
     self._bind_port = (
         bind_port
         if bind_port is not None
-        else int(os.environ.get("DIST_RL_WEIGHT_SYNC_PORT", "0"))
+        else int(os.environ.get("TUNIX_WEIGHT_SYNC_PORT", "0"))
     )
     self._advertised_host = advertised_host
     self._header_kind = header_kind
@@ -393,7 +393,7 @@ class _AuthenticatedTcpServer:
     """Dynamically resolves the advertised host:port address."""
     host = (
         self._advertised_host
-        or os.environ.get("DIST_RL_WEIGHT_SYNC_HOST")
+        or os.environ.get("TUNIX_WEIGHT_SYNC_HOST")
         or _default_advertised_host(
             self._listener_family, ipv6_only=self._listener_ipv6_only
         )
@@ -801,6 +801,11 @@ class BasicWeightSyncHandler(weight_sync.WeightSyncHandler):
   def mode(self) -> weight_sync.WeightSyncMode:
     """Transport mode reported for coordinator telemetry."""
     return weight_sync.WeightSyncMode.BASIC
+
+  @property
+  def releases_source_after_transfer(self) -> bool:
+    """True: `transfer` streams bytes to destination host RAM and awaits ACK."""
+    return True
 
   def register_work_unit(self, metadata: weight_sync.WorkUnitMetadata) -> None:
     """Registers or updates a source or destination work unit metadata."""

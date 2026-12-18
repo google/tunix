@@ -14,9 +14,10 @@
 
 """Sampler abstractions for Distributed-RL."""
 
+from collections.abc import Mapping
 import dataclasses
 import math
-from typing import Any, Protocol, Sequence, runtime_checkable
+from typing import Any, Protocol, Sequence, TypedDict, runtime_checkable
 import numpy as np
 
 from tunix.rl.common import datatypes
@@ -184,8 +185,43 @@ class SamplingResponse(datatypes.Response):
         )
 
 
+# Sampler finish reasons representing aborted/errored/cancelled generation
+# rather than a valid model completion (`stop` / `length` / `tool_calls`).
+_FAILED_FINISH_REASONS = frozenset(
+    {"abort", "aborted", "canceled", "cancelled", "error"}
+)
+
+
+def sampling_response_error_message(
+    response: SamplingResponse,
+) -> str | None:
+  """Returns an error description if `response` failed or aborted, else None."""
+  if response.error is not None:
+    return (
+        f"Sampler returned error ({response.error.error_type}):"
+        f" {response.error.message}"
+    )
+  finish_reason = response.finish_reason.strip().lower()
+  if finish_reason in _FAILED_FINISH_REASONS:
+    return (
+        "Sampler terminated abnormally with"
+        f" finish_reason={response.finish_reason!r}"
+    )
+  return None
+
+
 # Alias canonical DTO from datatypes module for backwards compatibility.
 WeightSyncRequest = datatypes.WeightSyncRequest
+
+
+class WeightSyncMetricsPayload(TypedDict):
+  """Optional receiver-side latency metrics returned by `Sampler.weight_sync`.
+
+  Keys under `weight_sync_metrics` are millisecond durations reported by rollout
+  workers for the round.
+  """
+
+  weight_sync_metrics: Mapping[str, float]
 
 
 @dataclasses.dataclass(kw_only=True)
@@ -275,6 +311,13 @@ class Sampler(Protocol):
     """Returns target state shape/dtype pytree for weight conversion."""
     ...
 
+  async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
+    """Returns rollout per-weight mesh shapes for trainer ICI alignment.
+
+    Default returns None for samplers that do not expose rollout mesh shapes.
+    """
+    return None
+
   async def get_weight_sync_metadata(self, **kwargs) -> Any:
     """Returns the sharding specs and layout metadata across devices for policy model weights."""
     ...
@@ -295,7 +338,7 @@ class Sampler(Protocol):
 
   async def weight_sync(
       self, sync_request: WeightSyncRequest, **kwargs
-  ) -> int | None:
+  ) -> int | WeightSyncMetricsPayload | None:
     """Updates model weights in-place from the specified controller."""
     ...
 

@@ -1,7 +1,11 @@
 """Testing utilities and fixtures for trajectory tests."""
 
+import collections
+from collections.abc import Collection, Iterator, Sequence
+import contextlib
 import dataclasses
 import datetime
+import threading
 from typing import Final
 
 from absl.testing import parameterized
@@ -323,6 +327,42 @@ def make_step(
   )
 
 
+def make_prompt_group(
+    rewards: Sequence[float | None], *, masked_out: Collection[int] = ()
+) -> list[trajectory_lib.TunixTrajectory]:
+  """Factory creating the rollouts of one prompt from `PAIRED_TUNIX_TRAJECTORY`.
+
+  Args:
+    rewards: The `total_reward` of each rollout, in order.
+    masked_out: The positions of the rollouts that the overlong filter masked
+      out.
+
+  Returns:
+    One succeeded rollout of prompt `p_1` per reward: rollout i has the ID
+    `traj_p1_g<i>` and the `group_index` i.
+  """
+  return [
+      PAIRED_TUNIX_TRAJECTORY.model_copy(
+          update={
+              "trajectory_id": f"traj_p1_g{index}",
+              "group_index": index,
+              "total_reward": reward,
+              "masked_out": index in masked_out,
+          }
+      )
+      for index, reward in enumerate(rewards)
+  ]
+
+
+# A finished prompt group of 8 rollouts: 7 valid ones with rewards 1, 1, 0, 0,
+# 1, 0 and 0, then one that the overlong filter masked out. The valid rewards
+# have a mean of 0.429 and a sample standard deviation of 0.535, so the `grpo`
+# advantage is 1.07 for a reward of 1 and -0.802 for a reward of 0.
+TUNIX_PROMPT_GROUP: Final[tuple[trajectory_lib.TunixTrajectory, ...]] = tuple(
+    make_prompt_group([1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], masked_out={7})
+)
+
+
 class TrajectoryTestCase(parameterized.TestCase):
   """Base TestCase providing custom assertion methods for trajectory objects."""
 
@@ -365,3 +405,48 @@ class TrajectoryTestCase(parameterized.TestCase):
         expected, (trajectory_lib.Trajectory, trajectory_lib.TunixTrajectory)
     )
     self.assertEqual(actual.model_dump(), expected.model_dump(), msg=msg)
+
+
+class RecordingTelemetry:
+  """Thread-safe in-memory `StoreTelemetry` fake for trajectory unit tests."""
+
+  def __init__(self) -> None:
+    self._lock = threading.Lock()
+    self.caller_ops: collections.Counter[str] = collections.Counter()
+    self.write_count: int = 0
+    self.lost_tasks: collections.Counter[str] = collections.Counter()
+    self.tasks_written: int = 0
+    self.bytes_written: collections.Counter[str] = collections.Counter()
+    self.closed: int = 0
+
+  @contextlib.contextmanager
+  def track_caller_stall(self, op: str) -> Iterator[None]:
+    try:
+      yield
+    finally:
+      with self._lock:
+        self.caller_ops[op] += 1
+
+  @contextlib.contextmanager
+  def track_write(self) -> Iterator[None]:
+    try:
+      yield
+    finally:
+      with self._lock:
+        self.write_count += 1
+
+  def record_lost_tasks(self, reason: str, count: int = 1) -> None:
+    with self._lock:
+      self.lost_tasks[reason] += count
+
+  def record_tasks_written(self, count: int = 1) -> None:
+    with self._lock:
+      self.tasks_written += count
+
+  def record_bytes_written(self, record_type: str, num_bytes: int) -> None:
+    with self._lock:
+      self.bytes_written[record_type] += num_bytes
+
+  def close(self) -> None:
+    with self._lock:
+      self.closed += 1

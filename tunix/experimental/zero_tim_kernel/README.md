@@ -94,7 +94,7 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 | **Layer** | **Op 8** | Pre-MLP Residual Add (`x + attn_out`) | Upstream `f32` accumulator fused into residual add in `Fwd` vs `Fwd+Bwd` (`R3`) | `fixed_order_reduce.py` (`hard_upcast`, `hard_round`), `_residual_add` | `fixed_order_reduce_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Layer** | **Op 9** | `post_attention_layernorm` (Post-Attention RMSNorm) | Same as **Op 1** (feature-axis reduction & fusion drift) | `pallas_rmsnorm.py`, `pallas_norm_matmul.py`, `pallas_gate_up_swiglu.py`, `canonical_vjp.py` | `pallas_rmsnorm_test.py`, `pallas_norm_matmul_test.py`, `pallas_gate_up_swiglu_test.py` | Complete |
 | **Layer** | **Op 10A** | Dense `MLP`: `gate_proj`/`up_proj` $\to$ `SwiGLU` $\to$ `down_proj` | Matmul `M`-dependent tiling, `silu(gate) * up` epilogue/prologue fusion, TP sum (`R1`) | `pallas_gate_up_swiglu.py`, `padded_matmul.py`, `pallas_swiglu.py`, `fixed_order_reduce.py` | `pallas_gate_up_swiglu_test.py`, `pallas_swiglu_test.py`, `padded_matmul_test.py` | Complete (TP) |
-| **Layer** | **Op 10B** | `MoELayer` (Router `top_k` + `megablox.gmm`) | Discrete router `top_k` flips & batch-dependent `gmm` group tiling | Falls back to stock `MoELayer` (dense layers only) | N/A | Follow-up |
+| **Layer** | **Op 10B** | `MoELayer` (Router `top_k` + `megablox.gmm`) | Discrete router `top_k` flips & batch-dependent `gmm` group tiling | `moe/` (`moe_block`: router, dispatch, expert FFN, combine, backward; full-K dots via `full_k_dot.py`). `CanonDecoderLayer` still falls back to stock `MoELayer` | `moe/moe_block_test.py` | Block available; Canon wiring follow-up |
 | **Layer** | **Op 11** | Post-MLP Residual Add (`residual + mlp_out`) | Same as **Op 8** (`f32` fusion across layer boundary, `R3`) | `fixed_order_reduce.py` (`hard_upcast`, `hard_round`), `_residual_add` | `fixed_order_reduce_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Tail** | **Op T1** | `final_norm` (Final Layer RMSNorm) | Fusion drift between final residual add (**Op 11**) and LM head (**Op T2**) | `pallas_rmsnorm.py`, `CanonRMSNorm` | `pallas_rmsnorm_test.py`, `qwen3_model_canon_test.py` | Complete |
 | **Tail** | **Op T2** | `compute_final_logits` (Tied `embedder.decode` / Untied `lm_head`) | `M` spans `1..256` (decode) vs `1024..4096` (trainer); non-256 `V/TP` tail | `fixed_lm_head.py` (single wide-tile launch over all rows: adaptive `BM in {8..256}` and `BN = 1024` for `M <= 256`, `BM = 512` and `BN = 1152` for `M > 256`, `k_steps = 16`, `bf16` output) | `fixed_lm_head_test.py`, `qwen3_model_canon_test.py` | Complete (TP) |
@@ -177,10 +177,10 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     `(b.T @ a.T).T`, which are not bitwise equal on TPU MXU) depending on
     `M = B * T`.
 *   **Implementation (`pallas_matmul.py`, `padded_matmul.py`, `pallas_norm_matmul.py`, `model_contracts.py`, `canonical_vjp.py`)**:
-    *   `pallas_matmul.matmul`: fixes the contraction order to `BK = 256` blocks
-        accumulated left to right in `f32` with a single `bf16` store at the
-        final `K` step (default `BM = 128, BN = 256`; `block_m`, `block_n`, and
-        `k_steps` are bitwise neutral).
+    *   `pallas_matmul.matmul`: fixes the contraction sub-block width to
+        `dot_k` (default `BK = 256`) accumulated left to right in `f32` with a
+        single `bf16` store at the final `K` step (default `BM = 128, BN = 256`;
+        `block_m`, `block_n`, and `block_k` are bitwise neutral).
     *   `model_contracts.py` & `padded_matmul.matmul`: enforces per-model,
         per-TP tile contracts (`round_up(K, block_k)` zero-padding; an
         unaligned `N` runs a partial last `block_n` column block instead of a
@@ -354,11 +354,22 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
     `padded_matmul_test.py`, `fixed_order_reduce_test.py`.
 
 #### Op 10B — Mixture-of-Experts (`MoELayer`)
-*   **Scope**: This package targets dense Transformer layers; when
-    `config.num_experts is not None`, `CanonDecoderLayer` currently falls back to
-    stock `qwen3_stock.MoELayer`. Canonical MoE support (router `padded_matmul` +
-    routed-expert ID replay + fixed-tile grouped matmul + `fixed_order_reduce`
-    expert combine) is tracked for `v2`.
+*   **Scope**: `CanonDecoderLayer` targets dense Transformer layers; when
+    `config.num_experts is not None` it currently falls back to stock
+    `qwen3_stock.MoELayer`. Wiring it to the MoE block below is a follow-up.
+*   **MoE block (`moe/`)**: `moe_block(x_mid, h2, params, top_k=...)` takes the
+    `f32` post-attention residual and the `bf16` post-norm rows and runs a
+    Pallas router (full-K `f32` logits, top-k with the lowest index on ties,
+    renormalised weights), a dropless per-expert SwiGLU FFN, and a combine in
+    top-k rank order with one `bf16` rounding at the residual add. Every row's
+    arithmetic is independent of the other rows, of the row tiles, and of the
+    device that owns the expert, so decode, prefill, training forward and
+    expert parallelism agree bit for bit (`moe/moe_block_test.py`). It is the
+    block the megakernel (`tunix/experimental/megakernel`) uses.
+*   **Different dot contract**: unlike the `block_k`-tiled `pallas_matmul` /
+    `padded_matmul` used by the other ops, the MoE kernels use one full-K
+    `f32`-accumulated dot per row (`full_k_dot.wdot`). The two contracts give
+    different bits; a model must use the same one on its sampler and trainer.
 
 ---
 
@@ -439,8 +450,21 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
         single 1024-column neighbor halo exchange (`lax.ppermute`) aligns every
         rank onto the exact global 1024-column tiles, eliminating `[M, V]`
         all-gathers while remaining 100% bitwise identical to the unsharded
-        normalizer.
-*   **Tests**: `canonical_logsoftmax_test.py`, `qwen3_model_canon_test.py`.
+        normalizer. The realigned `[M, V/TP]` shard is never materialized:
+        `_shifted_tile_stage` in `canonical_logsoftmax.py` assembles both
+        interior and halo-boundary tiles in VMEM in a single Pallas launch by
+        loading aligned 1024-column blocks of the unpadded shard plus the next
+        block, rotating them by the rank's offset (`pltpu.roll`), and patching
+        columns `>= v_local` from `next_head`, with no separate boundary
+        window.
+    *   **Token-column gradient**: The backward of
+        `token_logprobs` / `vocab_parallel_token_logprobs` adds the cotangent at
+        the target column with an iota-compare `where` (bitwise the same as the
+        scatter-add it replaces), which XLA fuses into the `softmax * cotangent`
+        elementwise pass instead of materializing an `f32` `[M, V/TP]` buffer.
+*   **Tests**: `canonical_logsoftmax_test.py`,
+    `canonical_logsoftmax_tpu_test.py` (compiled kernels, `TP = 2 / 4`),
+    `qwen3_model_canon_test.py`.
 
 #### Op T4 — Token Sampling & Temperature Contract (`_forward_sample`, `next_token_logprobs`)
 *   **Why Stock Drifts**: Even when `compute_final_logits` is bitwise identical
@@ -514,6 +538,12 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 *   `rpa_diff.py`: Scratch KV-cache helpers re-exported by `rpa_canonical.py`,
     plus a reference-only prefill differentiable RPA v3 wrapper
     (`make_diff_rpa`; the active engine path uses `rpa_diff_chunked.py`).
+*   `full_k_dot.py`: Full-K `f32`-accumulated dot (`wdot`) shared by the MoE
+    kernels and the megakernel layer kernels.
+*   `mesh.py`: `active_mesh`, the device mesh a kernel call runs under.
+*   `moe/`: Mixture-of-experts block (`moe_block`, `MoeParams`): `router.py`,
+    `dispatch.py` (expert-parallel row exchange), `expert_ffn.py`,
+    `moe_decode.py` (decode-sized steps), `combine.py`, `moe_bwd.py`.
 *   `test_utils.py`: Shared CPU test helpers (`exact_bf16`, `cosine_similarity`).
 *   `bench/qwen3/`:
     *   `qwen3_model_canon.py`: `Qwen3Canon`, a drop-in counterpart of
@@ -539,7 +569,8 @@ pipeline, the table below maps every operation in the model stem, `DecoderLayer`
 *   **`R1` (TP reduction mode)**: `CANON_FIXED_AR_GATHER=1` (and optionally
     `CANON_FIXED_AR_SCATTER=1` alongside `CANON_FIXED_AR_GATHER=1`; defaults to
     `RING` in `fixed_order_reduce`; `Qwen3Canon` selects `GATHER` for
-    `M < 4096` and `SCATTER` for `M >= 4096`).
+    `M < 128`, `SCATTER` for `128 <= M < 2048`, and `COLLECTIVE_MATMUL` for
+    `M >= 2048`).
 *   **`R3` (Rounding boundaries)**: Pinned in code by default (`hard_bf16_add` /
     `hard_round` / `hard_upcast` in `fixed_order_reduce` and `Qwen3Canon`);
     `XLA_FLAGS=--xla_allow_excess_precision=false` is optional defense in depth.

@@ -422,6 +422,23 @@ class EpisodeRunnerTest(absltest.TestCase):
     self.assertEqual(item.traj["status"], "MAX_STEPS_REACHED")
     self.assertEqual(item.traj["assistant_turn_lengths"], [10, 10])
 
+  def test_hung_first_turn_raises_episode_timeout(self):
+    class _HungFirstTurnSampler(_MockSampler):
+
+      async def sample(self, req):
+        await asyncio.sleep(10)
+        return await super().sample(req)
+
+    engine = self._make_two_turn_runner(
+        _HungFirstTurnSampler(token_lengths=[10, 10])
+    )
+    # `RolloutManager` turns the raise into a `TrajectoryError`, so the slot is
+    # freed and the rollout is dropped as invalid.
+    with self.assertRaisesRegex(
+        asyncio.TimeoutError, "before the first model turn finished"
+    ):
+      asyncio.run(engine.run_episode())
+
   def test_run_episode_carries_sampler_topk_into_trajectory(self):
     class _TopKSampler(_MockSampler):
 
@@ -678,47 +695,6 @@ class RunEpisodeSamplingParamsTest(absltest.TestCase):
 
 class ConvertTrajectoryItemTest(absltest.TestCase):
 
-  def test_opt_in_episode_summary_preserves_step_and_guard_counts(self):
-    request = datatypes.RolloutRequest(
-        request_id="eval-1",
-        prompt="task",
-        prompt_id="task-1",
-        metadata={"record_episode_summary": True},
-    )
-    agent = mocks.MockAgent()
-    agent.trajectory.steps = [
-        types.SimpleNamespace(
-            info={"guard_blocked": True, "guard_reason": "invalid_action"}
-        ),
-        types.SimpleNamespace(
-            info={"guard_blocked": True, "guard_reason": "invalid_action"}
-        ),
-        types.SimpleNamespace(info={"guard_blocked": False}),
-    ]
-    engine = episode_runner.EpisodeRunner(
-        traj_id=request.traj_id,
-        request=request,
-        sampler=_RecordingSampler(),
-        env_client=object(),
-        agent=agent,
-        tokenizer=mocks.MockTokenizer(),
-        chat_parser=mocks.MockChatParser(),
-        config=base_rollout.RolloutConfig(),
-    )
-
-    item = engine._convert_to_trajectory({"status": "SUCCEEDED"})
-
-    self.assertEqual(
-        item.traj["episode_summary"],
-        {
-            "num_steps": 3,
-            "guard_blocked_steps": 2,
-            "guard_reasons": ["invalid_action"],
-        },
-    )
-    self.assertNotIn("record_episode_summary", item.metadata)
-    self.assertNotIn("episode_summary", item.metadata)
-
   def test_convert_to_trajectory_returns_trajectory_item(self):
     request = datatypes.RolloutRequest(
         request_id="req_test",
@@ -770,8 +746,6 @@ class ConvertTrajectoryItemTest(absltest.TestCase):
     self.assertNotIn("text", item.metadata)
     self.assertNotIn("trajectory_reward", item.metadata)
     self.assertEqual(item.traj["trajectory_reward"], 2.5)
-    # Episode summaries are opt-in.
-    self.assertNotIn("episode_summary", item.traj)
     self.assertEqual(
         datatypes.assistant_text(item.traj["conversation_text"]),
         "first step second step",
@@ -2380,6 +2354,234 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
       asyncio.run(engine.run_episode())
     self.assertEqual(sample_calls, 1)
 
+  def test_turn0_sampler_error_fails_episode_without_zero_prompt_fallback(self):
+    sample_calls = 0
+    seen_actions = []
+
+    class _TrackingEnv(base_environment.BaseTaskEnv):
+
+      def _initial_observation(self):
+        return {"observation": "start"}
+
+      def _step_impl(self, action):
+        seen_actions.append(action)
+        return base_environment.EnvStepResult(
+            observation={"observation": "next"},
+            reward=1.0,
+            done=False,
+            info={},
+        )
+
+    class _Turn0FailingSampler(sampler_lib.Sampler):
+
+      async def sample(self, req):
+        nonlocal sample_calls
+        sample_calls += 1
+        return sampler_lib.SamplingResponse(
+            request_id=getattr(req, "request_id", ""),
+            text="",
+            token_ids=np.zeros(0, dtype=np.int32),
+            prompt_token_ids=np.zeros(0, dtype=np.int32),
+            finish_reason="error",
+            error=datatypes.ErrorInfo(
+                error_type="RuntimeError",
+                message="transient turn-0 vLLM error",
+                retryable=True,
+            ),
+        )
+
+    engine = episode_runner.EpisodeRunner(
+        traj_id="traj_turn0_err",
+        request=datatypes.RolloutRequest(
+            prompt="solve task",
+            prompt_id="p_turn0_err",
+            max_turns=3,
+            max_response_length=32,
+        ),
+        sampler=_Turn0FailingSampler(),
+        env_client=_TrackingEnv(max_steps=3),
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+    )
+    with self.assertRaisesRegex(
+        RuntimeError, "Sampler returned error \\(RuntimeError\\)"
+    ):
+      asyncio.run(engine.run_episode())
+    self.assertEqual(sample_calls, 1)
+    self.assertEmpty(seen_actions)
+    self.assertEmpty(engine.agent.trajectory.steps)
+    self.assertEqual(engine.agent.trajectory.status.name, "FAILED")
+
+  def test_mid_episode_abort_and_error_finish_reason_fail_without_action(
+      self,
+  ):
+    class _TrackingEnv(base_environment.BaseTaskEnv):
+
+      def __init__(self, recorded_actions, **kwargs):
+        super().__init__(**kwargs)
+        self._recorded_actions = recorded_actions
+
+      def _initial_observation(self):
+        return {"observation": "start"}
+
+      def _step_impl(self, action):
+        self._recorded_actions.append(action)
+        return base_environment.EnvStepResult(
+            observation={"observation": "obs1"},
+            reward=1.0,
+            done=False,
+            info={},
+        )
+
+    class _MidEpisodeAbortSampler(sampler_lib.Sampler):
+
+      def __init__(self, finish_reason: str):
+        self._calls = 0
+        self._finish_reason = finish_reason
+
+      async def sample(self, req):
+        self._calls += 1
+        if self._calls == 1:
+          return sampler_lib.SamplingResponse(
+              request_id=req.request_id,
+              text="valid_turn0_action",
+              token_ids=np.array([10, 11], dtype=np.int32),
+              prompt_token_ids=np.array([1, 2, 3], dtype=np.int32),
+              finish_reason="stop",
+          )
+        return sampler_lib.SamplingResponse(
+            request_id=req.request_id,
+            text="partial_aborted_action",
+            token_ids=np.array([12, 13], dtype=np.int32),
+            prompt_token_ids=np.asarray(req.prompt, dtype=np.int32),
+            finish_reason=self._finish_reason,
+            error=None,
+        )
+
+    for bad_finish_reason in ("abort", "ABORT", "error", "cancelled"):
+      with self.subTest(finish_reason=bad_finish_reason):
+        seen_actions = []
+        engine = episode_runner.EpisodeRunner(
+            traj_id=f"traj_mid_{bad_finish_reason}",
+            request=datatypes.RolloutRequest(
+                prompt="solve task",
+                prompt_id=f"p_mid_{bad_finish_reason}",
+                max_turns=3,
+                max_response_length=64,
+            ),
+            sampler=_MidEpisodeAbortSampler(bad_finish_reason),
+            env_client=_TrackingEnv(seen_actions, max_steps=3),
+            agent=model_agent.ModelAgent("sys"),
+            tokenizer=_MockTokenizer(),
+            chat_parser=_RecordingParser(),
+            config=base_rollout.RolloutConfig(),
+        )
+        with self.assertRaisesRegex(RuntimeError, "finish_reason="):
+          asyncio.run(engine.run_episode())
+        self.assertLen(seen_actions, 1)
+        self.assertLen(engine.agent.trajectory.steps, 1)
+        self.assertEqual(engine.agent.trajectory.status.name, "FAILED")
+
+  def test_turn0_empty_prompt_token_ids_raises_even_without_error(self):
+    class _TrackingEnv(base_environment.BaseTaskEnv):
+
+      def __init__(self, recorded_actions, **kwargs):
+        super().__init__(**kwargs)
+        self._recorded_actions = recorded_actions
+
+      def _initial_observation(self):
+        return {"observation": "start"}
+
+      def _step_impl(self, action):
+        self._recorded_actions.append(action)
+        return base_environment.EnvStepResult(
+            observation={"observation": "obs"},
+            reward=1.0,
+            done=True,
+            info={},
+        )
+
+    class _EmptyPromptSampler(sampler_lib.Sampler):
+
+      def __init__(self, prompt_token_ids: np.ndarray | None):
+        self._prompt_token_ids = prompt_token_ids
+
+      async def sample(self, req):
+        return sampler_lib.SamplingResponse(
+            request_id=req.request_id,
+            text="ok",
+            token_ids=np.array([10], dtype=np.int32),
+            prompt_token_ids=self._prompt_token_ids,
+            finish_reason="stop",
+            error=None,
+        )
+
+    for bad_prompt in (np.zeros(0, dtype=np.int32), None):
+      with self.subTest(prompt_token_ids=bad_prompt):
+        seen_actions = []
+        engine = episode_runner.EpisodeRunner(
+            traj_id="traj_empty_prompt",
+            request=datatypes.RolloutRequest(
+                prompt="hello", prompt_id="p_empty_prompt", max_turns=1
+            ),
+            sampler=_EmptyPromptSampler(bad_prompt),
+            env_client=_TrackingEnv(seen_actions, max_steps=1),
+            agent=model_agent.ModelAgent("sys"),
+            tokenizer=_MockTokenizer(),
+            chat_parser=_RecordingParser(),
+            config=base_rollout.RolloutConfig(),
+        )
+        with self.assertRaisesRegex(ValueError, "empty prompt_token_ids"):
+          asyncio.run(engine.run_episode())
+        self.assertEmpty(seen_actions)
+        self.assertEqual(engine.agent.trajectory.status.name, "FAILED")
+
+  def test_turn0_valid_length_finish_reason_succeeds(self):
+    class _DoneOnStepEnv(base_environment.BaseTaskEnv):
+
+      def _initial_observation(self):
+        return {"observation": "start"}
+
+      def _step_impl(self, action):
+        del action
+        return base_environment.EnvStepResult(
+            observation={"observation": "done"},
+            reward=1.0,
+            done=True,
+            info={},
+        )
+
+    class _LengthFinishSampler(sampler_lib.Sampler):
+
+      async def sample(self, req):
+        return sampler_lib.SamplingResponse(
+            request_id=req.request_id,
+            text="valid_answer",
+            token_ids=np.array([10, 11], dtype=np.int32),
+            prompt_token_ids=np.array([1, 2, 3], dtype=np.int32),
+            finish_reason="length",
+            error=None,
+        )
+
+    env = _DoneOnStepEnv(task={"question": "q0", "answer": "a0"}, max_steps=1)
+    engine = episode_runner.EpisodeRunner(
+        traj_id="traj_valid_length",
+        request=datatypes.RolloutRequest(
+            prompt="hello", prompt_id="p_valid_len", max_turns=1
+        ),
+        sampler=_LengthFinishSampler(),
+        env_client=env,
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+    )
+    item = asyncio.run(engine.run_episode())
+    self.assertEqual(item.traj["status"], "SUCCEEDED")
+    np.testing.assert_array_equal(item.traj["prompt_tokens"], [1, 2, 3])
+
 
 class EpisodeRunnerOtelEventsTest(absltest.TestCase):
 
@@ -2530,7 +2732,10 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
         config=base_rollout.RolloutConfig(),
         event_logger=self._make_event_logger(),
     )
-    asyncio.run(engine.run_episode())
+    with self.assertRaisesRegex(RuntimeError, "EmptyOutput"):
+      asyncio.run(engine.run_episode())
+    self.assertEqual(engine.agent.trajectory.status.name, "FAILED")
+    self.assertEmpty(engine.agent.trajectory.steps)
     sample_dones = [
         r.log_record
         for r in self.exporter.get_finished_logs()
@@ -2540,6 +2745,106 @@ class EpisodeRunnerOtelEventsTest(absltest.TestCase):
     self.assertLen(sample_dones, 1)
     self.assertIn("tunix.ok", sample_dones[0].attributes)
     self.assertFalse(sample_dones[0].attributes["tunix.ok"])
+
+  def test_run_episode_marks_sample_done_not_ok_on_aborted_finish_reason(self):
+    class _AbortedSampler(sampler_lib.Sampler):
+
+      async def sample(self, req):
+        return sampler_lib.SamplingResponse(
+            request_id=getattr(req, "request_id", ""),
+            text="partial",
+            token_ids=np.array([5, 6], dtype=np.int32),
+            prompt_token_ids=np.array([1, 2], dtype=np.int32),
+            finish_reason="ABORT",
+            error=None,
+        )
+
+    ctx = lineage.LineageContext(
+        tracking_id="traj_abort_resp",
+        parent_tracking_ids=["p_abort_resp"],
+    )
+    engine = episode_runner.EpisodeRunner(
+        traj_id="traj_abort_resp",
+        request=datatypes.RolloutRequest(
+            prompt="hello",
+            prompt_id="p_abort_resp",
+            max_turns=1,
+            metadata={"lineage": ctx},
+        ),
+        sampler=_AbortedSampler(),
+        env_client=self._make_single_turn_env(),
+        agent=model_agent.ModelAgent("sys"),
+        tokenizer=_MockTokenizer(),
+        chat_parser=_RecordingParser(),
+        config=base_rollout.RolloutConfig(),
+        event_logger=self._make_event_logger(),
+    )
+    with self.assertRaisesRegex(RuntimeError, "finish_reason='ABORT'"):
+      asyncio.run(engine.run_episode())
+    self.assertEqual(engine.agent.trajectory.status.name, "FAILED")
+    self.assertEmpty(engine.agent.trajectory.steps)
+    sample_dones = [
+        r.log_record
+        for r in self.exporter.get_finished_logs()
+        if r.log_record.attributes["tunix.tracking_id"] == "traj_abort_resp"
+        and r.log_record.attributes["tunix.operation"] == "sample_done"
+    ]
+    self.assertLen(sample_dones, 1)
+    self.assertFalse(sample_dones[0].attributes["tunix.ok"])
+    self.assertEqual(sample_dones[0].attributes["tunix.completion_tokens"], 2)
+
+  def test_run_episode_marks_sample_done_not_ok_on_empty_prompt_tokens(self):
+    class _EmptyPromptSampler(sampler_lib.Sampler):
+
+      def __init__(self, prompt_token_ids: np.ndarray | None):
+        self._prompt_token_ids = prompt_token_ids
+
+      async def sample(self, req):
+        return sampler_lib.SamplingResponse(
+            request_id=getattr(req, "request_id", ""),
+            text="ok",
+            token_ids=np.array([5], dtype=np.int32),
+            prompt_token_ids=self._prompt_token_ids,
+            finish_reason="stop",
+            error=None,
+        )
+
+    for label, bad_prompt in (
+        ("empty", np.zeros(0, dtype=np.int32)),
+        ("none", None),
+    ):
+      with self.subTest(prompt_token_ids=label):
+        traj_id = f"traj_empty_prompt_{label}"
+        ctx = lineage.LineageContext(
+            tracking_id=traj_id,
+            parent_tracking_ids=[f"p_{label}"],
+        )
+        engine = episode_runner.EpisodeRunner(
+            traj_id=traj_id,
+            request=datatypes.RolloutRequest(
+                prompt="hello",
+                prompt_id=f"p_{label}",
+                max_turns=1,
+                metadata={"lineage": ctx},
+            ),
+            sampler=_EmptyPromptSampler(bad_prompt),
+            env_client=self._make_single_turn_env(),
+            agent=model_agent.ModelAgent("sys"),
+            tokenizer=_MockTokenizer(),
+            chat_parser=_RecordingParser(),
+            config=base_rollout.RolloutConfig(),
+            event_logger=self._make_event_logger(),
+        )
+        with self.assertRaisesRegex(ValueError, "empty prompt_token_ids"):
+          asyncio.run(engine.run_episode())
+        sample_dones = [
+            r.log_record
+            for r in self.exporter.get_finished_logs()
+            if r.log_record.attributes["tunix.tracking_id"] == traj_id
+            and r.log_record.attributes["tunix.operation"] == "sample_done"
+        ]
+        self.assertLen(sample_dones, 1)
+        self.assertFalse(sample_dones[0].attributes["tunix.ok"])
 
   def test_failing_processor_does_not_abort_episode_or_mask_errors(self):
     class _FailingProcessor(sdk_logs.LogRecordProcessor):

@@ -503,47 +503,58 @@ class RecipesTest(launcher_testing.LauncherTestCase):
           jobset_commands[doc["metadata"]["name"]] = "\n".join(commands)
     expected_jobsets = [
         "testuser-orch",
-        *(f"testuser-roll-{i}" for i in range(8)),
+        *(f"testuser-roll-{i}" for i in range(16)),
     ]
     self.assertCountEqual(jobset_commands, expected_jobsets)
     self.assertIn("nodes.orchestrator.main", jobset_commands["testuser-orch"])
-    for index in range(8):
+    for index in range(16):
       rollout_cmd = jobset_commands[f"testuser-roll-{index}"]
       self.assertIn("nodes.rollout.main", rollout_cmd)
-      self.assertIn("ENABLE_PATHWAYS_PERSISTENCE=1", rollout_cmd)
-      self.assertIn("VLLM_TPU_USING_PATHWAYS=1", rollout_cmd)
+      self.assertNotIn("ENABLE_PATHWAYS_PERSISTENCE=1", rollout_cmd)
+      self.assertNotIn("VLLM_TPU_USING_PATHWAYS=1", rollout_cmd)
 
     hp = run.resolve()
     config = hp.config
     self.assertEqual(config["run_mode"], "eval")
     self.assertEqual(config["weight_sync_config"]["mode"], "none")
     self.assertFalse(config["weight_sync_config"]["in_flight_weight_updates"])
-    self.assertEqual(config["rollout_engine"], "inprocess_vllm")
+    self.assertEqual(config["rollout_engine"], "vllm")
     self.assertEqual(config["actor_model_config"]["model_path"], "")
     self.assertEqual(
         resolve_config.eval_checkpoint_path(hp),
         "gs://test-bucket/checkpoints/10",
     )
-    self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
+    self.assertFalse(resolve_config.rollout_init_with_random_weights(hp))
     self.assertEqual(config["eval_config"]["attempts_per_prompt"], 4)
     self.assertEqual(config["eval_config"]["temperature"], 0.1)
     self.assertEqual(config["rollout_config"]["temperature"], 0.1)
+    self.assertEqual(config["vllm_config"]["hbm_utilization"], 0.9)
+    engine_kwargs = config["vllm_config"]["engine_kwargs"]
+    self.assertIs(engine_kwargs["language_model_only"], True)
+    strategy = engine_kwargs["additional_config"]["sharding"][
+        "sharding_strategy"
+    ]
+    self.assertEqual(strategy["expert_parallelism"], 8)
+    self.assertIs(strategy["enable_dp_attention"], False)
+    maxtext_cfg = engine_kwargs["additional_config"]["maxtext_config"]
+    self.assertIs(maxtext_cfg["fp8_moe"], True)
+    self.assertIs(maxtext_cfg["use_multimodal"], False)
     self.assertTrue(config["env_kwargs"]["use_agent_sandbox"])
-    self.assertEqual(config["cluster_config"]["rollout_replicas"], 8)
-    self.assertTrue(
+    self.assertEqual(config["cluster_config"]["rollout_replicas"], 16)
+    self.assertFalse(
         config["cluster_config"]["pathways"]["rollout"]["persistence"]
     )
     self.assertEqual(
         config["cluster_config"]["k8s"]["rollout"]["jobset_yaml"],
-        "jobset.pathways.yaml",
+        "jobset.tpu.yaml",
     )
     self.assertEqual(
         config["cluster_config"]["k8s"]["rollout"]["tpu_slice"],
-        "tpu7x:2x2x2",
+        "tpu7x:2x2x1",
     )
     self.assertEqual(
         hp.mesh_axes("rollout_model_config"),
-        {"fsdp": 1, "tp": 16, "expert": 1, "dp": 1},
+        {"fsdp": 1, "tp": 1, "expert": 8, "dp": 1},
     )
 
   def test_eval_deepswe_qwen3p5_397b_v7x_unscanned_checkpoint(self):
@@ -566,7 +577,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
     additional = engine_kwargs["additional_config"]
     self.assertEqual(additional["custom_mamba_cache_multiplier"], 16)
     self.assertEqual(
-        additional["sharding"]["sharding_strategy"]["expert_parallelism"], 16
+        additional["sharding"]["sharding_strategy"]["expert_parallelism"], 8
     )
     maxtext_cfg = additional["maxtext_config"]
     self.assertEqual(maxtext_cfg["checkpoint_storage_concurrent_gb"], 64)
@@ -582,7 +593,7 @@ class RecipesTest(launcher_testing.LauncherTestCase):
     )
     self.assertIn("kubectl delete jobset testuser-orch -n default", run.stdout)
     self.assertIn("kubectl delete jobset testuser-train -n default", run.stdout)
-    expected_rollouts = " ".join(f"testuser-roll-{i}" for i in range(8))
+    expected_rollouts = " ".join(f"testuser-roll-{i}" for i in range(16))
     self.assertIn(
         f"kubectl delete jobset {expected_rollouts} -n default", run.stdout
     )

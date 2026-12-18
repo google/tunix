@@ -26,6 +26,7 @@ from opentelemetry.sdk.metrics import export as sdk_export
 from tunix.rl.common import otel_metrics
 from tunix.rl.common import otel_registry
 from tunix.tests.rl import otel_testing
+from tunix.trajectory import telemetry as trajectory_telemetry
 
 
 class _DummyEmitter:
@@ -243,7 +244,6 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
         "ft/fleet/rollout_pending_weight_sync": 2.0,
         "ft/fleet/rollout_active": 3.0,
         "ft/fleet/rollout_active_ratio": 0.75,
-        "ft/fleet/degraded_sec/active_ratio": 12.5,
         "ft/fleet/degraded_sec/min_workers": 7.5,
         "ft/fleet/degraded_sec/staging_slots": 4.0,
         "ft/rollout/task_retries_total": 5.0,
@@ -268,7 +268,7 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
         otel_testing.points_by_attr(
             points, otel_registry.FT_FLEET_DEGRADED_SEC_SPEC, "reason"
         ),
-        {"active_ratio": 12.5, "min_workers": 7.5, "staging_slots": 4.0},
+        {"min_workers": 7.5, "staging_slots": 4.0},
     )
     events = otel_testing.points_by_attr(
         points, otel_registry.FT_EVENTS_SPEC, "event"
@@ -439,6 +439,7 @@ class WeightSyncOtelMetricsTest(absltest.TestCase):
       with emitter.track_phase("total"):
         pass
       emitter.record_bytes(1024)
+      emitter.record_breakdown(round_mode="full", subphases_sec={"d2h": 0.25})
     self.assertEmpty(otel_testing.collect_metrics(self.reader))
 
   def test_rejects_invalid_constructor_and_recording_arguments(self):
@@ -467,6 +468,28 @@ class WeightSyncOtelMetricsTest(absltest.TestCase):
       emitter.record_bytes(True)
     with self.assertRaisesRegex(ValueError, "non-negative"):
       emitter.record_bytes(-1)
+    with self.assertRaisesRegex(ValueError, "Invalid weight sync round_mode"):
+      emitter.record_breakdown(
+          round_mode="bogus",  # pyrefly: ignore[bad-argument-type]
+          subphases_sec={"d2h": 0.1},
+      )
+    with self.assertRaisesRegex(
+        ValueError, "Invalid weight sync breakdown subphase"
+    ):
+      emitter.record_breakdown(
+          round_mode="full",
+          subphases_sec={"bogus": 0.1},  # pyrefly: ignore[bad-assignment]
+      )
+    with self.assertRaisesRegex(TypeError, "non-negative finite"):
+      emitter.record_breakdown(
+          round_mode="delta",
+          subphases_sec={"d2h": True},  # pyrefly: ignore[bad-argument-type]
+      )
+    for bad_dur in (-0.1, float("nan"), float("inf"), 10**400):
+      with self.assertRaisesRegex(ValueError, "non-negative finite"):
+        emitter.record_breakdown(
+            round_mode="delta", subphases_sec={"d2h": bad_dur}
+        )
 
   def test_track_phase_isolates_clock_and_record_failures(self):
     def _broken_clock():
@@ -538,6 +561,74 @@ class WeightSyncOtelMetricsTest(absltest.TestCase):
         collected[otel_registry.WEIGHT_SYNC_BYTES_TOTAL_SPEC.name],
         [(512, None, {"mode": "raiden", "auto_h2d": "true"})],
     )
+
+  def test_record_breakdown_labels_empty_and_exporter_isolation(self):
+    emitter = otel_metrics.WeightSyncOtelMetrics(
+        mode="raiden",
+        auto_h2d=False,
+        meter_provider=self.provider,
+    )
+    emitter.record_breakdown(round_mode="full", subphases_sec={})
+    self.assertNotIn(
+        otel_registry.WEIGHT_SYNC_BREAKDOWN_SEC_SPEC.name,
+        otel_testing.collect_metrics(self.reader),
+    )
+
+    emitter.record_breakdown(
+        round_mode="delta",
+        subphases_sec={"d2h": 0.25, "delta_apply": 0.05, "h2d_tail": -0.0},
+    )
+    collected = otel_testing.collect_metrics(self.reader)
+    self.assertCountEqual(
+        collected[otel_registry.WEIGHT_SYNC_BREAKDOWN_SEC_SPEC.name],
+        [
+            (
+                0.25,
+                1,
+                {
+                    "mode": "raiden",
+                    "auto_h2d": "false",
+                    "round_mode": "delta",
+                    "subphase": "d2h",
+                },
+            ),
+            (
+                0.05,
+                1,
+                {
+                    "mode": "raiden",
+                    "auto_h2d": "false",
+                    "round_mode": "delta",
+                    "subphase": "delta_apply",
+                },
+            ),
+            (
+                0.0,
+                1,
+                {
+                    "mode": "raiden",
+                    "auto_h2d": "false",
+                    "round_mode": "delta",
+                    "subphase": "h2d_tail",
+                },
+            ),
+        ],
+    )
+
+    with mock.patch.object(
+        emitter._breakdown_sec,  # pylint: disable=protected-access
+        "record",
+        autospec=True,
+        side_effect=RuntimeError("breakdown exporter crashed"),
+    ):
+      with self.assertLogs(level="WARNING") as logs:
+        emitter.record_breakdown(round_mode="full", subphases_sec={"d2h": 0.5})
+      self.assertTrue(
+          any(
+              "Failed to record weight-sync OTel breakdown" in m
+              for m in logs.output
+          )
+      )
 
 
 def _queue_depths(
@@ -823,6 +914,310 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
       noop.close()
       with self.assertRaisesRegex(ValueError, "Unknown orchestrator phase"):
         noop.record_phase_time(cast(Any, "bogus_phase"), 0.1)
+
+
+class TrajectoryStoreOtelMetricsTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_emitter_matches_registry_specs_one_to_one(self):
+    emitter = otel_metrics.TrajectoryStoreOtelMetrics(
+        "file", lambda: 3, meter_provider=self.provider
+    )
+    self.addCleanup(emitter.close)
+    with emitter.track_caller_stall("enqueue"):
+      pass
+    with emitter.track_write():
+      pass
+    emitter.record_tasks_written(2)
+    emitter.record_bytes_written("step", 512)
+
+    kinds, _ = otel_testing.collect_metric_kinds_and_points(self.reader)
+    collected = otel_testing.collect_metrics(self.reader)
+    traj_specs = otel_registry.specs_by_role()["traj_store"]
+    expected_specs = {spec.name: spec.kind for spec in traj_specs}
+    self.assertEqual(kinds, expected_specs)
+    # `tunix_role` is promoted from process Resource attributes by the OTel
+    # collector (`otel-collector.yaml`), not stamped per-point in-process.
+    collector_promoted = frozenset({"tunix_role"})
+    for spec in traj_specs:
+      self.assertNotEmpty(collected[spec.name])
+      for _, _, attrs in collected[spec.name]:
+        self.assertEqual(
+            set(attrs.keys()), set(spec.group_by) - collector_promoted
+        )
+
+  def test_aggregates_queue_depth_per_backend_and_records_all_counters(self):
+    file_a = otel_metrics.TrajectoryStoreOtelMetrics(
+        "file", lambda: 4, meter_provider=self.provider
+    )
+    file_b = otel_metrics.TrajectoryStoreOtelMetrics(
+        "file", lambda: 6, meter_provider=self.provider
+    )
+    sql_a = otel_metrics.TrajectoryStoreOtelMetrics(
+        "sql", lambda: 2, meter_provider=self.provider
+    )
+    self.addCleanup(file_a.close)
+    self.addCleanup(file_b.close)
+    self.addCleanup(sql_a.close)
+
+    with file_a.track_caller_stall("read"):
+      pass
+    with file_a.track_write():
+      pass
+    file_a.record_lost_tasks("queue_full", 2)
+    file_a.record_lost_tasks("write_error", 0)  # Zero increment is a no-op.
+    file_a.record_tasks_written(5)
+    file_a.record_bytes_written("step", 1024)
+    file_a.record_bytes_written("metadata", 128)
+    sql_a.record_bytes_written("metrics", 64)
+
+    collected = otel_testing.collect_metrics(self.reader)
+    queue_by_backend = {
+        attrs["backend"]: val
+        for val, _, attrs in collected[
+            otel_registry.TRAJ_STORE_QUEUE_DEPTH_SPEC.name
+        ]
+    }
+    self.assertEqual(queue_by_backend, {"file": 10, "sql": 2})
+
+    lost_by_key = {
+        (attrs["backend"], attrs["reason"]): val
+        for val, _, attrs in collected[
+            otel_registry.TRAJ_STORE_LOST_TASKS_TOTAL_SPEC.name
+        ]
+    }
+    self.assertEqual(lost_by_key[("file", "queue_full")], 2)
+    self.assertEqual(lost_by_key[("file", "write_error")], 0)
+    self.assertEqual(lost_by_key[("file", "close_timeout")], 0)
+    self.assertEqual(lost_by_key[("sql", "queue_full")], 0)
+
+    written_by_backend = {
+        attrs["backend"]: val
+        for val, _, attrs in collected[
+            otel_registry.TRAJ_STORE_TASKS_WRITTEN_TOTAL_SPEC.name
+        ]
+    }
+    self.assertEqual(written_by_backend, {"file": 5, "sql": 0})
+
+    bytes_by_key = {
+        (attrs["backend"], attrs["record_type"]): val
+        for val, _, attrs in collected[
+            otel_registry.TRAJ_STORE_BYTES_WRITTEN_TOTAL_SPEC.name
+        ]
+    }
+    self.assertEqual(
+        bytes_by_key,
+        {
+            ("file", "step"): 1024,
+            ("file", "metadata"): 128,
+            ("sql", "metrics"): 64,
+        },
+    )
+
+    caller_counts = {
+        (attrs["backend"], attrs["op"]): count
+        for _, count, attrs in collected[
+            otel_registry.TRAJ_STORE_CALLER_STALL_SEC_SPEC.name
+        ]
+    }
+    self.assertEqual(caller_counts, {("file", "read"): 1})
+
+    file_a.close()
+    collected_after_close = otel_testing.collect_metrics(self.reader)
+    queue_after_close = {
+        attrs["backend"]: val
+        for val, _, attrs in collected_after_close[
+            otel_registry.TRAJ_STORE_QUEUE_DEPTH_SPEC.name
+        ]
+    }
+    self.assertEqual(queue_after_close, {"file": 6, "sql": 2})
+
+  def test_noop_when_opentelemetry_is_unavailable(self):
+    depth_fn = mock.MagicMock(return_value=5)
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      emitter = otel_metrics.TrajectoryStoreOtelMetrics("file", depth_fn)
+      with emitter.track_caller_stall("enqueue"):
+        pass
+      with emitter.track_write():
+        pass
+      emitter.record_lost_tasks("queue_full")
+      emitter.record_bytes_written("step", 10)
+      emitter.close()
+    depth_fn.assert_not_called()
+
+  def test_noop_for_default_proxy_and_noop_meter_providers(self):
+    depth_fn = mock.MagicMock(return_value=5)
+    self.assertEqual(
+        type(otel_api.get_meter_provider()).__name__, "_ProxyMeterProvider"
+    )
+    for meter_provider in (None, otel_api.NoOpMeterProvider()):
+      emitter = otel_metrics.TrajectoryStoreOtelMetrics(
+          "sql", depth_fn, meter_provider=meter_provider
+      )
+      with emitter.track_caller_stall("enqueue"):
+        pass
+      with emitter.track_write():
+        pass
+      emitter.close()
+    depth_fn.assert_not_called()
+
+  def test_register_trajectory_store_telemetry_wires_factory(self):
+    self.addCleanup(trajectory_telemetry.set_telemetry_factory, None)
+    otel_metrics.register_trajectory_store_telemetry(
+        meter_provider=self.provider
+    )
+    emitter = trajectory_telemetry.create_telemetry("file", lambda: 7)
+    self.addCleanup(emitter.close)
+    with emitter.track_caller_stall("enqueue"):
+      pass
+    self.assertIs(
+        trajectory_telemetry.create_telemetry("unknown", lambda: 1),
+        trajectory_telemetry.NOOP_TELEMETRY,
+    )
+    collected = otel_testing.collect_metrics(self.reader)
+    queue_by_backend = {
+        attrs["backend"]: val
+        for val, _, attrs in collected[
+            otel_registry.TRAJ_STORE_QUEUE_DEPTH_SPEC.name
+        ]
+    }
+    self.assertEqual(queue_by_backend, {"file": 7})
+
+  def test_rejects_unknown_or_none_backend(self):
+    for bad_backend in (None, "unknown", ""):
+      with self.subTest(bad_backend=bad_backend):
+        with self.assertRaisesRegex(ValueError, "Unknown traj_store backend"):
+          otel_metrics.TrajectoryStoreOtelMetrics(
+              cast(Any, bad_backend), lambda: 0, meter_provider=self.provider
+          )
+
+
+def _by_role_status(
+    points: dict[str, list[tuple[dict[str, object], float]]],
+) -> dict[tuple[object, object], float]:
+  return {
+      (a["role"], a["status"]): v
+      for a, v in points[otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name]
+  }
+
+
+class ClusterOtelMetricsTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.reader = sdk_export.InMemoryMetricReader()
+    self.provider = sdk_metrics.MeterProvider(metric_readers=[self.reader])
+    self.addCleanup(self.provider.shutdown)
+
+  def test_cluster_spec_and_section_title_contract(self):
+    spec = otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC
+    self.assertEqual(spec.name, "tunix.cluster.allocated_chips")
+    self.assertEqual(spec.kind, "gauge")
+    self.assertEqual(spec.role, "cluster")
+    self.assertEqual(spec.unit, "{chip}")
+    self.assertEqual(spec.y_label, "chips")
+    self.assertEqual(spec.group_by, ("role", "status"))
+    self.assertEqual(spec.plot_type, "LINE")
+    self.assertEqual(
+        spec.effective_aggregations, (("ALIGN_MEAN", "REDUCE_MEAN"),)
+    )
+    self.assertEqual(otel_registry.ROLE_TITLES["cluster"], "Cluster Capacity")
+
+  def test_emitted_cluster_metrics_have_one_to_one_registry_parity(self):
+    observer = otel_metrics.ClusterOtelMetrics(
+        lambda: [(("actor",), "active", 8)],
+        meter_provider=self.provider,
+    )
+    self.addCleanup(observer.close)
+
+    kinds, _ = otel_testing.collect_metric_kinds_and_points(self.reader)
+    expected_specs = {
+        spec.name: spec.kind
+        for spec in otel_registry.specs_by_role()["cluster"]
+    }
+    self.assertEqual(kinds, expected_specs)
+
+  def test_aggregates_roles_deduplicates_fused_workers_and_zeros_on_evict(self):
+    workers: list[otel_metrics.WorkerChipReading] = [
+        (("actor", "inference", "weight_sync"), "active", 8),
+        (("weight_sync",), "active", 4),
+        (("rollout",), "active", 4),
+        (("rollout",), "pending_weight_sync", 4),
+        (("rollout",), "registered", 4),
+        (("rollout",), "active", None),
+    ]
+    observer = otel_metrics.ClusterOtelMetrics(
+        lambda: list(workers), meter_provider=self.provider
+    )
+    self.addCleanup(observer.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        _by_role_status(points),
+        {
+            ("trainer", "active"): 8.0,
+            ("trainer", "pending_weight_sync"): 0.0,
+            ("reference", "active"): 8.0,
+            ("reference", "pending_weight_sync"): 0.0,
+            ("rollout", "active"): 4.0,
+            ("rollout", "pending_weight_sync"): 4.0,
+            ("all", "active"): 12.0,
+            ("all", "pending_weight_sync"): 4.0,
+        },
+    )
+
+    # Evict every tracked rollout worker so zero-retention for observed roles
+    # is exercised when no rollout workers remain in any tracked status.
+    workers = [(("actor", "inference", "weight_sync"), "active", 8)]
+    _, points_after_evict = otel_testing.collect_metric_kinds_and_points(
+        self.reader
+    )
+    self.assertEqual(
+        _by_role_status(points_after_evict),
+        {
+            ("trainer", "active"): 8.0,
+            ("trainer", "pending_weight_sync"): 0.0,
+            ("reference", "active"): 8.0,
+            ("reference", "pending_weight_sync"): 0.0,
+            ("rollout", "active"): 0.0,
+            ("rollout", "pending_weight_sync"): 0.0,
+            ("all", "active"): 8.0,
+            ("all", "pending_weight_sync"): 0.0,
+        },
+    )
+
+    observer.close()
+    observer.close()  # Idempotent.
+    self.assertNotIn(
+        otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name,
+        otel_testing.collect_metric_kinds_and_points(self.reader)[1],
+    )
+
+  def test_shared_provider_replaces_closed_observer_with_next_cluster(self):
+    observer_a = otel_metrics.ClusterOtelMetrics(
+        lambda: [(("rollout",), "active", 4)], meter_provider=self.provider
+    )
+    observer_a.close()
+
+    observer_b = otel_metrics.ClusterOtelMetrics(
+        lambda: [(("rollout",), "active", 8)], meter_provider=self.provider
+    )
+    self.addCleanup(observer_b.close)
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(_by_role_status(points)[("all", "active")], 8.0)
+
+  def test_cluster_noop_when_opentelemetry_is_unavailable(self):
+    worker_chips_fn = mock.MagicMock(return_value=[(("rollout",), "active", 8)])
+    with mock.patch.object(otel_metrics, "otel_api", None):
+      emitter = otel_metrics.ClusterOtelMetrics(worker_chips_fn)
+      emitter.close()
+    worker_chips_fn.assert_not_called()
 
 
 if __name__ == "__main__":

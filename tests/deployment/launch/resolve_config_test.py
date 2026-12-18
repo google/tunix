@@ -370,7 +370,7 @@ weight_sync_config:
     self.assertIn("export ROLLOUT_REPLICAS=2\n", exports)
     self.assertNotIn("K8S_ROLLOUT_REPLICAS", exports)
 
-  def test_min_rollout_replicas(self):
+  def test_startup_min_rollout_replicas(self):
     k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
     external = (
         "cluster_config.target=external",
@@ -381,22 +381,24 @@ weight_sync_config:
       cluster = resolve_config.initialize(list(overrides)).config_mapping(
           "cluster_config"
       )
-      return cluster["min_rollout_replicas"]
+      return cluster["startup_min_rollout_replicas"]
 
     self.assertIsNone(min_replicas())
-    self.assertEqual(min_replicas("cluster_config.min_rollout_replicas=1"), 1)
+    self.assertEqual(
+        min_replicas("cluster_config.startup_min_rollout_replicas=1"), 1
+    )
     self.assertIsNone(
         min_replicas(
             *k8s,
             "cluster_config.rollout_replicas=4",
-            "cluster_config.min_rollout_replicas=null",
+            "cluster_config.startup_min_rollout_replicas=null",
         )
     )
     self.assertEqual(
         min_replicas(
             *k8s,
             "cluster_config.rollout_replicas=4",
-            "cluster_config.min_rollout_replicas=2",
+            "cluster_config.startup_min_rollout_replicas=2",
         ),
         2,
     )
@@ -404,7 +406,7 @@ weight_sync_config:
         min_replicas(
             *k8s,
             "cluster_config.rollout_replicas=4",
-            "cluster_config.min_rollout_replicas=4",
+            "cluster_config.startup_min_rollout_replicas=4",
         ),
         4,
     )
@@ -412,7 +414,7 @@ weight_sync_config:
         min_replicas(
             *external,
             "cluster_config.rollout_replicas=16",
-            "cluster_config.min_rollout_replicas=4",
+            "cluster_config.startup_min_rollout_replicas=4",
         ),
         4,
     )
@@ -420,34 +422,41 @@ weight_sync_config:
       with self.subTest(value=value):
         with self.assertRaisesRegex(
             ValueError,
-            "cluster_config.min_rollout_replicas must be null or an int >= 1",
+            "cluster_config.startup_min_rollout_replicas must be null or an"
+            " int >= 1",
         ):
           min_replicas(
               *k8s,
               "cluster_config.rollout_replicas=4",
-              f"cluster_config.min_rollout_replicas={value}",
+              f"cluster_config.startup_min_rollout_replicas={value}",
           )
     with self.assertRaisesRegex(
         ValueError,
-        r"cluster_config\.min_rollout_replicas \(3\) must be <="
+        r"cluster_config\.startup_min_rollout_replicas \(3\) must be <="
         r" cluster_config\.rollout_replicas \(2\)",
     ):
       min_replicas(
           *k8s,
           "cluster_config.rollout_replicas=2",
-          "cluster_config.min_rollout_replicas=3",
+          "cluster_config.startup_min_rollout_replicas=3",
       )
     with self.assertRaisesRegex(
         ValueError,
-        r"cluster_config\.min_rollout_replicas \(2\) must be <="
+        r"cluster_config\.startup_min_rollout_replicas \(2\) must be <="
         r" cluster_config\.rollout_replicas \(1\)",
     ):
-      min_replicas("cluster_config.min_rollout_replicas=2")
+      min_replicas("cluster_config.startup_min_rollout_replicas=2")
+    with self.assertRaisesRegex(
+        ValueError,
+        r"cluster_config\.min_rollout_replicas.*renamed to"
+        r" cluster_config\.startup_min_rollout_replicas",
+    ):
+      resolve_config.initialize(["cluster_config.min_rollout_replicas=1"])
     exports = resolve_config.render_bash_exports(
         resolve_config.initialize([
             *k8s,
             "cluster_config.rollout_replicas=4",
-            "cluster_config.min_rollout_replicas=2",
+            "cluster_config.startup_min_rollout_replicas=2",
         ])
     )
     self.assertIn("export ROLLOUT_REPLICAS=4\n", exports)
@@ -1705,7 +1714,7 @@ weight_sync_config:
             "enabled": True,
             "max_task_retries": 1,
             "poll_retry_budget_s": None,
-            "min_active_rollout_ratio": 0.5,
+            "min_active_rollout_workers": 1,
             "min_active_rollout_grace_s": 900.0,
         },
     )
@@ -1714,14 +1723,14 @@ weight_sync_config:
             "cluster_config.fault_tolerance.enabled=false",
             "cluster_config.fault_tolerance.max_task_retries=3",
             "cluster_config.fault_tolerance.poll_retry_budget_s=45.5",
-            "cluster_config.fault_tolerance.min_active_rollout_ratio=null",
+            "cluster_config.fault_tolerance.min_active_rollout_workers=0",
             "cluster_config.fault_tolerance.min_active_rollout_grace_s=0",
         ),
         {
             "enabled": False,
             "max_task_retries": 3,
             "poll_retry_budget_s": 45.5,
-            "min_active_rollout_ratio": None,
+            "min_active_rollout_workers": 0,
             "min_active_rollout_grace_s": 0,
         },
     )
@@ -1729,16 +1738,58 @@ weight_sync_config:
         ft_values(
             "cluster_config.fault_tolerance.max_task_retries=0",
             "cluster_config.fault_tolerance.poll_retry_budget_s=0",
-            "cluster_config.fault_tolerance.min_active_rollout_ratio=1",
+            "cluster_config.fault_tolerance.min_active_rollout_workers=1",
         ),
         {
             "enabled": True,
             "max_task_retries": 0,
             "poll_retry_budget_s": 0,
-            "min_active_rollout_ratio": 1,
+            "min_active_rollout_workers": 1,
             "min_active_rollout_grace_s": 900.0,
         },
     )
+    # Static auto-derive: min(ceil(0.5 * rollout_replicas),
+    # startup_min_rollout_replicas or rollout_replicas).
+    k8s = ("cluster_config.target=k8s", "agentic_grpo_config.beta=0.0")
+    for replicas, startup_min, expected in (
+        (2, None, 1),
+        (3, None, 2),
+        (4, None, 2),
+        (4, 1, 1),
+        (4, 3, 2),
+    ):
+      with self.subTest(replicas=replicas, startup_min=startup_min):
+        overrides = [
+            *k8s,
+            f"cluster_config.rollout_replicas={replicas}",
+            "cluster_config.startup_min_rollout_replicas="
+            + ("null" if startup_min is None else str(startup_min)),
+        ]
+        self.assertEqual(
+            ft_values(*overrides)["min_active_rollout_workers"], expected
+        )
+
+    # Idempotency: feeding a resolved fault_tolerance block back preserves both
+    # auto-derived counts (2 -> 2) and explicit 0-disable (0 -> 0).
+    for initial_overrides in (
+        (*k8s, "cluster_config.rollout_replicas=4"),
+        (
+            *k8s,
+            "cluster_config.rollout_replicas=4",
+            "cluster_config.fault_tolerance.min_active_rollout_workers=0",
+        ),
+    ):
+      with self.subTest(idempotent_for=initial_overrides):
+        first = ft_values(*initial_overrides)
+        reapplied = [
+            *k8s,
+            "cluster_config.rollout_replicas=4",
+            *(
+                f"cluster_config.fault_tolerance.{k}={json.dumps(v)}"
+                for k, v in first.items()
+            ),
+        ]
+        self.assertEqual(ft_values(*reapplied), first)
 
     for arg in (
         "cluster_config.fault_tolerance.max_task_retries=true",
@@ -1747,8 +1798,9 @@ weight_sync_config:
         "cluster_config.fault_tolerance.max_task_retries=abc",
         "cluster_config.fault_tolerance.poll_retry_budget_s=true",
         "cluster_config.fault_tolerance.poll_retry_budget_s=abc",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=false",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=abc",
+        "cluster_config.fault_tolerance.min_active_rollout_workers=false",
+        "cluster_config.fault_tolerance.min_active_rollout_workers=0.5",
+        "cluster_config.fault_tolerance.min_active_rollout_workers=abc",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=true",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=null",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=abc",
@@ -1764,11 +1816,8 @@ weight_sync_config:
         "cluster_config.fault_tolerance.poll_retry_budget_s=.inf",
         "cluster_config.fault_tolerance.poll_retry_budget_s=-.inf",
         "cluster_config.fault_tolerance.poll_retry_budget_s=.nan",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=0.0",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=-0.5",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=1.1",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=.nan",
-        "cluster_config.fault_tolerance.min_active_rollout_ratio=.inf",
+        "cluster_config.fault_tolerance.min_active_rollout_workers=-1",
+        "cluster_config.fault_tolerance.min_active_rollout_workers=2",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=-1.0",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=.inf",
         "cluster_config.fault_tolerance.min_active_rollout_grace_s=-.inf",
@@ -1778,6 +1827,46 @@ weight_sync_config:
       with self.subTest(arg=arg):
         with self.assertRaisesRegex(ValueError, re.escape(key)):
           resolve_config.initialize([arg])
+
+    # Explicit min_active_rollout_workers may exceed
+    # startup_min_rollout_replicas up to rollout_replicas.
+    self.assertEqual(
+        ft_values(
+            *k8s,
+            "cluster_config.rollout_replicas=4",
+            "cluster_config.startup_min_rollout_replicas=1",
+            "cluster_config.fault_tolerance.min_active_rollout_workers=3",
+        )["min_active_rollout_workers"],
+        3,
+    )
+    self.assertEqual(
+        ft_values(
+            *k8s,
+            "cluster_config.rollout_replicas=4",
+            "cluster_config.startup_min_rollout_replicas=1",
+            "cluster_config.fault_tolerance.min_active_rollout_workers=4",
+        )["min_active_rollout_workers"],
+        4,
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r"min_active_rollout_workers \(5\) must be <="
+        r" cluster_config\.rollout_replicas \(4\)",
+    ):
+      resolve_config.initialize([
+          *k8s,
+          "cluster_config.rollout_replicas=4",
+          "cluster_config.startup_min_rollout_replicas=2",
+          "cluster_config.fault_tolerance.min_active_rollout_workers=5",
+      ])
+    with self.assertRaisesRegex(
+        ValueError,
+        r"min_active_rollout_ratio.*removed; use"
+        r" cluster_config\.fault_tolerance\.min_active_rollout_workers",
+    ):
+      resolve_config.initialize(
+          ["cluster_config.fault_tolerance.min_active_rollout_ratio=0.5"]
+      )
 
   def test_vllm_config_kwargs_is_removed(self):
     # Nothing read it; vLLM engine arguments go in `vllm_config.engine_kwargs`.
@@ -2444,7 +2533,7 @@ weight_sync_config:
             (local_var, "accelerator/Pathways")
             for local_var in sorted(resolve_config.LOCAL_WORKER_ENV_VARS)
         ),
-        ("DIST_RL_WORKER_PORT", "launcher-managed"),
+        ("TUNIX_WORKER_PORT", "launcher-managed"),
     ):
       with self.subTest(name=name):
         with self.assertRaisesRegex(ValueError, f"{trainer}.*{error}"):
@@ -2647,6 +2736,12 @@ weight_sync_config:
     ):
       resolve_config.initialize(
           ["cluster_config.local.auto_detect_devices=maybe"]
+      )
+    with self.assertRaisesRegex(
+        TypeError, r"cluster_config\.local\.trainer_pathways must be a bool"
+    ):
+      resolve_config.initialize(
+          ["cluster_config.local.trainer_pathways='false'"]
       )
     with self.assertRaisesRegex(
         TypeError,
@@ -3184,6 +3279,20 @@ weight_sync_config:
           f"agentic_grpo_config.score_centering_top_k={top_k}",
       ])
       self.assertEqual(hp.config["rollout_config"]["num_logprobs"], expected)
+
+    for packing_flag in (
+        "rl_training_config.max_seq_tokens_per_device=4096",
+        "rl_training_config.max_seq_token_per_tpu=4096",
+    ):
+      hp = resolve_config.initialize([
+          "agentic_grpo_config.score_centering=true",
+          "agentic_grpo_config.score_centering_top_k=8",
+          packing_flag,
+      ])
+      self.assertEqual(hp.config["rollout_config"]["num_logprobs"], 8)
+      self.assertEqual(
+          hp.config["rl_training_config"]["max_seq_tokens_per_device"], 4096
+      )
 
     sc = ["agentic_grpo_config.score_centering=true"]
     for bad_overrides, msg in (
@@ -3775,6 +3884,433 @@ class LauncherSettingsTest(absltest.TestCase):
           ])
 
 
+_MAXTEXT_VLLM_RAIDEN_OVERRIDES = (
+    "model_config.model_source=maxtext",
+    "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+    "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+    "rollout_engine=vllm",
+    "weight_sync_config.mode=raiden",
+)
+_VALID_DELTA_OVERRIDES = (
+    *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+    "cluster_config.local.trainer_pathways=true",
+)
+
+
+class RaidenDeltaAndAlignTest(parameterized.TestCase):
+
+  def test_raiden_delta_defaults_off_and_accepts_valid_overrides(self):
+    hp = resolve_config.initialize([])
+    delta = hp.config_mapping("weight_sync_config")["raiden"]["delta"]
+    self.assertIsNone(delta["full_round_interval"])
+    self.assertEqual(delta["capacity_fraction"], 0.02)
+    self.assertEqual(delta["bf16_capacity_fraction"], 0.0)
+    self.assertIsNone(resolve_config.raiden_delta_config(hp))
+
+    enabled = resolve_config.initialize([
+        *_VALID_DELTA_OVERRIDES,
+        "weight_sync_config.raiden.delta.full_round_interval=10",
+        "weight_sync_config.raiden.delta.capacity_fraction=0.05",
+        "weight_sync_config.raiden.delta.bf16_capacity_fraction=0.05",
+    ])
+    self.assertEqual(
+        resolve_config.raiden_delta_config(enabled),
+        resolve_config.RaidenDeltaConfig(
+            full_round_interval=10,
+            capacity_fraction=0.05,
+            bf16_capacity_fraction=0.05,
+        ),
+    )
+
+    upper_bounds = resolve_config.initialize([
+        *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+        "cluster_config.target=k8s",
+        "agentic_grpo_config.beta=0.0",
+        "cluster_config.k8s.trainer.jobset_yaml=jobset.tpu.yaml",
+        "weight_sync_config.raiden.use_ffi=true",
+        "weight_sync_config.raiden.delta.full_round_interval=1",
+        "weight_sync_config.raiden.delta.capacity_fraction=1",
+        "weight_sync_config.raiden.delta.bf16_capacity_fraction=1.0",
+    ])
+    self.assertEqual(
+        resolve_config.raiden_delta_config(upper_bounds),
+        resolve_config.RaidenDeltaConfig(
+            full_round_interval=1,
+            capacity_fraction=1.0,
+            bf16_capacity_fraction=1.0,
+        ),
+    )
+
+    k8s_pathways = resolve_config.initialize([
+        *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+        "cluster_config.target=k8s",
+        "agentic_grpo_config.beta=0.0",
+        "weight_sync_config.raiden.delta.full_round_interval=4",
+    ])
+    self.assertEqual(
+        resolve_config.raiden_delta_config(k8s_pathways),
+        resolve_config.RaidenDeltaConfig(
+            full_round_interval=4,
+            capacity_fraction=0.02,
+            bf16_capacity_fraction=0.0,
+        ),
+    )
+
+  def test_raiden_align_defaults_off_and_accepts_valid_overrides(self):
+    hp = resolve_config.initialize([])
+    raiden = hp.config_mapping("weight_sync_config")["raiden"]
+    self.assertFalse(raiden["align_trainer_sharding_to_rollout"])
+
+    enabled = resolve_config.initialize([
+        *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+        "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+    ])
+    en_raiden = enabled.config_mapping("weight_sync_config")["raiden"]
+    self.assertTrue(en_raiden["align_trainer_sharding_to_rollout"])
+
+  @parameterized.named_parameters(
+      (
+          "delta_with_mode_none",
+          [
+              "weight_sync_config.mode=none",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires weight_sync_config\.mode='raiden'",
+      ),
+      (
+          "delta_with_mode_in_memory",
+          [
+              "weight_sync_config.mode=in_memory",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires weight_sync_config\.mode='raiden'",
+      ),
+      (
+          "delta_with_mode_fs",
+          [
+              "weight_sync_config.mode=fs",
+              "weight_sync_config.staging_dir=gs://bucket/ws",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires weight_sync_config\.mode='raiden'",
+      ),
+      (
+          "delta_with_mode_basic",
+          [
+              "weight_sync_config.mode=basic",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires weight_sync_config\.mode='raiden'",
+      ),
+      (
+          "delta_requires_maxtext_actor",
+          [
+              "rollout_engine=vllm",
+              "weight_sync_config.mode=raiden",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          (
+              r"full_round_interval requires"
+              r" actor_model_config\.model_source='maxtext'"
+          ),
+      ),
+      (
+          "delta_requires_vllm_rollout_inprocess",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "rollout_engine=inprocess_vllm",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires rollout_engine='vllm'",
+      ),
+      (
+          "delta_requires_vllm_rollout_vanilla",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "rollout_engine=vanilla",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"full_round_interval requires rollout_engine='vllm'",
+      ),
+      (
+          "delta_rejects_use_ffi_false",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "weight_sync_config.raiden.use_ffi=false",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"weight_sync_config\.raiden\.use_ffi=false",
+      ),
+      (
+          "delta_rejects_local_without_trainer_pathways",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"cluster_config\.local\.trainer_pathways=true",
+      ),
+      (
+          "delta_rejects_local_non_bool_trainer_pathways",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "cluster_config.local.trainer_pathways='false'",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          TypeError,
+          r"cluster_config\.local\.trainer_pathways must be a bool",
+      ),
+      (
+          "delta_rejects_k8s_non_pathways_trainer_with_null_use_ffi",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "cluster_config.target=k8s",
+              "agentic_grpo_config.beta=0.0",
+              "cluster_config.k8s.trainer.jobset_yaml=jobset.tpu.yaml",
+              "weight_sync_config.raiden.delta.full_round_interval=10",
+          ],
+          ValueError,
+          r"jobset_yaml='jobset\.tpu\.yaml' with use_ffi=null",
+      ),
+      (
+          "interval_zero",
+          ["weight_sync_config.raiden.delta.full_round_interval=0"],
+          ValueError,
+          "full_round_interval must be >= 1",
+      ),
+      (
+          "interval_bool",
+          ["weight_sync_config.raiden.delta.full_round_interval=true"],
+          TypeError,
+          "full_round_interval must be an int or null",
+      ),
+      (
+          "interval_float",
+          ["weight_sync_config.raiden.delta.full_round_interval=1.5"],
+          TypeError,
+          "full_round_interval must be an int or null",
+      ),
+      (
+          "capacity_fraction_zero",
+          ["weight_sync_config.raiden.delta.capacity_fraction=0.0"],
+          ValueError,
+          r"capacity_fraction must be in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_gt_one",
+          ["weight_sync_config.raiden.delta.capacity_fraction=1.5"],
+          ValueError,
+          r"capacity_fraction must be in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_nan",
+          ["weight_sync_config.raiden.delta.capacity_fraction=.nan"],
+          ValueError,
+          r"capacity_fraction must be in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_inf",
+          ["weight_sync_config.raiden.delta.capacity_fraction=.inf"],
+          ValueError,
+          r"capacity_fraction must be in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_neg_inf",
+          ["weight_sync_config.raiden.delta.capacity_fraction=-.inf"],
+          ValueError,
+          r"capacity_fraction must be in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_bool",
+          ["weight_sync_config.raiden.delta.capacity_fraction=true"],
+          TypeError,
+          r"capacity_fraction must be a float in \(0, 1\]",
+      ),
+      (
+          "capacity_fraction_str",
+          ["weight_sync_config.raiden.delta.capacity_fraction='0.05'"],
+          TypeError,
+          r"capacity_fraction must be a float in \(0, 1\]",
+      ),
+      (
+          "bf16_fraction_without_interval",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=0.05"],
+          ValueError,
+          "bf16_capacity_fraction > 0 requires",
+      ),
+      (
+          "bf16_fraction_negative",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=-0.1"],
+          ValueError,
+          r"bf16_capacity_fraction must be in \[0, 1\]",
+      ),
+      (
+          "bf16_fraction_gt_one",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=1.5"],
+          ValueError,
+          r"bf16_capacity_fraction must be in \[0, 1\]",
+      ),
+      (
+          "bf16_fraction_nan",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=.nan"],
+          ValueError,
+          r"bf16_capacity_fraction must be in \[0, 1\]",
+      ),
+      (
+          "bf16_fraction_inf",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=.inf"],
+          ValueError,
+          r"bf16_capacity_fraction must be in \[0, 1\]",
+      ),
+      (
+          "bf16_fraction_bool",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction=true"],
+          TypeError,
+          r"bf16_capacity_fraction must be a float in \[0, 1\]",
+      ),
+      (
+          "bf16_fraction_str",
+          ["weight_sync_config.raiden.delta.bf16_capacity_fraction='0.05'"],
+          TypeError,
+          r"bf16_capacity_fraction must be a float in \[0, 1\]",
+      ),
+      (
+          "align_with_mode_none",
+          [
+              "weight_sync_config.mode=none",
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+          ],
+          ValueError,
+          (
+              r"align_trainer_sharding_to_rollout requires"
+              r" weight_sync_config\.mode='raiden'"
+          ),
+      ),
+      (
+          "align_requires_maxtext_actor",
+          [
+              "rollout_engine=vllm",
+              "weight_sync_config.mode=raiden",
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+          ],
+          ValueError,
+          (
+              r"align_trainer_sharding_to_rollout requires"
+              r" actor_model_config\.model_source='maxtext'"
+          ),
+      ),
+      (
+          "align_requires_vllm_rollout_inprocess",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "rollout_engine=inprocess_vllm",
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+          ],
+          ValueError,
+          r"align_trainer_sharding_to_rollout requires rollout_engine='vllm'",
+      ),
+      (
+          "align_requires_vllm_rollout_vanilla",
+          [
+              *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+              "rollout_engine=vanilla",
+              "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+          ],
+          ValueError,
+          r"align_trainer_sharding_to_rollout requires rollout_engine='vllm'",
+      ),
+      (
+          "align_non_bool",
+          ["weight_sync_config.raiden.align_trainer_sharding_to_rollout=1"],
+          TypeError,
+          "align_trainer_sharding_to_rollout must be a bool",
+      ),
+      (
+          "delta_non_mapping",
+          ["weight_sync_config.raiden.delta=123"],
+          TypeError,
+          r"weight_sync_config\.raiden\.delta must be a mapping",
+      ),
+  )
+  def test_rejects_invalid_raiden_delta_and_align_settings(
+      self, overrides, exc_type, pattern
+  ):
+    with self.assertRaisesRegex(exc_type, pattern):
+      resolve_config.initialize(overrides)
+
+  def test_raiden_delta_rejects_truthy_trainer_direct_device_buffer_env(self):
+    k8s_base = [
+        *_MAXTEXT_VLLM_RAIDEN_OVERRIDES,
+        "cluster_config.target=k8s",
+        "agentic_grpo_config.beta=0.0",
+        "weight_sync_config.raiden.delta.full_round_interval=10",
+    ]
+    local_base = [
+        *_VALID_DELTA_OVERRIDES,
+        "weight_sync_config.raiden.delta.full_round_interval=10",
+    ]
+    for target_name, base in (("k8s", k8s_base), ("local", local_base)):
+      for val in ("1", "true", "YES", " on "):
+        with self.subTest(target=target_name, value=val):
+          with self.assertRaisesRegex(
+              ValueError,
+              r"cluster_config\.roles\.trainer\.env\."
+              r"RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER=.*cannot be enabled",
+          ):
+            resolve_config.initialize([
+                *base,
+                (
+                    "cluster_config.roles.trainer.env."
+                    f"RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER='{val}'"
+                ),
+            ])
+
+    # Falsy trainer values and rollout-only truthy values remain allowed.
+    for label, extra in (
+        (
+            "k8s_falsy",
+            [
+                *k8s_base,
+                (
+                    "cluster_config.roles.trainer.env."
+                    "RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER='0'"
+                ),
+            ],
+        ),
+        (
+            "local_falsy",
+            [
+                *local_base,
+                (
+                    "cluster_config.roles.trainer.env."
+                    "RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER='false'"
+                ),
+            ],
+        ),
+        (
+            "rollout_only",
+            [
+                *k8s_base,
+                (
+                    "cluster_config.roles.rollout.env."
+                    "RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER='1'"
+                ),
+            ],
+        ),
+    ):
+      with self.subTest(allowed=label):
+        hp = resolve_config.initialize(extra)
+        self.assertIsNotNone(resolve_config.raiden_delta_config(hp))
+
+
 _TASK_OVERRIDES = (
     "data_module=my_task.data",
     "env_class_path=my_env",
@@ -4116,6 +4652,44 @@ class EvalRunTest(parameterized.TestCase):
 
     self.assertTrue(hp.config["weight_sync_config"]["raiden"]["auto_h2d"])
 
+  def test_eval_resets_raiden_delta_and_alignment_settings(self):
+    hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+        "weight_sync_config.raiden.delta.full_round_interval=10",
+        "weight_sync_config.raiden.delta.bf16_capacity_fraction=0.05",
+        "run_mode=eval",
+        *_CHECKPOINT,
+    ])
+
+    ws = hp.config_mapping("weight_sync_config")
+    self.assertEqual(ws["mode"], "none")
+    self.assertFalse(ws["raiden"]["align_trainer_sharding_to_rollout"])
+    self.assertIsNone(ws["raiden"]["delta"]["full_round_interval"])
+    self.assertEqual(ws["raiden"]["delta"]["bf16_capacity_fraction"], 0.0)
+    self.assertIsNone(resolve_config.raiden_delta_config(hp))
+
+  @parameterized.named_parameters(
+      ("delta", "weight_sync_config.raiden.delta.full_round_interval=10"),
+      (
+          "align",
+          "weight_sync_config.raiden.align_trainer_sharding_to_rollout=true",
+      ),
+  )
+  def test_eval_with_explicit_mode_none_still_rejects_raiden_delta_and_align(
+      self, extra
+  ):
+    with self.assertRaisesRegex(
+        ValueError, r"requires weight_sync_config\.mode='raiden'"
+    ):
+      resolve_config.initialize([
+          *_MAXTEXT_TRAINING_OVERRIDES,
+          "weight_sync_config.mode=none",
+          extra,
+          "run_mode=eval",
+          *_CHECKPOINT,
+      ])
+
   def test_eval_turns_off_training_only_rollout_settings(self):
     overrides = [
         *_MAXTEXT_TRAINING_OVERRIDES,
@@ -4142,34 +4716,38 @@ class EvalRunTest(parameterized.TestCase):
         evaluation.config["weight_sync_config"]["in_flight_weight_updates"]
     )
 
-  @parameterized.named_parameters(
-      (
-          "multihost_env",
-          ["cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND=ray"],
-          "TPU_MULTIHOST_BACKEND",
-      ),
-      (
-          "ray_template",
-          [
+  @parameterized.product(
+      rollout_engine=("inprocess_vllm", "vllm"),
+      overrides=(
+          ("cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND=ray",),
+          (
               "cluster_config.target=k8s",
-              "cluster_config.k8s.rollout.jobset_yaml="
-              "leaderworkerset.mcjax.ray.yaml",
-          ],
-          "Ray rollout template",
+              (
+                  "cluster_config.k8s.rollout.jobset_yaml="
+                  "leaderworkerset.mcjax.ray.yaml"
+              ),
+          ),
+          (
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+          ),
       ),
   )
-  def test_checkpoint_eval_rejects_a_ray_multihost_rollout(
-      self, overrides, message
+  def test_checkpoint_eval_accepts_a_ray_multihost_rollout(
+      self, rollout_engine, overrides
   ):
-    with self.assertRaisesRegex(
-        ValueError, f"eval_config.checkpoint_step does not support .*{message}"
-    ):
-      resolve_config.initialize([
-          *_MAXTEXT_TRAINING_OVERRIDES,
-          *overrides,
-          "run_mode=eval",
-          *_CHECKPOINT,
-      ])
+    hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        f"rollout_engine={rollout_engine}",
+        *overrides,
+        "run_mode=eval",
+        *_CHECKPOINT,
+    ])
+    self.assertEqual(
+        resolve_config.eval_checkpoint_path(hp), "/runs/1/checkpoints/20"
+    )
+    self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
+    self.assertIs(hp.config["vllm_config"]["init_with_random_weights"], False)
 
   def test_eval_rollouts_sample_at_the_eval_temperature(self):
     overrides = [
@@ -4219,25 +4797,33 @@ class EvalRunTest(parameterized.TestCase):
         resolve_config.eval_checkpoint_path(hp), "/runs/1/checkpoints/20"
     )
     self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
-    # The rollout starts from random weights; the checkpoint replaces them.
-    self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
+    # `MaxTextForCausalLM.load_weights` loads the checkpoint during startup.
+    self.assertIs(hp.config["vllm_config"]["init_with_random_weights"], False)
 
   @parameterized.named_parameters(
-      ("step_20", 20, []),
-      ("step_0", 0, []),
+      ("step_20", "inprocess_vllm", 20, []),
+      ("step_0", "inprocess_vllm", 0, []),
+      ("vllm_step_20", "vllm", 20, []),
       (
-          "re_resolved_random_init_true",
+          "re_resolved_random_init_false",
+          "inprocess_vllm",
           20,
-          ["vllm_config.init_with_random_weights=true"],
+          ["vllm_config.init_with_random_weights=false"],
+      ),
+      (
+          "vllm_re_resolved_random_init_false",
+          "vllm",
+          20,
+          ["vllm_config.init_with_random_weights=false"],
       ),
   )
   def test_eval_accepts_scanned_checkpoint_with_mode_none_rollout_only_maxtext(
-      self, step, extra_overrides
+      self, rollout_engine, step, extra_overrides
   ):
     hp = resolve_config.initialize([
         "run_mode=eval",
         "weight_sync_config.mode=none",
-        "rollout_engine=inprocess_vllm",
+        f"rollout_engine={rollout_engine}",
         "rollout_model_config.model_source=maxtext",
         "rollout_model_config.kwargs.maxtext_model_name=qwen3-1.7b",
         "eval_config.checkpoint_dir=/runs/1/checkpoints",
@@ -4253,7 +4839,7 @@ class EvalRunTest(parameterized.TestCase):
         hp.config["actor_model_config"]["model_source"], "huggingface"
     )
     self.assertEqual(hp.config["actor_model_config"]["model_path"], "")
-    self.assertTrue(resolve_config.rollout_init_with_random_weights(hp))
+    self.assertIs(hp.config["vllm_config"]["init_with_random_weights"], False)
 
   @parameterized.named_parameters(
       (
@@ -4275,10 +4861,10 @@ class EvalRunTest(parameterized.TestCase):
           "must be set together",
       ),
       (
-          "eval_mode_vllm_engine",
-          ["run_mode=eval", "rollout_engine=vllm", *_CHECKPOINT],
+          "eval_mode_vanilla_engine",
+          ["run_mode=eval", "rollout_engine=vanilla", *_CHECKPOINT],
           NotImplementedError,
-          "inprocess_vllm",
+          "inprocess_vllm or vllm",
       ),
       (
           "eval_mode_noop_weight_sync",
@@ -4298,7 +4884,7 @@ class EvalRunTest(parameterized.TestCase):
               ),
           ],
           ValueError,
-          "mode='none' never loads",
+          "would evaluate random weights",
       ),
       (
           "train_mode_random_init_unscanned_checkpoint",
@@ -4365,18 +4951,85 @@ class EvalRunTest(parameterized.TestCase):
           ),
       ])
 
-  def test_eval_rejects_unscanned_checkpoint_with_random_init(self):
-    with self.assertRaisesRegex(ValueError, "would evaluate random weights"):
-      resolve_config.initialize([
-          *_MAXTEXT_TRAINING_OVERRIDES,
-          "run_mode=eval",
-          "vllm_config.init_with_random_weights=true",
-          (
-              "vllm_config.engine_kwargs={'additional_config':"
-              " {'maxtext_config':"
-              " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+  @parameterized.product(
+      (
+          dict(
+              bad_override="vllm_config.init_with_random_weights=true",
+              pattern="would evaluate random weights",
           ),
+          dict(
+              bad_override="vllm_config.engine_kwargs.load_format=dummy",
+              pattern=r"load_format='dummy' would evaluate random weights",
+          ),
+          dict(
+              bad_override="vllm_config.engine_kwargs.load_format=DUMMY",
+              pattern=r"load_format='DUMMY' would evaluate random weights",
+          ),
+          dict(
+              bad_override="vllm_config.engine_kwargs.load_format=jax_dummy",
+              pattern=r"load_format='jax_dummy' would evaluate random weights",
+          ),
+          dict(
+              bad_override=(
+                  "vllm_config.engine_kwargs.load_format=pathways_dummy"
+              ),
+              pattern=(
+                  r"load_format='pathways_dummy' would evaluate random weights"
+              ),
+          ),
+      ),
+      base_overrides=(
+          (*_MAXTEXT_TRAINING_OVERRIDES, *_CHECKPOINT),
+          (
+              "weight_sync_config.mode=none",
+              "rollout_model_config.model_source=maxtext",
+              "rollout_model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              *_CHECKPOINT,
+          ),
+          (
+              *_MAXTEXT_TRAINING_OVERRIDES,
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config':"
+                  " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+              ),
+          ),
+          (
+              "weight_sync_config.mode=none",
+              "rollout_model_config.model_source=maxtext",
+              "rollout_model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+              (
+                  "vllm_config.engine_kwargs={'additional_config':"
+                  " {'maxtext_config':"
+                  " {'load_parameters_path': '/ckpt/unscanned/0/items'}}}"
+              ),
+          ),
+          ("weight_sync_config.mode=none",),
+      ),
+      rollout_engine=("inprocess_vllm", "vllm"),
+  )
+  def test_eval_rejects_random_init_and_dummy_load_format(
+      self, base_overrides, rollout_engine, bad_override, pattern
+  ):
+    with self.assertRaisesRegex(ValueError, pattern):
+      resolve_config.initialize([
+          *base_overrides,
+          f"rollout_engine={rollout_engine}",
+          "run_mode=eval",
+          bad_override,
       ])
+
+  def test_eval_allows_non_dummy_load_format_with_scanned_checkpoint(self):
+    hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "rollout_engine=vllm",
+        "run_mode=eval",
+        *_CHECKPOINT,
+        "vllm_config.engine_kwargs.load_format=auto",
+    ])
+    self.assertEqual(
+        hp.config["vllm_config"]["engine_kwargs"]["load_format"], "auto"
+    )
 
   @parameterized.named_parameters(
       (
@@ -4426,16 +5079,35 @@ class EvalRunTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, message):
       resolve_config.initialize(overrides)
 
+  def test_eval_accepts_vllm_scanned_checkpoint(self):
+    hp = resolve_config.initialize([
+        *_MAXTEXT_TRAINING_OVERRIDES,
+        "rollout_engine=vllm",
+        "run_mode=eval",
+        *_CHECKPOINT,
+    ])
+    self.assertEqual(hp.config["rollout_engine"], "vllm")
+    self.assertEqual(hp.config["weight_sync_config"]["mode"], "none")
+    self.assertIs(hp.config["vllm_config"]["init_with_random_weights"], False)
+
   @parameterized.named_parameters(
       ("tunix_trainer_checkpoint", []),
       (
-          "vllm_rollout_engine",
+          "vanilla_rollout_engine",
           [
               "model_config.model_source=maxtext",
               "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
               "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
-              "rollout_engine=vllm",
+              "rollout_engine=vanilla",
               "weight_sync_config.mode=raiden",
+          ],
+      ),
+      (
+          "lora_rollout",
+          [
+              *_MAXTEXT_TRAINING_OVERRIDES,
+              "rollout_engine=vllm",
+              "rollout_model_config.lora_config={'rank': 8, 'alpha': 8.0}",
           ],
       ),
   )
@@ -4443,7 +5115,7 @@ class EvalRunTest(parameterized.TestCase):
     with self.assertRaisesRegex(
         NotImplementedError,
         "can only load a MaxText training checkpoint into a MaxText"
-        " inprocess_vllm rollout",
+        " inprocess_vllm or vllm rollout",
     ):
       resolve_config.initialize([*training, "run_mode=eval", *_CHECKPOINT])
 
@@ -4598,6 +5270,8 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
           # OPD is disabled by default.
           (url,),
           (*_OPD, url, "opd_config.coefficient=0.0"),
+          # An evaluation run turns OPD off but still logs the config.
+          (*_OPD, url, "run_mode=eval"),
       ):
         with self.subTest(argv=argv):
           with self.assertRaisesRegex(ValueError, message) as cm:
@@ -4633,6 +5307,23 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
 
     self.assertTrue(training.config["opd_config"]["enabled"])
     self.assertFalse(evaluation.config["opd_config"]["enabled"])
+
+  def test_eval_run_needs_no_teacher_url(self):
+    # A recipe sets everything but the teacher URL, which training takes on the
+    # command line; an evaluation contacts no teacher.
+    recipe = [arg for arg in _OPD if "teacher_url" not in arg]
+
+    with self.assertRaisesRegex(ValueError, "opd_config.teacher_url"):
+      resolve_config.initialize(recipe)
+    evaluation = resolve_config.initialize([*recipe, "run_mode=eval"])
+    self.assertFalse(evaluation.config["opd_config"]["enabled"])
+    # The rest of the OPD config still has to be valid for training.
+    with self.assertRaisesRegex(ValueError, "teacher_tokenizer_path"):
+      resolve_config.initialize([
+          *recipe,
+          "run_mode=eval",
+          "opd_config.teacher_tokenizer_path=",
+      ])
 
   def test_rejects_invalid_timeout_and_concurrency_even_with_zero_coefficient(
       self,

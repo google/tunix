@@ -598,8 +598,8 @@ class LaunchScriptsTest(absltest.TestCase):
         res.stdout, r"cluster_config\.k8s\.rollout_id=testuser-roll(?![\w-])"
     )
     self.assertNotIn("cluster_config.k8s.rollout_id=testuser-roll-", res.stdout)
-    self.assertIn("DIST_RL_ROLLOUT_REPLICA=0", res.stdout)
-    self.assertIn("DIST_RL_ROLLOUT_REPLICA=1", res.stdout)
+    self.assertIn("TUNIX_ROLLOUT_REPLICA=0", res.stdout)
+    self.assertIn("TUNIX_ROLLOUT_REPLICA=1", res.stdout)
 
     # Verify that the rendered YAML documents after the kubectl delete lines
     # parse as valid Kubernetes YAML manifests.
@@ -805,7 +805,7 @@ class LaunchScriptsTest(absltest.TestCase):
         [f"testuser-roll-{i}" for i in range(4)],
     )
     for i, doc in enumerate(docs):
-      self.assertIn(f"DIST_RL_ROLLOUT_REPLICA={i}", yaml.safe_dump(doc))
+      self.assertIn(f"TUNIX_ROLLOUT_REPLICA={i}", yaml.safe_dump(doc))
 
   def test_k8s_rollout_compilation_cache_comes_from_the_config(self):
     k8s_sh = (LAUNCH_DIR / "k8s.sh").read_text()
@@ -1423,7 +1423,8 @@ class LaunchScriptsTest(absltest.TestCase):
     self.assertIn(
         "[launcher] OTel dashboard:"
         " https://console.cloud.google.com/monitoring/dashboards/builder/shared-42"
-        ";filters=type:mlabel,key:tunix_run_id,val:run_auto_1?project=proj-auto",
+        ";filters=type:mlabel,key:tunix_run_id,val:run_auto_1"
+        ",var:tunix_run_id?project=proj-auto",
         res.stderr,
     )
     self.assertNotIn("otel_config.dashboard_id=", kubectl_log.read_text())

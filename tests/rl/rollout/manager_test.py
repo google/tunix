@@ -47,7 +47,7 @@ class _FakeSampler(sampler_lib.Sampler):
     return self._metadata
 
   async def bind_weight_sync(self, **kwargs):
-    self.calls.append("bind")
+    self.calls.append(("bind", kwargs))
     return None
 
   async def pre_weight_sync(self, sync_request=None, **kwargs):
@@ -352,6 +352,43 @@ class AdmissionGateTest(unittest.IsolatedAsyncioTestCase):
         agent_factory=test_utils.MockAgent,
     )
     await manager.bind_weight_sync()
+    await manager.bind_weight_sync(delta_layers=None)
+    delta_layers = {"moe/wi": {"capacity": 64, "trainer_shards": [4, 8]}}
+    await manager.bind_weight_sync(delta_layers=delta_layers)
+    self.assertEqual(
+        sampler.calls,
+        [("bind", {}), ("bind", {}), ("bind", {"delta_layers": delta_layers})],
+    )
+
+  async def test_get_weight_mesh_shapes_delegates_to_sampler(self):
+    default_sampler = _FakeSyncSampler([])
+    default_manager = manager_lib.RolloutManager(
+        config=rollout_worker.RolloutConfig(),
+        sampler=default_sampler,
+        tokenizer="mock",
+        chat_parser="mock",
+        env_factory=_CaptureEnv,
+        agent_factory=test_utils.MockAgent,
+    )
+    self.assertIsNone(await default_manager.get_weight_mesh_shapes())
+
+    class _MeshShapesSampler(_FakeSyncSampler):
+
+      async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
+        return {"token_embedder.embedding": [8, 1]}
+
+    shapes_manager = manager_lib.RolloutManager(
+        config=rollout_worker.RolloutConfig(),
+        sampler=_MeshShapesSampler([]),
+        tokenizer="mock",
+        chat_parser="mock",
+        env_factory=_CaptureEnv,
+        agent_factory=test_utils.MockAgent,
+    )
+    self.assertEqual(
+        await shapes_manager.get_weight_mesh_shapes(),
+        {"token_embedder.embedding": [8, 1]},
+    )
 
   async def test_abort_weight_sync_delegates_and_reopens_admission(self):
     sampler = mock.AsyncMock(spec=sampler_lib.Sampler)
@@ -938,7 +975,11 @@ class PartialRolloutWeightSyncCasesTest(unittest.IsolatedAsyncioTestCase):
       turn_versions_seen.append(v)
       if len(turn_versions_seen) == 2:
         turn2_called_sampler.set()
-      return sampler_lib.SamplingResponse(request_id="req", text="ans")
+      return sampler_lib.SamplingResponse(
+          request_id="req",
+          text="ans",
+          prompt_token_ids=np.array([1, 2], dtype=np.int32),
+      )
 
     sampler.sample = _sample_fn
 
@@ -1889,6 +1930,58 @@ class InflightPhaseCountsTest(unittest.IsolatedAsyncioTestCase):
           {"sampling": 1, "env": 1, "paused": 0},
       )
       await ctx.mgr.post_weight_sync(_sync_req(4))
+
+
+class RolloutManagerWeightSyncMetricsTest(unittest.IsolatedAsyncioTestCase):
+
+  def _make_manager(
+      self, weight_sync_return: Any
+  ) -> manager_lib.RolloutManager:
+    class _MetricsSampler(_FakeSampler):
+
+      async def weight_sync(self, sync_request=None, **kwargs):
+        del sync_request, kwargs
+        return weight_sync_return
+
+    return manager_lib.RolloutManager(
+        config=rollout_worker.RolloutConfig(),
+        sampler=_MetricsSampler([]),
+        tokenizer="mock",
+        chat_parser="mock",
+        env_factory=test_utils.MockEnvironment,
+        agent_factory=test_utils.MockAgent,
+    )
+
+  async def test_weight_sync_forwards_non_empty_weight_sync_metrics(self):
+    metrics = {"h2h_recv_span_ms": 42.5, "h2d_active_ms": 88.0}
+    mgr = self._make_manager({"weight_sync_metrics": metrics})
+    res = await mgr.weight_sync(_sync_req(5))
+    self.assertEqual(
+        res,
+        {
+            "policy_version": 5,
+            "weight_sync_metrics": {
+                "h2h_recv_span_ms": 42.5,
+                "h2d_active_ms": 88.0,
+            },
+        },
+    )
+
+  async def test_weight_sync_returns_plain_policy_version_when_no_metrics(self):
+    for sampler_return in (
+        None,
+        5,
+        {},
+        {"other_key": 1},
+        {"weight_sync_metrics": {}},
+        {"weight_sync_metrics": None},
+        {"weight_sync_metrics": "not_a_mapping"},
+        {"weight_sync_metrics": 1},
+        {"weight_sync_metrics": [1, 2]},
+    ):
+      with self.subTest(sampler_return=sampler_return):
+        mgr = self._make_manager(sampler_return)
+        self.assertEqual(await mgr.weight_sync(_sync_req(5)), 5)
 
 
 if __name__ == "__main__":

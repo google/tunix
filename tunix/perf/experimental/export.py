@@ -63,6 +63,8 @@ class PerfMetricsExport:
     role_to_devices = {}
     if hasattr(cluster_config, "role_to_mesh"):
       for role, mesh in cluster_config.role_to_mesh.items():
+        if role == rl_engine_lib.Role.ROLLOUT:
+          mesh = rl_engine_lib.effective_rollout_mesh(cluster_config)
         role_name = role.value if hasattr(role, "value") else str(role)
         # Convert JAX devices to strings (or their IDs) if needed, here we just
         # keep them as lists of devices for the trace writer to consume.

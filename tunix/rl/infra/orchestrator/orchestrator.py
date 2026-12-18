@@ -57,6 +57,9 @@ class ClusterOrchestrator:
       fault_tolerance_config: datatypes.FaultToleranceConfig | None = None,
       weight_sync_handler: weight_sync.WeightSyncHandler | None = None,
       weight_sync_auto_h2d: bool = True,
+      weight_sync_delta_full_round_interval: int | None = None,
+      weight_sync_align_trainer_sharding: bool = False,
+      weight_sync_replicate_max_bytes: int | None = None,
   ):
     """Initializes ClusterOrchestrator.
 
@@ -81,7 +84,36 @@ class ClusterOrchestrator:
         transfers directly to device HBM (True, default) or buffer in host
         staging DRAM so H2H transfer overlaps with rollout generation before
         `pre_weight_sync` (`WeightSyncCoordinator`'s `auto_h2d=False` mode).
+      weight_sync_delta_full_round_interval: None (default) leaves delta weight
+        sync off. Otherwise a positive integer forwarded to
+        `WeightSyncCoordinator` as `delta_full_round_interval`.
+      weight_sync_align_trainer_sharding: Whether to align trainer converted
+        weight shardings to rollout mesh shapes over trainer ICI before round 0.
+      weight_sync_replicate_max_bytes: Optional global tensor byte threshold
+        override below which trainer ICI alignment leaves unused trainer mesh
+        axes replicated. When None (default), defers to the trainer backend's
+        default threshold.
     """
+    if weight_sync_delta_full_round_interval is not None and (
+        isinstance(weight_sync_delta_full_round_interval, bool)
+        or not isinstance(weight_sync_delta_full_round_interval, int)
+        or weight_sync_delta_full_round_interval < 1
+    ):
+      raise ValueError(
+          "weight_sync_delta_full_round_interval must be a positive int or"
+          f" None, got {weight_sync_delta_full_round_interval!r}."
+      )
+    if not isinstance(weight_sync_align_trainer_sharding, bool):
+      raise TypeError(
+          "weight_sync_align_trainer_sharding must be a bool, got"
+          f" {type(weight_sync_align_trainer_sharding).__name__}."
+      )
+    validated_replicate_max_bytes = (
+        weight_sync_coordinator.validate_align_replicate_max_bytes(
+            weight_sync_replicate_max_bytes,
+            name="weight_sync_replicate_max_bytes",
+        )
+    )
     if weight_sync_mode is None:
       normalized_weight_sync_mode: str | None = None
     elif isinstance(weight_sync_mode, weight_sync.WeightSyncMode):
@@ -115,6 +147,13 @@ class ClusterOrchestrator:
     self._weight_sync_timeouts = weight_sync_timeouts
     self._weight_sync_handler = weight_sync_handler
     self._weight_sync_auto_h2d = weight_sync_auto_h2d
+    self._weight_sync_delta_full_round_interval = (
+        weight_sync_delta_full_round_interval
+    )
+    self._weight_sync_align_trainer_sharding = (
+        weight_sync_align_trainer_sharding
+    )
+    self._weight_sync_replicate_max_bytes = validated_replicate_max_bytes
     # The sole construction site for this process's Trajectory Store: one
     # ClusterOrchestrator exists per orchestrator process, so building it
     # here — once, in __init__ — is the whole guard. Its lifetime is meant
@@ -136,6 +175,20 @@ class ClusterOrchestrator:
           "[trajectory-store] orchestrator built %s",
           self.trajectory_store.to_redacted_config(),
       )
+    # Register OTel observable gauges last so an earlier __init__ failure
+    # (for example, invalid trajectory_store_config) never leaks a callback
+    # onto the global MeterProvider.
+    self._ft_otel_metrics, self._cluster_otel_metrics = (
+        self._init_otel_metrics()
+    )
+
+  def _init_otel_metrics(
+      self,
+  ) -> tuple[
+      otel_metrics.FaultToleranceOtelMetrics, otel_metrics.ClusterOtelMetrics
+  ]:
+    """Registers process-level OTel observable gauges with atomic rollback."""
+
     def _live_ft_metrics() -> Mapping[str, float]:
       # Invoked from OTel's `PeriodicExportingMetricReader` daemon thread
       # concurrently with the orchestrator asyncio event loop.
@@ -151,9 +204,25 @@ class ClusterOrchestrator:
           "ft/rollout/evicted_release_skips_total": 0.0,
       }
 
-    self._ft_otel_metrics = otel_metrics.FaultToleranceOtelMetrics(
-        _live_ft_metrics
-    )
+    def _live_worker_chips() -> list[otel_metrics.WorkerChipReading]:
+      return [
+          (
+              info.roles,
+              status.value,
+              info.resources.get(datatypes.ALLOCATED_CHIPS_METADATA_KEY),
+          )
+          for info, _, status in self.registry.targets_with_status(
+              statuses=None
+          )
+      ]
+
+    ft_metrics = otel_metrics.FaultToleranceOtelMetrics(_live_ft_metrics)
+    try:
+      cluster_metrics = otel_metrics.ClusterOtelMetrics(_live_worker_chips)
+    except BaseException:
+      ft_metrics.close()
+      raise
+    return ft_metrics, cluster_metrics
 
   @property
   def _weight_sync_enabled(self) -> bool:
@@ -327,6 +396,7 @@ class ClusterOrchestrator:
         stack.callback(self.lifecycle_driver.shutdown)
       stack.callback(self.monitor.close)
       stack.callback(self._ft_otel_metrics.close)
+      stack.callback(self._cluster_otel_metrics.close)
     logging.info("Shutdown complete.")
 
   def _create_engine(
@@ -355,6 +425,15 @@ class ClusterOrchestrator:
           controller_id="auto-coordinator",
           timeouts=self._weight_sync_timeouts,
           auto_h2d=self._weight_sync_auto_h2d,
+          delta_full_round_interval=(
+              self._weight_sync_delta_full_round_interval
+          ),
+          align_trainer_sharding_to_rollout=(
+              self._weight_sync_align_trainer_sharding
+          ),
+          align_trainer_replicate_max_bytes=(
+              self._weight_sync_replicate_max_bytes
+          ),
       )
 
     return distributed_rl_engine.DistributedRLEngine(
@@ -426,7 +505,7 @@ def _raise_system_exit_on_signal(
 
 
 @contextlib.contextmanager
-def _sigterm_raises_system_exit() -> Iterator[None]:
+def sigterm_raises_system_exit() -> Iterator[None]:
   """Makes SIGTERM raise `SystemExit` within the scope on the main thread.
 
   Elsewhere this is a no-op, since Python only lets the main thread install
@@ -467,6 +546,7 @@ def _teardown_cluster(
         stack.callback(cluster.trajectory_store.close)
       stack.callback(cluster.monitor.close)
       stack.callback(cluster._ft_otel_metrics.close)  # pylint: disable=protected-access
+      stack.callback(cluster._cluster_otel_metrics.close)  # pylint: disable=protected-access
 
 
 @contextlib.contextmanager
@@ -495,7 +575,7 @@ def managed_cluster_teardown(
     None.
   """
   try:
-    with _sigterm_raises_system_exit():
+    with sigterm_raises_system_exit():
       yield
   except BaseException:
     try:

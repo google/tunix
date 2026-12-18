@@ -5,13 +5,13 @@
 
 **Author:** `tsbao`
 **Status:** Draft (Phase 1 Implemented)
-**Components:** [`remote_execution.py`](https://github.com/google/tunix/tree/main/tunix/experimental/worker/remote_execution.py), [`batch_assembly.py`](https://github.com/google/tunix/tree/main/tunix/experimental/orchestrator/batch_assembly.py), [`rl_program.py`](https://github.com/google/tunix/tree/main/tunix/experimental/orchestrator/rl_program.py), [`datatypes.py`](https://github.com/google/tunix/tree/main/tunix/experimental/common/datatypes.py)
+**Components:** [`remote_execution.py`](https://github.com/google/tunix/tree/main/tunix/rl/infra/worker/remote_execution.py), [`batch_assembly.py`](https://github.com/google/tunix/tree/main/tunix/rl/infra/orchestrator/batch_assembly.py), [`rl_program.py`](https://github.com/google/tunix/tree/main/tunix/rl/rl_program.py), [`datatypes.py`](https://github.com/google/tunix/tree/main/tunix/rl/common/datatypes.py)
 
 ---
 
 ## 1. Problem Statement & Sizing Analysis
 
-During distributed RL training in [`rl_program.py`](https://github.com/google/tunix/tree/main/tunix/experimental/orchestrator/rl_program.py), the Orchestrator packs rollout trajectories into [`RLTrainerPayload`](https://github.com/google/tunix/tree/main/tunix/experimental/common/datatypes.py) microbatches using [`SequencePackedBatchAssembler`](https://github.com/google/tunix/tree/main/tunix/experimental/orchestrator/batch_assembly.py) or [`PaddedBatchAssembler`](https://github.com/google/tunix/tree/main/tunix/experimental/orchestrator/batch_assembly.py) and dispatches them to `REFERENCE` and `ACTOR` workers via [`DistributedRLEngine.per_token_logps`](https://github.com/google/tunix/tree/main/tunix/experimental/orchestrator/distributed_rl_engine.py) and [`DistributedRLEngine.train_step`](https://github.com/google/tunix/tree/main/tunix/experimental/orchestrator/distributed_rl_engine.py).
+During distributed RL training in [`rl_program.py`](https://github.com/google/tunix/tree/main/tunix/rl/rl_program.py), the Orchestrator packs rollout trajectories into [`RLTrainerPayload`](https://github.com/google/tunix/tree/main/tunix/rl/common/datatypes.py) microbatches using [`SequencePackedBatchAssembler`](https://github.com/google/tunix/tree/main/tunix/rl/infra/orchestrator/batch_assembly.py) or [`PaddedBatchAssembler`](https://github.com/google/tunix/tree/main/tunix/rl/infra/orchestrator/batch_assembly.py) and dispatches them to `REFERENCE` and `ACTOR` workers via [`DistributedRLEngine.per_token_logps`](https://github.com/google/tunix/tree/main/tunix/rl/infra/orchestrator/distributed_rl_engine.py) and [`DistributedRLEngine.train_step`](https://github.com/google/tunix/tree/main/tunix/rl/infra/orchestrator/distributed_rl_engine.py).
 
 ### 1.1 Why Payloads Exceed 128 MiB and 4 GiB
 

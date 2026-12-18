@@ -78,8 +78,8 @@ class OpenMathLaunchersTest(launcher_testing.LauncherTestCase):
     self.assertIn("Rollout command:", run.stdout)
     config = run.resolve().config
     self.assertEqual(config["weight_sync_config"]["mode"], "none")
-    # The rollout starts from random weights; the checkpoint replaces them.
-    self.assertTrue(config["vllm_config"]["init_with_random_weights"])
+    # `MaxTextForCausalLM.load_weights` loads the scanned checkpoint at startup.
+    self.assertIs(config["vllm_config"]["init_with_random_weights"], False)
     # `openmath.yaml`'s evaluation sample.
     self.assertEqual(
         config["eval_config"]["data_config"],

@@ -20,6 +20,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import inspect
+import math
 import multiprocessing
 from multiprocessing import connection
 import threading
@@ -353,6 +354,89 @@ class NeutralContractTest(absltest.TestCase):
               unit=weight_sync.WorkUnitId("trainer"),
               delta_device_statuses=empty_entry,
           )
+
+  def test_work_unit_metadata_d2h_s_roundtrip_validation_and_equality(self):
+    default_meta = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId("trainer")
+    )
+    self.assertIsNone(default_meta.d2h_s)
+    self.assertIsInstance(hash(default_meta), int)
+    self.assertTrue(
+        any(
+            f.name == "d2h_s" and f.init
+            for f in dataclasses.fields(default_meta)
+        )
+    )
+
+    for raw_val, expected in (
+        (None, None),
+        (0, 0.0),
+        (0.0, 0.0),
+        (-0.0, 0.0),
+        (2, 2.0),
+        (1.25, 1.25),
+        (np.float32(0.5), 0.5),
+        (np.int64(3), 3.0),
+    ):
+      with self.subTest(d2h_s=raw_val):
+        raw = {"unit": {"job_name": "trainer"}}
+        if raw_val is not None:
+          raw["d2h_s"] = raw_val
+        meta = weight_sync.dict_to_metadata(raw)
+        if expected is None:
+          self.assertIsNone(meta.d2h_s)
+        else:
+          self.assertIsInstance(meta.d2h_s, float)
+          self.assertEqual(meta.d2h_s, expected)
+          if expected == 0.0:
+            self.assertEqual(math.copysign(1.0, meta.d2h_s), 1.0)
+        self.assertEqual(meta, default_meta)
+        self.assertEqual(hash(meta), hash(default_meta))
+        roundtripped = weight_sync.WorkUnitMetadata.from_dict(
+            dataclasses.asdict(meta)
+        )
+        self.assertEqual(roundtripped, meta)
+        self.assertEqual(roundtripped.d2h_s, meta.d2h_s)
+
+    replaced = dataclasses.replace(default_meta, d2h_s=0.42)
+    self.assertEqual(replaced.d2h_s, 0.42)
+    self.assertEqual(replaced, default_meta)
+    self.assertEqual(hash(replaced), hash(default_meta))
+    other_timing = dataclasses.replace(default_meta, d2h_s=1.75)
+    self.assertEqual(replaced, other_timing)
+    self.assertEqual(hash(replaced), hash(other_timing))
+
+    for bad_val in (
+        True,
+        False,
+        np.bool_(True),
+        "1.5",
+        [0.1],
+        -0.01,
+        -1,
+        10**400,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ):
+      with self.subTest(bad_val=bad_val):
+        with self.assertLogs(weight_sync._logger, level="WARNING") as logs:
+          direct = weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("trainer"),
+              d2h_s=bad_val,
+          )
+        self.assertIsNone(direct.d2h_s)
+        self.assertEqual(direct, default_meta)
+        self.assertTrue(any("d2h_s" in line for line in logs.output))
+
+        with self.assertLogs(weight_sync._logger, level="WARNING") as dict_logs:
+          from_dict = weight_sync.dict_to_metadata({
+              "unit": {"job_name": "trainer"},
+              "d2h_s": bad_val,
+          })
+        self.assertIsNone(from_dict.d2h_s)
+        self.assertEqual(from_dict, default_meta)
+        self.assertTrue(any("d2h_s" in line for line in dict_logs.output))
 
   def test_tensor_metadata_patch_capacity_roundtrip_and_validation(self):
     default_var = weight_sync.TensorMetadata(
@@ -824,6 +908,7 @@ class _RemoteWorkerProxy(abstract_worker.Worker):
     self._worker = worker
     self._info = datatypes.WorkerInfo(
         worker_id=worker.name,
+        instance_id=f"{worker.name}-1",
         roles=frozenset({role.value}),
     )
 
@@ -862,6 +947,7 @@ class RemoteTrainerWorker(_RemoteWorkerProxy):
 
   def __init__(self, worker: _WorkerProcess):
     super().__init__(worker, datatypes.Role.ACTOR)
+    self.release_calls = 0
 
   async def prepare_weight_sync(
       self, sync_request: Any = None, **kwargs: Any
@@ -873,6 +959,7 @@ class RemoteTrainerWorker(_RemoteWorkerProxy):
       self, sync_request: Any = None, **kwargs: Any
   ) -> Any:
     del kwargs  # Unused.
+    self.release_calls += 1
     return self._worker.request("release_weight_sync", sync_request)
 
 
@@ -881,13 +968,18 @@ class RemoteRolloutWorker(_RemoteWorkerProxy):
 
   def __init__(self, worker: _WorkerProcess):
     super().__init__(worker, datatypes.Role.ROLLOUT)
+    self.bind_calls = 0
+    self.metadata_calls = 0
+    self.status_calls = 0
 
   async def bind_weight_sync(self) -> None:
+    self.bind_calls += 1
     self._worker.request("bind_weight_sync")
 
   async def get_weight_sync_metadata(
       self,
   ) -> Sequence[weight_sync.WorkUnitMetadata]:
+    self.metadata_calls += 1
     return self._worker.request("get_weight_sync_metadata")
 
   async def pre_weight_sync(
@@ -913,6 +1005,7 @@ class RemoteRolloutWorker(_RemoteWorkerProxy):
     return self._worker.request("abort_weight_sync", sync_request)
 
   async def get_weight_sync_status(self) -> Mapping[str, Any]:
+    self.status_calls += 1
     return self._worker.request("get_weight_sync_status")
 
 
@@ -1118,9 +1211,30 @@ class WeightSyncE2ETest(absltest.TestCase):
           registry, wid, worker_registry.AdmissionStatus.ACTIVE
       )
 
-    # 4. Run real RaidenHandler and WeightSyncCoordinator in main process
+    # 4. Run real RaidenHandler and WeightSyncCoordinator across two rounds.
+    self._assert_two_round_cached_raiden_sync(
+        registry, trainer_worker_proxy, rollout_worker_proxy
+    )
+
+  def _assert_two_round_cached_raiden_sync(
+      self,
+      registry: worker_registry.WorkerRegistry,
+      trainer_worker_proxy: RemoteTrainerWorker,
+      rollout_worker_proxy: RemoteRolloutWorker,
+  ) -> None:
+    """Runs two rounds to pin steady-state caching and handler source dedup."""
     handler = raiden_handler.RaidenHandler(port=0)
     self.addCleanup(handler.close)
+    controller = handler._transport._controller
+    orig_register = controller.register_work_unit
+    controller_register_calls = 0
+
+    def _counting_register(*args: Any, **kwargs: Any) -> Any:
+      nonlocal controller_register_calls
+      controller_register_calls += 1
+      return orig_register(*args, **kwargs)
+
+    controller.register_work_unit = _counting_register
     coordinator = weight_sync_coordinator.WeightSyncCoordinator(
         registry=registry,
         handler=handler,
@@ -1129,6 +1243,21 @@ class WeightSyncE2ETest(absltest.TestCase):
       result = asyncio.run(coordinator.sync(policy_version=1))
       self.assertTrue(result.success)
       self.assertEqual(coordinator.last_committed_version, 1)
+      self.assertEqual(rollout_worker_proxy.bind_calls, 1)
+      self.assertEqual(rollout_worker_proxy.metadata_calls, 1)
+      self.assertEqual(rollout_worker_proxy.status_calls, 0)
+      self.assertEqual(trainer_worker_proxy.release_calls, 1)
+      r1_controller_calls = controller_register_calls
+      self.assertGreaterEqual(r1_controller_calls, 2)
+
+      result2 = asyncio.run(coordinator.sync(policy_version=2))
+      self.assertTrue(result2.success)
+      self.assertEqual(coordinator.last_committed_version, 2)
+      self.assertEqual(rollout_worker_proxy.bind_calls, 1)
+      self.assertEqual(rollout_worker_proxy.metadata_calls, 1)
+      self.assertEqual(rollout_worker_proxy.status_calls, 1)
+      self.assertEqual(trainer_worker_proxy.release_calls, 2)
+      self.assertEqual(controller_register_calls, r1_controller_calls)
     except weight_sync_coordinator.WeightSyncError as e:
       self.fail(f"WeightSync failed with issues: {e.result.failures}")
 
@@ -1182,19 +1311,10 @@ class WeightSyncE2ETest(absltest.TestCase):
           registry, wid, worker_registry.AdmissionStatus.ACTIVE
       )
 
-    # 4. Run real RaidenHandler and WeightSyncCoordinator in main process
-    handler = raiden_handler.RaidenHandler(port=0)
-    self.addCleanup(handler.close)
-    coordinator = weight_sync_coordinator.WeightSyncCoordinator(
-        registry=registry,
-        handler=handler,
+    # 4. Run real RaidenHandler and WeightSyncCoordinator across two rounds.
+    self._assert_two_round_cached_raiden_sync(
+        registry, trainer_worker_proxy, rollout_worker_proxy
     )
-    try:
-      result = asyncio.run(coordinator.sync(policy_version=1))
-      self.assertTrue(result.success)
-      self.assertEqual(coordinator.last_committed_version, 1)
-    except weight_sync_coordinator.WeightSyncError as e:
-      self.fail(f"WeightSync failed with issues: {e.result.failures}")
 
 
 if __name__ == "__main__":

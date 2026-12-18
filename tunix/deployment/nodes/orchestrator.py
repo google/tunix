@@ -78,8 +78,10 @@ from tunix.rl.distillation import on_policy
 from tunix.rl.distillation import teacher
 from tunix.rl.distillation import teacher_engines
 from tunix.rl.infra.orchestrator import batch_assembly
+from tunix.rl.infra.orchestrator import dataset_utils
 from tunix.rl.infra.orchestrator import eval_program
 from tunix.rl.infra.orchestrator import orchestrator as cluster_orchestrator
+from tunix.rl.infra.orchestrator import otel_events
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.sft import metrics_logger as metrics_logger_lib
@@ -487,13 +489,18 @@ def load_eval_prompt_items(
 # `data_module` defines next to `create_dataset` to wrap the prompt items for
 # the run, e.g. to prepare per-task resources for upcoming batches and release
 # them when the run ends (defining it in a `.py` file path raises `ValueError`).
-# It returns a context manager that yields the items the program reads; `main`
-# enters it around the program, and it exits after the program closes and before
-# the cluster teardown. It must not install signal handlers:
+# It returns a context manager that yields either the prompt items directly or
+# a `dataset_utils.PromptItemsScope` pairing the items with an
+# `on_prompt_finished` completion callback; `main` enters it around the
+# program, and it exits after the program closes and before the cluster
+# teardown. It must not install signal handlers:
 # `managed_cluster_teardown` owns SIGTERM and unwinds it on abort.
 PromptItemsContext: TypeAlias = Callable[
     [resolve_config.DistHyperParameters, grain.MapDataset[dict[str, object]]],
-    contextlib.AbstractContextManager[Iterable[dict[str, object]]],
+    contextlib.AbstractContextManager[
+        Iterable[dict[str, object]]
+        | dataset_utils.PromptItemsScope[dict[str, object]]
+    ],
 ]
 
 
@@ -544,8 +551,8 @@ def required_workers(
 ) -> dict[datatypes.Role | str, int]:
   """Returns the minimum number of workers per role to wait for at startup.
 
-  The rollout count is `cluster_config.min_rollout_replicas` when set, or
-  `cluster_config.rollout_replicas` otherwise (one on `target: local`). Any
+  The rollout count is `cluster_config.startup_min_rollout_replicas` when set,
+  or `cluster_config.rollout_replicas` otherwise (one on `target: local`). Any
   remaining rollout replicas register in the background after startup begins.
   The reference inference worker is only needed for a KL penalty
   (`agentic_grpo_config.beta != 0`). An evaluation (`run_mode: eval`) needs
@@ -558,8 +565,6 @@ def required_workers(
     The minimum worker count per role.
   """
   cluster = hp.config_mapping("cluster_config")
-  num_rollouts = int(cluster["rollout_replicas"])
-  min_rollouts = cluster["min_rollout_replicas"]
   beta = float(hp.config_mapping("agentic_grpo_config")["beta"])
   if hp.config["run_mode"] == "eval":
     num_actors = num_references = 0
@@ -568,9 +573,7 @@ def required_workers(
     num_references = 1 if beta != 0.0 else 0
   return {
       datatypes.Role.ACTOR: num_actors,
-      datatypes.Role.ROLLOUT: (
-          int(min_rollouts) if min_rollouts is not None else num_rollouts
-      ),
+      datatypes.Role.ROLLOUT: resolve_config.startup_rollout_replicas(cluster),
       datatypes.Role.REFERENCE: num_references,
   }
 
@@ -582,9 +585,10 @@ def create_cluster(
 ) -> cluster_orchestrator.ClusterOrchestrator:
   """Creates the `ClusterOrchestrator`; the workers register in `run_program`."""
   ft = hp.config_mapping("cluster_config")["fault_tolerance"]
-  ws = hp.config_mapping("weight_sync_config")
+  raiden = hp.config_mapping("weight_sync_config")["raiden"]
+  delta_cfg = resolve_config.raiden_delta_config(hp)
   budget = ft["poll_retry_budget_s"]
-  ratio = ft["min_active_rollout_ratio"]
+  min_workers = ft["min_active_rollout_workers"]
   return cluster_orchestrator.ClusterOrchestrator(
       weight_sync_mode=_weight_sync_mode(hp).value,
       trajectory_store_config=node_utils.trajectory_store_config(hp),
@@ -593,10 +597,18 @@ def create_cluster(
           enabled=bool(ft["enabled"]),
           max_task_retries=int(ft["max_task_retries"]),
           poll_retry_budget_s=None if budget is None else float(budget),
-          min_active_rollout_ratio=None if ratio is None else float(ratio),
+          min_active_rollout_workers=(
+              None if not min_workers else int(min_workers)
+          ),
           min_active_rollout_grace_s=float(ft["min_active_rollout_grace_s"]),
       ),
-      weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
+      weight_sync_auto_h2d=bool(raiden["auto_h2d"]),
+      weight_sync_delta_full_round_interval=(
+          None if delta_cfg is None else delta_cfg.full_round_interval
+      ),
+      weight_sync_align_trainer_sharding=bool(
+          raiden["align_trainer_sharding_to_rollout"]
+      ),
   )
 
 
@@ -755,6 +767,7 @@ def build_program(
     metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
     opd_config: on_policy.OnPolicyDistillationConfig | None = None,
     teacher_scorer: teacher.TeacherScorer | None = None,
+    on_prompt_finished: Callable[[int], None] | None = None,
 ) -> rl_program.StandardRLProgram:
   """Builds the `StandardRLProgram` from the configuration.
 
@@ -772,6 +785,8 @@ def build_program(
       `build_metrics_logging_options`), or None to log no metrics.
     opd_config: On-policy distillation objective (see `build_opd`), or None.
     teacher_scorer: The OPD teacher scorer (see `build_opd`), or None.
+    on_prompt_finished: Optional callback invoked with a prompt's 0-based
+      dataset index when its lifecycle completes (skipped, filtered, or scored).
 
   Returns:
     The RL program.
@@ -805,6 +820,7 @@ def build_program(
         ),
         opd_config=opd_config,
         teacher_scorer=teacher_scorer,
+        on_prompt_finished=on_prompt_finished,
     )
 
 
@@ -836,6 +852,7 @@ def build_eval_program(
     reward_fns: Sequence[reward_manager.RewardFn],
     prompt_items: Iterable[dict[str, object]],
     metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
+    on_prompt_finished: Callable[[int], None] | None = None,
 ) -> eval_program.EvalProgram:
   """Builds the `EvalProgram` from the configuration.
 
@@ -848,10 +865,12 @@ def build_eval_program(
   Args:
     hp: Resolved distributed RL configuration.
     reward_fns: Orchestrator-side reward functions (`reward_functions`).
-    prompt_items: The evaluation prompt items (see `load_eval_prompt_items`
-      and `PromptItemsContext`).
+    prompt_items: The evaluation prompt items (see `load_eval_prompt_items` and
+      `PromptItemsContext`).
     metrics_logging_options: Metrics logging (see
       `build_metrics_logging_options`), or None to log no metrics.
+    on_prompt_finished: Optional callback invoked with a prompt's 0-based
+      dataset index once all its evaluation attempts complete and are scored.
 
   Returns:
     The evaluation program.
@@ -884,6 +903,7 @@ def build_eval_program(
         trajectory_log_dir=_eval_trajectory_log_dir(
             hp, metrics_logging_options
         ),
+        on_prompt_finished=on_prompt_finished,
     )
 
 
@@ -942,6 +962,12 @@ def run_program(
   return program.last_step_result
 
 
+def _last_step(program: rl_program.RLProgram | None) -> int | None:
+  if program is None or program.last_step_result is None:
+    return None
+  return program.last_step_result.step
+
+
 def _pin_control_plane_to_cpu() -> None:
   """Defaults the control-plane JAX platform to CPU.
 
@@ -959,6 +985,7 @@ def _pin_control_plane_to_cpu() -> None:
     jax.config.update("jax_platforms", "cpu")
 
 
+@node_utils.flush_otel_on_exit
 def main(
     argv: list[str], context: runtime_context.ProcessContext | None = None
 ) -> None:
@@ -991,37 +1018,58 @@ def main(
   algo_config = build_grpo_config(hp)
   reward_fns = hp.obtain_reward_fn()
   node_utils.setup_otel_metrics(hp, "orchestrator", worker_id_str=None)
-  metrics_logging_options = build_metrics_logging_options(hp)
-  prompt_items = (
-      load_eval_prompt_items(hp) if evaluating else load_prompt_items(hp)
-  )
-  prompt_items_context = load_prompt_items_context(hp)
-  tokenizer = node_utils.load_hf_tokenizer(hp)
-  pad_id, eos_id = node_utils.pad_and_eos_ids(tokenizer)
-  opd_config, teacher_scorer = build_opd(hp, tokenizer)
-
-  cluster = create_cluster(hp, weight_sync_timeouts=weight_sync_timeouts)
-  stop_workers_on_exit = bool(
-      hp.config_mapping("cluster_config")["stop_workers_on_exit"]
-  )
-  with cluster_orchestrator.managed_cluster_teardown(
-      cluster, stop_workers_on_exit=stop_workers_on_exit
+  run_id = str(hp.config_mapping("cluster_config")["run_id"]).strip()
+  task_name = str(hp.config["task_name"]).strip()
+  program: rl_program.RLProgram | None = None
+  result: rl_program.RLStepResult | None = None
+  with (
+      otel_events.OrchestratorEventLogger(
+          mode="eval" if evaluating else "train"
+      ).track_run(
+          run_id=run_id,
+          task_name=task_name,
+          final_step_fn=lambda: _last_step(program),
+      ),
+      cluster_orchestrator.sigterm_raises_system_exit(),
   ):
-    # Exits after `run_program` closes the program, before the teardown.
-    with (
-        contextlib.nullcontext(prompt_items)
-        if prompt_items_context is None
-        else prompt_items_context(hp, prompt_items)
-    ) as items:
-      program = (
-          build_eval_program(
+    metrics_logging_options = build_metrics_logging_options(hp)
+    prompt_items = (
+        load_eval_prompt_items(hp) if evaluating else load_prompt_items(hp)
+    )
+    prompt_items_context = load_prompt_items_context(hp)
+    tokenizer = node_utils.load_hf_tokenizer(hp)
+    pad_id, eos_id = node_utils.pad_and_eos_ids(tokenizer)
+    opd_config, teacher_scorer = build_opd(hp, tokenizer)
+
+    cluster = create_cluster(hp, weight_sync_timeouts=weight_sync_timeouts)
+    stop_workers_on_exit = bool(
+        hp.config_mapping("cluster_config")["stop_workers_on_exit"]
+    )
+    with cluster_orchestrator.managed_cluster_teardown(
+        cluster, stop_workers_on_exit=stop_workers_on_exit
+    ):
+      # Exits after `run_program` closes the program, before the teardown.
+      with (
+          contextlib.nullcontext(prompt_items)
+          if prompt_items_context is None
+          else prompt_items_context(hp, prompt_items)
+      ) as yielded:
+        if isinstance(yielded, dataset_utils.PromptItemsScope):
+          items = yielded.items
+          on_prompt_finished = yielded.on_prompt_finished
+        else:
+          items = yielded
+          on_prompt_finished = None
+        if evaluating:
+          program = build_eval_program(
               hp,
               reward_fns=reward_fns,
               prompt_items=items,
               metrics_logging_options=metrics_logging_options,
+              on_prompt_finished=on_prompt_finished,
           )
-          if evaluating
-          else build_program(
+        else:
+          program = build_program(
               hp,
               algo_config=algo_config,
               reward_fns=reward_fns,
@@ -1032,16 +1080,16 @@ def main(
               metrics_logging_options=metrics_logging_options,
               opd_config=opd_config,
               teacher_scorer=teacher_scorer,
+              on_prompt_finished=on_prompt_finished,
           )
-      )
-      result = run_program(
-          hp,
-          cluster,
-          program,
-          discovery=discovery,
-          rpc_timeout_s=rpc_timeout_s,
-          config_sha256=config_sha256,
-      )
+        result = run_program(
+            hp,
+            cluster,
+            program,
+            discovery=discovery,
+            rpc_timeout_s=rpc_timeout_s,
+            config_sha256=config_sha256,
+        )
 
   if evaluating:
     # `EvalProgram` logged its result.

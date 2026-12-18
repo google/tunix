@@ -187,6 +187,12 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
       env_kwargs: Keyword arguments for the environment class.
     """
     self.rl_engine = rl_engine
+    if self.rl_engine.is_host_local_rollout:
+      raise NotImplementedError(
+          "AgenticRLLearner does not yet support host_local_rollout: per-host"
+          " prompt sharding, synchronous collective ordering, and cross-process"
+          " metric reduction are not implemented for agentic learners."
+      )
     self.algo_config = algo_config
     self._training_config = self.rl_engine.cluster_config.training_config
     self._packing_enabled = rl_engine_lib.configs.is_sequence_packing_enabled(

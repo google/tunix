@@ -54,6 +54,7 @@ See [Design Overview](design.md) for more details on the architecture.
             Preference Optimization)
         -   [Dr.GRPO](https://arxiv.org/abs/2503.20783) (Distributionally Robust
             GRPO)
+    -   [OPD](distillation.md#on-policy-distillation) (On-Policy Distillation)
 -   **[Agentic RL](agentic_rl.md)**:
     -   Multi-turn tool use
     -   Asynchronous rollout for high-throughput trajectory collection

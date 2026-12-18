@@ -17,14 +17,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 import enum
 import functools
 import threading
 import time
-from typing import Any, ContextManager, TYPE_CHECKING, cast
+from typing import Any, ContextManager, Protocol, TYPE_CHECKING, cast, runtime_checkable
 
 from absl import logging
 from flax import nnx
@@ -49,6 +49,19 @@ if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 WorkerState = datatypes.WorkerState
+
+
+@runtime_checkable
+class _RolloutMeshShapeAlignable(Protocol):
+  """Optional trainer hook for aligning converted weights to rollout sharding."""
+
+  def set_rollout_mesh_shapes(
+      self,
+      mesh_shapes: Mapping[str, Sequence[int]] | None,
+      *,
+      replicate_max_bytes: int = ...,
+  ) -> None:
+    ...
 
 
 def _as_metrics_buffer(
@@ -661,6 +674,35 @@ class TrainerWorker(abstract_worker.Worker):
     return self._response(target_state_configured=True)
 
   @abstract_worker.offload_to_thread
+  def set_rollout_mesh_shapes(
+      self,
+      mesh_shapes: Mapping[str, Sequence[int]] | None,
+      *,
+      replicate_max_bytes: int | None = None,
+  ) -> datatypes.Response:
+    """Configures rollout weight mesh shapes for trainer-side ICI alignment."""
+    if replicate_max_bytes is not None and (
+        isinstance(replicate_max_bytes, bool)
+        or not isinstance(replicate_max_bytes, int)
+        or replicate_max_bytes < 0
+    ):
+      raise ValueError(
+          "replicate_max_bytes must be a non-negative int or None, got"
+          f" {replicate_max_bytes!r}."
+      )
+    trainer = self._ensure_ready()
+    if not isinstance(trainer, _RolloutMeshShapeAlignable):
+      return self._response(rollout_mesh_shapes_configured=False)
+    with self._weight_sync_lock:
+      if replicate_max_bytes is not None:
+        trainer.set_rollout_mesh_shapes(
+            mesh_shapes, replicate_max_bytes=replicate_max_bytes
+        )
+      else:
+        trainer.set_rollout_mesh_shapes(mesh_shapes)
+    return self._response(rollout_mesh_shapes_configured=True)
+
+  @abstract_worker.offload_to_thread
   def fwd_bwd(self, request: datatypes.TrainRequest) -> datatypes.Response:
     """Executes one forward/backward pass."""
     token_counts = otel_metrics.extract_payload_tokens(request.payload)
@@ -900,6 +942,52 @@ class TrainerWorker(abstract_worker.Worker):
       self.state = WorkerState.ERROR
       raise
 
+  @staticmethod
+  def _checkpoint_step_attrs(
+      *,
+      step: int | np.integer | None = None,
+      metadata: Any = None,
+  ) -> dict[str, int] | None:
+    """Extracts a validated integer `step` event attribute, or None."""
+    resolved_step = (
+        metadata.get("step")
+        if step is None and isinstance(metadata, Mapping)
+        else step
+    )
+    if isinstance(resolved_step, (int, np.integer)) and not isinstance(
+        resolved_step, bool
+    ):
+      return {"step": int(resolved_step)}
+    return None
+
+  @contextlib.contextmanager
+  def _track_checkpoint(
+      self,
+      phase: str,
+      *,
+      step: int | None = None,
+      metadata: Any = None,
+  ) -> Iterator[Callable[[Any], Any]]:
+    """Tracks checkpoint RPC latency and OTel events with step attributes."""
+    done_attrs: dict[str, int] = {}
+
+    def _record_restored(restored: Any) -> Any:
+      if attrs := self._checkpoint_step_attrs(metadata=restored):
+        done_attrs.update(attrs)
+      return restored
+
+    with (
+        self._events.track(
+            phase,
+            attributes=self._checkpoint_step_attrs(
+                step=step, metadata=metadata
+            ),
+            done_attrs=done_attrs,
+        ),
+        self._otel.track_rpc(phase=phase),
+    ):
+      yield _record_restored
+
   @abstract_worker.offload_to_thread
   def save_checkpoint(
       self,
@@ -910,21 +998,9 @@ class TrainerWorker(abstract_worker.Worker):
   ) -> datatypes.Response:
     """Force the trainer to serialize its state (model + optimizer)."""
     trainer = self._ensure_ready()
-    ckpt_attrs: dict[str, int] | None = None
-    if self._events.enabled:
-      resolved_step = (
-          metadata.get("step")
-          if step is None and isinstance(metadata, Mapping)
-          else step
-      )
-      if isinstance(resolved_step, (int, np.integer)) and not isinstance(
-          resolved_step, bool
-      ):
-        ckpt_attrs = {"step": int(resolved_step)}
     try:
-      with (
-          self._events.track("checkpoint_save", attributes=ckpt_attrs),
-          self._otel.track_rpc(phase="checkpoint_save"),
+      with self._track_checkpoint(
+          "checkpoint_save", step=step, metadata=metadata
       ):
         trainer.save_checkpoint(metadata, step=step, force=force)
       self._last_error = None
@@ -942,8 +1018,8 @@ class TrainerWorker(abstract_worker.Worker):
     # matches Step-0 cold start (tradeoff: a failed restore still enters
     # `warmup` until the next completed step).
     self._otel.reset_idle(enter_warmup=True)
-    with self._otel.track_rpc():
-      return trainer.restore_checkpoint(step=step)
+    with self._track_checkpoint("checkpoint_restore", step=step) as record:
+      return record(trainer.restore_checkpoint(step=step))
 
   @abstract_worker.offload_to_thread
   def prepare_weight_sync(self, sync_request: Any = None) -> Any:

@@ -17,10 +17,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import contextlib
 import pathlib
 import pickle
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -33,6 +34,7 @@ from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
 from tunix.deployment.nodes import orchestrator
 from tunix.rl.common import datatypes
+from tunix.rl.common import otel_setup
 from tunix.tests.rl import fault_injection
 
 _BENCH_DIR = pathlib.Path(data_plane_benchmark.__file__).parent
@@ -502,6 +504,50 @@ class DataPlaneBenchmarkTest(parameterized.TestCase):
         fake_trainer.total_routed_experts_bytes,
         fake_trainer.fwd_bwd_calls * expected_batch_bytes,
     )
+
+  @parameterized.named_parameters(
+      ("mock_rollout_installed", mock_rollout.rollout_main, True, 1),
+      ("mock_rollout_skipped", mock_rollout.rollout_main, False, 0),
+      ("mock_trainer_installed", mock_trainer.trainer_main, True, 1),
+      ("mock_trainer_skipped", mock_trainer.trainer_main, False, 0),
+  )
+  def test_mock_node_main_flushes_otel_only_when_installed(
+      self,
+      entrypoint: Callable[..., None],
+      installed: bool,
+      expected_shutdown_calls: int,
+  ):
+    argv = [
+        f"override_config_file={_YAML_PATH}",
+        f"model_config.model_id={_TOKENIZER_DIR}",
+        f"tokenizer_config.tokenizer_path={_TOKENIZER_DIR}",
+        f"cluster_config.artifact_root={self.create_tempdir().full_path}",
+    ]
+    mock_context = mock.MagicMock()
+    with (
+        mock.patch.object(node_utils, "apply_library_env", autospec=True),
+        mock.patch.object(
+            otel_setup, "setup_metrics", autospec=True, return_value=installed
+        ),
+        mock.patch.object(
+            otel_setup, "shutdown_metrics", autospec=True
+        ) as mock_shutdown,
+        mock.patch.object(node_utils, "serve_worker", autospec=True),
+        mock.patch.object(
+            mock_rollout,
+            "build_mock_rollout_worker",
+            autospec=True,
+            return_value=mock.MagicMock(),
+        ),
+        mock.patch.object(
+            mock_trainer,
+            "build_mock_trainer_worker",
+            autospec=True,
+            return_value=(mock.MagicMock(), mock.MagicMock()),
+        ),
+    ):
+      entrypoint(argv, context=mock_context)
+    self.assertEqual(mock_shutdown.call_count, expected_shutdown_calls)
 
 
 if __name__ == "__main__":

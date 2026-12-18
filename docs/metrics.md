@@ -16,9 +16,9 @@ traces. This section is composed of four main pillars:
     built-in, lightweight tracing system that generates detailed execution
     timelines for deep performance analysis and visualization in Perfetto.
 *   **[Distributed RL OpenTelemetry Event Logs and Perfetto Traces](#distributed-rl-opentelemetry-event-logs-and-perfetto-traces)**:
-    Describes how to convert multi-node `dist_rl` OpenTelemetry event logs (SDK
-    JSONL chunks, OTel Collector files, or Cloud Logging exports) into offline
-    Perfetto traces for visual or programmatic analysis.
+    Describes how to convert multi-node distributed RL OpenTelemetry event logs
+    (SDK JSONL chunks, OTel Collector files, or Cloud Logging exports) into
+    offline Perfetto traces for visual or programmatic analysis.
 
 ## Collected Metrics
 
@@ -613,9 +613,10 @@ interactively zoom, pan, and query the execution trace, as shown below:
 
 ## Distributed RL OpenTelemetry Event Logs and Perfetto Traces
 
-For disaggregated distributed RL runs (`tunix.dist_rl`), orchestrator, rollout,
-trainer, and weight-sync processes emit structured OpenTelemetry event logs
-(`tunix.lineage.*`, `tunix.event.*`, `tunix.step.commit`). Use the offline
+For disaggregated distributed RL runs (`tunix.rl.infra`, `tunix.deployment`),
+orchestrator, rollout, trainer, and weight-sync processes emit structured
+OpenTelemetry event logs (`tunix.lineage.*`, `tunix.event.*`,
+`tunix.step.commit`). Use the offline
 converter `tunix.rl.common.lineage_perfetto` to turn one
 run's event logs into Chrome Trace Event JSON for
 [Perfetto UI](https://ui.perfetto.dev/) or programmatic analysis.
@@ -657,7 +658,7 @@ mapping:
 
     ```bash
     gcloud logging read \
-      'logName="projects/<PROJECT>/logs/tunix-dist-rl-events" AND labels."tunix.run_id"="<RUN_ID>"' \
+      'logName="projects/<PROJECT>/logs/tunix-rl-events" AND labels."tunix.run_id"="<RUN_ID>"' \
       --project=<PROJECT> --order=asc --freshness=7d --limit=100000 \
       --format=json > /tmp/events.json
     ```

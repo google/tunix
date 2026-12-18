@@ -17,13 +17,16 @@
 from collections.abc import Sequence
 import contextlib
 import io
+import itertools
 import json
 from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
 from tunix.trajectory import store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.commands import summary
 from tunix.trajectory.explorer.commands import testing
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
@@ -270,6 +273,7 @@ class SummaryTest(absltest.TestCase):
             "tokens_completion": None,
             "tokens_cached": None,
             "num_tool_calls": 0,
+            "num_repeat_tool_calls": 0,
         },
     )
     self.assertEqual(data["trajectories"][1]["tokens_prompt"], 100)
@@ -489,6 +493,32 @@ class SummaryTest(absltest.TestCase):
     self.assertNotIn(_TOOL_CALLING_TRAJECTORY.trajectory_id, out)
     self.assertIn("Trajectories: 2 (of 3)", out)
 
+  def test_trajectories_are_loaded_in_chunks(self) -> None:
+    reader = testing.TrackingReader(
+        testing.create_store(
+            trajectories=[
+                _NO_OUTCOME_TRAJECTORY_1,
+                _NO_OUTCOME_TRAJECTORY_2,
+                _TOOL_CALLING_TRAJECTORY,
+            ]
+        )
+    )
+    with mock.patch.object(loading, "CHUNK_SIZE", 2):
+      exit_code, out = testing.execute_command(self.cmd, reader)
+
+    self.assertEqual(exit_code, 0)
+    self.assertEqual(
+        reader.requested_ids,
+        [
+            [
+                _NO_OUTCOME_TRAJECTORY_1.trajectory_id,
+                _NO_OUTCOME_TRAJECTORY_2.trajectory_id,
+            ],
+            [_TOOL_CALLING_TRAJECTORY.trajectory_id],
+        ],
+    )
+    self.assertStartsWith(out, "Trajectories: 3\n")
+
   def test_limit_bounds_get_trajectories_call(self) -> None:
     mem_store = testing.create_store(
         trajectories=[_NO_OUTCOME_TRAJECTORY_1, _NO_OUTCOME_TRAJECTORY_2]
@@ -569,7 +599,10 @@ class SummaryTest(absltest.TestCase):
     )
     self.assertEqual(exit_code, 0)
     # The 63rd group would take the count past the limit, so it does not load.
-    self.assertEqual(reader.requested_ids, [[f"t{i}" for i in range(496)]])
+    self.assertEqual(
+        list(itertools.chain.from_iterable(reader.requested_ids)),
+        [f"t{i}" for i in range(496)],
+    )
     self.assertIn("Trajectories: 496 (of 512)", out)
 
   def test_limit_loads_interleaved_groups_whole(self) -> None:
@@ -619,7 +652,7 @@ class SummaryTest(absltest.TestCase):
         summary.SummaryCommand(limit=5), reader, diagnostics=_TUNIX_DIAGNOSTICS
     )
     self.assertEqual(exit_code, 0)
-    self.assertEqual(reader.requested_ids, [[]])
+    self.assertEmpty(reader.requested_ids)
     self.assertStartsWith(out, "Trajectories: 0 (of 16)\n")
 
   def test_limit_stops_at_the_first_group_that_does_not_fit(self) -> None:

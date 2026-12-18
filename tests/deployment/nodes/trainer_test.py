@@ -16,13 +16,13 @@
 
 import contextlib
 import functools
-import importlib
 import json
 import os
 import types
 from unittest import mock
 
 from absl.testing import absltest
+import jax.numpy as jnp
 from jax.sharding import Mesh
 import omegaconf
 from orbax.checkpoint import v1 as ocp_v1
@@ -94,6 +94,9 @@ class TrainerMainTest(absltest.TestCase):
     self.mock_setup_metrics = self.enter_context(
         mock.patch.object(otel_setup, "setup_metrics", return_value=False)
     )
+    self.mock_shutdown_metrics = self.enter_context(
+        mock.patch.object(otel_setup, "shutdown_metrics")
+    )
 
   def test_main_builds_worker_and_serves_with_close(self):
     argv = [
@@ -143,6 +146,12 @@ class TrainerMainTest(absltest.TestCase):
     self.assertNotIn("drain_fn", serve_kwargs)
     self.assertIsNone(serve_kwargs["close_fn"]())
     self.mock_worker_service.stop.assert_called_once_with()
+    self.mock_shutdown_metrics.assert_not_called()
+
+  def test_main_flushes_otel_when_installed(self):
+    self.mock_setup_metrics.return_value = True
+    trainer.main([], context=self.mock_context)
+    self.mock_shutdown_metrics.assert_called_once_with()
 
   def test_k8s_target_registers_with_k8s_trainer_id(self):
     trainer.main(
@@ -168,7 +177,7 @@ class TrainerMainTest(absltest.TestCase):
         "cluster_config.artifact_root=/artifacts/run_1",
     ]
     with mock.patch.dict(
-        os.environ, {"DIST_RL_WORKER_PORT": "41234"}, clear=True
+        os.environ, {"TUNIX_WORKER_PORT": "41234"}, clear=True
     ):
       trainer.main(argv, context=self.mock_context)
     self.assertEqual(
@@ -178,9 +187,7 @@ class TrainerMainTest(absltest.TestCase):
 
     self.mock_context.jax.initialize.reset_mock()
     with mock.patch.dict(os.environ, {}, clear=True):
-      with self.assertRaisesRegex(
-          ValueError, "DIST_RL_WORKER_PORT must be set"
-      ):
+      with self.assertRaisesRegex(ValueError, "TUNIX_WORKER_PORT must be set"):
         trainer.main(argv, context=self.mock_context)
     self.mock_context.jax.initialize.assert_not_called()
 
@@ -331,17 +338,6 @@ class TrainerMainTest(absltest.TestCase):
           ["rl_training_config.train_micro_batch_size=0"],
           context=self.mock_context,
       )
-
-  def test_maxtext_raiden_synchronizer_shim_importable_in_runfiles(self):
-    # Guards the `raiden_synchronizer` dep of the trainer target.
-    self.assertIs(
-        importlib.import_module(
-            "tunix.experimental.weight_sync.raiden_synchronizer"
-        ),
-        importlib.import_module(
-            "tunix.rl.weight_sync.raiden_synchronizer"
-        ),
-    )
 
 
 class TrainerFactoryTest(absltest.TestCase):
@@ -902,6 +898,78 @@ class MaxTextTrainerFactoryTest(absltest.TestCase):
         mesh=mock_create_mesh.return_value,
         tokenizer_pad_id=7,
         wrap_with_tunix_adapter=True,
+        raiden_patch_capacity_fn=None,
+    )
+
+  def test_plumbs_delta_patch_capacity_fn_when_enabled(
+      self, mock_build_cfg, mock_create_mesh, _
+  ):
+    factory, _ = trainer._create_maxtext_trainer_factory(
+        _hp(
+            *_MAXTEXT_ARGV,
+            "rollout_model_config.model_source=maxtext",
+            "rollout_model_config.kwargs.maxtext_model_name=qwen3-0.6b",
+            "rollout_engine=vllm",
+            "cluster_config.local.trainer_pathways=true",
+            "weight_sync_config.mode=raiden",
+            "weight_sync_config.raiden.delta.full_round_interval=10",
+            "weight_sync_config.raiden.delta.capacity_fraction=0.05",
+        ),
+        "trainer-0",
+    )
+    with mock.patch.object(
+        maxtext_utils, "create_maxtext_engine", autospec=True
+    ) as engine:
+      factory()
+    self.assertEqual(engine.call_args.args, (mock_build_cfg.return_value,))
+    self.assertIs(
+        engine.call_args.kwargs["mesh"], mock_create_mesh.return_value
+    )
+    cap_fn = engine.call_args.kwargs["raiden_patch_capacity_fn"]
+    self.assertTrue(callable(cap_fn))
+    # 4096*4096*1 = 16 MiB (default threshold); ceil(16777216 * 0.05) = 838861.
+    self.assertEqual(
+        cap_fn("mlp.wi", jnp.zeros((4096, 4096), dtype=jnp.float8_e4m3fn)),
+        838861,
+    )
+    # Below default 16 MiB threshold and bf16 disabled by default.
+    self.assertEqual(
+        cap_fn("small.w", jnp.zeros((64, 64), dtype=jnp.float8_e4m3fn)), 0
+    )
+    self.assertEqual(
+        cap_fn("attn.q", jnp.zeros((4096, 2048), dtype=jnp.bfloat16)), 0
+    )
+
+  def test_plumbs_bf16_delta_patch_capacity_fn_when_enabled(
+      self, mock_build_cfg, mock_create_mesh, _
+  ):
+    del mock_build_cfg, mock_create_mesh
+    factory, _ = trainer._create_maxtext_trainer_factory(
+        _hp(
+            *_MAXTEXT_ARGV,
+            "rollout_model_config.model_source=maxtext",
+            "rollout_model_config.kwargs.maxtext_model_name=qwen3-0.6b",
+            "rollout_engine=vllm",
+            "cluster_config.local.trainer_pathways=true",
+            "weight_sync_config.mode=raiden",
+            "weight_sync_config.raiden.delta.full_round_interval=10",
+            "weight_sync_config.raiden.delta.capacity_fraction=0.05",
+            "weight_sync_config.raiden.delta.bf16_capacity_fraction=0.05",
+        ),
+        "trainer-0",
+    )
+    with mock.patch.object(
+        maxtext_utils, "create_maxtext_engine", autospec=True
+    ) as engine:
+      factory()
+    cap_fn = engine.call_args.kwargs["raiden_patch_capacity_fn"]
+    # 4096*2048*2 = 16 MiB (default threshold); ceil(8388608 * 0.05) = 419431.
+    self.assertEqual(
+        cap_fn("attn.q", jnp.zeros((4096, 2048), dtype=jnp.bfloat16)), 419431
+    )
+    # 64*64*2 = 8 KiB < 16 MiB -> stays dense.
+    self.assertEqual(
+        cap_fn("attn.small", jnp.zeros((64, 64), dtype=jnp.bfloat16)), 0
     )
 
   def test_plumbs_checkpointing_options(self, mock_build_cfg, *_):

@@ -36,7 +36,6 @@ from tunix.common import configs as common_configs
 from tunix.rl.common import datatypes
 from tunix.rl.common import lineage
 from tunix.rl.common import packing
-from tunix.rl.infra.worker import otel_metrics
 
 T = TypeVar("T")
 
@@ -122,8 +121,8 @@ class PaddingStats:
   def telemetry_metadata(self) -> dict[str, int]:
     """Returns token counts for TrainerWorker OTel."""
     return {
-        otel_metrics.VALID_TOKENS_METADATA_KEY: self.valid_tokens,
-        otel_metrics.CAPACITY_TOKENS_METADATA_KEY: self.capacity_tokens,
+        datatypes.VALID_TOKENS_METADATA_KEY: self.valid_tokens,
+        datatypes.CAPACITY_TOKENS_METADATA_KEY: self.capacity_tokens,
     }
 
 
@@ -1050,6 +1049,15 @@ def to_pack_item(item: datatypes.RLTrainerPayload) -> packing.PackItem:
     else:
       routed = np.asarray(raw_routed, dtype=np.int16)
 
+  topk_ids = (
+      None
+      if item.old_topk_token_ids is None
+      else np.asarray(item.old_topk_token_ids)
+  )
+  topk_logps = (
+      None if item.old_topk_logps is None else np.asarray(item.old_topk_logps)
+  )
+
   return packing.PackItem(
       prompt_ids=prompt,
       completion_ids=completion,
@@ -1057,6 +1065,8 @@ def to_pack_item(item: datatypes.RLTrainerPayload) -> packing.PackItem:
       advantages=resolve(item.advantages, fill=0.0, name="advantages"),
       per_token=per_token,
       routed_experts=routed,
+      old_topk_token_ids=topk_ids,
+      old_topk_logps=topk_logps,
   )
 
 
@@ -1087,6 +1097,8 @@ def to_rl_trainer_payload(
       # `packing.pack_chunk` pre-allocates one `[B, T, L, K]` buffer for the
       # whole chunk, or none if no item carries routing.
       routed_experts=chunk.routed_experts,
+      old_topk_token_ids=chunk.old_topk_token_ids,
+      old_topk_logps=chunk.old_topk_logps,
       metadata=metadata,
       **chunk.per_token,  # pyrefly: ignore[bad-argument-type]
   )
@@ -1312,8 +1324,6 @@ class SequencePackedBatchAssembler:
       items: Sequence[datatypes.RLTrainerPayload],
   ) -> bool:
     """Buffers unbatched payloads; see `BatchAssembler.ingest`."""
-    if any(item.old_topk_token_ids is not None for item in items):
-      raise ValueError("Score Centering does not support sequence packing.")
     new_entries: list[
         tuple[packing.PackItem, str, datatypes.RLTrainerPayload]
     ] = []
@@ -1352,9 +1362,9 @@ class SequencePackedBatchAssembler:
     ):
       return None
     if self._carried_dirty:
-      self._carried_cache = packing.carried_per_token_fields(
-          [entry[0] for entry in self._buffer]
-      )
+      buffered_items = [entry[0] for entry in self._buffer]
+      self._carried_cache = packing.carried_per_token_fields(buffered_items)
+      packing.topk_width(buffered_items)
       self._carried_dirty = False
     carried = self._carried_cache
     max_segments = packing.effective_max_segments(
@@ -1495,9 +1505,12 @@ class SequencePackedBatchAssembler:
       score_centering_top_k: int | None = None,
   ) -> datatypes.RLTrainerPayload:
     """Builds a zero-filled `[batch_size, max_packed_len]` dummy payload."""
-    if score_centering_top_k is not None:
-      raise ValueError("Score Centering does not support sequence packing.")
     shape = (self.batch_size, self.max_packed_len)
+    old_topk_token_ids = old_topk_logps = None
+    if score_centering_top_k is not None:
+      topk_shape = (*shape, score_centering_top_k)
+      old_topk_token_ids = np.zeros(topk_shape, dtype=np.int32)
+      old_topk_logps = np.full(topk_shape, -np.inf, dtype=np.float32)
     max_segments = packing.effective_max_segments(
         self.max_packed_len, self.max_segments_per_packed_row
     )
@@ -1520,6 +1533,8 @@ class SequencePackedBatchAssembler:
         ref_per_token_logps=_zeros_or_none(with_ref_per_token_logps, shape),
         sampler_is_weights=_zeros_or_none(with_sampler_is_weights, shape),
         sampler_agreement_applied=sampler_agreement_applied,
+        old_topk_token_ids=old_topk_token_ids,
+        old_topk_logps=old_topk_logps,
         routed_experts=routed_experts,
         metadata=metadata,
     )

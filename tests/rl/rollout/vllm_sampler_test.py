@@ -207,6 +207,50 @@ class VllmSamplerTest(parameterized.TestCase):
     self.assertEqual(res.error.error_type, "RuntimeError")
     self.assertIn("OOM", res.error.message)
     self.assertTrue(res.error.retryable)
+    self.assertEqual(res.finish_reason, "error")
+
+  def test_sample_empty_output_sets_error_and_finish_reason_error(self):
+    async def mock_empty_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, sampling_params, request_id, data_parallel_rank
+      for _ in ():
+        yield None
+
+    self.mock_engine.generate.side_effect = mock_empty_stream
+    req = base_sampler_lib.SamplingRequest(
+        prompt="Empty output prompt", request_id="empty_req"
+    )
+    res = asyncio.run(self.sampler.sample(req))
+    self.assertIsNotNone(res.error)
+    self.assertEqual(res.error.error_type, "EmptyOutput")
+    self.assertEqual(res.finish_reason, "error")
+
+  def test_sample_preserves_abort_finish_reason(self):
+    async def mock_aborted_stream(
+        prompt, sampling_params, request_id, *, data_parallel_rank=None
+    ):
+      del prompt, sampling_params, request_id, data_parallel_rank
+      yield SimpleNamespace(
+          prompt_token_ids=[1, 2],
+          outputs=[
+              SimpleNamespace(
+                  text="partial",
+                  token_ids=[10],
+                  finish_reason="abort",
+                  logprobs=[{10: SimpleNamespace(logprob=-0.1)}],
+              )
+          ],
+      )
+
+    self.mock_engine.generate.side_effect = mock_aborted_stream
+    req = base_sampler_lib.SamplingRequest(
+        prompt="Abort prompt", request_id="abort_req"
+    )
+    res = asyncio.run(self.sampler.sample(req))
+    self.assertIsNone(res.error)
+    self.assertEqual(res.finish_reason, "abort")
+    self.assertEqual(res.text, "partial")
 
   def test_malformed_response_raises_instead_of_empty_completion(self):
     async def mock_generate_stream(
@@ -1482,6 +1526,166 @@ class VllmSamplerTest(parameterized.TestCase):
     with self.assertRaisesRegex(TypeError, "auto_h2d must be a bool or None"):
       asyncio.run(deferred_sampler.bind_raiden_sync(auto_h2d="false"))
 
+  def test_bind_weight_sync_forwards_delta_layers_and_merges_auto_h2d(self):
+    delta_layers = {"moe/wi": {"capacity": 128, "trainer_shards": [8, 32, 1]}}
+
+    # Default auto_h2d=True omits auto_h2d while forwarding delta_layers.
+    asyncio.run(self.sampler.bind_weight_sync(delta_layers=delta_layers))
+    self.mock_engine.collective_rpc.assert_awaited_once_with(
+        "bind_raiden_sync",
+        args=(0, 4, self.sampler.raiden_job_name),
+        kwargs={"delta_layers": delta_layers},
+    )
+
+    # auto_h2d=False merges both auto_h2d and delta_layers into one RPC dict.
+    deferred_sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_deferred_delta",
+        config=_config(
+            weight_sync_mode="raiden",
+            weight_sync_auto_h2d=False,
+        ),
+    )
+    deferred_engine = mock.MagicMock()
+    deferred_engine.collective_rpc = mock.AsyncMock(return_value=[])
+    deferred_sampler._engine = deferred_engine
+    deferred_sampler._is_running = True
+
+    asyncio.run(deferred_sampler.bind_weight_sync(delta_layers=delta_layers))
+    deferred_engine.collective_rpc.assert_awaited_once_with(
+        "bind_raiden_sync",
+        args=(0, 4, deferred_sampler.raiden_job_name),
+        kwargs={"auto_h2d": False, "delta_layers": delta_layers},
+    )
+
+    bad_delta_layers: Any = [("moe/wi", {"capacity": 128})]
+    with self.assertRaisesRegex(
+        TypeError, "delta_layers must be a Mapping or None"
+    ):
+      asyncio.run(
+          deferred_sampler.bind_raiden_sync(delta_layers=bad_delta_layers)
+      )
+
+  def test_get_weight_mesh_shapes_merges_and_validates_workers(self):
+    self.sampler._is_running = False
+    self.sampler._engine = None
+    self.mock_engine.collective_rpc.return_value = [
+        None,
+        {
+            "decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1],
+            "token_embedder.embedding": [8, 1],
+        },
+        {
+            "token_embedder.embedding": [8, 1],
+            "decoder.layers.0.mlp.wi": [1, 8],
+        },
+    ]
+    mock_llm_cls = mock.MagicMock()
+    mock_llm_cls.from_engine_args.return_value = self.mock_engine
+
+    async def run_test():
+      shapes = await self.sampler.get_weight_mesh_shapes()
+      self.assertEqual(
+          shapes,
+          {
+              "decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1],
+              "token_embedder.embedding": [8, 1],
+              "decoder.layers.0.mlp.wi": [1, 8],
+          },
+      )
+      self.mock_engine.collective_rpc.assert_any_call(
+          "get_weight_mesh_shapes", args=(), kwargs={}
+      )
+      await self.sampler.stop()
+
+    with mock.patch(
+        "vllm.engine.async_llm_engine.AsyncLLMEngine", mock_llm_cls
+    ):
+      asyncio.run(run_test())
+
+    # Empty worker responses return None.
+    self.sampler._engine = self.mock_engine
+    self.sampler._is_running = True
+    self.mock_engine.collective_rpc.return_value = [{}, {}]
+    self.assertIsNone(asyncio.run(self.sampler.get_weight_mesh_shapes()))
+
+    # Raiden disabled returns None without starting the engine.
+    no_raiden = vllm_sampler.VllmSampler(
+        server_id="no_raiden_shapes", config=_config(weight_sync_mode="none")
+    )
+    self.assertIsNone(asyncio.run(no_raiden.get_weight_mesh_shapes()))
+    self.assertFalse(no_raiden._is_running)
+
+  def test_get_weight_mesh_shapes_rejects_conflicts_and_malformed_entries(self):
+    # Conflicting per-worker mesh shapes for the same canonical key fail loud.
+    self.mock_engine.collective_rpc.return_value = [
+        {"token_embedder.embedding": [8, 1]},
+        {"token_embedder.embedding": [4, 2]},
+    ]
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"conflicting weight mesh shapes for 'token_embedder\.embedding'",
+    ):
+      asyncio.run(self.sampler.get_weight_mesh_shapes())
+
+    # Non-mapping worker returns (including falsy ones like []) fail loud.
+    for bad_result in (["not", "a", "mapping"], []):
+      with self.subTest(bad_result=bad_result):
+        self.mock_engine.collective_rpc.return_value = [bad_result]
+        with self.assertRaisesRegex(
+            RuntimeError, "non-mapping weight mesh shapes"
+        ):
+          asyncio.run(self.sampler.get_weight_mesh_shapes())
+
+    # Malformed keys and shapes (empty key, non-sequence, bytes, bool,
+    # non-positive) fail loud.
+    for bad_worker_result, pattern in (
+        ({"": [8, 1]}, "invalid weight mesh shape key"),
+        ({"w": "8x1"}, "invalid mesh shape"),
+        ({"w": b"81"}, "invalid mesh shape"),
+        ({"w": 8}, "invalid mesh shape"),
+        ({"w": [True, 1]}, "invalid mesh shape"),
+        ({"w": [8, 0]}, "invalid mesh shape"),
+        ({"w": [-1, 4]}, "invalid mesh shape"),
+    ):
+      with self.subTest(bad_worker_result=bad_worker_result):
+        self.mock_engine.collective_rpc.return_value = [bad_worker_result]
+        with self.assertRaisesRegex(RuntimeError, pattern):
+          asyncio.run(self.sampler.get_weight_mesh_shapes())
+
+  def test_get_weight_mesh_shapes_handles_missing_worker_method_errors(self):
+    # Real vLLM single-proc (`serial_utils.run_method`) and multi-proc
+    # (`multiproc_executor`) errors for an absent worker method degrade to None.
+    missing_method_errors = (
+        Exception(
+            "Call to collective_rpc method failed: Method"
+            " 'get_weight_mesh_shapes' is not implemented."
+        ),
+        Exception(
+            "Call to collective_rpc method failed: Worker failed with error"
+            ' "\'TPUWorker\' object has no attribute'
+            " 'get_weight_mesh_shapes'\", please check the stack trace above"
+            " for the root cause"
+        ),
+    )
+    for exc in missing_method_errors:
+      with self.subTest(exc=str(exc)):
+        self.mock_engine.collective_rpc.side_effect = exc
+        with self.assertLogs(
+            vllm_sampler.VllmSampler.__module__, level="WARNING"
+        ) as logs:
+          self.assertIsNone(asyncio.run(self.sampler.get_weight_mesh_shapes()))
+        self.assertIn("get_weight_mesh_shapes", "\n".join(logs.output))
+
+    # Unrelated worker failures and AttributeErrors still propagate loudly.
+    for exc in (
+        Exception("Call to collective_rpc method failed: device OOM"),
+        AttributeError("'NoneType' object has no attribute 'shape'"),
+    ):
+      with self.subTest(unrelated=str(exc)):
+        self.mock_engine.collective_rpc.side_effect = exc
+        with self.assertRaisesRegex(Exception, str(exc)):
+          asyncio.run(self.sampler.get_weight_mesh_shapes())
+
   def test_get_weight_sync_metadata_preserves_auto_h2d_and_rejects_mismatch(
       self,
   ):
@@ -1521,6 +1725,130 @@ class VllmSamplerTest(parameterized.TestCase):
     ]
     with self.assertRaisesRegex(RuntimeError, "inconsistent auto_h2d"):
       asyncio.run(self.sampler.get_weight_sync_metadata())
+
+  def test_weight_sync_merges_raiden_metrics_and_separates_checksums(self):
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        [
+            {
+                "tensor_a": 1.25,
+                "__raiden_metrics__": {
+                    "h2h_recv_span_ms": 110.0,
+                    "h2d_active_ms": np.float32(205.5),
+                    "h2d_span_ms": 220.0,
+                    "h2d_work_ms": 300.0,
+                    "h2d_tail_ms": 15.0,
+                    "delta_validate_ms": 4.0,
+                    "delta_apply_ms": 12.0,
+                    "delta_h2d_ms": 18.0,
+                },
+            },
+            {
+                "tensor_a": 1.25,
+                "__raiden_metrics__": {
+                    "h2h_recv_span_ms": 150.0,
+                    "h2d_active_ms": 180.0,
+                    "h2d_span_ms": 260.0,
+                    "h2d_work_ms": 340.0,
+                    "h2d_tail_ms": 25.0,
+                    "delta_validate_ms": 6.0,
+                    "delta_apply_ms": 9.0,
+                    "delta_h2d_ms": 22.0,
+                },
+            },
+        ],  # raiden_h2d
+        [],  # refresh_model_state_leaves
+    ]
+
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=3, extra_config={"req_id": "r3", "uuid": 3}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(sync_req))
+    with self.assertLogs(
+        vllm_sampler.VllmSampler.__module__, level="INFO"
+    ) as logs:
+      res = asyncio.run(self.sampler.weight_sync(sync_req))
+
+    self.assertEqual(
+        res,
+        {
+            "weight_sync_metrics": {
+                "h2h_recv_span_ms": 150.0,
+                "h2d_active_ms": 205.5,
+                "h2d_span_ms": 260.0,
+                "h2d_work_ms": 340.0,
+                "h2d_tail_ms": 25.0,
+                "delta_validate_ms": 6.0,
+                "delta_apply_ms": 12.0,
+                "delta_h2d_ms": 22.0,
+            }
+        },
+    )
+    checksum_logs = [
+        line for line in logs.output if "Destination weights checksums" in line
+    ]
+    self.assertLen(checksum_logs, 1)
+    self.assertIn("tensor_a", checksum_logs[0])
+    self.assertNotIn("__raiden_metrics__", checksum_logs[0])
+
+  def test_weight_sync_metrics_only_does_not_log_checksums_and_filters_invalid(
+      self,
+  ):
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        [
+            {
+                "__raiden_metrics__": {
+                    "h2h_recv_span_ms": True,
+                    "h2d_active_ms": np.bool_(False),
+                    "h2d_span_ms": float("nan"),
+                    "h2d_work_ms": float("inf"),
+                    "h2d_tail_ms": -1.0,
+                    "delta_validate_ms": "bad",
+                    "overflow_ms": 10**400,
+                    "delta_apply_ms": np.int64(7),
+                    "delta_h2d_ms": -0.0,
+                }
+            },
+            {"__raiden_metrics__": None},
+            {},
+        ],  # raiden_h2d
+        [],  # refresh_model_state_leaves
+    ]
+
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=4, extra_config={"req_id": "r4", "uuid": 4}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(sync_req))
+    with self.assertLogs(
+        vllm_sampler.VllmSampler.__module__, level="INFO"
+    ) as logs:
+      res = asyncio.run(self.sampler.weight_sync(sync_req))
+
+    self.assertEqual(
+        res,
+        {"weight_sync_metrics": {"delta_apply_ms": 7.0, "delta_h2d_ms": 0.0}},
+    )
+    self.assertFalse(
+        any("Destination weights checksums" in line for line in logs.output)
+    )
+
+  def test_weight_sync_without_raiden_metrics_returns_none(self):
+    self.assertEqual(vllm_sampler._extract_raiden_h2d_payload(None), ([], {}))
+    self.assertEqual(vllm_sampler._extract_raiden_h2d_payload([]), ([], {}))
+    self.assertEqual(
+        vllm_sampler._extract_raiden_h2d_payload([None, "bad", {}]), ([], {})
+    )
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # start_weight_update
+        [{}],  # raiden_h2d (older tpu_inference without __raiden_metrics__)
+        [],  # refresh_model_state_leaves
+    ]
+    sync_req = base_sampler_lib.WeightSyncRequest(
+        policy_version=5, extra_config={"req_id": "r5", "uuid": 5}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(sync_req))
+    self.assertIsNone(asyncio.run(self.sampler.weight_sync(sync_req)))
 
 
 class RoundUuidTest(absltest.TestCase):

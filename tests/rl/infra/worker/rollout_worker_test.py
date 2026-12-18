@@ -290,7 +290,7 @@ class RolloutWorkerTest(parameterized.TestCase):
 
     asyncio.run(_run())
 
-  def test_start_async_starts_sampler_and_binds_weight_sync(self):
+  def test_start_async_starts_sampler_without_binding_weight_sync(self):
     class _AsyncSampler(mocks.MockBaseSamplerImpl):
 
       def __init__(self):
@@ -320,7 +320,7 @@ class RolloutWorkerTest(parameterized.TestCase):
       self.assertEqual(resp.metadata["worker_id"], "rollout_async")
       self.assertTrue(resp.metadata["started"])
       self.assertTrue(async_sampler.started)
-      self.assertTrue(async_sampler.warmed)
+      self.assertFalse(async_sampler.warmed)
 
     asyncio.run(_run())
 
@@ -401,6 +401,32 @@ class RolloutWorkerTest(parameterized.TestCase):
     self.assertEqual(status["phase"], "committed")
     self.assertEqual(status["req_id"], "wsync-v1-r0")
     self.assertEqual(status["uuid"], 1)
+
+  def test_get_weight_mesh_shapes_initializes_and_delegates_to_sampler(self):
+    # Default Sampler implementation returns None and auto-initializes.
+    pending_worker = rollout_worker.RolloutWorker(
+        config=rollout_worker.RolloutConfig(),
+        worker_id="rollout_pending_shapes",
+        sampler=self.sampler,
+        env_name="mock_env",
+        agent_name="mock_agent",
+        tokenizer=self.tokenizer,
+        chat_parser=self.chat_parser,
+    )
+    self.assertEqual(pending_worker.state, datatypes.WorkerState.PENDING)
+    self.assertIsNone(asyncio.run(pending_worker.get_weight_mesh_shapes()))
+    self.assertEqual(pending_worker.state, datatypes.WorkerState.READY)
+
+    expected = {"token_embedder.embedding": [8, 1]}
+    with mock.patch.object(
+        self.worker.sampler,
+        "get_weight_mesh_shapes",
+        new=mock.AsyncMock(return_value=expected),
+    ) as mock_get:
+      self.assertEqual(
+          asyncio.run(self.worker.get_weight_mesh_shapes()), expected
+      )
+      mock_get.assert_awaited_once_with()
 
   def test_weight_sync_status_prefers_sampler_round_tracker(self):
     tracker_report = {"req_id": "wsync-v2-r1", "uuid": 2, "phase": "committed"}

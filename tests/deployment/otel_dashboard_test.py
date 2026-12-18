@@ -34,6 +34,25 @@ def _queries(widget: dict[str, object]) -> list[dict[str, object]]:
   return [
       ds["timeSeriesQuery"]["timeSeriesFilter"]
       for ds in widget["xyChart"]["dataSets"]
+      if "timeSeriesFilter" in ds["timeSeriesQuery"]
+  ]
+
+
+_EXPECTED_PROMQL_RESOURCES: tuple[str, ...] = (
+    "gce_instance",
+    "k8s_cluster",
+    "k8s_pod",
+    "k8s_container",
+    "generic_node",
+    "generic_task",
+)
+
+
+def _promql_queries(widget: dict[str, object]) -> list[str]:
+  return [
+      ds["timeSeriesQuery"]["prometheusQuery"]
+      for ds in widget["xyChart"]["dataSets"]
+      if "prometheusQuery" in ds["timeSeriesQuery"]
   ]
 
 
@@ -53,8 +72,233 @@ class OtelDashboardTest(absltest.TestCase):
           {spec.name for spec in specs},
       )
       for chart in charts:
-        if chart.kind == "histogram":
+        if (
+            isinstance(chart, otel_dashboard.Chart)
+            and chart.kind == "histogram"
+        ):
           self.assertEqual(chart.plot_type, "LINE", msg=chart.title)
+
+  def _assert_promql_ratio_run_and_interval_bindings(
+      self,
+      ds: dict[str, object],
+      *,
+      run_id: str | None,
+      split_sep: str,
+  ):
+    self.assertEqual(ds["minAlignmentPeriod"], otel_dashboard.ALIGNMENT_PERIOD)
+    promql = ds["timeSeriesQuery"]["prometheusQuery"]
+    num_resources = len(_EXPECTED_PROMQL_RESOURCES)
+    num_part, denom_part = promql.split(split_sep, 1)
+    self.assertEqual(num_part.count("[${__interval}])"), num_resources, promql)
+    self.assertEqual(
+        denom_part.count("[${__interval}])"), num_resources, promql
+    )
+    self.assertEqual(
+        num_part.count("[${__interval}]) or "), num_resources - 1, promql
+    )
+    self.assertEqual(
+        denom_part.count("[${__interval}]) or "), num_resources - 1, promql
+    )
+    if run_id:
+      matcher = f'tunix_run_id="{run_id}"'
+      self.assertEqual(num_part.count(matcher), num_resources, promql)
+      self.assertEqual(denom_part.count(matcher), num_resources, promql)
+      self.assertNotIn("${tunix_run_id}", promql)
+    else:
+      self.assertEqual(num_part.count("${tunix_run_id}"), num_resources, promql)
+      self.assertEqual(
+          denom_part.count("${tunix_run_id}"), num_resources, promql
+      )
+      self.assertNotIn('tunix_run_id="', promql)
+    return num_part, denom_part
+
+  def test_per_chip_prefill_ratio_chart(self):
+    for run_id, num_prefix, join_clause, denom_prefix in (
+        (
+            None,
+            "sum by (tunix_run_id, source) (",
+            ") / on (tunix_run_id) group_left() (",
+            "avg by (tunix_run_id) (",
+        ),
+        (
+            "run_chip",
+            "sum by (source) (",
+            ") / on () group_left() (",
+            "avg (",
+        ),
+    ):
+      dashboard = otel_dashboard.render_dashboard(
+          display_name="d", run_id=run_id
+      )
+      by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+      widget = by_title["tunix.worker.prefill_tokens.total (tok/s/chip)"]
+      self.assertEqual(widget["xyChart"]["yAxis"]["label"], "tokens/s/chip")
+      ds = widget["xyChart"]["dataSets"][0]
+      self.assertEqual(ds["plotType"], "STACKED_AREA")
+      promql = ds["timeSeriesQuery"]["prometheusQuery"]
+      self.assertTrue(promql.startswith(num_prefix), msg=promql)
+      self.assertIn(join_clause + denom_prefix, promql)
+      self.assertTrue(promql.endswith(") > 0)"), msg=promql)
+      num_part, denom_part = (
+          self._assert_promql_ratio_run_and_interval_bindings(
+              ds, run_id=run_id, split_sep=join_clause
+          )
+      )
+      for res in _EXPECTED_PROMQL_RESOURCES:
+        self.assertIn(
+            f'rate(workload_googleapis_com:tunix_worker_prefill_tokens_total{{monitored_resource="{res}"',
+            num_part,
+        )
+        self.assertIn(
+            f'avg_over_time(workload_googleapis_com:tunix_cluster_allocated_chips{{monitored_resource="{res}",'
+            ' role="rollout", status="active"',
+            denom_part,
+        )
+
+  def test_per_chip_decode_ratio_chart(self):
+    for run_id, num_prefix, denom_prefix in (
+        (None, "sum by (tunix_run_id) (", ") / (avg by (tunix_run_id) ("),
+        ("run_chip", "sum (", ") / (avg ("),
+    ):
+      dashboard = otel_dashboard.render_dashboard(
+          display_name="d", run_id=run_id
+      )
+      by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+      widget = by_title["tunix.worker.decode_tokens.total (tok/s/chip)"]
+      self.assertEqual(widget["xyChart"]["yAxis"]["label"], "tokens/s/chip")
+      ds = widget["xyChart"]["dataSets"][0]
+      self.assertEqual(ds["plotType"], "LINE")
+      promql = ds["timeSeriesQuery"]["prometheusQuery"]
+      self.assertTrue(promql.startswith(num_prefix), msg=promql)
+      self.assertIn(denom_prefix, promql)
+      self.assertTrue(promql.endswith(") > 0)"), msg=promql)
+      num_part, denom_part = (
+          self._assert_promql_ratio_run_and_interval_bindings(
+              ds, run_id=run_id, split_sep=") / ("
+          )
+      )
+      self.assertIn(
+          'rate(workload_googleapis_com:tunix_worker_decode_tokens_total{monitored_resource="gce_instance"',
+          num_part,
+      )
+      self.assertIn(
+          'avg_over_time(workload_googleapis_com:tunix_cluster_allocated_chips{monitored_resource="k8s_cluster",'
+          ' role="rollout", status="active"',
+          denom_part,
+      )
+
+  def test_per_chip_trainer_valid_tokens_ratio_chart(self):
+    for run_id, num_prefix, denom_prefix in (
+        (None, "sum by (tunix_run_id) (", ") / (avg by (tunix_run_id) ("),
+        ("run_chip", "sum (", ") / (avg ("),
+    ):
+      dashboard = otel_dashboard.render_dashboard(
+          display_name="d", run_id=run_id
+      )
+      by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+      widget = by_title["tunix.trainer.tokens.processed (valid tok/s/chip)"]
+      self.assertEqual(widget["xyChart"]["yAxis"]["label"], "tokens/s/chip")
+      ds = widget["xyChart"]["dataSets"][0]
+      self.assertEqual(ds["plotType"], "LINE")
+      promql = ds["timeSeriesQuery"]["prometheusQuery"]
+      self.assertTrue(promql.startswith(num_prefix), msg=promql)
+      self.assertIn(denom_prefix, promql)
+      self.assertTrue(promql.endswith(") > 0)"), msg=promql)
+      num_part, denom_part = (
+          self._assert_promql_ratio_run_and_interval_bindings(
+              ds, run_id=run_id, split_sep=") / ("
+          )
+      )
+      self.assertIn(
+          'rate(workload_googleapis_com:tunix_trainer_tokens_processed{monitored_resource="gce_instance",'
+          ' token_type="valid"',
+          num_part,
+      )
+      self.assertIn(
+          'avg_over_time(workload_googleapis_com:tunix_cluster_allocated_chips{monitored_resource="k8s_cluster",'
+          ' role="trainer", status="active"',
+          denom_part,
+      )
+
+  def test_trainer_padding_ratio_chart(self):
+    for run_id, num_prefix, denom_prefix in (
+        (None, "sum by (tunix_run_id) (", ") / (sum by (tunix_run_id) ("),
+        ("run_chip", "sum (", ") / (sum ("),
+    ):
+      dashboard = otel_dashboard.render_dashboard(
+          display_name="d", run_id=run_id
+      )
+      by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+      widget = by_title["tunix.trainer.tokens.processed (padding ratio)"]
+      self.assertEqual(widget["xyChart"]["yAxis"]["label"], "ratio")
+      ds = widget["xyChart"]["dataSets"][0]
+      self.assertEqual(ds["plotType"], "LINE")
+      promql = ds["timeSeriesQuery"]["prometheusQuery"]
+      self.assertTrue(promql.startswith(num_prefix), msg=promql)
+      self.assertIn(denom_prefix, promql)
+      self.assertTrue(promql.endswith(") > 0)"), msg=promql)
+      num_part, denom_part = (
+          self._assert_promql_ratio_run_and_interval_bindings(
+              ds, run_id=run_id, split_sep=") / ("
+          )
+      )
+      self.assertIn(
+          'rate(workload_googleapis_com:tunix_trainer_tokens_processed{monitored_resource="gce_instance",'
+          ' token_type="padded"',
+          num_part,
+      )
+      self.assertIn(
+          'rate(workload_googleapis_com:tunix_trainer_tokens_processed{monitored_resource="gce_instance"',
+          denom_part,
+      )
+      self.assertNotIn('token_type="', denom_part)
+
+  def test_ratio_chart_honors_non_counter_numerator_fn_and_agg(self):
+    gauge_ratio = otel_dashboard.RatioChart(
+        title="custom gauge ratio",
+        metric="tunix.custom.active",
+        denominator_metric="tunix.custom.total",
+        y_label="ratio",
+        numerator_fn="avg_over_time",
+        numerator_agg="avg",
+        denominator_fn="avg_over_time",
+        denominator_agg="avg",
+    )
+    widget = otel_dashboard.xy_chart_widget(gauge_ratio, run_id="run_g")
+    ds = widget["xyChart"]["dataSets"][0]
+    promql = ds["timeSeriesQuery"]["prometheusQuery"]
+    self.assertTrue(promql.startswith("avg (avg_over_time("), msg=promql)
+    self.assertNotIn("rate(", promql)
+    self.assertNotIn("sum", promql)
+    self._assert_promql_ratio_run_and_interval_bindings(
+        ds, run_id="run_g", split_sep=") / ("
+    )
+
+  def test_per_chip_ratio_charts_require_both_numerator_and_denominator_specs(
+      self,
+  ):
+    only_decode = otel_dashboard.render_dashboard(
+        specs=(otel_registry.ROLLOUT_DECODE_TOKENS_TOTAL_SPEC,)
+    )
+    self.assertEqual(
+        [w["title"] for w in _xy_widgets(only_decode)],
+        ["tunix.worker.decode_tokens.total"],
+    )
+
+    decode_and_chips = otel_dashboard.render_dashboard(
+        specs=(
+            otel_registry.ROLLOUT_DECODE_TOKENS_TOTAL_SPEC,
+            otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC,
+        )
+    )
+    self.assertEqual(
+        [w["title"] for w in _xy_widgets(decode_and_chips)],
+        [
+            "tunix.cluster.allocated_chips",
+            "tunix.worker.decode_tokens.total",
+            "tunix.worker.decode_tokens.total (tok/s/chip)",
+        ],
+    )
 
   def test_rollout_requests_inflight_chart_stacks_by_phase(self):
     for run_id, expected_group_by in (
@@ -168,6 +412,87 @@ class OtelDashboardTest(absltest.TestCase):
     self.assertEqual(events_agg["crossSeriesReducer"], "REDUCE_SUM")
     self.assertEqual(events_agg["groupByFields"], ["metric.label.event"])
 
+  def test_traj_store_charts_render_expected_aggregations(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_ts"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+    for title, plot_type, aligner, reducer, group_by in (
+        (
+            "tunix.traj_store.caller_stall_sec (p50)",
+            "LINE",
+            "ALIGN_DELTA",
+            "REDUCE_PERCENTILE_50",
+            [
+                "metric.label.tunix_role",
+                "metric.label.backend",
+                "metric.label.op",
+            ],
+        ),
+        (
+            "tunix.traj_store.caller_stall_sec (p99)",
+            "LINE",
+            "ALIGN_DELTA",
+            "REDUCE_PERCENTILE_99",
+            [
+                "metric.label.tunix_role",
+                "metric.label.backend",
+                "metric.label.op",
+            ],
+        ),
+        (
+            "tunix.traj_store.write_sec (p50)",
+            "LINE",
+            "ALIGN_DELTA",
+            "REDUCE_PERCENTILE_50",
+            ["metric.label.backend"],
+        ),
+        (
+            "tunix.traj_store.write_sec (p99)",
+            "LINE",
+            "ALIGN_DELTA",
+            "REDUCE_PERCENTILE_99",
+            ["metric.label.backend"],
+        ),
+        (
+            "tunix.traj_store.queue_depth",
+            "LINE",
+            "ALIGN_MAX",
+            "REDUCE_MAX",
+            ["metric.label.backend"],
+        ),
+        (
+            "tunix.traj_store.lost_tasks_total",
+            "STACKED_BAR",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            ["metric.label.backend", "metric.label.reason"],
+        ),
+        (
+            "tunix.traj_store.tasks_written_total",
+            "LINE",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            ["metric.label.backend"],
+        ),
+        (
+            "tunix.traj_store.bytes_written_total",
+            "STACKED_AREA",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            ["metric.label.backend", "metric.label.record_type"],
+        ),
+    ):
+      with self.subTest(title=title):
+        widget = by_title[title]
+        self.assertEqual(
+            widget["xyChart"]["dataSets"][0]["plotType"], plot_type
+        )
+        agg = _queries(widget)[0]["aggregation"]
+        self.assertEqual(agg["perSeriesAligner"], aligner)
+        self.assertEqual(agg["crossSeriesReducer"], reducer)
+        self.assertEqual(agg["groupByFields"], group_by)
+
   def test_trainer_idle_charts_replace_starvation_histogram(self):
     for run_id, expected_group_by in (
         (None, [otel_dashboard.RUN_ID_LABEL, "metric.label.phase"]),
@@ -225,6 +550,27 @@ class OtelDashboardTest(absltest.TestCase):
     self.assertEqual(
         bytes_agg["groupByFields"],
         ["metric.label.mode", "metric.label.auto_h2d"],
+    )
+
+    breakdown_ds = by_title["tunix.perf.weight_sync.breakdown_sec (p50)"][
+        "xyChart"
+    ]["dataSets"][0]
+    self.assertEqual(breakdown_ds["plotType"], "LINE")
+    breakdown_agg = breakdown_ds["timeSeriesQuery"]["timeSeriesFilter"][
+        "aggregation"
+    ]
+    self.assertEqual(breakdown_agg["perSeriesAligner"], "ALIGN_DELTA")
+    self.assertEqual(
+        breakdown_agg["crossSeriesReducer"], "REDUCE_PERCENTILE_50"
+    )
+    self.assertEqual(
+        breakdown_agg["groupByFields"],
+        [
+            "metric.label.mode",
+            "metric.label.auto_h2d",
+            "metric.label.round_mode",
+            "metric.label.subphase",
+        ],
     )
 
   def test_orchestrator_charts_render_expected_aggregations(self):
@@ -310,7 +656,7 @@ class OtelDashboardTest(absltest.TestCase):
     self.assertEqual(
         log_titles,
         [
-            'tunix-dist-rl-events (all runs; filter labels."tunix.run_id"'
+            'tunix-rl-events (all runs; filter labels."tunix.run_id"'
             " in Logs Explorer)"
         ],
     )
@@ -355,15 +701,28 @@ class OtelDashboardTest(absltest.TestCase):
     )
     self.assertEqual(dashboard["labels"]["tunix_run_id"], "run_42")
     self.assertEqual(dashboard["dashboardFilters"], [])
+    expected_branches = 2 * len(_EXPECTED_PROMQL_RESOURCES)
     for widget in _xy_widgets(dashboard):
       for query in _queries(widget):
         self.assertIn(
             f'{otel_dashboard.RUN_ID_LABEL}="Run.42"', query["filter"]
         )
+        self.assertNotIn("${tunix_run_id}", query["filter"])
         self.assertNotIn(
             otel_dashboard.RUN_ID_LABEL,
             query["aggregation"].get("groupByFields", []),
         )
+      for promql in _promql_queries(widget):
+        self.assertEqual(
+            promql.count('tunix_run_id="Run.42"'), expected_branches, promql
+        )
+        self.assertEqual(
+            promql.count("[${__interval}]) or "),
+            2 * (len(_EXPECTED_PROMQL_RESOURCES) - 1),
+            promql,
+        )
+        self.assertNotIn("${tunix_run_id}", promql)
+        self.assertNotIn("by (tunix_run_id", promql)
     panels = [
         tile["widget"]["logsPanel"]
         for tile in dashboard["mosaicLayout"]["tiles"]
@@ -373,11 +732,40 @@ class OtelDashboardTest(absltest.TestCase):
         panels,
         [{
             "filter": (
-                'log_id("tunix-dist-rl-events") AND'
-                ' labels."tunix.run_id"="Run.42"'
+                'log_id("tunix-rl-events") AND labels."tunix.run_id"="Run.42"'
             )
         }],
     )
+
+  def test_shared_dashboard_binds_run_id_template_variable_on_every_chart(self):
+    dashboard = otel_dashboard.render_dashboard(display_name="d", run_id=None)
+    self.assertEqual(
+        dashboard["dashboardFilters"],
+        [{
+            "filterType": "METRIC_LABEL",
+            "labelKey": "tunix_run_id",
+            "templateVariable": "tunix_run_id",
+        }],
+    )
+    expected_branches = 2 * len(_EXPECTED_PROMQL_RESOURCES)
+    for widget in _xy_widgets(dashboard):
+      for query in _queries(widget):
+        self.assertTrue(
+            query["filter"].endswith(" AND ${tunix_run_id}"),
+            msg=query["filter"],
+        )
+      for promql in _promql_queries(widget):
+        self.assertEqual(
+            promql.count("${tunix_run_id}"), expected_branches, promql
+        )
+        self.assertEqual(
+            promql.count("[${__interval}])"), expected_branches, promql
+        )
+        self.assertEqual(
+            promql.count("[${__interval}]) or "),
+            2 * (len(_EXPECTED_PROMQL_RESOURCES) - 1),
+            promql,
+        )
 
   def test_ensure_dashboard_reuses_up_to_date_template(self):
     expected_rev = otel_dashboard.render_dashboard()["labels"][
@@ -394,7 +782,7 @@ class OtelDashboardTest(absltest.TestCase):
               {
                   "name": "projects/1/dashboards/unrelated-id",
                   "displayName": "Other dashboard",
-                  "labels": {"tunix": "dist_rl"},
+                  "labels": {"tunix": "rl"},
               },
               {
                   "name": "projects/1/dashboards/manual-same-name",
@@ -405,7 +793,7 @@ class OtelDashboardTest(absltest.TestCase):
                   "name": "projects/1/dashboards/shared-id",
                   "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
                   "labels": {
-                      "tunix": "dist_rl",
+                      "tunix": "rl",
                       otel_dashboard.DASHBOARD_REV_LABEL: expected_rev,
                   },
               },
@@ -439,7 +827,7 @@ class OtelDashboardTest(absltest.TestCase):
                     "name": "projects/1/dashboards/per-run-static",
                     "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
                     "labels": {
-                        "tunix": "dist_rl",
+                        "tunix": "rl",
                         "tunix_run_id": "run_old",
                         otel_dashboard.DASHBOARD_REV_LABEL: "111111111111",
                     },
@@ -449,7 +837,7 @@ class OtelDashboardTest(absltest.TestCase):
                     "displayName": otel_dashboard.DEFAULT_DISPLAY_NAME,
                     "etag": "etag-v1",
                     "labels": {
-                        "tunix": "dist_rl",
+                        "tunix": "rl",
                         otel_dashboard.DASHBOARD_REV_LABEL: "000000000000",
                     },
                 },
@@ -512,7 +900,11 @@ class OtelDashboardTest(absltest.TestCase):
     )
     self.assertEqual(
         captured_payload["dashboardFilters"],
-        [{"filterType": "METRIC_LABEL", "labelKey": "tunix_run_id"}],
+        [{
+            "filterType": "METRIC_LABEL",
+            "labelKey": "tunix_run_id",
+            "templateVariable": "tunix_run_id",
+        }],
     )
 
   def test_ensure_dashboard_fails_clearly_when_project_or_gcloud_missing(self):
@@ -546,6 +938,20 @@ class OtelDashboardTest(absltest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "quota exceeded"):
       otel_dashboard.ensure_dashboard(
           project="proj-a", run_cmd=stdout_only_error
+      )
+
+  def test_default_dashboard_renders_environment_section_above_event_logs(self):
+    dashboard = otel_dashboard.render_dashboard()
+    headers = [
+        tile["widget"]["text"]["content"]
+        for tile in dashboard["mosaicLayout"]["tiles"]
+        if "text" in tile["widget"]
+    ]
+    self.assertEqual(headers[-2:], ["### Environment", "### Event Logs"])
+    titles = [w["title"] for w in _xy_widgets(dashboard)]
+    for spec in otel_registry.specs_by_role()["env"]:
+      self.assertTrue(
+          any(t.startswith(spec.name) for t in titles), msg=spec.name
       )
 
 

@@ -547,6 +547,11 @@ class RouterReplayAssembler:
       raise ValueError("Latest turn already has env tokens attached.")
     self._turns[-1].env_token_len = env_len_int
 
+  def detach_env_tokens(self) -> None:
+    """Clears uncommitted `env_token_len` on the latest turn during rollback."""
+    if self._turns:
+      self._turns[-1].env_token_len = None
+
   def commit_untracked_turn(
       self,
       *,

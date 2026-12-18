@@ -194,6 +194,45 @@ async def wait_until(cond, timeout_s: float = 2.0) -> None:
     await asyncio.sleep(0.002)
 
 
+class IdlePollHandle(remote_lib.ActorHandle):
+  """A worker that gets no tasks; each poll blocks until `release` is set.
+
+  Once released, a poll raises `error` (the worker failed in transport), or
+  returns empty like a healthy idle worker when `error` is `None`.
+  """
+
+  def __init__(self, error: Optional[BaseException]):
+    self.error = error
+    self.release = asyncio.Event()
+    self.poll_calls = 0
+
+  def submit(self, method_name=None, *args, **kwargs):
+    raise NotImplementedError()
+
+  async def asubmit(self, method_name=None, *args, **kwargs):
+    raise NotImplementedError()
+
+  async def close(self) -> None:
+    pass
+
+  def sync_close(self) -> None:
+    pass
+
+  async def dispatch_task(
+      self, request_id=None, method_name=None, *args, **kwargs
+  ) -> str:
+    raise NotImplementedError()
+
+  async def poll_responses(self, timeout_s=50.0):
+    del timeout_s
+    self.poll_calls += 1
+    await self.release.wait()
+    await asyncio.sleep(0.002)
+    if self.error is not None:
+      raise self.error
+    return None
+
+
 def ft_session(actors, **kwargs) -> task_session.TaskSession:
   """Builds a fault-tolerant `TaskSession` that evicts into `unreachable`."""
   unreachable: list[remote_lib.ActorHandle] = kwargs.pop("unreachable")
@@ -1583,6 +1622,9 @@ class TaskSessionTest(parameterized.TestCase):
 
       async def poll_responses(self, timeout_s=50.0):
         del timeout_s
+        # Healthy while idle; crashes once it is working on a task.
+        while not self.dispatched_count:
+          await asyncio.sleep(0.005)
         await asyncio.sleep(0.005)
         raise ConnectionError(f"{self.name} crashed")
 
@@ -2731,7 +2773,8 @@ class TaskSessionTest(parameterized.TestCase):
         self.assertEmpty(unreachable)
 
         # 2. Cancelling the sole dispatching task clears `_retry_states[w1]` so
-        # no stale `outage_start` lingers, and stops the idle poller.
+        # no stale `outage_start` lingers. The poller keeps watching the idle
+        # but still live worker.
         w1.fail_all = True
         submit_c = asyncio.create_task(session.submit("c", "compute", "c"))
         await wait_until(lambda: w1.failed_dispatches >= 3)
@@ -2742,7 +2785,8 @@ class TaskSessionTest(parameterized.TestCase):
         with self.assertRaises(asyncio.CancelledError):
           await submit_c
         self.assertEmpty(session._retry_states)
-        self.assertNotIn(w1, session._poll_tasks)
+        self.assertIn(w1, session._poll_tasks)
+        self.assertEmpty(unreachable)
         self.assertEqual(session._in_flight, 0)
 
         # 3. Closing the session during a 10s backoff wakes `submit()` in <0.5s
@@ -2953,6 +2997,81 @@ class TaskSessionTest(parameterized.TestCase):
       self.assertEqual(res, [])
       self.assertTrue(session._response_queue.empty())
       await session.close()
+
+    asyncio.run(_run())
+
+  @parameterized.named_parameters(
+      ("transient", remote_lib.TransientTransportError("UNAVAILABLE")),
+      ("non_transient", ConnectionError("worker closed")),
+      ("transport_cancelled", asyncio.CancelledError()),
+  )
+  def test_idle_worker_death_is_detected_by_long_poll(self, error):
+    async def _run():
+      dead = IdlePollHandle(error)
+      dead.release.set()
+      healthy = BlipHandle(GatedEngine("ok"), quick_poll=True)
+      unreachable: list[remote_lib.ActorHandle] = []
+      async with ft_session(
+          [dead, healthy], unreachable=unreachable, poll_retry_budget_s=0.05
+      ) as session:
+        # No task was ever dispatched: only the idle long poll can notice.
+        self.assertEqual(await session.poll_completed(timeout_s=0.01), [])
+        await wait_until(lambda: unreachable)
+        self.assertEqual(unreachable, [dead])
+        self.assertNotIn(dead, session._poll_tasks)
+        self.assertIn(healthy, session._poll_tasks)
+        # The watched healthy worker still delivers dispatched work.
+        await session.submit("req_1", "compute", "a", preferred_actor=healthy)
+        results = []
+        while not results:
+          results = await session.poll_completed(timeout_s=1.0)
+        self.assertEqual(results, [("[ok] a", None)])
+        self.assertEqual(unreachable, [dead])
+
+    asyncio.run(_run())
+
+  @parameterized.named_parameters(
+      ("empty_poll", None),
+      ("transient", remote_lib.TransientTransportError("UNAVAILABLE")),
+      ("non_transient", ConnectionError("worker closed")),
+      ("transport_cancelled", asyncio.CancelledError()),
+  )
+  def test_idle_poller_stops_quietly_when_worker_leaves_live_actors(
+      self, error
+  ):
+    async def _run():
+      handle = IdlePollHandle(error)
+      live = [handle]
+      unreachable: list[remote_lib.ActorHandle] = []
+      # A zero budget evicts on the first transient error instead of retrying,
+      # so a poller that does not stop quietly shows up in `unreachable`.
+      async with ft_session(
+          live, unreachable=unreachable, poll_retry_budget_s=0.0
+      ) as session:
+        await session.poll_completed(timeout_s=0.01)
+        poll_task = session._poll_tasks[handle]
+        await wait_until(lambda: handle.poll_calls > 0)
+        # Later calls reuse the open poll instead of starting another.
+        await session.poll_completed(timeout_s=0.01)
+        self.assertIs(session._poll_tasks[handle], poll_task)
+        # E.g. scaled down, or evicted by another path; leaving the registry
+        # closes the worker's channel, which can fail its in-flight poll.
+        live.remove(handle)
+        handle.release.set()
+        await wait_until(lambda: handle not in session._poll_tasks)
+        # Leaving membership is not a failure of the worker.
+        self.assertEmpty(unreachable)
+
+    asyncio.run(_run())
+
+  def test_idle_workers_are_not_polled_without_eviction_callback(self):
+    async def _run():
+      handle = BlipHandle(GatedEngine("w"), quick_poll=True)
+      async with task_session.TaskSession([handle]) as session:
+        self.assertEqual(await session.poll_completed(timeout_s=0.01), [])
+        await asyncio.sleep(0.02)
+        self.assertEmpty(session._poll_tasks)
+        self.assertEqual(handle.poll_calls, 0)
 
     asyncio.run(_run())
 

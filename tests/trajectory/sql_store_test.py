@@ -4,7 +4,9 @@ from collections.abc import Iterator, Sequence
 from concurrent import futures
 import contextlib
 import datetime
+import json
 import logging
+import math
 import os
 import threading
 from typing import Any, ClassVar
@@ -22,6 +24,7 @@ from tunix.trajectory import schema_testing
 from tunix.trajectory import sql_store
 from tunix.trajectory import store
 from tunix.trajectory import store_testing
+from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 
@@ -38,10 +41,12 @@ class _TestAsyncSqlWriter(sql_store._AsyncSqlWriter):
       bulk_transaction_error: Exception | None = None,
       error_by_step_id: dict[int, Exception] | None = None,
       batch_mode: bool = False,
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ) -> None:
     super().__init__(
         engine=engine,
         max_cached_trajectories=max_cached_trajectories,
+        telemetry=telemetry,
     )
     self.bulk_transaction_error = bulk_transaction_error
     self.error_by_step_id: dict[int, Exception] = (
@@ -914,11 +919,37 @@ class SqlStoreWriterTest(parameterized.TestCase):
       (
           "disconnection_error",
           sa.exc.DisconnectionError("connection closed"),
+          True,
+      ),
+      (
+          "interface_error_connection_invalidated",
+          sa.exc.InterfaceError(
+              "connection already closed",
+              None,
+              Exception(),
+              connection_invalidated=True,
+          ),
+          True,
+      ),
+      (
+          "interface_error_not_invalidated",
+          sa.exc.InterfaceError(
+              "bad bind parameter",
+              None,
+              Exception(),
+              connection_invalidated=False,
+          ),
           False,
       ),
+      ("timeout_error", TimeoutError("socket timed out"), True),
       (
           "integrity_error",
           sa.exc.IntegrityError("duplicate key", None, Exception()),
+          False,
+      ),
+      (
+          "data_error",
+          sa.exc.DataError("invalid data", None, Exception()),
           False,
       ),
       (
@@ -926,16 +957,19 @@ class SqlStoreWriterTest(parameterized.TestCase):
           sa.exc.ProgrammingError("syntax error", None, Exception()),
           False,
       ),
+      (
+          "statement_error",
+          sa.exc.StatementError("bad bind", None, None, ValueError("bad")),
+          False,
+      ),
       ("value_error", ValueError("invalid payload"), False),
   )
-  def test_should_batch_on_error_with_exception_returns_expected_decision(
+  def test_is_retryable_error_with_exception_returns_expected_decision(
       self, error: Exception, expected: bool
   ) -> None:
     writer = self._create_writer()
 
-    is_batchable = writer._should_batch_on_error(error)
-
-    self.assertEqual(is_batchable, expected)
+    self.assertEqual(writer._is_retryable_error(error), expected)
 
   def test_enqueue_write_after_operational_error_batches_multi_row_upserts(
       self,
@@ -1470,7 +1504,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
     self.assertEqual(only_run["run_id"], "run_valid_batch")
     self.assertLen(self._fetch_steps(), 1)
 
-  def test_enqueue_write_in_batch_mode_on_bulk_operational_error_rolls_back_and_increases_wait(
+  def test_enqueue_write_in_batch_mode_on_bulk_operational_error_rolls_back_and_hands_off(
       self,
   ) -> None:
     writer = self._create_writer(
@@ -1481,7 +1515,12 @@ class SqlStoreWriterTest(parameterized.TestCase):
     )
     self.assertAlmostEqual(writer.batch_wait_s, 0.05)
 
-    with self.assertLogs(level=logging.ERROR) as captured_logs:
+    with (
+        mock.patch.object(
+            writer, "_on_batch_failed", wraps=writer._on_batch_failed
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR) as captured_logs,
+    ):
       with writer.hold_batch():
         writer.enqueue_write(
             run_id="run_contention",
@@ -1498,6 +1537,12 @@ class SqlStoreWriterTest(parameterized.TestCase):
     self.assertIn(
         "failed to process a write batch", "\n".join(captured_logs.output)
     )
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertEqual(
+        [t.step.step_id for t in failed_tasks if t.step is not None], [1, 2]
+    )
+    self.assertIsInstance(failed_exc, sa.exc.OperationalError)
     self.assertEqual(self.transaction_begins, 1)
     self.assertEmpty(self._fetch_runs())
     self.assertEmpty(self._fetch_trajectories())
@@ -1506,29 +1551,20 @@ class SqlStoreWriterTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       (
-          "non_batchable_replay_error_decays_wait",
+          "permanent_replay_error_decays_wait",
           sa.exc.IntegrityError("bulk integrity failure", None, Exception()),
           sa.exc.IntegrityError("poisoned step 2", None, Exception()),
-          0.04,
       ),
       (
-          "batchable_replay_error_steps_up_wait",
-          sa.exc.IntegrityError("bulk integrity failure", None, Exception()),
-          sa.exc.OperationalError("step 2 lock timeout", None, Exception()),
-          0.10,
-      ),
-      (
-          "non_sqlalchemy_bulk_error_replays_per_task",
+          "non_sqlalchemy_permanent_bulk_error_replays_per_task",
           TypeError("simulated bulk serialization error"),
           ValueError("poisoned step 2 value"),
-          0.04,
       ),
   )
-  def test_enqueue_write_in_batch_mode_on_non_batchable_bulk_error_replays_per_task(
+  def test_enqueue_write_in_batch_mode_on_permanent_bulk_error_replays_per_task(
       self,
       bulk_error: Exception,
       step_2_error: Exception,
-      expected_wait_s: float,
   ) -> None:
     writer = self._create_writer(
         bulk_transaction_error=bulk_error,
@@ -1537,7 +1573,12 @@ class SqlStoreWriterTest(parameterized.TestCase):
     )
     self.assertAlmostEqual(writer.batch_wait_s, 0.05)
 
-    with self.assertLogs(level=logging.WARNING) as captured_logs:
+    with (
+        mock.patch.object(
+            writer, "_on_batch_failed", wraps=writer._on_batch_failed
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.WARNING) as captured_logs,
+    ):
       with writer.hold_batch():
         writer.enqueue_write(
             run_id="run_fallback",
@@ -1561,9 +1602,66 @@ class SqlStoreWriterTest(parameterized.TestCase):
     )
     (replay_exc,) = self._find_error_exceptions(captured_logs.records)
     self.assertIsNone(replay_exc.__context__)
-    step_1, step_3 = self._fetch_steps()
-    self.assertEqual((step_1["step_id"], step_3["step_id"]), (1, 3))
-    self.assertAlmostEqual(writer.batch_wait_s, expected_wait_s)
+    mock_on_batch_failed.assert_not_called()
+    self.assertEqual(
+        tuple(step["step_id"] for step in self._fetch_steps()),
+        (1, 3),
+    )
+    self.assertAlmostEqual(writer.batch_wait_s, 0.04)
+
+  def test_enqueue_write_in_batch_mode_when_replay_hits_operational_error_hands_off_tail(
+      self,
+  ) -> None:
+    writer = self._create_writer(
+        bulk_transaction_error=sa.exc.IntegrityError(
+            "bulk integrity failure", None, Exception()
+        ),
+        error_by_step_id={
+            2: sa.exc.OperationalError("step 2 lock timeout", None, Exception())
+        },
+        batch_mode=True,
+    )
+    self.assertAlmostEqual(writer.batch_wait_s, 0.05)
+
+    with (
+        mock.patch.object(
+            writer, "_on_batch_failed", wraps=writer._on_batch_failed
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.WARNING) as captured_logs,
+    ):
+      with writer.hold_batch():
+        writer.enqueue_write(
+            run_id="run_fallback",
+            metadata=trajectory_testing.METADATA_2,
+            step=trajectory_testing.STEP_2_1,
+        )
+        writer.enqueue_write(
+            run_id="run_fallback",
+            metadata=trajectory_testing.METADATA_2,
+            step=trajectory_testing.STEP_2_2,
+        )
+        writer.enqueue_write(
+            run_id="run_fallback",
+            metadata=trajectory_testing.METADATA_2,
+            step=trajectory_testing.STEP_2_3,
+        )
+      writer.flush()
+
+    self.assertIn(
+        "falling back to per-task replay", "\n".join(captured_logs.output)
+    )
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertEqual(
+        tuple(t.step.step_id for t in failed_tasks if t.step is not None),
+        (2, 3),
+    )
+    self.assertIsInstance(failed_exc, sa.exc.OperationalError)
+    self.assertEqual(
+        tuple(step["step_id"] for step in self._fetch_steps()),
+        (1,),
+    )
+    self.assertAlmostEqual(writer.batch_wait_s, 0.10)
 
   def test_enqueue_write_with_nul_bytes_strips_nul_and_preserves_backslashes(
       self,
@@ -1593,6 +1691,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
         saved_step["payload"]["message"],
         "stdoutclean and " + r"literal\u0000text",
     )
+
 
 class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
   """Unit tests for SqlTrajectoryStore initialization and lifecycle behavior."""
@@ -2193,6 +2292,382 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(saved_meta.status, "SUCCEEDED")
     self.assertEqual(saved_meta.total_reward, 10.0)
 
+  def test_get_trajectories_strict_false_clips_at_corrupt_json_text_in_database(
+      self,
+  ) -> None:
+    store_inst = self._create_store(run_id="corrupt_json_sql_run")
+    meta = trajectory_lib.TunixTrajectoryMetadata(
+        trajectory_id="sql_corrupt_json_traj",
+        session_id="sess_sql_corrupt_json",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+        status="SUCCEEDED",
+        total_reward=10.0,
+    )
+    step_1 = trajectory_testing.make_step(step_id=1, message="sql step 1")
+    step_3 = trajectory_testing.make_step(step_id=3, message="sql step 3")
+    store_inst.add_step(step_1, meta)
+    store_inst.add_step(step_3, meta)
+    store_inst.flush()
+    with store_inst.engine.begin() as conn:
+      conn.execute(
+          sa.text(
+              "INSERT INTO steps"
+              " (run_id, trajectory_id, step_id, payload, created_at)"
+              " VALUES (:run_id, :trajectory_id, :step_id, :payload,"
+              " :created_at)"
+          ),
+          {
+              "run_id": "corrupt_json_sql_run",
+              "trajectory_id": "sql_corrupt_json_traj",
+              "step_id": 2,
+              "payload": '{"step_id": 2, "corrupt',
+              "created_at": datetime.datetime.now(datetime.timezone.utc),
+          },
+      )
+
+    with self.assertRaises(pydantic.ValidationError):
+      store_inst.get_trajectories(["sql_corrupt_json_traj"], strict=True)
+
+    traj = store_inst.get_trajectories(["sql_corrupt_json_traj"], strict=False)[
+        "sql_corrupt_json_traj"
+    ]
+    self.assertEqual([s.step_id for s in traj.steps], [0])
+    self.assertEqual([s.message for s in traj.steps], ["sql step 1"])
+    self.assertIsNone(traj.status)
+    self.assertIsNone(traj.total_reward)
+
+  def test_add_step_and_get_trajectories_single_pass_json_round_trip(
+      self,
+  ) -> None:
+    store_inst = self._create_store(run_id="single_pass_json_run")
+    meta = trajectory_testing.make_metadata(
+        trajectory_id="traj_single_pass",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+    )
+    step = trajectory_lib.Step(
+        step_id=1,
+        source=trajectory_lib.Source.AGENT,
+        message="stdout\x00clean and " + r"literal\u0000text",
+    )
+    serializer_calls: list[Any] = []
+    real_serialize = db_engine._serialize_json
+
+    def _recording_serializer(value: Any) -> str:
+      serializer_calls.append(value)
+      return real_serialize(value)
+
+    expected_step_raw = db_engine.RawJson(
+        step.model_dump_json(exclude_none=True)
+    )
+    with (
+        mock.patch.object(
+            store_inst._writer._engine.dialect,
+            "_json_serializer",
+            _recording_serializer,
+        ),
+        mock.patch.object(
+            trajectory_lib.Step,
+            "model_dump",
+            autospec=True,
+            wraps=trajectory_lib.Step.model_dump,
+        ) as mock_step_model_dump,
+    ):
+      store_inst.add_step(step, meta)
+      store_inst.flush()
+
+    mock_step_model_dump.assert_not_called()
+    self.assertIn(expected_step_raw, serializer_calls)
+    with store_inst.engine.connect() as conn:
+      raw_payload = conn.execute(
+          sa.select(sa.cast(schema.STEPS_TABLE.c.payload, sa.Text)).where(
+              schema.STEPS_TABLE.c.run_id == "single_pass_json_run",
+              schema.STEPS_TABLE.c.trajectory_id == "traj_single_pass",
+          )
+      ).scalar_one()
+    self.assertIsInstance(json.loads(raw_payload), dict)
+    self.assertNotIn("model_name", json.loads(raw_payload))
+
+    with (
+        mock.patch.object(
+            trajectory_lib.Step,
+            "model_validate",
+            autospec=True,
+            wraps=trajectory_lib.Step.model_validate,
+        ) as mock_model_validate,
+        mock.patch.object(
+            trajectory_lib.Step,
+            "model_validate_json",
+            autospec=True,
+            wraps=trajectory_lib.Step.model_validate_json,
+        ) as mock_model_validate_json,
+    ):
+      recovered = store_inst.get_trajectories(["traj_single_pass"])[
+          "traj_single_pass"
+      ]
+
+    mock_model_validate.assert_not_called()
+    mock_model_validate_json.assert_called_once()
+    self.assertEqual(
+        recovered.steps[0].message,
+        "stdoutclean and " + r"literal\u0000text",
+    )
+
+  def test_add_step_and_get_trajectories_preserve_nonfinite_floats(
+      self,
+  ) -> None:
+    store_inst = self._create_store(run_id="nonfinite_floats_run")
+    meta = trajectory_lib.TunixTrajectoryMetadata(
+        trajectory_id="traj_nonfinite",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+        total_reward=float("nan"),
+        gamma=float("inf"),
+        extra={
+            "nonfinite_metric": float("-inf"),
+            "nested": [1.5, float("nan")],
+            "finite": 1.25,
+        },
+    )
+    agent_step = trajectory_lib.TunixAgentStep(
+        step_id=0,
+        source=trajectory_lib.Source.AGENT,
+        message="assistant reply",
+        assistant_tokens=[1, 2, 3],
+        logprobs=[-0.5, float("-inf"), float("nan")],
+        metrics=trajectory_lib.Metrics(
+            logprobs=[-0.1, float("inf"), float("nan")],
+            extra={"metric_nan": float("nan")},
+        ),
+        extra={"step_inf": float("inf")},
+    )
+    env_step = trajectory_lib.TunixEnvStep(
+        step_id=1,
+        source=trajectory_lib.Source.USER,
+        message="env obs",
+        reward=float("nan"),
+    )
+
+    store_inst.add_step(agent_step, meta)
+    store_inst.add_step(env_step, meta)
+    store_inst.update_metrics(
+        "traj_nonfinite",
+        trajectory_lib.TrajectoryMetrics(
+            extra={"loss": float("nan"), "kl": float("-inf")}
+        ),
+    )
+    store_inst.flush()
+    store_inst.update_metrics(
+        "traj_nonfinite",
+        trajectory_lib.TrajectoryMetrics(
+            extra={"grad_norm": float("inf"), "kl": float("-inf"), "ok": 0.5}
+        ),
+    )
+    store_inst.flush()
+
+    # Verify stored JSON is strict RFC 8259 (no bare NaN/Infinity tokens),
+    # which PostgreSQL JSONB requires.
+    def _reject_non_rfc_constant(token: str) -> Any:
+      raise ValueError(f"Unexpected non-RFC JSON constant: {token}")
+
+    with store_inst.engine.connect() as conn:
+      raw_steps = conn.execute(
+          sa.select(sa.cast(schema.STEPS_TABLE.c.payload, sa.Text)).where(
+              schema.STEPS_TABLE.c.run_id == "nonfinite_floats_run",
+              schema.STEPS_TABLE.c.trajectory_id == "traj_nonfinite",
+          )
+      ).scalars().all()
+      raw_meta = conn.execute(
+          sa.select(
+              sa.cast(schema.TRAJECTORIES_TABLE.c.trajectory_metadata, sa.Text)
+          ).where(
+              schema.TRAJECTORIES_TABLE.c.run_id == "nonfinite_floats_run",
+              schema.TRAJECTORIES_TABLE.c.trajectory_id == "traj_nonfinite",
+          )
+      ).scalar_one()
+      raw_metrics = conn.execute(
+          sa.select(
+              sa.cast(schema.TRAJECTORY_METRICS_TABLE.c.payload, sa.Text)
+          ).where(
+              schema.TRAJECTORY_METRICS_TABLE.c.run_id
+              == "nonfinite_floats_run",
+              schema.TRAJECTORY_METRICS_TABLE.c.trajectory_id
+              == "traj_nonfinite",
+          )
+      ).scalar_one()
+
+    for raw_step in raw_steps:
+      json.loads(raw_step, parse_constant=_reject_non_rfc_constant)
+    json.loads(raw_meta, parse_constant=_reject_non_rfc_constant)
+    json.loads(raw_metrics, parse_constant=_reject_non_rfc_constant)
+
+    recovered_metrics = store_inst.get_trajectories_metrics(["traj_nonfinite"])[
+        "traj_nonfinite"
+    ]
+    self.assertEqual(
+        recovered_metrics.extra,
+        {"loss": None, "kl": None, "grad_norm": None, "ok": 0.5},
+    )
+
+    recovered = store_inst.get_trajectories(["traj_nonfinite"], strict=True)[
+        "traj_nonfinite"
+    ]
+    self.assertIsInstance(recovered, trajectory_lib.TunixTrajectory)
+    self.assertIsNotNone(recovered.total_reward)
+    self.assertTrue(math.isnan(recovered.total_reward))
+    self.assertEqual(recovered.gamma, float("inf"))
+    self.assertEqual(
+        recovered.extra,
+        {"nonfinite_metric": None, "nested": [1.5, None], "finite": 1.25},
+    )
+    self.assertEqual(len(recovered.steps), 2)
+    recovered_agent = recovered.steps[0]
+    self.assertIsInstance(recovered_agent, trajectory_lib.TunixAgentStep)
+    self.assertIsNotNone(recovered_agent.logprobs)
+    self.assertEqual(recovered_agent.logprobs[0], -0.5)
+    self.assertEqual(recovered_agent.logprobs[1], float("-inf"))
+    self.assertTrue(math.isnan(recovered_agent.logprobs[2]))
+    self.assertIsNotNone(recovered_agent.metrics)
+    self.assertIsNotNone(recovered_agent.metrics.logprobs)
+    self.assertEqual(recovered_agent.metrics.logprobs[0], -0.1)
+    self.assertEqual(recovered_agent.metrics.logprobs[1], float("inf"))
+    self.assertTrue(math.isnan(recovered_agent.metrics.logprobs[2]))
+    self.assertEqual(recovered_agent.metrics.extra, {"metric_nan": None})
+    self.assertEqual(recovered_agent.extra, {"step_inf": None})
+    recovered_env = recovered.steps[1]
+    self.assertIsInstance(recovered_env, trajectory_lib.TunixEnvStep)
+    self.assertIsNotNone(recovered_env.reward)
+    self.assertTrue(math.isnan(recovered_env.reward))
+
+    # In-memory `to_json_dict()` must sanitize non-finite floats in `extra`
+    # dicts to None (no raw Python NaN/Infinity leaked into `extra`).
+    in_memory_traj = meta.create_trajectory(steps=[agent_step, env_step])
+    dumped_dict = in_memory_traj.to_json_dict()
+    json.dumps(dumped_dict["extra"], allow_nan=False)
+    json.dumps(dumped_dict["steps"][0]["extra"], allow_nan=False)
+    json.dumps(dumped_dict["steps"][0]["metrics"]["extra"], allow_nan=False)
+    self.assertEqual(
+        dumped_dict["extra"],
+        {"nonfinite_metric": None, "nested": [1.5, None], "finite": 1.25},
+    )
+    self.assertEqual(dumped_dict["steps"][0]["extra"], {"step_inf": None})
+    self.assertEqual(
+        dumped_dict["steps"][0]["metrics"]["extra"], {"metric_nan": None}
+    )
+
+  def test_update_metadata_and_read_single_pass_json_round_trip_and_dedup(
+      self,
+  ) -> None:
+    store_inst = self._create_store(run_id="meta_single_pass_run")
+    meta = trajectory_lib.TrajectoryMetadata(
+        trajectory_id="traj_meta_single_pass",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+        notes="meta\x00clean and " + r"literal\u0000text",
+        status="RUNNING",
+        extra={"tag": "v1"},
+    )
+    executed_sql: list[str] = []
+
+    def _record_sql(
+        unused_conn: Any,
+        unused_cursor: Any,
+        statement: str,
+        *unused_args: Any,
+    ) -> None:
+      executed_sql.append(statement)
+
+    sa.event.listen(store_inst.engine, "before_cursor_execute", _record_sql)
+    serializer_calls: list[Any] = []
+    real_serialize = db_engine._serialize_json
+
+    def _recording_serializer(value: Any) -> str:
+      serializer_calls.append(value)
+      return real_serialize(value)
+
+    with mock.patch.object(
+        store_inst._writer._engine.dialect,
+        "_json_serializer",
+        _recording_serializer,
+    ):
+      store_inst.update_metadata(meta)
+      store_inst.flush()
+      store_inst.update_metadata(meta.model_copy(deep=True))
+      store_inst.flush()
+
+    self.assertTrue(
+        any(isinstance(arg, db_engine.RawJson) for arg in serializer_calls)
+    )
+    cached_entry = store_inst._writer._trajectories_by_run[
+        "meta_single_pass_run"
+    ]["traj_meta_single_pass"]
+    self.assertIsInstance(cached_entry, db_engine.RawJson)
+    trajectory_inserts = [
+        sql for sql in executed_sql if "INSERT INTO trajectories" in sql
+    ]
+    self.assertLen(trajectory_inserts, 1)
+
+    with (
+        mock.patch.object(
+            trajectory_lib.TrajectoryMetadata,
+            "model_validate",
+            autospec=True,
+            wraps=trajectory_lib.TrajectoryMetadata.model_validate,
+        ) as mock_model_validate,
+        mock.patch.object(
+            trajectory_lib.TrajectoryMetadata,
+            "model_validate_json",
+            autospec=True,
+            wraps=trajectory_lib.TrajectoryMetadata.model_validate_json,
+        ) as mock_model_validate_json,
+    ):
+      filtered_meta = store_inst.get_trajectories_metadata(
+          ["traj_meta_single_pass"]
+      )["traj_meta_single_pass"]
+      unfiltered_meta = store_inst.get_trajectories_metadata()[
+          "traj_meta_single_pass"
+      ]
+      trajectory = store_inst.get_trajectories(["traj_meta_single_pass"])[
+          "traj_meta_single_pass"
+      ]
+
+    mock_model_validate.assert_not_called()
+    self.assertEqual(mock_model_validate_json.call_count, 3)
+    expected_notes = "metaclean and " + r"literal\u0000text"
+    self.assertEqual(filtered_meta.notes, expected_notes)
+    self.assertEqual(unfiltered_meta.notes, expected_notes)
+    self.assertEqual(trajectory.notes, expected_notes)
+    self.assertEqual(trajectory.extra, {"tag": "v1"})
+
+  def test_get_trajectories_metrics_single_pass_json_reads(self) -> None:
+    store_inst = self._create_store(run_id="metrics_single_pass_run")
+    metrics_1 = trajectory_lib.TrajectoryMetrics(
+        extra={"score": 1.5, "passed": True}
+    )
+    metrics_2 = trajectory_lib.TrajectoryMetrics(extra={"score": 2.5})
+    store_inst.update_metrics("traj_m1", metrics_1)
+    store_inst.update_metrics("traj_m2", metrics_2)
+    store_inst.flush()
+
+    with (
+        mock.patch.object(
+            trajectory_lib.TrajectoryMetrics,
+            "model_validate",
+            autospec=True,
+            wraps=trajectory_lib.TrajectoryMetrics.model_validate,
+        ) as mock_model_validate,
+        mock.patch.object(
+            trajectory_lib.TrajectoryMetrics,
+            "model_validate_json",
+            autospec=True,
+            wraps=trajectory_lib.TrajectoryMetrics.model_validate_json,
+        ) as mock_model_validate_json,
+    ):
+      all_metrics = store_inst.get_trajectories_metrics()
+      filtered_metrics = store_inst.get_trajectories_metrics(["traj_m1"])
+
+    mock_model_validate.assert_not_called()
+    self.assertEqual(mock_model_validate_json.call_count, 3)
+    self.assertEqual(all_metrics, {"traj_m1": metrics_1, "traj_m2": metrics_2})
+    self.assertEqual(filtered_metrics, {"traj_m1": metrics_1})
+
   def test_reader_methods_isolate_trajectories_across_runs(self) -> None:
     store_run_1 = self._create_store(run_id="run_1")
     store_run_1.add_step(
@@ -2426,8 +2901,10 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
 
   @parameterized.named_parameters(
       (
-          "operational_error",
-          sa.exc.OperationalError("simulated lock timeout", None, Exception()),
+          "integrity_error_permanent",
+          sa.exc.IntegrityError(
+              "simulated constraint error", None, Exception()
+          ),
       ),
       (
           "statement_error",
@@ -2688,6 +3165,76 @@ class SqlTrajectoryStoreConfigTest(store_testing.TrajectoryStoreConfigTestCase):
         AssertionError, "step should not be deep copied"
     ):
       copy_store.add_step(step, trajectory_testing.METADATA_1)
+
+  def test_telemetry_records_caller_stalls_and_write_latency(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    sql_s = sql_store.SqlTrajectoryStore(
+        run_id="run_otel",
+        db_url="sqlite:///:memory:",
+        telemetry=telemetry,
+    )
+    self.addCleanup(sql_s.close)
+
+    sql_s.add_step(trajectory_testing.STEP_1_1, trajectory_testing.METADATA_1)
+    sql_s.update_metadata(trajectory_testing.METADATA_1)
+    sql_s.update_metrics(
+        trajectory_testing.TRAJECTORY_ID_1,
+        trajectory_lib.TrajectoryMetrics(extra={"score": 1.0}),
+    )
+    sql_s.flush()
+    sql_s.get_trajectories_metadata([trajectory_testing.TRAJECTORY_ID_1])
+    sql_s.get_trajectories([trajectory_testing.TRAJECTORY_ID_1])
+    sql_s.get_trajectories_metrics([trajectory_testing.TRAJECTORY_ID_1])
+    sql_s.close()
+
+    self.assertEqual(telemetry.caller_ops["enqueue"], 3)
+    self.assertEqual(telemetry.caller_ops["flush"], 1)
+    self.assertEqual(telemetry.caller_ops["read"], 3)
+    self.assertEqual(telemetry.caller_ops["close"], 1)
+    self.assertGreaterEqual(telemetry.write_count, 1)
+    self.assertEqual(telemetry.tasks_written, 3)
+    self.assertGreater(telemetry.bytes_written["step"], 0)
+    self.assertGreater(telemetry.bytes_written["metadata"], 0)
+    self.assertGreater(telemetry.bytes_written["metrics"], 0)
+
+  def test_telemetry_lost_tasks_counts_sql_batch_operational_error_once(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    engine = db_engine.create_trajectory_engine(
+        db_engine.EngineConfig(url="sqlite:///:memory:")
+    )
+    schema.METADATA.create_all(engine)
+    self.addCleanup(engine.dispose)
+    writer = _TestAsyncSqlWriter(
+        engine=engine,
+        batch_mode=True,
+        telemetry=telemetry,
+    )
+    self.addCleanup(writer.close)
+
+    err = sa.exc.OperationalError("INSERT", {}, Exception("database is locked"))
+    with mock.patch.object(engine, "begin", side_effect=err):
+      with writer.hold_batch():
+        writer.enqueue_write(
+            run_id="r1",
+            metadata=trajectory_testing.METADATA_1,
+            step=trajectory_testing.STEP_1_1,
+        )
+        writer.enqueue_write(
+            run_id="r1",
+            metadata=trajectory_testing.METADATA_1,
+            step=trajectory_testing.make_step(step_id=2),
+        )
+        writer.enqueue_metrics_write(
+            run_id="r1",
+            trajectory_id=trajectory_testing.TRAJECTORY_ID_1,
+            metrics=trajectory_lib.TrajectoryMetrics(extra={"score": 1.0}),
+        )
+      writer.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 3)
+    self.assertEqual(telemetry.tasks_written, 0)
 
 
 if __name__ == "__main__":

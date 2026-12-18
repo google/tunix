@@ -49,7 +49,7 @@ jobs:
           - rl
           - sft_and_distill
           - models
-          - dist_rl
+          - rl_distributed
           - experimental
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -95,7 +95,7 @@ jobs:
       - name: Install the tunix wheel and remove ./tunix (wheel-only mode)
         if: ${{ inputs.wheel_only }}
         env:
-          COMPILE_PROTOS: ${{ matrix.shard == 'dist_rl' || matrix.shard == 'experimental' }}
+          COMPILE_PROTOS: ${{ matrix.shard == 'rl_distributed' || matrix.shard == 'experimental' }}
         run: |
           python -m pip install -q uv
           WHEEL=$(ls -1 ./google_tunix-*.whl | head -n1)
@@ -179,8 +179,8 @@ jobs:
           # tests/rl/weight_sync/, tests/rl/rollout/, tests/rl/infra/queue/,
           # tests/rl/infra/worker/, tests/rl/infra/orchestrator/,
           # tests/rl/distillation/, tests/rl/rl_program_test.py, and
-          # tests/rl/rl_program_opd_test.py run in the dist_rl shard; the second
-          # command runs the RL tests that share those directories.
+          # tests/rl/rl_program_opd_test.py run in the rl_distributed shard; the
+          # second command runs the RL tests that share those directories.
           python -m pytest tests/rl/ -n auto --dist loadscope -v --tb=short -k "not test_grpo_with_lora_model" --ignore=tests/rl/agentic --ignore=tests/rl/rl_cluster_test.py --ignore=tests/rl/common --ignore=tests/rl/train --ignore=tests/rl/weight_sync --ignore=tests/rl/rollout --ignore=tests/rl/infra/queue --ignore=tests/rl/infra/worker --ignore=tests/rl/infra/orchestrator --ignore=tests/rl/distillation --ignore=tests/rl/rl_program_test.py --ignore=tests/rl/rl_program_opd_test.py
           python -m pytest tests/rl/common/train_common_test.py tests/rl/common/packing_test.py tests/rl/rollout/mock_rollout_test.py tests/rl/rollout/trajectory_collect_engine_test.py tests/rl/infra/queue/group_queue_manager_test.py tests/rl/infra/orchestrator/sub_batch_checkpoint_test.py -n auto --dist loadscope -v --tb=short
           XLA_FLAGS="--xla_force_host_platform_device_count=8" python -m pytest tests/rl/common/sharded_logps_head_test.py -n 2 --dist load -v --tb=short
@@ -198,15 +198,17 @@ jobs:
           python -m pytest tests/models/paged_attention_test.py -n 2 --dist load -v --tb=short
 
       - name: Compile gRPC Protobuf definitions
-        if: ${{ !inputs.wheel_only && (matrix.shard == 'dist_rl' || matrix.shard == 'experimental') }}
+        if: ${{ !inputs.wheel_only && (matrix.shard == 'rl_distributed' || matrix.shard == 'experimental') }}
         run: |
           find tunix/deployment -name "*.proto" -exec \
             python -m grpc_tools.protoc -I. --python_out=. --grpc_python_out=. {} +
 
-      - name: Run dist_rl tests
-        if: ${{ matrix.shard == 'dist_rl' }}
+      - name: Run rl_distributed tests
+        if: ${{ matrix.shard == 'rl_distributed' }}
         run: |
           # TODO(tunix-dev): add back raiden tests after tpu_sync lib is ready.
+          # tests/tests/shim_test.py runs here with the distributed-RL modules
+          # that its remaining shims alias.
           python -m pytest tests/rl/common/ tests/rl/train/ tests/rl/weight_sync/ tests/rl/rollout/ tests/rl/infra/queue/ tests/rl/infra/worker/ tests/rl/infra/orchestrator/ tests/rl/distillation/ tests/rl/rl_program_test.py tests/rl/rl_program_opd_test.py tests/deployment/ tests/tests/shim_test.py tests/trajectory/ tests/tests/rl/ tests/benchmarks/ tests/examples/rl/ tests/recipes/ -n auto --dist loadscope -v --tb=short \
             --ignore-glob='*/raiden_*.py' \
             --ignore=tests/examples/rl/frozenlake/v1/frozenlake_gpu_test.py \
@@ -218,6 +220,7 @@ jobs:
             --ignore=tests/rl/infra/queue/group_queue_manager_test.py \
             --ignore=tests/rl/infra/orchestrator/sub_batch_checkpoint_test.py \
             --ignore=tests/rl/rollout/openai_renderer_vllm_test.py \
+            --ignore=tests/rl/rollout/openai_server_sdk_test.py \
             --ignore=tests/rl/rollout/vllm_sampler_test.py \
             --ignore=tests/rl/infra/worker/vllm_otel_integration_test.py \
             --ignore=tests/rl/weight_sync/weight_sync_test.py
@@ -298,7 +301,7 @@ jobs:
 
       - name: Run vllm rollout experimental tests
         run: |
-          python3 -m pytest tests/rl/rollout/openai_renderer_vllm_test.py tests/rl/rollout/vllm_sampler_test.py tests/rl/infra/worker/vllm_otel_integration_test.py -v --tb=short
+          python3 -m pytest tests/rl/rollout/openai_renderer_vllm_test.py tests/rl/rollout/openai_server_sdk_test.py tests/rl/rollout/vllm_sampler_test.py tests/rl/infra/worker/vllm_otel_integration_test.py -v --tb=short
 
       - name: Run vllm sampler and rl_cluster unit tests
         run: |

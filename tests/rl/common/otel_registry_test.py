@@ -81,9 +81,16 @@ class OtelRegistryTest(absltest.TestCase):
             unit="1",
             description="Rollout.",
         ),
+        otel_registry.InstrumentSpec(
+            name="tunix.cluster.x",
+            kind="gauge",
+            role="cluster",
+            unit="{chip}",
+            description="Cluster.",
+        ),
     )
     grouped = otel_registry.specs_by_role(specs)
-    self.assertEqual(list(grouped), ["rollout", "trainer"])
+    self.assertEqual(list(grouped), ["cluster", "rollout", "trainer"])
 
   def test_dashboard_url_formats_filtered_and_unfiltered_links(self):
     self.assertEqual(
@@ -97,6 +104,7 @@ class OtelRegistryTest(absltest.TestCase):
         ),
         "https://console.cloud.google.com/monitoring/dashboards/builder/dash-1"
         ";filters=type:mlabel,key:tunix_run_id,val:r%5C%2Ca%5C%2Bb"
+        ",var:tunix_run_id"
         "?project=proj-1",
     )
 
@@ -276,6 +284,37 @@ class OtelRegistryTest(absltest.TestCase):
         bytes_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
     )
 
+    self.assertEqual(otel_registry.WEIGHT_SYNC_ROUND_MODES, ("full", "delta"))
+    self.assertEqual(
+        otel_registry.WEIGHT_SYNC_BREAKDOWN_STAGES,
+        (
+            "d2h",
+            "h2h_recv_span",
+            "h2d_active",
+            "h2d_span",
+            "h2d_work",
+            "h2d_tail",
+            "delta_validate",
+            "delta_apply",
+            "delta_h2d",
+        ),
+    )
+    breakdown_spec = otel_registry.WEIGHT_SYNC_BREAKDOWN_SEC_SPEC
+    self.assertEqual(
+        breakdown_spec.name, "tunix.perf.weight_sync.breakdown_sec"
+    )
+    self.assertEqual(breakdown_spec.kind, "histogram")
+    self.assertEqual(breakdown_spec.role, "weight_sync")
+    self.assertEqual(breakdown_spec.unit, "s")
+    self.assertEqual(
+        breakdown_spec.group_by, ("mode", "auto_h2d", "round_mode", "subphase")
+    )
+    self.assertEqual(breakdown_spec.plot_type, "LINE")
+    self.assertEqual(
+        breakdown_spec.effective_aggregations,
+        (("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),),
+    )
+
   def test_orchestrator_specs_contracts(self):
     self.assertEqual(otel_registry.ORCHESTRATOR_MODES, ("train", "eval"))
     self.assertEqual(
@@ -328,6 +367,126 @@ class OtelRegistryTest(absltest.TestCase):
     )
     self.assertEqual(
         specs["tunix.orchestrator.queue.groups"].plot_type, "STACKED_AREA"
+    )
+
+  def test_traj_store_specs_contracts(self):
+    self.assertEqual(otel_registry.TRAJ_STORE_BACKENDS, ("file", "sql"))
+    self.assertEqual(
+        otel_registry.TRAJ_STORE_CALLER_OPS,
+        ("enqueue", "flush", "read", "close"),
+    )
+    self.assertEqual(
+        otel_registry.TRAJ_STORE_LOST_REASONS,
+        ("queue_full", "write_error", "close_timeout"),
+    )
+    self.assertEqual(
+        otel_registry.TRAJ_STORE_RECORD_TYPES,
+        ("step", "metadata", "metrics"),
+    )
+
+    caller = otel_registry.TRAJ_STORE_CALLER_STALL_SEC_SPEC
+    self.assertEqual(caller.name, "tunix.traj_store.caller_stall_sec")
+    self.assertEqual(caller.role, "traj_store")
+    self.assertEqual(caller.kind, "histogram")
+    self.assertEqual(caller.unit, "s")
+    self.assertEqual(caller.group_by, ("tunix_role", "backend", "op"))
+    self.assertEqual(
+        caller.effective_aggregations,
+        (
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+
+    write = otel_registry.TRAJ_STORE_WRITE_SEC_SPEC
+    self.assertEqual(write.name, "tunix.traj_store.write_sec")
+    self.assertEqual(write.role, "traj_store")
+    self.assertEqual(write.kind, "histogram")
+    self.assertEqual(write.unit, "s")
+    self.assertEqual(write.group_by, ("backend",))
+    self.assertEqual(
+        write.effective_aggregations,
+        (
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+
+    queue_depth = otel_registry.TRAJ_STORE_QUEUE_DEPTH_SPEC
+    self.assertEqual(queue_depth.name, "tunix.traj_store.queue_depth")
+    self.assertEqual(queue_depth.role, "traj_store")
+    self.assertEqual(queue_depth.kind, "gauge")
+    self.assertEqual(queue_depth.group_by, ("backend",))
+    self.assertEqual(
+        queue_depth.effective_aggregations, (("ALIGN_MAX", "REDUCE_MAX"),)
+    )
+
+    lost = otel_registry.TRAJ_STORE_LOST_TASKS_TOTAL_SPEC
+    self.assertEqual(lost.name, "tunix.traj_store.lost_tasks_total")
+    self.assertEqual(lost.role, "traj_store")
+    self.assertEqual(lost.kind, "counter")
+    self.assertEqual(lost.group_by, ("backend", "reason"))
+    self.assertEqual(lost.plot_type, "STACKED_BAR")
+    self.assertEqual(
+        lost.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
+    tasks_written = otel_registry.TRAJ_STORE_TASKS_WRITTEN_TOTAL_SPEC
+    self.assertEqual(tasks_written.name, "tunix.traj_store.tasks_written_total")
+    self.assertEqual(tasks_written.role, "traj_store")
+    self.assertEqual(tasks_written.kind, "counter")
+    self.assertEqual(tasks_written.unit, "{task}")
+    self.assertEqual(tasks_written.group_by, ("backend",))
+    self.assertEqual(
+        tasks_written.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
+    bytes_written = otel_registry.TRAJ_STORE_BYTES_WRITTEN_TOTAL_SPEC
+    self.assertEqual(bytes_written.name, "tunix.traj_store.bytes_written_total")
+    self.assertEqual(bytes_written.role, "traj_store")
+    self.assertEqual(bytes_written.kind, "counter")
+    self.assertEqual(bytes_written.unit, "By")
+    self.assertEqual(bytes_written.group_by, ("backend", "record_type"))
+    self.assertEqual(bytes_written.plot_type, "STACKED_AREA")
+    self.assertEqual(
+        bytes_written.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
+  def test_env_specs_registered_under_environment_role(self):
+    self.assertEqual(otel_registry.role_title("env"), "Environment")
+    self.assertEqual(list(otel_registry.ROLE_TITLES)[-1], "env")
+    env_specs = otel_registry.specs_by_role()["env"]
+    self.assertEqual(
+        [s.name for s in env_specs],
+        [
+            "tunix.env.acquire_sec",
+            "tunix.env.acquires.total",
+            "tunix.env.warmpool.replicas",
+            "tunix.env.active_leases",
+            "tunix.env.premature_ends.total",
+        ],
+    )
+    self.assertEqual(
+        otel_registry.ENV_ACQUIRE_SEC_SPEC.effective_aggregations,
+        (
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
+    )
+    self.assertEqual(
+        otel_registry.ENV_ACQUIRES_TOTAL_SPEC.plot_type, "STACKED_AREA"
+    )
+    self.assertEqual(
+        otel_registry.ENV_WARMPOOL_REPLICAS_SPEC.effective_aggregations,
+        (("ALIGN_MEAN", "REDUCE_MEAN"),),
+    )
+    self.assertEqual(
+        otel_registry.ENV_ACTIVE_LEASES_SPEC.effective_aggregations,
+        (("ALIGN_MEAN", "REDUCE_SUM"),),
+    )
+    self.assertEqual(
+        otel_registry.ENV_PREMATURE_ENDS_TOTAL_SPEC.plot_type,
+        "STACKED_BAR",
     )
 
 

@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from unittest import mock
+
 from absl.testing import absltest
 from tunix.deployment.launch import resolve_config
 from tunix.experimental.torchtitan import config_validation
@@ -81,6 +83,16 @@ class ConfigValidationTest(absltest.TestCase):
           *self.base_overrides,
           "rl_training_config.max_seq_tokens_per_device=1024",
       ])
+      config_validation.validate_torchtitan_config(hp)
+
+  def test_reject_skip_step_on_nan(self):
+    hp = resolve_config.initialize([
+        *self.base_overrides,
+        "rl_training_config.skip_step_on_nan=true",
+    ])
+    with self.assertRaisesRegex(
+        ValueError, r"TorchTitan trainer.*skip_step_on_nan"
+    ):
       config_validation.validate_torchtitan_config(hp)
 
   def test_reject_non_divisible_micro_batch_size(self):
@@ -154,20 +166,37 @@ class ConfigValidationTest(absltest.TestCase):
         ])
         config_validation.validate_torchtitan_config(hp)
 
-  def test_reject_non_empty_remat_config(self):
-    hp_valid = resolve_config.initialize([
-        *self.base_overrides,
-        "actor_model_config.remat_config=none",
-    ])
-    config_validation.validate_torchtitan_config(hp_valid)
-
-    for unsupported_remat in ("decoder", "block"):
-      with self.assertRaisesRegex(ValueError, "remat_config"):
-        hp = resolve_config.initialize([
+  def test_remat_config_validation(self):
+    for valid_remat in ("none", "NONE", "decoder", "DECODER"):
+      with self.subTest(remat_config=valid_remat):
+        hp_valid = resolve_config.initialize([
             *self.base_overrides,
-            f"actor_model_config.remat_config={unsupported_remat}",
+            f"actor_model_config.remat_config={valid_remat}",
         ])
-        config_validation.validate_torchtitan_config(hp)
+        config_validation.validate_torchtitan_config(hp_valid)
+
+    for mapped_remat in ("", None):
+      with self.subTest(remat_config=mapped_remat):
+        hp_mapped = resolve_config.initialize(self.base_overrides)
+        orig_config_mapping = hp_mapped.config_mapping
+        actor_cfg = dict(orig_config_mapping("actor_model_config"))
+        actor_cfg["remat_config"] = mapped_remat
+        with mock.patch.object(
+            hp_mapped,
+            "config_mapping",
+            autospec=True,
+            side_effect=lambda key, cfg=actor_cfg, orig=orig_config_mapping: (
+                cfg if key == "actor_model_config" else orig(key)
+            ),
+        ):
+          config_validation.validate_torchtitan_config(hp_mapped)
+
+    hp_invalid = resolve_config.initialize([
+        *self.base_overrides,
+        "actor_model_config.remat_config=block",
+    ])
+    with self.assertRaisesRegex(ValueError, "remat_config"):
+      config_validation.validate_torchtitan_config(hp_invalid)
 
   def test_optimizer_validation(self):
     with self.assertRaisesRegex(
@@ -244,28 +273,74 @@ class ConfigValidationTest(absltest.TestCase):
       ])
       config_validation.validate_torchtitan_config(hp)
 
-  def test_reject_fused_agreement_in_loss(self):
-    with self.assertRaisesRegex(
-        ValueError, "fused in-loss sampler-trainer agreement"
-    ):
-      hp = resolve_config.initialize([
-          *self.base_overrides,
-          "agentic_grpo_config.num_iterations=1",
-          "batch_size=4",
-          "rl_training_config.mini_batch_size=4",
-      ])
-      config_validation.validate_torchtitan_config(hp)
+  def test_fused_agreement_in_loss_passes(self):
+    hp = resolve_config.initialize([
+        *self.base_overrides,
+        "agentic_grpo_config.num_iterations=1",
+        "batch_size=4",
+        "rl_training_config.mini_batch_size=4",
+    ])
+    config_validation.validate_torchtitan_config(hp)
 
-  def test_reject_flash_attention_lora_freeze_router_and_invalid_optimizer_value(
+  def test_flash_attention_validation(self):
+    hp_unset = resolve_config.initialize([
+        *self.base_overrides,
+        "actor_model_config.use_flash_attention=true",
+    ])
+    config_validation.validate_torchtitan_config(hp_unset)
+
+    for block_size in (256, 1024):
+      with self.subTest(flash_attention_block_size=block_size):
+        hp_valid = resolve_config.initialize([
+            *self.base_overrides,
+            "actor_model_config.use_flash_attention=true",
+            f"actor_model_config.flash_attention_block_size={block_size}",
+        ])
+        config_validation.validate_torchtitan_config(hp_valid)
+
+    for invalid_block_size in (0, -128, 100):
+      with self.subTest(flash_attention_block_size=invalid_block_size):
+        hp_invalid = resolve_config.initialize([
+            *self.base_overrides,
+            "actor_model_config.use_flash_attention=true",
+            (
+                "actor_model_config.flash_attention_block_size="
+                f"{invalid_block_size}"
+            ),
+        ])
+        with self.assertRaisesRegex(ValueError, "flash_attention_block_size"):
+          config_validation.validate_torchtitan_config(hp_invalid)
+
+    hp_mock = resolve_config.initialize([
+        *self.base_overrides,
+        "actor_model_config.use_flash_attention=true",
+    ])
+    orig_config_mapping = hp_mock.config_mapping
+    for use_flash, bad_block, err_re in (
+        (True, True, "flash_attention_block_size"),
+        (True, 128.0, "flash_attention_block_size"),
+        (False, 100, "flash_attention_block_size"),
+        (False, "abc", "flash_attention_block_size"),
+        ("false", None, "use_flash_attention"),
+    ):
+      with self.subTest(use_flash=use_flash, bad_block=bad_block):
+        actor_cfg_override = dict(orig_config_mapping("actor_model_config"))
+        actor_cfg_override["use_flash_attention"] = use_flash
+        actor_cfg_override["flash_attention_block_size"] = bad_block
+        with mock.patch.object(
+            hp_mock,
+            "config_mapping",
+            autospec=True,
+            side_effect=lambda key, ov=actor_cfg_override: (
+                ov if key == "actor_model_config" else orig_config_mapping(key)
+            ),
+        ):
+          with self.assertRaisesRegex(ValueError, err_re):
+            config_validation.validate_torchtitan_config(hp_mock)
+
+  def test_reject_lora_freeze_router_and_invalid_optimizer_value(
       self,
   ):
-    with self.assertRaisesRegex(ValueError, "use_flash_attention"):
-      hp = resolve_config.initialize([
-          *self.base_overrides,
-          "actor_model_config.use_flash_attention=true",
-      ])
-      config_validation.validate_torchtitan_config(hp)
-
     with self.assertRaisesRegex(ValueError, "lora_config"):
       hp = resolve_config.initialize([
           *self.base_overrides,
@@ -356,13 +431,34 @@ class ConfigValidationTest(absltest.TestCase):
         [
             "agentic_grpo_config.kl_loss_mode=kl",
         ],
+        [
+            "agentic_grpo_config.sampler_is=token",
+            "agentic_grpo_config.sampler_is_threshold=2.0",
+        ],
+        [
+            "agentic_grpo_config.sampler_is=token",
+            "agentic_grpo_config.sampler_is_threshold=null",
+        ],
     ):
       hp = resolve_config.initialize([*self.base_overrides, *overrides])
       config_validation.validate_torchtitan_config(hp)
 
   def test_reject_unsupported_grpo_loss_options(self):
     cases = (
-        ("agentic_grpo_config.sampler_is=token", "sampler_is"),
+        ("agentic_grpo_config.sampler_is=sequence", "sampler_is"),
+        ("agentic_grpo_config.sampler_is_threshold=0", "sampler_is_threshold"),
+        (
+            "agentic_grpo_config.sampler_is_threshold=-1.0",
+            "sampler_is_threshold",
+        ),
+        (
+            "agentic_grpo_config.sampler_is_threshold=nan",
+            "sampler_is_threshold",
+        ),
+        (
+            "agentic_grpo_config.sampler_is_threshold=inf",
+            "sampler_is_threshold",
+        ),
         ("agentic_grpo_config.sampler_rs=geometric", "sampler_rs"),
         ("agentic_grpo_config.sampler_rs_min=0.5", "sampler_rs"),
         ("agentic_grpo_config.sampler_rs_max=2.0", "sampler_rs"),
@@ -384,6 +480,61 @@ class ConfigValidationTest(absltest.TestCase):
             ValueError, rf"TorchTitan trainer.*{expected_key}"
         ):
           config_validation.validate_torchtitan_config(hp)
+
+  def test_reject_unsupported_actor_model_kwargs(self):
+    for override in (
+        "actor_model_config.kwargs.mesh_context=2",
+        "actor_model_config.kwargs.mesh_context=1",
+        "actor_model_config.kwargs.attention=flash",
+        "actor_model_config.kwargs.warmup_steps_fraction=0.1",
+    ):
+      with self.subTest(override=override):
+        hp = resolve_config.initialize([*self.base_overrides, override])
+        with self.assertRaisesRegex(
+            ValueError, r"TorchTitan trainer.*actor_model_config\.kwargs"
+        ):
+          config_validation.validate_torchtitan_config(hp)
+
+    hp_cleared = resolve_config.initialize([
+        *self.base_overrides,
+        "actor_model_config.kwargs.mesh_context=null",
+    ])
+    config_validation.validate_torchtitan_config(hp_cleared)
+
+    hp_null = resolve_config.initialize(self.base_overrides)
+    orig_config_mapping = hp_null.config_mapping
+    actor_cfg_null = dict(orig_config_mapping("actor_model_config"))
+    actor_cfg_null["kwargs"] = None
+    with mock.patch.object(
+        hp_null,
+        "config_mapping",
+        autospec=True,
+        side_effect=lambda key: (
+            actor_cfg_null
+            if key == "actor_model_config"
+            else orig_config_mapping(key)
+        ),
+    ):
+      config_validation.validate_torchtitan_config(hp_null)
+
+    hp_invalid_type = resolve_config.initialize(self.base_overrides)
+    orig_invalid_mapping = hp_invalid_type.config_mapping
+    actor_cfg_invalid = dict(orig_invalid_mapping("actor_model_config"))
+    actor_cfg_invalid["kwargs"] = "bad"
+    with mock.patch.object(
+        hp_invalid_type,
+        "config_mapping",
+        autospec=True,
+        side_effect=lambda key: (
+            actor_cfg_invalid
+            if key == "actor_model_config"
+            else orig_invalid_mapping(key)
+        ),
+    ):
+      with self.assertRaisesRegex(
+          ValueError, r"TorchTitan trainer.*actor_model_config\.kwargs"
+      ):
+        config_validation.validate_torchtitan_config(hp_invalid_type)
 
 
 if __name__ == "__main__":

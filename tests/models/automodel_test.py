@@ -1159,7 +1159,7 @@ class AutoModelTest(parameterized.TestCase):
     self.assertEqual(args[2].flash_attention_block_size, 256)
     self.assertEqual(kwargs["dtype"], jax.numpy.float32)
 
-    # Bare `model_name` (`dist_rl` nodes) and `ConfigId` resolve the model
+    # Bare `model_name` (distributed RL nodes) and `ConfigId` resolve the model
     # name and defer `hf_variant` to checkpoint-key inference.
     for selector, expected_name in (
         ("Qwen3.5-0.8B", "qwen3.5-0.8b"),

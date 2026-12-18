@@ -28,11 +28,15 @@ Supported allocation policies:
 
 * ``COMPACT``: pack meshes into the smallest fitting remaining coord region.
 * ``PERFORMANCE``: prefer more cubical supported extracted shapes.
+
+`create_mesh` and `create_host_local_mesh` can also lay single-row host-scale
+chip faces out along a closed one-hop ICI ring (see `order_devices_ici_ring`).
 """
 
 import collections
 import dataclasses
-from typing import Any, Literal, Sequence, overload
+import math
+from typing import Any, Literal, Sequence, get_args, overload
 
 from absl import logging
 import jax
@@ -40,6 +44,9 @@ import numpy as np
 from tunix.utils import topology
 
 MeshRequirement = tuple[str, int]
+# How `create_mesh` lays devices out on the mesh; see its docstring.
+DeviceOrder = Literal["preserve", "auto", "ici_ring"]
+_DEVICE_ORDERS: tuple[str, ...] = get_args(DeviceOrder)
 _COMPACT_ALLOCATION_POLICY = "COMPACT"
 _PERFORMANCE_ALLOCATION_POLICY = "PERFORMANCE"
 _SUPPORTED_ALLOCATION_POLICIES = {
@@ -52,7 +59,9 @@ def create_mesh(
     axis_shapes: tuple[int, ...],
     axis_names: tuple[str, ...],
     devices: Sequence[Any] | None = None,
-):
+    *,
+    device_order: DeviceOrder = "preserve",
+) -> jax.sharding.Mesh:
   """Builds a JAX mesh from parsed axis metadata.
 
   Args:
@@ -60,13 +69,26 @@ def create_mesh(
     axis_names: Mesh axis names such as ``("data", "model")``.
     devices: Optional explicit device assignment. When omitted, Tunix uses the
       default JAX device set.
+    device_order: How the devices are laid out. * ``"preserve"`` (default):
+      ``devices`` are reshaped in the given order; without ``devices`` this is
+      ``jax.make_mesh``. * ``"auto"``: ``jax.make_mesh`` over ``devices``. For
+      single-row meshes, if ``jax.make_mesh`` fails or does not form a closed
+      1-hop chip ring (e.g. a dual-core v5p 2x2x1 tray), falls back to
+      ``"ici_ring"`` when the devices form a supported host-scale chip face
+      (up to 2x2); otherwise keeps ``jax.make_mesh`` or a plain reshape.
+      Without ``devices`` this is ``jax.make_mesh``. * ``"ici_ring"``: orders
+      a single-row host-scale chip face (1x1, 1x2, 2x1, or 2x2) along a closed
+      1-hop ICI ring (`order_devices_ici_ring`). Without ``devices``, the
+      devices are allocated from ``jax.devices()``.
 
   Returns:
     A ``jax.sharding.Mesh`` with the requested logical shape.
 
   Raises:
-    ValueError: If the axis metadata is inconsistent or the requested mesh
-      shape does not match the available device count.
+    ValueError: If the axis metadata is inconsistent, the requested mesh
+      shape does not match the available device count, ``device_order`` is
+      unknown, or ``"ici_ring"`` is used on a multi-row mesh or unsupported
+      chip face.
 
   Example:
     Build a 2x4 mesh over a topology-aware device slice::
@@ -78,6 +100,10 @@ def create_mesh(
     With ``devices`` omitted, the full default JAX device set is used and must
     match ``prod(axis_shapes)``.
   """
+  if device_order not in _DEVICE_ORDERS:
+    raise ValueError(
+        f"device_order must be one of {_DEVICE_ORDERS}, got {device_order!r}."
+    )
   if len(axis_shapes) != len(axis_names):
     raise ValueError(
         f"mesh.shape {axis_shapes} and mesh.axis_names {axis_names} "
@@ -108,15 +134,136 @@ def create_mesh(
           f"but was assigned {num_devices}. axis_names={axis_names}. "
           f"assigned_device_sample={assigned_device_sample}."
       )
+    if device_order == "ici_ring":
+      return _create_ici_ring_mesh(axis_shapes, axis_names, devices)
+    if device_order == "auto":
+      return _create_auto_ordered_mesh(axis_shapes, axis_names, devices)
     return jax.sharding.Mesh(
         np.array(list(devices)).reshape(axis_shapes),
         axis_names,
         axis_types=(jax.sharding.AxisType.Auto,) * len(axis_names),
     )
+  if device_order == "ici_ring":
+    return _create_ici_ring_mesh(axis_shapes, axis_names)
   return jax.make_mesh(
       axis_shapes,
       axis_names,
       axis_types=(jax.sharding.AxisType.Auto,) * len(axis_names),
+  )
+
+
+def create_host_local_mesh(
+    axis_shapes: tuple[int, ...],
+    axis_names: tuple[str, ...],
+    *,
+    source_mesh: jax.sharding.Mesh | None = None,
+    devices: Sequence[Any] | None = None,
+    device_order: DeviceOrder = "auto",
+    allocation_policy: str | None = None,
+) -> jax.sharding.Mesh:
+  """Creates a mesh over this process's devices, keeping host subslices.
+
+  Under multi-controller JAX each process can run its own engine on its own
+  devices (host-local rollout). The candidate pool is, in priority order:
+
+  1. ``devices``, which must all belong to this process;
+  2. this process's devices in ``source_mesh``, so a mesh that holds only part
+     of the host (e.g. 4 of 8 devices, the rest being the trainer's) stays
+     within that part;
+  3. ``jax.local_devices()``.
+
+  When the mesh needs fewer devices than the pool holds, a contiguous
+  whole-chip box is allocated from the pool (`allocate_devices`) instead of
+  taking a prefix. Devices without coords (e.g. CPU or GPU devices) cannot
+  be allocated that way, so the first devices of such a pool are taken, in
+  order. `create_mesh` then lays the selection out with ``device_order``.
+
+  Args:
+    axis_shapes: Mesh dimension sizes such as ``(1, 4)``.
+    axis_names: Mesh axis names such as ``("data", "model")``.
+    source_mesh: Optional mesh to take this process's devices from, e.g. the
+      caller's rollout mesh.
+    devices: Optional explicit pool of this process's devices; takes precedence
+      over ``source_mesh``. Devices without a ``process_index`` count as local.
+    device_order: Layout mode passed to `create_mesh`.
+    allocation_policy: Policy for allocating a box from a larger pool; None
+      selects the default (``COMPACT``).
+
+  Returns:
+    A ``jax.sharding.Mesh`` that holds only devices of this process.
+
+  Raises:
+    ValueError: If ``devices`` holds a device of another process,
+      ``source_mesh`` holds no device of this process, the pool is smaller
+      than the mesh, or the devices cannot be allocated or laid out.
+
+  Example:
+    Keep a rollout engine inside its 4-device share of an 8-device host::
+
+        mesh = create_host_local_mesh(
+            (1, 4), ("data", "model"), source_mesh=rollout_mesh
+        )
+  """
+  allocation_policy = normalize_allocation_policy(allocation_policy)
+  process_index = jax.process_index()
+  if devices is not None:
+    pool = list(devices)
+    remote_devices = [
+        device
+        for device in pool
+        if device_attr(device, "process_index") not in (None, process_index)
+    ]
+    if remote_devices:
+      raise ValueError(
+          "create_host_local_mesh got devices of other processes than"
+          f" process {process_index}:"
+          f" {summarize_devices_for_logging(remote_devices, limit=8)}."
+      )
+    pool_source = "devices"
+  elif source_mesh is not None:
+    pool = [
+        device
+        for device in source_mesh.devices.flat
+        if device_attr(device, "process_index") == process_index
+    ]
+    if not pool:
+      raise ValueError(
+          f"source_mesh with shape {dict(source_mesh.shape)} holds no devices"
+          f" of process {process_index}."
+      )
+    pool_source = "source_mesh"
+  else:
+    pool = list(jax.local_devices())
+    pool_source = "jax.local_devices()"
+
+  required_devices = math.prod(axis_shapes)
+  if required_devices > len(pool):
+    raise ValueError(
+        f"Host-local mesh {axis_shapes} needs {required_devices} devices, but"
+        f" process {process_index} has {len(pool)} in its pool (from"
+        f" {pool_source})."
+    )
+  if required_devices < len(pool):
+    if get_coord_topology(pool) is None:
+      logging.info(
+          "Host-local mesh %s takes the first %d of the %d devices from %s,"
+          " in order: the devices have no coords (e.g. CPU or GPU devices),"
+          " so no whole-chip box can be allocated.",
+          axis_shapes,
+          required_devices,
+          len(pool),
+          pool_source,
+      )
+      pool = pool[:required_devices]
+    else:
+      pool = allocate_devices(
+          required_devices,
+          devices=pool,
+          mesh_name="host_local_mesh",
+          allocation_policy=allocation_policy,
+      )
+  return create_mesh(
+      axis_shapes, axis_names, devices=pool, device_order=device_order
   )
 
 
@@ -1787,3 +1934,179 @@ def allocate_named_mesh_device_slices(
       },
   )
   return allocations
+
+
+def _offset_chip(
+    origin: tuple[int, ...], offsets: Sequence[tuple[int, int]]
+) -> tuple[int, ...]:
+  key = list(origin)
+  for axis, delta in offsets:
+    key[axis] += delta
+  return tuple(key)
+
+
+def order_devices_ici_ring(devices: Sequence[Any]) -> list[Any]:
+  """Orders a host-scale 2D chip face (1x1, 1x2, 2x1, or 2x2) along a 1-hop ICI ring.
+
+  Walks a 2x2 face as ``(0,0) -> (1,0) -> (1,1) -> (0,1)`` along
+  ``(lower_axis, higher_axis)``, keeping each chip's cores adjacent and
+  reversing core order on odd chips (fixing dual-core 2x2x1 host trays like
+  v4/v5p/v7x where ``jax.make_mesh`` takes a diagonal hop).
+
+  Args:
+    devices: Devices on a single host-scale 2D chip face (up to 2x2 chips).
+
+  Returns:
+    The same device objects in closed 1-hop ICI ring order.
+
+  Raises:
+    ValueError: If devices lack coords, span >2 axes or >2 chips on any axis,
+      have missing chips, or have non-uniform cores per chip.
+  """
+  coord_topology = get_coord_topology(devices)
+  if coord_topology is None:
+    raise ValueError(
+        "ICI ring ordering needs devices with distinct coords of one rank, got"
+        f" {summarize_devices_for_logging(list(devices), debug=True, limit=8)}."
+    )
+  chip_rank = coord_topology.num_dims - int(
+      coord_topology.has_core_on_chip_dimension
+  )
+  chip_shape = coord_topology.max_shape[:chip_rank]
+  active_axes = [axis for axis, size in enumerate(chip_shape) if size > 1]
+  if len(active_axes) > 2 or any(chip_shape[a] > 2 for a in active_axes):
+    raise ValueError(
+        "ICI ring ordering supports dense host-scale 2D chip faces up to 2x2"
+        f" (1x1, 1x2, 2x1, 2x2), got chip box shape {chip_shape}."
+    )
+  origin = coord_topology.min_coords[:chip_rank]
+  if not active_axes:
+    chip_order = [origin]
+  elif len(active_axes) == 1:
+    ax = active_axes[0]
+    chip_order = [origin, _offset_chip(origin, [(ax, 1)])]
+  else:
+    a0, a1 = active_axes
+    chip_order = [
+        _offset_chip(origin, [(a0, d0), (a1, d1)])
+        for d0, d1 in ((0, 0), (1, 0), (1, 1), (0, 1))
+    ]
+  missing = [
+      c for c in chip_order if c not in coord_topology.chip_coord_to_coords
+  ]
+  if missing:
+    raise ValueError(
+        f"ICI ring ordering needs every chip of the {chip_shape} chip box,"
+        f" but chips {missing} are missing."
+    )
+  core_counts = {
+      len(coords) for coords in coord_topology.chip_coord_to_coords.values()
+  }
+  if len(core_counts) != 1:
+    raise ValueError(
+        "ICI ring ordering needs the same number of cores on every chip, got"
+        f" {sorted(core_counts)}."
+    )
+  cores_per_chip = core_counts.pop()
+  ordered: list[Any] = []
+  for idx, chip in enumerate(chip_order):
+    chip_coords = coord_topology.chip_coord_to_coords[chip]
+    if cores_per_chip > 1 and idx % 2 == 1:
+      chip_coords = tuple(reversed(chip_coords))
+    ordered.extend(coord_topology.coord_to_device[c] for c in chip_coords)
+  return ordered
+
+
+def _is_single_row_ici_ring(devices: Sequence[Any]) -> bool | None:
+  """Returns whether `devices` walks a closed 1-hop chip cycle with whole chips."""
+  coord_topology = get_coord_topology(devices)
+  if coord_topology is None:
+    return None
+  chips = []
+  for device in devices:
+    coords = device_mesh_coords(device)
+    assert coords is not None
+    chip = coords[:-1] if coord_topology.has_core_on_chip_dimension else coords
+    if not chips or chips[-1] != chip:
+      chips.append(chip)
+  if len(set(chips)) != len(chips):
+    return False
+  if len(chips) == 1:
+    return True
+  return all(
+      sum(abs(a - b) for a, b in zip(chip, chips[(i + 1) % len(chips)])) == 1
+      for i, chip in enumerate(chips)
+  )
+
+
+def _create_ici_ring_mesh(
+    axis_shapes: tuple[int, ...],
+    axis_names: tuple[str, ...],
+    devices: Sequence[Any] | None = None,
+) -> jax.sharding.Mesh:
+  """Builds a single-row ``create_mesh(..., device_order="ici_ring")`` layout."""
+  num_rows = math.prod(axis_shapes[:-1])
+  if num_rows != 1:
+    raise ValueError(
+        f"ICI ring ordering only supports single-row meshes, got {axis_shapes}"
+        " (tpu-inference discards custom device order under NEW_MODEL_DESIGN=1"
+        " for dp > 1)."
+    )
+  if devices is None:
+    required_devices = math.prod(axis_shapes)
+    devices = list(jax.devices())
+    if len(devices) > required_devices:
+      devices = allocate_devices(
+          required_devices, devices=devices, mesh_name="ici_ring_mesh"
+      )
+  ordered = order_devices_ici_ring(list(devices))
+  return jax.sharding.Mesh(
+      np.array(ordered).reshape(axis_shapes),
+      axis_names,
+      axis_types=(jax.sharding.AxisType.Auto,) * len(axis_names),
+  )
+
+
+def _create_auto_ordered_mesh(
+    axis_shapes: tuple[int, ...],
+    axis_names: tuple[str, ...],
+    devices: Sequence[Any],
+) -> jax.sharding.Mesh:
+  """Builds the ``create_mesh(..., device_order="auto")`` layout."""
+  devices = list(devices)
+  axis_types = (jax.sharding.AxisType.Auto,) * len(axis_names)
+  try:
+    made_mesh = jax.make_mesh(
+        axis_shapes, axis_names, axis_types=axis_types, devices=devices
+    )
+  except (AssertionError, NotImplementedError, RuntimeError, ValueError) as e:
+    logging.info(
+        "jax.make_mesh cannot lay out %d devices as %s: %s",
+        len(devices),
+        axis_shapes,
+        e,
+    )
+    made_mesh = None
+  if math.prod(axis_shapes[:-1]) == 1:
+    is_ring = (
+        None
+        if made_mesh is None
+        else _is_single_row_ici_ring(list(made_mesh.devices.flat))
+    )
+    if made_mesh is None or (is_ring is not None and not is_ring):
+      try:
+        return _create_ici_ring_mesh(axis_shapes, axis_names, devices)
+      except ValueError as e:
+        logging.info(
+            "No ICI ring layout for %d devices as %s: %s",
+            len(devices),
+            axis_shapes,
+            e,
+        )
+  if made_mesh is not None:
+    return made_mesh
+  return jax.sharding.Mesh(
+      np.array(devices).reshape(axis_shapes),
+      axis_names,
+      axis_types=axis_types,
+  )

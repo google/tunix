@@ -15,6 +15,7 @@
 """Environment utils."""
 
 import flax
+from tunix.utils import topology
 
 
 def setup_sharding_environment():
@@ -33,10 +34,6 @@ def is_internal_env():
     return False
 
 
-def is_pathways_initialized():
+def is_pathways_initialized() -> bool:
   """Checks if Pathways is initialized."""
-  try:
-    import pathwaysutils  # noqa: F401
-    return pathwaysutils.is_pathways_backend_used()
-  except ImportError:
-    return False
+  return topology.is_pathways_backend_used()

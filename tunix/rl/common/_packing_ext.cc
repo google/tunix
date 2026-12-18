@@ -27,6 +27,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>  // NOLINT(build/c++11)
 #include <numeric>
@@ -68,6 +69,9 @@ struct SegmentView {
   int64_t routed_layers = 0;
   int64_t routed_k = 0;
   RoutedEncoding routed_encoding = RoutedEncoding::kNone;
+  const int32_t* topk_ids_ptr = nullptr;
+  const float* topk_logps_ptr = nullptr;
+  int64_t topk_k = 0;
 };
 
 struct RawArrayView {
@@ -373,6 +377,85 @@ inline RoutedEncoding ResolveChunkRoutedEncoding(
   return ResolveChunkRoutedEncoding(has_u8, has_u10, has_i16, layers, k);
 }
 
+inline std::string FormatInt64List(const std::vector<int64_t>& vals) {
+  std::string out = "[";
+  for (size_t i = 0; i < vals.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += std::to_string(vals[i]);
+  }
+  out += "]";
+  return out;
+}
+
+template <typename VisitFn>
+inline int64_t ResolveTopKWidthFromVisitor(VisitFn&& visit) {
+  bool has_present = false;
+  int64_t missing_count = 0;
+  int64_t shared_k = 0;
+  std::vector<int64_t> widths;
+  visit([&](const SegmentView& v) {
+    if (v.topk_k <= 0) {
+      ++missing_count;
+      return;
+    }
+    has_present = true;
+    if (shared_k == 0) {
+      shared_k = v.topk_k;
+    } else if (v.topk_k != shared_k) {
+      if (widths.empty()) {
+        widths.push_back(shared_k);
+      }
+      if (std::find(widths.begin(), widths.end(), v.topk_k) == widths.end()) {
+        widths.push_back(v.topk_k);
+      }
+    }
+  });
+  if (!has_present) {
+    return 0;
+  }
+  if (missing_count > 0) {
+    std::vector<int64_t> missing;
+    missing.reserve(static_cast<size_t>(missing_count));
+    int64_t idx = 0;
+    visit([&](const SegmentView& v) {
+      if (v.topk_k <= 0) {
+        missing.push_back(idx);
+      }
+      ++idx;
+    });
+    throw std::invalid_argument(
+        "Some but not all items have top-k logprobs (missing at indices " +
+        FormatInt64List(missing) + ").");
+  }
+  if (!widths.empty()) {
+    std::sort(widths.begin(), widths.end());
+    throw std::invalid_argument("Items disagree on top-k logprobs width: " +
+                                FormatInt64List(widths) + ".");
+  }
+  return shared_k;
+}
+
+inline int64_t ResolveTopKWidth(
+    const std::vector<std::vector<const SegmentView*>>& bins_views) {
+  return ResolveTopKWidthFromVisitor([&](const auto& fn) {
+    for (const auto& bin : bins_views) {
+      for (const SegmentView* v : bin) {
+        fn(*v);
+      }
+    }
+  });
+}
+
+inline int64_t ResolveTopKWidth(const std::vector<SegmentView>& item_views) {
+  return ResolveTopKWidthFromVisitor([&](const auto& fn) {
+    for (const SegmentView& v : item_views) {
+      fn(v);
+    }
+  });
+}
+
 // Holds active `Py_buffer` exports across `nb::gil_scoped_release` blocks and
 // releases them when destroyed (with the GIL held).
 class ScopedPyBufferList {
@@ -421,6 +504,28 @@ inline bool IsInt16BufferFormat(const Py_buffer& view) noexcept {
           (view.format[0] == '@' && view.format[1] == 'h') ||
           (view.format[0] == '=' && view.format[1] == 'h') ||
           (view.format[0] == '<' && view.format[1] == 'h'));
+}
+
+inline bool IsInt32BufferFormat(const Py_buffer& view) noexcept {
+  if (view.itemsize != 4 || view.format == nullptr) {
+    return false;
+  }
+  const char* f = view.format;
+  if (f[0] == '@' || f[0] == '=' || f[0] == '<') {
+    ++f;
+  }
+  return (f[0] == 'i' || f[0] == 'l') && f[1] == '\0';
+}
+
+inline bool IsFloat32BufferFormat(const Py_buffer& view) noexcept {
+  if (view.itemsize != 4 || view.format == nullptr) {
+    return false;
+  }
+  const char* f = view.format;
+  if (f[0] == '@' || f[0] == '=' || f[0] == '<') {
+    ++f;
+  }
+  return f[0] == 'f' && f[1] == '\0';
 }
 
 inline void ExtractRoutedView(PyObject* obj, SegmentView* out,
@@ -573,6 +678,7 @@ struct RawChunkBuffers {
   int64_t routed_layers = 0;
   int64_t routed_k = 0;
   RoutedEncoding routed_encoding = RoutedEncoding::kNone;
+  int64_t topk_k = 0;
   RawBufferPtr<int32_t> ids;
   RawBufferPtr<float> prompt_mask;
   RawBufferPtr<float> completion_mask;
@@ -581,6 +687,8 @@ struct RawChunkBuffers {
   RawBufferPtr<int32_t> segment_positions;
   std::vector<RawBufferPtr<float>> per_token;
   RawBufferPtr<uint8_t> routed_experts_bytes;
+  RawBufferPtr<int32_t> topk_ids;
+  RawBufferPtr<float> topk_logps;
   std::vector<std::vector<int64_t>> bin_indices;
 };
 
@@ -877,6 +985,13 @@ void PopulatePackedRow(size_t b,
       (routed_base != nullptr)
           ? (routed_base + static_cast<size_t>(row_offset) * routed_tok_bytes)
           : nullptr;
+  const int64_t topk_k = out->topk_k;
+  const size_t topk_k_sz = topk_k > 0 ? static_cast<size_t>(topk_k) : 0;
+  int32_t* topk_ids_row =
+      (topk_k > 0) ? (out->topk_ids.get() + row_offset * topk_k) : nullptr;
+  float* topk_logps_row =
+      (topk_k > 0) ? (out->topk_logps.get() + row_offset * topk_k) : nullptr;
+  const float neg_inf = -std::numeric_limits<float>::infinity();
 
   auto zero_pad_span = [&](int64_t start, int64_t len) {
     const size_t len_sz = static_cast<size_t>(len);
@@ -893,6 +1008,12 @@ void PopulatePackedRow(size_t b,
     if (routed_row != nullptr) {
       PadUnsetRoutedBytes(routed_row, routed_encoding, start, len,
                           routed_layers, routed_k);
+    }
+    if (topk_k > 0) {
+      const size_t tk_off = static_cast<size_t>(start) * topk_k_sz;
+      const size_t tk_cnt = len_sz * topk_k_sz;
+      std::memset(topk_ids_row + tk_off, 0, tk_cnt * sizeof(int32_t));
+      std::fill_n(topk_logps_row + tk_off, tk_cnt, neg_inf);
     }
   };
 
@@ -967,6 +1088,12 @@ void PopulatePackedRow(size_t b,
         std::memset(out->per_token[k].get() + row_offset + cursor, 0,
                     p_sz * sizeof(float));
       }
+      if (topk_k > 0) {
+        const size_t tk_off = static_cast<size_t>(cursor) * topk_k_sz;
+        const size_t tk_cnt = p_sz * topk_k_sz;
+        std::memset(topk_ids_row + tk_off, 0, tk_cnt * sizeof(int32_t));
+        std::fill_n(topk_logps_row + tk_off, tk_cnt, neg_inf);
+      }
     }
     if (c > 0) {
       std::memcpy(ids_row + comp_start, v.comp_ptr, c_sz * sizeof(int32_t));
@@ -976,6 +1103,14 @@ void PopulatePackedRow(size_t b,
       for (size_t k = 0; k < n_carried; ++k) {
         std::memcpy(out->per_token[k].get() + row_offset + comp_start,
                     v.per_token_ptrs[k], c_sz * sizeof(float));
+      }
+      if (topk_k > 0) {
+        const size_t tk_off = static_cast<size_t>(comp_start) * topk_k_sz;
+        const size_t tk_cnt = c_sz * topk_k_sz;
+        std::memcpy(topk_ids_row + tk_off, v.topk_ids_ptr,
+                    tk_cnt * sizeof(int32_t));
+        std::memcpy(topk_logps_row + tk_off, v.topk_logps_ptr,
+                    tk_cnt * sizeof(float));
       }
     }
     if (n > 0) {
@@ -1014,7 +1149,8 @@ RawChunkBuffers AllocateAndPopulateChunkNogil(
     const std::vector<std::vector<const SegmentView*>>& bins_views,
     size_t n_carried, int64_t budget, int32_t pad_id,
     int64_t segment_alignment_boundary, int64_t routed_layers, int64_t routed_k,
-    RoutedEncoding routed_encoding, bool pad_first, int64_t pad_align) {
+    RoutedEncoding routed_encoding, int64_t topk_k, bool pad_first,
+    int64_t pad_align) {
   const size_t n_bins = bins_views.size();
   const size_t total_elems = n_bins * static_cast<size_t>(budget);
 
@@ -1024,6 +1160,7 @@ RawChunkBuffers AllocateAndPopulateChunkNogil(
   out.routed_layers = routed_layers;
   out.routed_k = routed_k;
   out.routed_encoding = routed_encoding;
+  out.topk_k = topk_k;
 
   out.ids = AllocRawBuffer<int32_t>(total_elems);
   out.prompt_mask = AllocRawBuffer<float>(total_elems);
@@ -1042,9 +1179,15 @@ RawChunkBuffers AllocateAndPopulateChunkNogil(
     out.routed_experts_bytes =
         AllocRawBuffer<uint8_t>(total_elems * routed_tok_bytes);
   }
+  const size_t topk_k_sz = topk_k > 0 ? static_cast<size_t>(topk_k) : 0;
+  if (topk_k_sz > 0) {
+    out.topk_ids = AllocRawBuffer<int32_t>(total_elems * topk_k_sz);
+    out.topk_logps = AllocRawBuffer<float>(total_elems * topk_k_sz);
+  }
 
-  const size_t bytes_per_token =
-      (6 + n_carried) * sizeof(float) + routed_tok_bytes;
+  const size_t bytes_per_token = (6 + n_carried) * sizeof(float) +
+                                 routed_tok_bytes +
+                                 topk_k_sz * (sizeof(int32_t) + sizeof(float));
   const size_t total_bytes = total_elems * bytes_per_token;
 
   PackingWorkerPool::ParallelFor(
@@ -1089,13 +1232,23 @@ nb::tuple WrapRawChunkBuffers(RawChunkBuffers&& raw,
       static_cast<size_t>(raw.routed_layers),
       static_cast<size_t>(raw.routed_k));
 
+  nb::object topk_ids_obj =
+      (raw.topk_k > 0) ? Wrap3DArray(std::move(raw.topk_ids), n_bins, budget,
+                                     static_cast<size_t>(raw.topk_k))
+                       : nb::none();
+  nb::object topk_logps_obj =
+      (raw.topk_k > 0) ? Wrap3DArray(std::move(raw.topk_logps), n_bins, budget,
+                                     static_cast<size_t>(raw.topk_k))
+                       : nb::none();
+
   if (include_bin_indices) {
     return nb::make_tuple(ids_obj, pmask_obj, cmask_obj, adv_obj, seg_ids_obj,
-                          seg_pos_obj, per_token_dict, routed_obj,
-                          nb::cast(raw.bin_indices));
+                          seg_pos_obj, per_token_dict, routed_obj, topk_ids_obj,
+                          topk_logps_obj, nb::cast(raw.bin_indices));
   }
   return nb::make_tuple(ids_obj, pmask_obj, cmask_obj, adv_obj, seg_ids_obj,
-                        seg_pos_obj, per_token_dict, routed_obj);
+                        seg_pos_obj, per_token_dict, routed_obj, topk_ids_obj,
+                        topk_logps_obj);
 }
 
 struct InternedAttrs {
@@ -1107,6 +1260,9 @@ struct InternedAttrs {
   PyObject* per_token = PyUnicode_InternFromString("per_token");
   PyObject* policy_version = PyUnicode_InternFromString("policy_version");
   PyObject* routed_experts = PyUnicode_InternFromString("routed_experts");
+  PyObject* old_topk_token_ids =
+      PyUnicode_InternFromString("old_topk_token_ids");
+  PyObject* old_topk_logps = PyUnicode_InternFromString("old_topk_logps");
   PyObject* metadata = PyUnicode_InternFromString("metadata");
   PyObject* traj_id = PyUnicode_InternFromString("traj_id");
   static constexpr const char* kPerTokenNames[5] = {
@@ -1209,6 +1365,61 @@ void ExtractSingleItemView(PyObject* item_ptr,
     if (!r_obj.is_none()) {
       ExtractRoutedView(r_obj.ptr(), v, buffers);
     }
+  }
+
+  nb::object tk_ids_obj = GetAttrChecked(item_ptr, a.old_topk_token_ids);
+  nb::object tk_logps_obj = GetAttrChecked(item_ptr, a.old_topk_logps);
+  if (tk_ids_obj.is_none() != tk_logps_obj.is_none()) {
+    throw std::invalid_argument(
+        "PackItem.old_topk_token_ids and old_topk_logps must be set together.");
+  }
+  if (!tk_ids_obj.is_none()) {
+    const Py_buffer& ids_view =
+        buffers->Acquire(tk_ids_obj.ptr(), PyBUF_C_CONTIGUOUS | PyBUF_FORMAT);
+    const Py_buffer& logps_view =
+        buffers->Acquire(tk_logps_obj.ptr(), PyBUF_C_CONTIGUOUS | PyBUF_FORMAT);
+    if (ids_view.ndim != 2 || ids_view.shape == nullptr ||
+        !IsInt32BufferFormat(ids_view)) {
+      throw std::invalid_argument(
+          "PackItem.old_topk_token_ids must be a C-contiguous 2D int32 numpy "
+          "array of shape (" +
+          std::to_string(v->c_len) + ", k) with k >= 1.");
+    }
+    if (logps_view.ndim != 2 || logps_view.shape == nullptr ||
+        !IsFloat32BufferFormat(logps_view)) {
+      throw std::invalid_argument(
+          "PackItem.old_topk_logps must be a C-contiguous 2D float32 numpy "
+          "array of shape (" +
+          std::to_string(v->c_len) + ", k) with k >= 1.");
+    }
+    const int64_t ids_c = static_cast<int64_t>(ids_view.shape[0]);
+    const int64_t ids_k = static_cast<int64_t>(ids_view.shape[1]);
+    if (ids_c != v->c_len || ids_k < 1) {
+      throw std::invalid_argument(
+          "PackItem.old_topk_token_ids must have shape (" +
+          std::to_string(v->c_len) + ", k) with k >= 1, got (" +
+          std::to_string(ids_c) + ", " + std::to_string(ids_k) + ").");
+    }
+    const int64_t logps_c = static_cast<int64_t>(logps_view.shape[0]);
+    const int64_t logps_k = static_cast<int64_t>(logps_view.shape[1]);
+    if (logps_c != v->c_len || logps_k < 1) {
+      throw std::invalid_argument("PackItem.old_topk_logps must have shape (" +
+                                  std::to_string(v->c_len) +
+                                  ", k) with k >= 1, got (" +
+                                  std::to_string(logps_c) + ", " +
+                                  std::to_string(logps_k) + ").");
+    }
+    if (ids_k != logps_k) {
+      throw std::invalid_argument("PackItem.old_topk_token_ids shape (" +
+                                  std::to_string(ids_c) + ", " +
+                                  std::to_string(ids_k) +
+                                  ") does not match old_topk_logps shape (" +
+                                  std::to_string(logps_c) + ", " +
+                                  std::to_string(logps_k) + ").");
+    }
+    v->topk_ids_ptr = static_cast<const int32_t*>(ids_view.buf);
+    v->topk_logps_ptr = static_cast<const float*>(logps_view.buf);
+    v->topk_k = ids_k;
   }
 }
 
@@ -1385,9 +1596,10 @@ nb::tuple PackChunkFast(nb::sequence bins_seq,
         routed_encoding = RoutedEncoding::kInt16;
       }
     }
+    const int64_t topk_k = ResolveTopKWidth(bins_views);
     raw = AllocateAndPopulateChunkNogil(
         bins_views, n_carried, budget, pad_id, segment_alignment_boundary,
-        routed_layers, routed_k, routed_encoding, pad_first, pad_align);
+        routed_layers, routed_k, routed_encoding, topk_k, pad_first, pad_align);
   }
   return WrapRawChunkBuffers(std::move(raw), carried_py_keys,
                              /*include_bin_indices=*/false);
@@ -1430,6 +1642,8 @@ nb::tuple PackSequenceChunksFast(nb::sequence items_seq,
   std::vector<int64_t> leftover_indices;
   {
     nb::gil_scoped_release release;
+
+    const int64_t topk_k = ResolveTopKWidth(item_views);
 
     int64_t total_remaining_tokens =
         std::accumulate(lengths.begin(), lengths.end(), int64_t{0});
@@ -1481,8 +1695,8 @@ nb::tuple PackSequenceChunksFast(nb::sequence items_seq,
 
       RawChunkBuffers raw = AllocateAndPopulateChunkNogil(
           bins_views, n_carried, budget, pad_id, segment_alignment_boundary,
-          chunk_routed_layers, chunk_routed_k, chunk_routed_encoding, pad_first,
-          pad_align);
+          chunk_routed_layers, chunk_routed_k, chunk_routed_encoding, topk_k,
+          pad_first, pad_align);
       raw.bin_indices = std::move(bin_indices);
       raw_chunks.push_back(std::move(raw));
 
@@ -2230,6 +2444,62 @@ nb::object ConvertPayloadToPackItem(PyObject* it, nb::handle pack_item_cls,
     routed_out = std::move(r_obj);
   }
 
+  nb::object topk_ids_out = nb::none();
+  nb::object topk_logps_out = nb::none();
+  nb::object tk_ids_obj = GetAttrChecked(it, a.old_topk_token_ids);
+  nb::object tk_logps_obj = GetAttrChecked(it, a.old_topk_logps);
+  if (tk_ids_obj.is_none() != tk_logps_obj.is_none()) {
+    throw std::invalid_argument(
+        "PackItem.old_topk_token_ids and old_topk_logps must be set together.");
+  }
+  if (!tk_ids_obj.is_none()) {
+    nb::ndarray<nb::numpy, const int32_t, nb::ndim<2>, nb::c_contig> ids_arr;
+    if (!nb::try_cast(tk_ids_obj, ids_arr, /*convert=*/false)) {
+      tk_ids_obj = CoerceToContiguousNumpy(tk_ids_obj.ptr(), "int32");
+      if (!nb::try_cast(tk_ids_obj, ids_arr, /*convert=*/false)) {
+        throw std::invalid_argument(
+            "PackItem.old_topk_token_ids must be a 2D numpy array of shape (" +
+            std::to_string(c_len) + ", k) with k >= 1.");
+      }
+    }
+    const int64_t ids_c = static_cast<int64_t>(ids_arr.shape(0));
+    const int64_t ids_k = static_cast<int64_t>(ids_arr.shape(1));
+    if (ids_c != c_len || ids_k < 1) {
+      throw std::invalid_argument(
+          "PackItem.old_topk_token_ids must be a 2D numpy array of shape (" +
+          std::to_string(c_len) + ", k) with k >= 1, got (" +
+          std::to_string(ids_c) + ", " + std::to_string(ids_k) + ").");
+    }
+
+    nb::ndarray<nb::numpy, const float, nb::ndim<2>, nb::c_contig> logps_arr;
+    if (!nb::try_cast(tk_logps_obj, logps_arr, /*convert=*/false)) {
+      tk_logps_obj = CoerceToContiguousNumpy(tk_logps_obj.ptr(), "float32");
+      if (!nb::try_cast(tk_logps_obj, logps_arr, /*convert=*/false)) {
+        throw std::invalid_argument(
+            "PackItem.old_topk_logps must be a 2D numpy array of shape (" +
+            std::to_string(c_len) + ", k) with k >= 1.");
+      }
+    }
+    const int64_t logps_c = static_cast<int64_t>(logps_arr.shape(0));
+    const int64_t logps_k = static_cast<int64_t>(logps_arr.shape(1));
+    if (logps_c != c_len || logps_k < 1) {
+      throw std::invalid_argument(
+          "PackItem.old_topk_logps must be a 2D numpy array of shape (" +
+          std::to_string(c_len) + ", k) with k >= 1, got (" +
+          std::to_string(logps_c) + ", " + std::to_string(logps_k) + ").");
+    }
+    if (ids_k != logps_k) {
+      throw std::invalid_argument("PackItem.old_topk_token_ids shape (" +
+                                  std::to_string(ids_c) + ", " +
+                                  std::to_string(ids_k) +
+                                  ") does not match old_topk_logps shape (" +
+                                  std::to_string(logps_c) + ", " +
+                                  std::to_string(logps_k) + ").");
+    }
+    topk_ids_out = std::move(tk_ids_obj);
+    topk_logps_out = std::move(tk_logps_obj);
+  }
+
   auto* pack_type = reinterpret_cast<PyTypeObject*>(pack_item_cls.ptr());
 #if defined(Py_LIMITED_API)
   auto tp_alloc_fn =
@@ -2250,7 +2520,11 @@ nb::object ConvertPayloadToPackItem(PyObject* it, nb::handle pack_item_cls,
           0 ||
       PyObject_GenericSetAttr(inst.ptr(), a.policy_version, Py_None) != 0 ||
       PyObject_GenericSetAttr(inst.ptr(), a.routed_experts,
-                              routed_out.ptr()) != 0) {
+                              routed_out.ptr()) != 0 ||
+      PyObject_GenericSetAttr(inst.ptr(), a.old_topk_token_ids,
+                              topk_ids_out.ptr()) != 0 ||
+      PyObject_GenericSetAttr(inst.ptr(), a.old_topk_logps,
+                              topk_logps_out.ptr()) != 0) {
     throw nb::python_error();
   }
   return inst;

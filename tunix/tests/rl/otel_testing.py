@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Test helpers for reading back OpenTelemetry metrics in dist_rl tests."""
+"""Test helpers for reading back OpenTelemetry metrics in RL tests."""
 
 import collections
 from collections.abc import Iterator

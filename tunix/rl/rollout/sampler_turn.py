@@ -127,9 +127,10 @@ class SamplerTurnExecutor:
         of the episode.
       route_key: Optional sticky data-parallel routing affinity key forwarded on
         every `SamplingRequest` and released via `release_route()`.
-      clock: Optional monotonic wall-clock callable returning seconds, used
-        strictly around `await sampler.sample(...)` for `sampler_time_s`
-        accounting. Defaults to `time.perf_counter()` resolved per call.
+      clock: Optional monotonic wall-clock callable returning seconds, used for
+        both `sampler_time_s` (around `await sampler.sample(...)`) and
+        `pause_wait_s` (around `wait_unpaused()`). Defaults to
+        `time.perf_counter()` resolved per call.
       on_policy_version: Optional callback invoked with the resolved start-of-
         turn `policy_version` immediately before `await sampler.sample(...)`.
 
@@ -188,6 +189,7 @@ class SamplerTurnExecutor:
     self._release_pending = False
     self._next_turn_idx = 0
     self._sampler_time_s = 0.0
+    self._pause_wait_s = 0.0
 
   @property
   def traj_id(self) -> str:
@@ -225,6 +227,11 @@ class SamplerTurnExecutor:
     """Cumulative wall-clock seconds spent awaiting `sampler.sample()`."""
     return self._sampler_time_s
 
+  @property
+  def pause_wait_s(self) -> float:
+    """Cumulative wall-clock seconds spent blocked at the pause gate."""
+    return self._pause_wait_s
+
   def _now(self) -> float:
     return time.perf_counter() if self._clock is None else self._clock()
 
@@ -237,10 +244,10 @@ class SamplerTurnExecutor:
   def reset(self) -> None:
     """Resets per-episode counters and salt pin while preserving pause state.
 
-    Clears accumulated `sampler_time_s`, clears `episode_cache_salt`, resets
-    the implicit turn counter, and re-arms `release_route()` for a fresh
-    episode run. Preserves `is_paused` so a pause requested prior to episode
-    start remains in effect.
+    Clears accumulated `sampler_time_s` and `pause_wait_s`, clears
+    `episode_cache_salt`, resets the implicit turn counter, and re-arms
+    `release_route()` for a fresh episode run. Preserves `is_paused` so a pause
+    requested prior to episode start remains in effect.
 
     Raises:
       RuntimeError: If called while a turn is actively paused or sampling
@@ -253,6 +260,7 @@ class SamplerTurnExecutor:
           f" (inflight_phase={phase!r})."
       )
     self._sampler_time_s = 0.0
+    self._pause_wait_s = 0.0
     self._episode_cache_salt = None
     self._next_turn_idx = 0
     with self._route_lock:
@@ -275,12 +283,16 @@ class SamplerTurnExecutor:
       return
     # Separate turn-boundary weight-sync pauses from `env` so dashboards and
     # autoscalers do not misread paused episodes as stalled environments.
+    pause_start = self._now()
     try:
       self._set_inflight_phase("paused")
       while not self._unpaused.is_set():
         await self._unpaused.wait()
     finally:
-      self._set_inflight_phase("env")
+      try:
+        self._pause_wait_s += self._now() - pause_start
+      finally:
+        self._set_inflight_phase("env")
 
   def _invoke_sampler_release_route(self) -> None:
     # Sampler is a typing.Protocol, so duck-typed structural conformers that do
@@ -412,7 +424,7 @@ class SamplerTurnExecutor:
       ValueError: If any numeric/string argument fails boundary validation, if
         both `request_id` and `turn_idx`/`attempt` are specified, or if
         `policy_version_fn()` returns a negative integer.
-      TypeError: If `policy_version_fn()` returns a non-integer or if
+      TypeError: If `policy_version_fn()` returns a non-integer, or if
         `sampler.sample()` does not return a `SamplingResponse`.
       RuntimeError: If called concurrently while another `sample_turn()` is
         already active on this executor.

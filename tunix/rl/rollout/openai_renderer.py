@@ -504,6 +504,14 @@ class HfJinjaChatRenderer:
   def control_tokens(self) -> frozenset[str]:
     return self._control_tokens
 
+  @property
+  def supports_tool_parsing(self) -> bool:
+    """Whether tool-call extraction is available via profile or custom hook."""
+    return (
+        self._tool_parser_fn is not None
+        or self._profile.vllm_tool_call_parser is not None
+    )
+
   def sanitize_text(self, text: str) -> str:
     """Recursively strips this model's control tokens from `text`."""
     if not text or self._control_token_re is None:

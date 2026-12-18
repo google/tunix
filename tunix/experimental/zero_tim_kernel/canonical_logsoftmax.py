@@ -161,7 +161,6 @@ def _tile_stage(
     block_rows: int,
     tiles: int,
     vocab_limit: int | None,
-    col_start: jax.Array | None,
     finalize: bool,
     interpret: bool,
     name: str,
@@ -195,10 +194,8 @@ def _tile_stage(
       with ``cols >= tiles * VOCAB_TILE``.
     block_rows: Rows per Stage 2 slice (8 on TPU, 1 in interpret mode).
     tiles: Number of real 1024-column tiles.
-    vocab_limit: Columns ``>= vocab_limit`` (in global coordinates) are masked
-      to ``-inf``; ``None`` if no column needs masking.
-    col_start: Optional traced global column of ``logits_2d[:, 0]`` (halo
-      aligned TP shards); ``None`` means column 0.
+    vocab_limit: Columns ``>= vocab_limit`` are masked to ``-inf``; ``None`` if
+      no column needs masking.
     finalize: Whether to fuse Stage 2 and return the normalizer tile.
     interpret: Run the kernel in Pallas interpret mode.
     name: Kernel name.
@@ -220,7 +217,7 @@ def _tile_stage(
   width = _summary_width(steps * tiles_per_step)
   f32_min = jnp.finfo(jnp.float32).min
 
-  def kernel(meta_ref, x_ref, *refs):
+  def kernel(x_ref, *refs):
     if finalize:
       out_ref, max_sc, sum_sc = refs
     else:
@@ -239,10 +236,8 @@ def _tile_stage(
       x = x_ref[:, k * VOCAB_TILE : (k + 1) * VOCAB_TILE].astype(jnp.float32)
       if vocab_limit is not None:
         global_cols = (
-            meta_ref[0]
-            + (j * tiles_per_step + k) * VOCAB_TILE
-            + jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
-        )
+            j * tiles_per_step + k
+        ) * VOCAB_TILE + jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
         x = jnp.where(global_cols < vocab_limit, x, jnp.float32(-jnp.inf))
       raw_max = jnp.max(x, axis=-1)
       tile_max = jnp.where(jnp.isneginf(raw_max), f32_min, raw_max)
@@ -272,29 +267,22 @@ def _tile_stage(
   if finalize:
     out_shape = jax.ShapeDtypeStruct((mp, SUMMARY_ALIGN), jnp.float32)
     out_specs = pl.BlockSpec(
-        (rows_per_step, SUMMARY_ALIGN), lambda i, j, _meta: (i, 0)
+        (rows_per_step, SUMMARY_ALIGN), lambda i, j: (i, 0)
     )
   else:
     summary = jax.ShapeDtypeStruct((mp, width), jnp.float32)
     out_shape = (summary, summary)
     out_specs = [
-        pl.BlockSpec((rows_per_step, width), lambda i, j, _meta: (i, 0)),
-        pl.BlockSpec((rows_per_step, width), lambda i, j, _meta: (i, 0)),
+        pl.BlockSpec((rows_per_step, width), lambda i, j: (i, 0)),
+        pl.BlockSpec((rows_per_step, width), lambda i, j: (i, 0)),
     ]
-  meta = (
-      jnp.zeros((1,), jnp.int32)
-      if col_start is None
-      else jnp.reshape(col_start.astype(jnp.int32), (1,))
-  )
   result = pl.pallas_call(
       kernel,
       out_shape=out_shape,
       grid_spec=pltpu.PrefetchScalarGridSpec(
-          num_scalar_prefetch=1,
+          num_scalar_prefetch=0,
           in_specs=[
-              pl.BlockSpec(
-                  (rows_per_step, step_cols), lambda i, j, _meta: (i, j)
-              ),
+              pl.BlockSpec((rows_per_step, step_cols), lambda i, j: (i, j)),
           ],
           out_specs=out_specs,
           grid=(mp // rows_per_step, steps),
@@ -305,15 +293,171 @@ def _tile_stage(
       ),
       compiler_params=pltpu.CompilerParams(
           dimension_semantics=("parallel", "arbitrary"),
-          allow_input_fusion=(False, False),
+          allow_input_fusion=(False,),
           shape_invariant_numerics=True,
       ),
       interpret=interpret,
       name=name,
-  )(meta, logits_2d)
+  )(logits_2d)
   if finalize:
     return (result,)
   p_max, p_sum = result
+  return p_max[:, :tiles], p_sum[:, :tiles]
+
+
+def _shifted_tile_stage(
+    logits_local: jax.Array,
+    next_head: jax.Array,
+    shift: jax.Array,
+    *,
+    block_rows: int,
+    tiles: int,
+    vocab_limit: int | None,
+    col_start: jax.Array | None,
+    interpret: bool,
+    name: str,
+) -> tuple[jax.Array, jax.Array]:
+  """Single-launch Stage 1 summaries of halo-shifted vocab-parallel tiles.
+
+  Tile ``t`` is global columns ``[col_start + t * 1024, col_start + (t + 1) *
+  1024)``, i.e. shard columns ``shift + t * 1024 + [0, 1024)`` across
+  ``concat(logits_local, next_head)`` (``0 <= shift < VOCAB_TILE``, traced).
+  Each grid step loads ``k`` aligned 1024-column blocks of ``logits_local``
+  plus the next block, patches any columns ``>= v_local`` in VMEM from
+  ``next_head`` (statically rotated by ``v_local % VOCAB_TILE``), rotates left
+  by ``shift`` lanes (``pltpu.roll``), optionally masks columns
+  ``>= vocab_limit``, and runs the exact per-tile max / sum-exp code of
+  ``_tile_stage``.
+
+  Invariant: every tile holds the same 1024 global vocab columns with the same
+  canonical layout as ``_tile_stage`` on a realigned ``concat(shard,
+  next_head)`` copy, in one Pallas launch with no boundary concat /
+  ``dynamic_slice`` in HBM.
+
+  Args:
+    logits_local: ``[mp, v_local]`` shard, ``mp % (TILES_PER_GROUP * block_rows)
+      == 0``, ``v_local >= VOCAB_TILE``, ``v_local % VOCAB_TILE != 0``.
+    next_head: ``[mp, VOCAB_TILE]`` first 1024 columns of the next TP rank.
+    shift: Traced int32 scalar column offset of tile 0 inside ``logits_local``.
+    block_rows: As in ``_tile_stage``.
+    tiles: Number of tiles to emit per rank (``max_tiles_local``).
+    vocab_limit: Optional global vocabulary size for ``-inf`` tail masking.
+    col_start: Optional traced global column index of tile 0.
+    interpret: Pallas interpret mode.
+    name: Kernel name.
+
+  Returns:
+    ``(p_max, p_sum)`` of shape ``[mp, tiles]``.
+  """
+  mp, v_local = map(int, logits_local.shape)
+  if tiles <= 0 or (tiles - 1) * VOCAB_TILE >= v_local:
+    raise ValueError(f"{tiles} shifted tiles do not fit {v_local} columns")
+  rows_per_step = TILES_PER_GROUP * block_rows
+  k = _tiles_per_step(tiles)
+  steps = (tiles + k - 1) // k
+  width = _summary_width(steps * k)
+  window = (k + 1) * VOCAB_TILE
+  n_full_blocks = v_local // VOCAB_TILE
+  rem = v_local % VOCAB_TILE
+  f32_min = jnp.finfo(jnp.float32).min
+
+  def kernel(
+      meta_ref, cur_ref, nxt_ref, halo_ref, max_out, sum_out, max_sc, sum_sc
+  ):
+    j = pl.program_id(1)
+
+    @pl.when(j == 0)
+    def _init():
+      max_sc[...] = jnp.full(max_sc.shape, f32_min, jnp.float32)
+      sum_sc[...] = jnp.full(sum_sc.shape, jnp.float32(0.0), jnp.float32)
+
+    block = jnp.concatenate(
+        [cur_ref[...].astype(jnp.float32), nxt_ref[...].astype(jnp.float32)],
+        axis=1,
+    )
+    # Patch columns `>= v_local` from `next_head`: rotating `next_head` right
+    # by `rem = v_local % 1024` aligns `next_head[:, d]` to lane
+    # `(v_local + d) % 1024`, so tiling it across the window places every halo
+    # column at its exact shard position.
+    shard_cols = j * (k * VOCAB_TILE) + jax.lax.broadcasted_iota(
+        jnp.int32, block.shape, 1
+    )
+    rolled_halo = pltpu.roll(halo_ref[...].astype(jnp.float32), rem, 1)
+    tiled_halo = jnp.concatenate([rolled_halo] * (k + 1), axis=1)
+    block = jnp.where(shard_cols < v_local, block, tiled_halo)
+    # Left-rotate by `shift`: column `c` of `aligned` is column `c + shift`.
+    aligned = pltpu.roll(block, (window - meta_ref[0]) % window, 1)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (rows_per_step, width), 1)
+    cur_max = max_sc[...]
+    cur_sum = sum_sc[...]
+    for t in range(k):
+      x = aligned[:, t * VOCAB_TILE : (t + 1) * VOCAB_TILE]
+      if vocab_limit is not None:
+        global_cols = (
+            meta_ref[1]
+            + (j * k + t) * VOCAB_TILE
+            + jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+        )
+        x = jnp.where(global_cols < vocab_limit, x, jnp.float32(-jnp.inf))
+      raw_max = jnp.max(x, axis=-1)
+      tile_max = jnp.where(jnp.isneginf(raw_max), f32_min, raw_max)
+      tile_sum = jnp.sum(
+          jnp.exp(x - tile_max[:, None]), axis=-1, dtype=jnp.float32
+      )
+      hit = lane == j * k + t
+      cur_max = jnp.where(hit, tile_max[:, None], cur_max)
+      cur_sum = jnp.where(hit, tile_sum[:, None], cur_sum)
+    max_sc[...] = cur_max
+    sum_sc[...] = cur_sum
+
+    @pl.when(j == steps - 1)
+    def _finish():
+      max_out[...] = max_sc[...]
+      sum_out[...] = sum_sc[...]
+
+  meta = jnp.stack([
+      shift.astype(jnp.int32),
+      jnp.int32(0) if col_start is None else col_start.astype(jnp.int32),
+  ])
+  summary = jax.ShapeDtypeStruct((mp, width), jnp.float32)
+  p_max, p_sum = pl.pallas_call(
+      kernel,
+      out_shape=(summary, summary),
+      grid_spec=pltpu.PrefetchScalarGridSpec(
+          num_scalar_prefetch=1,
+          in_specs=[
+              pl.BlockSpec(
+                  (rows_per_step, k * VOCAB_TILE), lambda i, j, _meta: (i, j)
+              ),
+              pl.BlockSpec(
+                  (rows_per_step, VOCAB_TILE),
+                  lambda i, j, _meta: (
+                      i,
+                      jnp.minimum((j + 1) * k, n_full_blocks),
+                  ),
+              ),
+              pl.BlockSpec(
+                  (rows_per_step, VOCAB_TILE), lambda i, _j, _meta: (i, 0)
+              ),
+          ],
+          out_specs=[
+              pl.BlockSpec((rows_per_step, width), lambda i, j, _meta: (i, 0)),
+              pl.BlockSpec((rows_per_step, width), lambda i, j, _meta: (i, 0)),
+          ],
+          grid=(mp // rows_per_step, steps),
+          scratch_shapes=[
+              pltpu.VMEM((rows_per_step, width), jnp.float32),
+              pltpu.VMEM((rows_per_step, width), jnp.float32),
+          ],
+      ),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("parallel", "arbitrary"),
+          allow_input_fusion=(False, False, False, False),
+          shape_invariant_numerics=True,
+      ),
+      interpret=interpret,
+      name=name,
+  )(meta, logits_local, logits_local, next_head)
   return p_max[:, :tiles], p_sum[:, :tiles]
 
 
@@ -397,7 +541,6 @@ def _pallas_normalizer_2d(
       block_rows=block_rows,
       tiles=total_tiles,
       vocab_limit=vocab if padded_vocab != vocab else None,
-      col_start=None,
       finalize=True,
       interpret=interpret,
       name=f"canon_logsoftmax_fused_m{mp}_v{vocab}_t{total_tiles}",
@@ -443,6 +586,31 @@ def log_softmax(
   return op(logits)
 
 
+def _add_at_token_column(
+    grad: jax.Array, tok_ids: jax.Array, values: jax.Array
+) -> jax.Array:
+  """``grad.at[rows, tok_ids].add(values)`` as one elementwise select.
+
+  A scatter-add forces XLA to materialize the ``float32[M, V]`` gradient (and
+  then its ``in_dtype`` cast) as separate buffers. With one index per row the
+  scatter is ``where(col == tok, grad + value, grad)``, the same f32 additions
+  on the same elements (bitwise equal), which XLA fuses with the ``exp`` and
+  the cast into a single pass that writes only the ``in_dtype`` gradient.
+
+  Args:
+    grad: ``float32[M, V]``.
+    tok_ids: ``int32[M]`` non-negative column per row (values outside ``[0, V)``
+      match no column and leave the row unchanged; callers that accept negative
+      indices wrap them first).
+    values: ``float32[M]`` addend per row.
+
+  Returns:
+    ``grad`` with ``values`` added at ``(row, tok_ids[row])``.
+  """
+  cols = lax.broadcasted_iota(jnp.int32, grad.shape, grad.ndim - 1)
+  return jnp.where(cols == tok_ids[:, None], grad + values[:, None], grad)
+
+
 def token_logprobs(
     logits: jax.Array,
     token_ids: jax.Array,
@@ -481,9 +649,10 @@ def token_logprobs(
     value, normalizer, tok_ids = residual
     cot_f32 = cotangent.astype(jnp.float32)
     probability = jnp.exp(value.astype(jnp.float32) - normalizer[:, None])
-    grad_logits = -probability * cot_f32[:, None]
-    rows = jnp.arange(value.shape[0], dtype=jnp.int32)
-    grad_logits = grad_logits.at[rows, tok_ids].add(cot_f32)
+    wrapped_tok = jnp.where(tok_ids < 0, tok_ids + value.shape[1], tok_ids)
+    grad_logits = _add_at_token_column(
+        -probability * cot_f32[:, None], wrapped_tok, cot_f32
+    )
     return grad_logits.astype(in_dtype), None
 
   op.defvjp(forward, backward)
@@ -706,9 +875,28 @@ def vocab_parallel_normalizer(
   if v_local % VOCAB_TILE == 0:
     max_tiles_local = v_local // VOCAB_TILE
     counts = [max_tiles_local] * tp_size
+    # Step padding (`_tiles_per_step`): padded tiles are sliced off by
+    # `_tile_stage`.
+    step_cols = _tiles_per_step(max_tiles_local) * VOCAB_TILE
+    step_padded = model_contracts.round_up(
+        max_tiles_local * VOCAB_TILE, step_cols
+    )
     aligned_local = logits_local
-    vocab_limit = None
-    col_start = None
+    if int(aligned_local.shape[1]) != step_padded:
+      aligned_local = jnp.pad(
+          aligned_local,
+          ((0, 0), (0, step_padded - int(aligned_local.shape[1]))),
+          constant_values=jnp.zeros((), dtype=aligned_local.dtype),
+      )
+    p_max, p_sum = _tile_stage(
+        aligned_local,
+        block_rows=block_rows,
+        tiles=max_tiles_local,
+        vocab_limit=None,
+        finalize=False,
+        interpret=interpret,
+        name=f"canon_logsoftmax_vp_stage1_m{mp}_vl{v_local}_t{max_tiles_local}",
+    )
   else:
     tile_starts = [
         (r * v_local + VOCAB_TILE - 1) // VOCAB_TILE for r in range(tp_size)
@@ -716,50 +904,40 @@ def vocab_parallel_normalizer(
     tile_ends = tile_starts[1:] + [total_tiles]
     counts = [end - start for start, end in zip(tile_starts, tile_ends)]
     max_tiles_local = max(counts)
-    slice_width = max_tiles_local * VOCAB_TILE
     next_head = lax.ppermute(
         logits_local[:, :VOCAB_TILE],
         tp_axis,
         perm=[(src, (src - 1) % tp_size) for src in range(tp_size)],
     )
-    min_ext_width = max(
-        tile_starts[r] * VOCAB_TILE - r * v_local + slice_width
-        for r in range(tp_size)
-    )
-    extra_pad = max(0, min_ext_width - (v_local + VOCAB_TILE))
-    parts = [logits_local, next_head]
-    if extra_pad > 0:
-      parts.append(jnp.zeros((mp, extra_pad), dtype=logits_local.dtype))
-    ext_local = jnp.concatenate(parts, axis=1)
-
     axis_idx = lax.axis_index(tp_axis)
     t_start_col = (
         (axis_idx * v_local + VOCAB_TILE - 1) // VOCAB_TILE
     ) * VOCAB_TILE
-    col_offset = t_start_col - axis_idx * v_local
-    aligned_local = lax.dynamic_slice_in_dim(
-        ext_local, col_offset, slice_width, axis=1
-    )
     if vocab % VOCAB_TILE != 0:
       vocab_limit = vocab
       col_start = t_start_col
     else:
       vocab_limit = None
       col_start = None
-
-  # Step padding (`_tiles_per_step`): the padded tiles are computed and
-  # sliced off by `_tile_stage`; tiles of a rank past its own `count` are
-  # dropped by `valid_tile_indices` after the all-gather.
-  step_cols = _tiles_per_step(max_tiles_local) * VOCAB_TILE
-  step_padded = model_contracts.round_up(
-      max_tiles_local * VOCAB_TILE, step_cols
-  )
-  if step_padded != max_tiles_local * VOCAB_TILE:
-    aligned_local = jnp.pad(
-        aligned_local,
-        ((0, 0), (0, step_padded - max_tiles_local * VOCAB_TILE)),
-        constant_values=jnp.zeros((), dtype=aligned_local.dtype),
+    # Realign all tiles (interior + halo boundary) in VMEM in a single Pallas
+    # launch via `_shifted_tile_stage`, avoiding any HBM boundary concat,
+    # `dynamic_slice`, or second Stage 1 launch.
+    col_offset = t_start_col - axis_idx * v_local
+    p_max, p_sum = _shifted_tile_stage(
+        logits_local,
+        next_head,
+        col_offset,
+        block_rows=block_rows,
+        tiles=max_tiles_local,
+        vocab_limit=vocab_limit,
+        col_start=col_start,
+        interpret=interpret,
+        name=(
+            f"canon_logsoftmax_vp_stage1_shifted_m{mp}_vl{v_local}"
+            f"_t{max_tiles_local}"
+        ),
     )
+
   valid_indices_list: list[int] = []
   for r, count in enumerate(counts):
     valid_indices_list.extend(r * max_tiles_local + k for k in range(count))
@@ -767,17 +945,6 @@ def vocab_parallel_normalizer(
       None
       if len(valid_indices_list) == tp_size * max_tiles_local
       else jnp.asarray(valid_indices_list, dtype=jnp.int32)
-  )
-
-  p_max, p_sum = _tile_stage(
-      aligned_local,
-      block_rows=block_rows,
-      tiles=max_tiles_local,
-      vocab_limit=vocab_limit,
-      col_start=col_start,
-      finalize=False,
-      interpret=interpret,
-      name=f"canon_logsoftmax_vp_stage1_m{mp}_vl{v_local}_t{max_tiles_local}",
   )
   local_summary = jnp.stack([p_max, p_sum])  # [2, mp, max_tiles_local]
   all_summary = lax.all_gather(local_summary, tp_axis, axis=2, tiled=True)
@@ -981,12 +1148,7 @@ def vocab_parallel_token_logprobs(
     axis_idx = lax.axis_index(tp_axis)
     v_start = axis_idx * v_local
     local_tok = tok_1d - v_start
-    in_shard = (local_tok >= 0) & (local_tok < v_local)
-    safe_tok = jnp.where(in_shard, local_tok, 0)
-    rows = jnp.arange(logits_f32_local.shape[0], dtype=jnp.int32)
-    grad_local = grad_local.at[rows, safe_tok].add(
-        jnp.where(in_shard, cot_f32, jnp.float32(0.0))
-    )
+    grad_local = _add_at_token_column(grad_local, local_tok, cot_f32)
     return grad_local.astype(in_dtype)
 
   fwd_shmap = jax.shard_map(

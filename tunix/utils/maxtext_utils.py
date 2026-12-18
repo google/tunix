@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import logging
 import os
@@ -167,6 +167,7 @@ def build_vllm_maxtext_additional_config(
     return_routed_experts: bool = False,
     float32_gate_logits: bool | None = None,
     float32_logits: bool | None = None,
+    load_scanned_parameters_path: str = "",
 ) -> dict[str, Any]:
   """Builds the vLLM `additional_config` a MaxText rollout model reads.
 
@@ -188,6 +189,10 @@ def build_vllm_maxtext_additional_config(
       None leaves the model YAML default in place.
     float32_logits: Whether dot-product attention casts its softmax inputs to
       float32. None leaves the model YAML default in place.
+    load_scanned_parameters_path: Scanned MaxText checkpoint step or param item
+      directory loaded by `MaxTextForCausalLM.load_weights`. Only written when
+      non-empty, so MaxText versions that predate this key keep working when
+      unset.
 
   Returns:
     The `additional_config` mapping to hand to the vLLM engine.
@@ -211,6 +216,8 @@ def build_vllm_maxtext_additional_config(
     overrides["attention"] = attention
   if return_routed_experts:
     overrides["return_routed_experts"] = True
+  if load_scanned_parameters_path:
+    overrides["load_scanned_parameters_path"] = load_scanned_parameters_path
   return {"maxtext_config": overrides}
 
 
@@ -884,11 +891,23 @@ def create_maxtext_engine(
     tokenizer_pad_id: int = 0,
     wrap_with_tunix_adapter: bool = True,
     log_shapes: bool = True,
+    raiden_patch_capacity_fn: Callable[[str, Any], int] | None = None,
 ) -> Any:
   """Builds and initializes a MaxTextTrainingEngine within the given mesh."""
+  if raiden_patch_capacity_fn is not None and not callable(
+      raiden_patch_capacity_fn
+  ):
+    raise TypeError(
+        "raiden_patch_capacity_fn must be callable or None, got"
+        f" {type(raiden_patch_capacity_fn).__name__}."
+    )
   from flax.core.spmd import logical_axis_rules  # pylint: disable=g-import-not-at-top
 
   _, maxtext_engine, _ = maxtext_modules()
+
+  engine_kwargs: dict[str, Any] = {}
+  if raiden_patch_capacity_fn is not None:
+    engine_kwargs["raiden_patch_capacity_fn"] = raiden_patch_capacity_fn
 
   with mesh, logical_axis_rules(maxtext_config.logical_axis_rules):
     engine = maxtext_engine.MaxTextTrainingEngine(
@@ -896,6 +915,7 @@ def create_maxtext_engine(
         mesh=mesh,
         wrap_with_tunix_adapter=wrap_with_tunix_adapter,
         tokenizer_pad_id=tokenizer_pad_id,
+        **engine_kwargs,
     )
 
   # TODO(tunix-dev): [legacy-maxtext-a2cf3bc8b] Remove once legacy pinned

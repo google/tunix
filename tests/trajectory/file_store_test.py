@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterator, Sequence
 import contextlib
+import enum
 import importlib
 import pathlib
 import tempfile
@@ -156,10 +157,88 @@ class _FakeHttpError(Exception):
     self.code = code
 
 
+class _FakeStatusCodeError(Exception):
+
+  def __init__(self, status_code: int) -> None:
+    super().__init__(f"HTTP {status_code}")
+    self.status_code = status_code
+
+
 def _make_tf_error(error_code: int) -> Exception:
   err = Exception(f"tf error_code {error_code}")
   setattr(err, "error_code", error_code)
   return err
+
+
+class _FakeGrpcStatusCode(enum.Enum):
+  PERMISSION_DENIED = (7, "permission_denied")
+  UNAVAILABLE = (14, "unavailable")
+
+
+class _FakeGrpcRpcError(Exception):
+
+  def __init__(self, status_code: _FakeGrpcStatusCode | None) -> None:
+    super().__init__("rpc failed")
+    self._status_code = status_code
+
+  def code(self) -> _FakeGrpcStatusCode | None:
+    return self._status_code
+
+
+class _FakeAbseilStatusCode(enum.Enum):
+  PERMISSION_DENIED = 7
+  RESOURCE_EXHAUSTED = 8
+  UNAVAILABLE = 14
+
+
+class _FakeStatusNotOkError(Exception):
+
+  def __init__(
+      self, status_code: _FakeAbseilStatusCode, *, raw_code: int
+  ) -> None:
+    super().__init__("status not ok")
+    self.status = types.SimpleNamespace(code=lambda: status_code)
+    self.canonical_code = status_code.value
+    self.code = raw_code
+
+
+class _FakeFileError(Exception):
+
+  def __init__(self, msg: str, *, status: Any = None) -> None:
+    super().__init__(msg)
+    self.status = status
+
+
+class _FakeRetryError(Exception):
+
+  def __init__(self, cause: BaseException) -> None:
+    super().__init__("retry deadline exceeded")
+    self.cause = cause
+
+
+class _NoneCodeTimeoutError(TimeoutError):
+
+  def code(self) -> None:
+    return None
+
+
+class _AbstractCodeTimeoutError(TimeoutError):
+
+  def code(self) -> Any:
+    raise NotImplementedError
+
+
+def _make_chained_error(outer: Exception, cause: BaseException) -> Exception:
+  outer.__cause__ = cause
+  return outer
+
+
+def _make_cyclic_cause_error() -> Exception:
+  first = _FakeFileError("a")
+  second = _FakeFileError("b")
+  setattr(first, "cause", second)
+  setattr(second, "cause", first)
+  return first
 
 
 class FileTrajectoryReaderTest(store_testing.TrajectoryReaderTestCase):
@@ -2159,36 +2238,158 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("gfile_resource_exhausted", _make_gfile_error(8), True),
       ("gfile_aborted", _make_gfile_error(10), True),
+      ("gfile_internal", _make_gfile_error(13), True),
       ("gfile_unavailable", _make_gfile_error(14), True),
+      ("gfile_deadline_exceeded", _make_gfile_error(4), True),
       ("tf_resource_exhausted", _make_tf_error(8), True),
       ("tf_aborted", _make_tf_error(10), True),
+      ("tf_internal", _make_tf_error(13), True),
       ("tf_unavailable", _make_tf_error(14), True),
+      ("tf_deadline_exceeded", _make_tf_error(4), True),
+      ("http_408_request_timeout", _FakeHttpError(408), True),
       ("http_409_conflict", _FakeHttpError(409), True),
       ("http_429_rate_limit", _FakeHttpError(429), True),
+      ("http_500_internal", _FakeHttpError(500), True),
+      ("http_502_bad_gateway", _FakeHttpError(502), True),
       ("http_503_unavailable", _FakeHttpError(503), True),
-      ("gfile_deadline_exceeded", _make_gfile_error(4), False),
+      ("http_504_gateway_timeout", _FakeHttpError(504), True),
+      ("http_status_code_429", _FakeStatusCodeError(429), True),
+      ("timeout_error", TimeoutError("timed out"), True),
+      ("connection_reset_error", ConnectionResetError("reset"), True),
       ("gfile_not_found", _make_gfile_error(5), False),
       ("gfile_permission_denied", _make_gfile_error(7), False),
-      ("tf_deadline_exceeded", _make_tf_error(4), False),
       ("tf_permission_denied", _make_tf_error(7), False),
+      ("http_401_unauthorized", _FakeHttpError(401), False),
       ("http_403_forbidden", _FakeHttpError(403), False),
-      ("http_408_request_timeout", _FakeHttpError(408), False),
-      ("http_500_internal", _FakeHttpError(500), False),
-      ("http_504_gateway_timeout", _FakeHttpError(504), False),
-      ("os_error_disk_full", OSError("disk full"), False),
-      ("timeout_error", TimeoutError("timed out"), False),
-      ("connection_reset_error", ConnectionResetError("reset"), False),
+      ("http_status_code_403", _FakeStatusCodeError(403), False),
       ("file_not_found_error", FileNotFoundError("missing path"), False),
       ("permission_error", PermissionError("access denied"), False),
-      ("runtime_error", RuntimeError("to_atif not called"), False),
+      ("bare_os_error", OSError("disk full"), False),
       ("value_error", ValueError("invalid payload"), False),
+      ("runtime_error", RuntimeError("to_atif not called"), False),
   )
-  def test_should_batch_on_error_with_exception_returns_expected_decision(
+  def test_is_retryable_error_with_exception_returns_expected_decision(
       self, error: Exception, expected: bool
   ) -> None:
-    should_batch = self.file_s._writer._should_batch_on_error(error)
+    self.assertEqual(self.file_s._writer._is_retryable_error(error), expected)
 
-    self.assertEqual(should_batch, expected)
+  @parameterized.named_parameters(
+      (
+          "grpc_rpc_unavailable",
+          _FakeGrpcRpcError(_FakeGrpcStatusCode.UNAVAILABLE),
+          True,
+      ),
+      (
+          "grpc_rpc_permission_denied",
+          _FakeGrpcRpcError(_FakeGrpcStatusCode.PERMISSION_DENIED),
+          False,
+      ),
+      (
+          "callable_code_none_falls_through",
+          _NoneCodeTimeoutError("slow"),
+          True,
+      ),
+      (
+          "callable_code_not_implemented_falls_through",
+          _AbstractCodeTimeoutError("slow"),
+          True,
+      ),
+      (
+          "abseil_status_callable_code_resource_exhausted",
+          _FakeFileError(
+              "status not ok",
+              status=types.SimpleNamespace(
+                  code=lambda: _FakeAbseilStatusCode.RESOURCE_EXHAUSTED
+              ),
+          ),
+          True,
+      ),
+      (
+          "abseil_status_callable_code_permission_denied",
+          _FakeFileError(
+              "status not ok",
+              status=types.SimpleNamespace(
+                  code=lambda: _FakeAbseilStatusCode.PERMISSION_DENIED
+              ),
+          ),
+          False,
+      ),
+      (
+          "status_not_ok_prefers_canonical_code_over_posix_eacces_raw_code",
+          _FakeStatusNotOkError(
+              _FakeAbseilStatusCode.PERMISSION_DENIED, raw_code=13
+          ),
+          False,
+      ),
+      (
+          "gos_error_prefers_status_canonical_code_over_posix_eacces_raw_code",
+          _FakeFileError(
+              "permission denied",
+              status=_FakeStatusNotOkError(
+                  _FakeAbseilStatusCode.PERMISSION_DENIED, raw_code=13
+              ),
+          ),
+          False,
+      ),
+      (
+          "status_not_ok_custom_error_space_retryable_canonical_code",
+          _FakeStatusNotOkError(
+              _FakeAbseilStatusCode.UNAVAILABLE, raw_code=999
+          ),
+          True,
+      ),
+  )
+  def test_is_retryable_error_normalizes_callable_accessors_and_status_enums(
+      self, error: Exception, expected: bool
+  ) -> None:
+    self.assertEqual(self.file_s._writer._is_retryable_error(error), expected)
+
+  @parameterized.named_parameters(
+      (
+          "file_error_unwraps_retryable_dunder_cause",
+          _make_chained_error(
+              _FakeFileError("flush failed"),
+              _FakeStatusNotOkError(
+                  _FakeAbseilStatusCode.RESOURCE_EXHAUSTED, raw_code=8
+              ),
+          ),
+          True,
+      ),
+      (
+          "file_error_unwraps_non_retryable_posix_eacces_dunder_cause",
+          _make_chained_error(
+              _FakeFileError("open failed"),
+              _FakeStatusNotOkError(
+                  _FakeAbseilStatusCode.PERMISSION_DENIED, raw_code=13
+              ),
+          ),
+          False,
+      ),
+      (
+          "retry_error_unwraps_retryable_cause",
+          _FakeRetryError(_FakeHttpError(429)),
+          True,
+      ),
+      (
+          "retry_error_unwraps_non_retryable_cause",
+          _FakeRetryError(_FakeHttpError(403)),
+          False,
+      ),
+      (
+          "outer_non_retryable_code_blocks_retryable_cause",
+          _make_chained_error(_FakeHttpError(403), _FakeHttpError(503)),
+          False,
+      ),
+      (
+          "cyclic_cause_chain_terminates",
+          _make_cyclic_cause_error(),
+          False,
+      ),
+  )
+  def test_is_retryable_error_unwraps_causes_only_without_outer_code(
+      self, error: Exception, expected: bool
+  ) -> None:
+    self.assertEqual(self.file_s._writer._is_retryable_error(error), expected)
 
   def _configure_batch_writer(
       self, *, max_items: int, step_up: bool = True
@@ -2498,7 +2699,12 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
             autospec=True,
             side_effect=fail_on_chunk_write,
         ),
-        mock.patch.object(logging, "exception") as mock_log_exc,
+        mock.patch.object(
+            self.file_s._writer,
+            "_on_batch_failed",
+            wraps=self.file_s._writer._on_batch_failed,
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR) as captured_logs,
     ):
       with self._hold_batch():
         self.file_s.add_step(
@@ -2511,11 +2717,24 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
             trajectory_testing.STEP_1_1, trajectory_testing.METADATA_1
         )
 
-    mock_log_exc.assert_called_once_with(
-        "%s failed to write trajectory batch (trajectory_id=%s) to %s.",
-        "_AsyncFileWriterWorker",
-        trajectory_testing.TRAJECTORY_ID_2,
-        self.file_s.get_trajectory_dir(trajectory_testing.TRAJECTORY_ID_2),
+    self.assertTrue(
+        any(
+            "failed to process a write batch" in msg
+            for msg in captured_logs.output
+        )
+    )
+    # Only failed trajectory 2's tasks are handed off; healthy trajectory 1
+    # persisted cleanly and is excluded from `_on_batch_failed`.
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertNotIsInstance(failed_exc, async_writer.RetryableBatchError)
+    self.assertEqual(failed_exc.status.code, 8)
+    self.assertEqual(
+        [t.trajectory_id for t in failed_tasks],
+        [
+            trajectory_testing.TRAJECTORY_ID_2,
+            trajectory_testing.TRAJECTORY_ID_2,
+        ],
     )
     recovered_1 = self.file_s.get_trajectories(
         [trajectory_testing.TRAJECTORY_ID_1]
@@ -2523,7 +2742,63 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     self.assertEqual(recovered_1, trajectory_testing.TRAJECTORY_1)
     self.assertAlmostEqual(self.file_s._writer.batch_wait_s, 2.0)
 
-  def test_add_step_in_batch_mode_on_non_batchable_error_replays_valid_tasks(
+  def test_add_step_in_batch_mode_merges_multiple_failed_trajectories(
+      self,
+  ) -> None:
+    meta_3 = trajectory_testing.make_metadata(trajectory_id="traj_3")
+    step_3_1 = trajectory_testing.make_step(step_id=1)
+    failing_dirs = frozenset({
+        self.file_s.get_trajectory_dir(trajectory_testing.TRAJECTORY_ID_2),
+        self.file_s.get_trajectory_dir("traj_3"),
+    })
+    path_cls = type(self.tmp_dir)
+    orig_write_text = path_cls.write_text
+
+    def fail_on_two_trajectories(
+        path_self: epath.Path, *args: Any, **kwargs: Any
+    ) -> Any:
+      if path_self.parent in failing_dirs:
+        raise _make_gfile_error(8)
+      return orig_write_text(path_self, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            path_cls,
+            "write_text",
+            autospec=True,
+            side_effect=fail_on_two_trajectories,
+        ),
+        mock.patch.object(
+            self.file_s._writer,
+            "_on_batch_failed",
+            wraps=self.file_s._writer._on_batch_failed,
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR),
+    ):
+      with self._hold_batch():
+        self.file_s.add_step(
+            trajectory_testing.STEP_1_1, trajectory_testing.METADATA_1
+        )
+        self.file_s.add_step(
+            trajectory_testing.STEP_2_1, trajectory_testing.METADATA_2
+        )
+        self.file_s.add_step(step_3_1, meta_3)
+
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertNotIsInstance(failed_exc, async_writer.RetryableBatchError)
+    self.assertEqual(failed_exc.status.code, 8)
+    self.assertEqual(
+        [t.trajectory_id for t in failed_tasks],
+        [trajectory_testing.TRAJECTORY_ID_2, "traj_3"],
+    )
+    recovered_1 = self.file_s.get_trajectories(
+        [trajectory_testing.TRAJECTORY_ID_1]
+    )[trajectory_testing.TRAJECTORY_ID_1]
+    self.assertEqual(recovered_1, trajectory_testing.TRAJECTORY_1)
+    self.assertAlmostEqual(self.file_s._writer.batch_wait_s, 2.0)
+
+  def test_add_step_in_batch_mode_on_non_retryable_error_replays_valid_tasks(
       self,
   ) -> None:
     traj_id = trajectory_testing.TRAJECTORY_ID_2
@@ -2563,6 +2838,432 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     )
     self.assertAlmostEqual(self.file_s._writer.batch_wait_s, 0.8)
 
+  def test_add_step_in_batch_mode_on_post_chunk_metadata_error_hands_off_metadata_only(
+      self,
+  ) -> None:
+    traj_id = trajectory_testing.TRAJECTORY_ID_2
+    meta = trajectory_testing.METADATA_2
+    meta_path = self.file_s.get_trajectory_metadata_path(traj_id)
+    meta_tmp_path = meta_path.parent / f".{meta_path.name}.tmp"
+    path_cls = type(self.tmp_dir)
+    orig_write_text = path_cls.write_text
+
+    def fail_on_metadata_write(
+        path_self: epath.Path, *args: Any, **kwargs: Any
+    ) -> Any:
+      if path_self == meta_tmp_path:
+        raise _make_gfile_error(8)
+      return orig_write_text(path_self, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            path_cls,
+            "write_text",
+            autospec=True,
+            side_effect=fail_on_metadata_write,
+        ),
+        mock.patch.object(
+            self.file_s._writer,
+            "_on_batch_failed",
+            wraps=self.file_s._writer._on_batch_failed,
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR),
+    ):
+      with self._hold_batch():
+        self.file_s.add_step(trajectory_testing.STEP_2_1, meta)
+        self.file_s.add_step(trajectory_testing.STEP_2_2, meta)
+
+    # Chunk file persisted cleanly before metadata failed.
+    self.assertTrue(self.file_s.get_steps_chunk_path(traj_id, 1, 2).exists())
+    self.assertFalse(meta_path.exists())
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertNotIsInstance(failed_exc, async_writer.RetryableBatchError)
+    self.assertEqual(failed_exc.status.code, 8)
+    self.assertLen(failed_tasks, 1)
+    (handoff_task,) = failed_tasks
+    self.assertIsNone(handoff_task.step)
+    self.assertIsNotNone(handoff_task.metadata)
+    self.assertEqual(handoff_task.trajectory_id, traj_id)
+    self.assertAlmostEqual(self.file_s._writer.batch_wait_s, 2.0)
+
+    # Replaying the handed-off metadata-only task persists metadata without
+    # creating duplicate individual `step_XXXXXX.json` revision files.
+    self.file_s._writer._process_task(handoff_task)
+    self.assertTrue(meta_path.exists())
+    self.assertFalse(self.file_s.get_step_path(traj_id, 1).exists())
+    self.assertFalse(self.file_s.get_step_path(traj_id, 2).exists())
+
+  def test_add_step_in_batch_mode_on_retryable_error_during_individual_fallback_hands_off_tail(
+      self,
+  ) -> None:
+    traj_id = trajectory_testing.TRAJECTORY_ID_2
+    meta = trajectory_testing.METADATA_2
+    poisoned_step_3 = trajectory_testing.STEP_2_3.model_copy(
+        update={"extra": {"unserializable": object()}}
+    )
+    step_2_path = self.file_s.get_step_path(traj_id, 2)
+    step_2_tmp_path = step_2_path.parent / f".{step_2_path.name}.tmp"
+    path_cls = type(self.tmp_dir)
+    orig_write_text = path_cls.write_text
+
+    def fail_on_step_2_replay(
+        path_self: epath.Path, *args: Any, **kwargs: Any
+    ) -> Any:
+      if path_self == step_2_tmp_path:
+        raise _make_gfile_error(8)
+      return orig_write_text(path_self, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            path_cls,
+            "write_text",
+            autospec=True,
+            side_effect=fail_on_step_2_replay,
+        ),
+        mock.patch.object(
+            self.file_s._writer,
+            "_on_batch_failed",
+            wraps=self.file_s._writer._on_batch_failed,
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.WARNING),
+    ):
+      with self._hold_batch():
+        self.file_s.add_step(trajectory_testing.STEP_2_1, meta)
+        self.file_s.add_step(trajectory_testing.STEP_2_2, meta)
+        self.file_s.add_step(poisoned_step_3, meta)
+
+    self.assertTrue(self.file_s.get_step_path(traj_id, 1).exists())
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertNotIsInstance(failed_exc, async_writer.RetryableBatchError)
+    self.assertEqual(failed_exc.status.code, 8)
+    self.assertEqual(
+        [t.step.step_id for t in failed_tasks if t.step is not None],
+        [2, 3],
+    )
+    self.assertAlmostEqual(self.file_s._writer.batch_wait_s, 2.0)
+
+  def test_add_step_in_batch_mode_on_poisoned_metrics_preserves_healthy_sibling_metrics(
+      self,
+  ) -> None:
+    traj_id = trajectory_testing.TRAJECTORY_ID_2
+    meta = trajectory_testing.METADATA_2
+
+    with self.assertLogs(level=logging.ERROR):
+      with self._hold_batch():
+        self.file_s.add_step(trajectory_testing.STEP_2_1, meta)
+        self.file_s.add_step(trajectory_testing.STEP_2_2, meta)
+        self.file_s.update_metrics(
+            traj_id, trajectory_lib.TrajectoryMetrics(extra={"healthy": 1})
+        )
+        self.file_s.update_metrics(
+            traj_id,
+            trajectory_lib.TrajectoryMetrics(
+                extra={"unserializable": object()}
+            ),
+        )
+
+    self.assertTrue(self.file_s.get_steps_chunk_path(traj_id, 1, 2).exists())
+    self.assertFalse(self.file_s.get_step_path(traj_id, 1).exists())
+    self.assertFalse(self.file_s.get_step_path(traj_id, 2).exists())
+    self.assertEqual(
+        self.file_s.get_trajectories_metrics([traj_id])[traj_id].extra,
+        {"healthy": 1},
+    )
+    self.assertAlmostEqual(self.file_s._writer.batch_wait_s, 0.8)
+
+  def test_add_step_in_batch_mode_on_retryable_metrics_error_hands_off_metrics_only(
+      self,
+  ) -> None:
+    traj_id = trajectory_testing.TRAJECTORY_ID_2
+    meta = trajectory_testing.METADATA_2
+    metrics_path = self.file_s.get_trajectory_metrics_path(traj_id)
+    orig_write_text = file_store._write_text
+
+    def fail_on_metrics_write(path: epath.Path, text: str) -> None:
+      if path == metrics_path:
+        raise _make_gfile_error(8)
+      orig_write_text(path, text)
+
+    with (
+        mock.patch.object(
+            file_store,
+            "_write_text",
+            autospec=True,
+            side_effect=fail_on_metrics_write,
+        ),
+        mock.patch.object(
+            self.file_s._writer,
+            "_on_batch_failed",
+            wraps=self.file_s._writer._on_batch_failed,
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR),
+    ):
+      with self._hold_batch():
+        self.file_s.add_step(trajectory_testing.STEP_2_1, meta)
+        self.file_s.add_step(trajectory_testing.STEP_2_2, meta)
+        self.file_s.update_metrics(
+            traj_id, trajectory_lib.TrajectoryMetrics(extra={"a": 1})
+        )
+        self.file_s.update_metrics(
+            traj_id, trajectory_lib.TrajectoryMetrics(extra={"b": 2})
+        )
+
+    self.assertTrue(self.file_s.get_steps_chunk_path(traj_id, 1, 2).exists())
+    self.assertTrue(self.file_s.get_trajectory_metadata_path(traj_id).exists())
+    self.assertFalse(metrics_path.exists())
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertNotIsInstance(failed_exc, async_writer.RetryableBatchError)
+    self.assertEqual(failed_exc.status.code, 8)
+    self.assertLen(failed_tasks, 1)
+    (handoff_task,) = failed_tasks
+    self.assertIsNone(handoff_task.step)
+    self.assertIsNone(handoff_task.metadata)
+    self.assertEqual(handoff_task.metrics.extra, {"a": 1, "b": 2})
+    self.assertAlmostEqual(self.file_s._writer.batch_wait_s, 2.0)
+
+  def test_add_step_in_batch_mode_on_non_retryable_metadata_error_preserves_sibling_metadata(
+      self,
+  ) -> None:
+    traj_id = trajectory_testing.TRAJECTORY_ID_2
+    meta_1 = trajectory_testing.METADATA_2.model_copy(
+        update={"extra": {"version": 1}}
+    )
+    meta_2 = trajectory_testing.METADATA_2.model_copy(
+        update={"extra": {"version": 2}}
+    )
+    meta_3 = trajectory_testing.METADATA_2.model_copy(
+        update={"extra": {"version": 3}}
+    )
+    orig_write_metadata = self.file_s._writer._write_metadata
+
+    def fail_on_poisoned_metadata(
+        task: file_store._FileWriteTask | None,
+    ) -> None:
+      if (
+          task is not None
+          and task.metadata is not None
+          and task.metadata.extra == {"version": 3}
+      ):
+        raise ValueError("poisoned metadata")
+      orig_write_metadata(task)
+
+    with (
+        mock.patch.object(
+            self.file_s._writer,
+            "_write_metadata",
+            autospec=True,
+            side_effect=fail_on_poisoned_metadata,
+        ),
+        mock.patch.object(
+            self.file_s._writer,
+            "_on_batch_failed",
+            wraps=self.file_s._writer._on_batch_failed,
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR),
+    ):
+      with self._hold_batch():
+        self.file_s.add_step(trajectory_testing.STEP_2_1, meta_1)
+        self.file_s.add_step(trajectory_testing.STEP_2_2, meta_2)
+        self.file_s.update_metadata(meta_3)
+
+    self.assertTrue(self.file_s.get_steps_chunk_path(traj_id, 1, 2).exists())
+    self.assertFalse(self.file_s.get_step_path(traj_id, 1).exists())
+    self.assertFalse(self.file_s.get_step_path(traj_id, 2).exists())
+    self.assertEqual(
+        self.file_s.get_trajectories_metadata([traj_id])[traj_id].extra,
+        {"version": 2},
+    )
+    mock_on_batch_failed.assert_not_called()
+    self.assertAlmostEqual(self.file_s._writer.batch_wait_s, 0.8)
+
+  def test_add_step_single_task_on_retryable_metadata_error_strips_persisted_step(
+      self,
+  ) -> None:
+    traj_id = trajectory_testing.TRAJECTORY_ID_2
+    meta = trajectory_testing.METADATA_2
+    meta_path = self.file_s.get_trajectory_metadata_path(traj_id)
+    orig_write_text = file_store._write_text
+
+    def fail_on_metadata_write(path: epath.Path, text: str) -> None:
+      if path == meta_path:
+        raise _make_gfile_error(8)
+      orig_write_text(path, text)
+
+    with (
+        mock.patch.object(
+            file_store,
+            "_write_text",
+            autospec=True,
+            side_effect=fail_on_metadata_write,
+        ),
+        mock.patch.object(
+            self.file_s._writer,
+            "_on_batch_failed",
+            wraps=self.file_s._writer._on_batch_failed,
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR),
+    ):
+      self.file_s.add_step(trajectory_testing.STEP_2_1, meta)
+      self.file_s.flush()
+
+    self.assertTrue(self.file_s.get_step_path(traj_id, 1).exists())
+    self.assertFalse(meta_path.exists())
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertNotIsInstance(failed_exc, async_writer.RetryableBatchError)
+    self.assertEqual(failed_exc.status.code, 8)
+    self.assertLen(failed_tasks, 1)
+    (handoff_task,) = failed_tasks
+    self.assertIsNone(handoff_task.step)
+    self.assertEqual(handoff_task.metadata, meta)
+
+  def test_add_step_in_batch_mode_on_unexpected_and_retryable_sibling_errors_preserves_handoff(
+      self,
+  ) -> None:
+    traj_1 = trajectory_testing.TRAJECTORY_ID_1
+    traj_2 = trajectory_testing.TRAJECTORY_ID_2
+    meta_1 = trajectory_testing.METADATA_1
+    meta_2 = trajectory_testing.METADATA_2
+    meta_3 = trajectory_testing.make_metadata(trajectory_id="traj_healthy_3")
+    step_3_1 = trajectory_testing.make_step(step_id=1)
+    orig_write_batch = self.file_s._writer._write_trajectory_batch
+
+    def fail_two_trajectories(
+        batch: async_writer.TrajectoryBatch[file_store._FileWriteTask],
+        trajectory_tasks: Sequence[file_store._FileWriteTask],
+    ) -> None:
+      if batch.trajectory_id == traj_1:
+        raise async_writer.RetryableBatchError(
+            trajectory_tasks, source_tasks=trajectory_tasks
+        ) from _make_gfile_error(8)
+      if batch.trajectory_id == traj_2:
+        raise RuntimeError("unexpected worker bug")
+      orig_write_batch(batch, trajectory_tasks)
+
+    with (
+        mock.patch.object(
+            self.file_s._writer,
+            "_write_trajectory_batch",
+            autospec=True,
+            side_effect=fail_two_trajectories,
+        ),
+        mock.patch.object(
+            self.file_s._writer,
+            "_on_batch_failed",
+            wraps=self.file_s._writer._on_batch_failed,
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR),
+    ):
+      with self._hold_batch():
+        self.file_s.add_step(trajectory_testing.STEP_1_1, meta_1)
+        self.file_s.add_step(trajectory_testing.STEP_2_1, meta_2)
+        self.file_s.add_step(step_3_1, meta_3)
+
+    self.assertTrue(self.file_s.get_step_path("traj_healthy_3", 1).exists())
+    self.assertFalse(self.file_s.get_step_path(traj_1, 1).exists())
+    self.assertFalse(self.file_s.get_step_path(traj_2, 1).exists())
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertEqual([t.trajectory_id for t in failed_tasks], [traj_1])
+    self.assertEqual(failed_exc.status.code, 8)
+    self.assertAlmostEqual(self.file_s._writer.batch_wait_s, 2.0)
+
+  def test_replay_on_retryable_metadata_error_strips_persisted_step_and_keeps_tail_tasks(
+      self,
+  ) -> None:
+    traj_id = trajectory_testing.TRAJECTORY_ID_2
+    meta = trajectory_testing.METADATA_2
+    meta_path = self.file_s.get_trajectory_metadata_path(traj_id)
+    orig_write_text = file_store._write_text
+    poisoned_step_3 = trajectory_testing.STEP_2_3.model_copy(
+        update={"extra": {"unserializable": object()}}
+    )
+
+    def fail_metadata_after_step_1(path: epath.Path, text: str) -> None:
+      if path == meta_path:
+        raise _make_gfile_error(8)
+      orig_write_text(path, text)
+
+    with (
+        mock.patch.object(
+            file_store,
+            "_write_text",
+            autospec=True,
+            side_effect=fail_metadata_after_step_1,
+        ),
+        mock.patch.object(
+            self.file_s._writer,
+            "_on_batch_failed",
+            wraps=self.file_s._writer._on_batch_failed,
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR),
+    ):
+      with self._hold_batch():
+        self.file_s.add_step(trajectory_testing.STEP_2_1, meta)
+        self.file_s.add_step(trajectory_testing.STEP_2_2, meta)
+        self.file_s.add_step(poisoned_step_3, meta)
+
+    self.assertTrue(self.file_s.get_step_path(traj_id, 1).exists())
+    self.assertFalse(meta_path.exists())
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertNotIsInstance(failed_exc, async_writer.RetryableBatchError)
+    self.assertEqual(failed_exc.status.code, 8)
+    self.assertLen(failed_tasks, 3)
+    self.assertIsNone(failed_tasks[0].step)
+    self.assertEqual(failed_tasks[0].metadata, meta)
+    self.assertEqual(
+        [t.step.step_id for t in failed_tasks[1:] if t.step is not None],
+        [2, 3],
+    )
+
+  def test_add_step_in_batch_mode_on_retryable_error_after_revision_excludes_committed_revision(
+      self,
+  ) -> None:
+    traj_id = trajectory_testing.TRAJECTORY_ID_2
+    meta = trajectory_testing.METADATA_2
+    self.file_s.add_step(trajectory_testing.STEP_2_1, meta)
+    self.file_s.flush()
+
+    revised_step_1 = trajectory_testing.STEP_2_1.model_copy(
+        update={"message": "revised step 1"}
+    )
+    step_2_path = self.file_s.get_step_path(traj_id, 2)
+    orig_write_text = file_store._write_text
+
+    def fail_on_step_2(path: epath.Path, text: str) -> None:
+      if path == step_2_path:
+        raise _make_gfile_error(8)
+      orig_write_text(path, text)
+
+    with (
+        mock.patch.object(
+            file_store, "_write_text", autospec=True, side_effect=fail_on_step_2
+        ),
+        mock.patch.object(
+            self.file_s._writer,
+            "_on_batch_failed",
+            wraps=self.file_s._writer._on_batch_failed,
+        ) as mock_on_batch_failed,
+        self.assertLogs(level=logging.ERROR),
+    ):
+      with self._hold_batch():
+        self.file_s.add_step(revised_step_1, meta)
+        self.file_s.add_step(trajectory_testing.STEP_2_2, meta)
+
+    self.assertFalse(step_2_path.exists())
+    mock_on_batch_failed.assert_called_once()
+    failed_tasks, failed_exc = mock_on_batch_failed.call_args.args
+    self.assertNotIsInstance(failed_exc, async_writer.RetryableBatchError)
+    self.assertEqual(failed_exc.status.code, 8)
+    self.assertEqual(
+        [t.step.step_id for t in failed_tasks if t.step is not None],
+        [2],
+    )
+
   def test_add_step_on_rate_limit_error_transitions_to_batched_jsonl_chunking(
       self,
   ) -> None:
@@ -2592,7 +3293,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         mock.patch.object(
             path_cls, "write_text", autospec=True, side_effect=fail_metrics_once
         ),
-        mock.patch.object(logging, "exception"),
+        self.assertLogs(level=logging.ERROR),
     ):
       self.file_s.update_metrics(
           traj_id, trajectory_lib.TrajectoryMetrics(extra={"k": 1})
@@ -2943,6 +3644,267 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       traj = trajs[meta.trajectory_id]
       self.assertEqual([s.step_id for s in traj.steps], [1, 2])
       self.assertEqual(traj.notes, meta.notes)
+
+  def test_telemetry_records_caller_stalls_write_latency_and_bytes(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    root_dir = self.create_tempdir().full_path
+    file_s = file_store.FileTrajectoryStore(
+        root_dir=root_dir,
+        run_id="run_otel",
+        telemetry=telemetry,
+    )
+    self.addCleanup(file_s.close)
+
+    step = trajectory_testing.make_step(step_id=1, message="数学 test payload")
+    file_s.add_step(step, trajectory_testing.METADATA_1)
+    file_s.update_metrics(
+        trajectory_testing.TRAJECTORY_ID_1,
+        trajectory_lib.TrajectoryMetrics(extra={"score": 1.0, "tag": "数学"}),
+    )
+    file_s.flush()
+    file_s.get_trajectories_metadata([trajectory_testing.TRAJECTORY_ID_1])
+    file_s.get_trajectories([trajectory_testing.TRAJECTORY_ID_1])
+    file_s.get_trajectories_metrics([trajectory_testing.TRAJECTORY_ID_1])
+    file_s.close()
+
+    self.assertEqual(telemetry.caller_ops["enqueue"], 2)
+    self.assertEqual(telemetry.caller_ops["flush"], 1)
+    self.assertEqual(telemetry.caller_ops["read"], 3)
+    self.assertEqual(telemetry.caller_ops["close"], 1)
+    self.assertGreaterEqual(telemetry.write_count, 1)
+    self.assertEqual(telemetry.tasks_written, 2)
+    self.assertGreater(telemetry.bytes_written["step"], 0)
+    self.assertGreater(telemetry.bytes_written["metrics"], 0)
+
+  def test_telemetry_lost_tasks_counts_retryable_and_replay_failures(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    # 1. Retryable error on a 2-task trajectory batch counts both tasks as lost.
+    writer = file_store._AsyncFileWriter(telemetry=telemetry)
+    self.addCleanup(writer.close)
+    traj_dir = epath.Path(self.create_tempdir().full_path) / "t1"
+    step_tasks = [
+        file_store._FileWriteTask(
+            traj_dir=traj_dir,
+            metadata=trajectory_testing.METADATA_1,
+            step=trajectory_testing.STEP_1_1,
+        ),
+        file_store._FileWriteTask(
+            traj_dir=traj_dir,
+            metadata=trajectory_testing.METADATA_1,
+            step=trajectory_testing.make_step(step_id=2),
+        ),
+    ]
+    rate_limit_err = OSError("429 Too Many Requests")
+    setattr(rate_limit_err, "code", 429)
+    with mock.patch.object(
+        writer, "_write_steps", autospec=True, side_effect=rate_limit_err
+    ):
+      writer._execute_batch(step_tasks)
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 2)
+    self.assertEqual(telemetry.tasks_written, 0)
+
+    # 2. Partial commit (2 steps + metadata succeed, 2 queued metrics fail with
+    # 429) accounts for both original metrics tasks as lost and both step tasks
+    # as written despite coalesced synthetic handoff.
+    partial_tasks = [
+        file_store._FileWriteTask(
+            traj_dir=traj_dir,
+            metadata=trajectory_testing.METADATA_1,
+            step=trajectory_testing.STEP_1_1,
+        ),
+        file_store._FileWriteTask(
+            traj_dir=traj_dir,
+            metadata=trajectory_testing.METADATA_1,
+            step=trajectory_testing.make_step(step_id=2),
+        ),
+        file_store._FileWriteTask(
+            traj_dir=traj_dir,
+            trajectory_id=trajectory_testing.TRAJECTORY_ID_1,
+            metrics=trajectory_lib.TrajectoryMetrics(extra={"a": 1}),
+        ),
+        file_store._FileWriteTask(
+            traj_dir=traj_dir,
+            trajectory_id=trajectory_testing.TRAJECTORY_ID_1,
+            metrics=trajectory_lib.TrajectoryMetrics(extra={"b": 2}),
+        ),
+    ]
+    with mock.patch.object(
+        writer, "_write_metrics", autospec=True, side_effect=rate_limit_err
+    ):
+      writer._execute_batch(partial_tasks)
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 2 + 2)
+    self.assertEqual(telemetry.tasks_written, 2)
+
+    # 3. Non-retryable replay after committed chunk maps stripped metadata
+    # copies back to original tasks so the poisoned task is lost once and the
+    # healthy sibling is written once.
+    traj_dir_2 = epath.Path(self.create_tempdir().full_path) / "t2"
+    meta_ok = trajectory_testing.METADATA_2.model_copy(
+        update={"extra": {"version": 1}}
+    )
+    meta_bad = trajectory_testing.METADATA_2.model_copy(
+        update={"extra": {"version": 2}}
+    )
+    replay_tasks = [
+        file_store._FileWriteTask(
+            traj_dir=traj_dir_2,
+            metadata=meta_ok,
+            step=trajectory_testing.STEP_2_1,
+        ),
+        file_store._FileWriteTask(
+            traj_dir=traj_dir_2,
+            metadata=meta_bad,
+            step=trajectory_testing.STEP_2_2,
+        ),
+    ]
+    orig_write_metadata = writer._write_metadata
+
+    def fail_on_meta_bad(task: file_store._FileWriteTask | None) -> None:
+      if (
+          task is not None
+          and task.metadata is not None
+          and task.metadata.extra == {"version": 2}
+      ):
+        raise ValueError("corrupt metadata")
+      orig_write_metadata(task)
+
+    with mock.patch.object(
+        writer, "_write_metadata", autospec=True, side_effect=fail_on_meta_bad
+    ):
+      writer._execute_batch(replay_tasks)
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 2 + 2 + 1)
+    self.assertEqual(telemetry.tasks_written, 2 + 1)
+
+    # 4. Single-task retryable metadata error after step commit maps the
+    # stripped copy back to the original task (1 lost, 0 written).
+    traj_dir_3 = epath.Path(self.create_tempdir().full_path) / "t3"
+    meta_3 = trajectory_testing.make_metadata(trajectory_id="t3")
+    single_task = file_store._FileWriteTask(
+        traj_dir=traj_dir_3,
+        metadata=meta_3,
+        step=trajectory_testing.make_step(step_id=1),
+    )
+    with mock.patch.object(
+        writer, "_write_metadata", autospec=True, side_effect=rate_limit_err
+    ):
+      writer._execute_batch([single_task])
+
+    self.assertTrue((traj_dir_3 / "step_000001.json").exists())
+    self.assertEqual(telemetry.lost_tasks["write_error"], 2 + 2 + 1 + 1)
+    self.assertEqual(telemetry.tasks_written, 2 + 1)
+
+    # 5. Retryable error during per-task replay of stripped metadata copies
+    # maps tail tasks back to original ready_tasks (1 written, 1 lost).
+    traj_dir_4 = epath.Path(self.create_tempdir().full_path) / "t4"
+    meta_4_ok = trajectory_testing.make_metadata(trajectory_id="t4").model_copy(
+        update={"extra": {"version": 1}}
+    )
+    meta_4_bad = trajectory_testing.make_metadata(
+        trajectory_id="t4"
+    ).model_copy(update={"extra": {"version": 2}})
+    replay_retryable_tasks = [
+        file_store._FileWriteTask(
+            traj_dir=traj_dir_4,
+            metadata=meta_4_ok,
+            step=trajectory_testing.make_step(step_id=1),
+        ),
+        file_store._FileWriteTask(
+            traj_dir=traj_dir_4,
+            metadata=meta_4_bad,
+            step=trajectory_testing.make_step(step_id=2),
+        ),
+    ]
+    meta_bad_calls = 0
+
+    def fail_bulk_then_429_on_replay(
+        task: file_store._FileWriteTask | None,
+    ) -> None:
+      nonlocal meta_bad_calls
+      if (
+          task is not None
+          and task.metadata is not None
+          and task.metadata.extra == {"version": 2}
+      ):
+        meta_bad_calls += 1
+        if meta_bad_calls == 1:
+          raise ValueError("trigger individual replay")
+        raise rate_limit_err
+      orig_write_metadata(task)
+
+    with mock.patch.object(
+        writer,
+        "_write_metadata",
+        autospec=True,
+        side_effect=fail_bulk_then_429_on_replay,
+    ):
+      writer._execute_batch(replay_retryable_tasks)
+
+    self.assertTrue((traj_dir_4 / "steps_000001_000002.jsonl").exists())
+    self.assertEqual(telemetry.lost_tasks["write_error"], 2 + 2 + 1 + 1 + 1)
+    self.assertEqual(telemetry.tasks_written, 2 + 1 + 1)
+
+    # 6. Multi-trajectory batch with healthy + coalesced-retryable + unexpected
+    # error trajectories accounts for every original task without double-count.
+    traj_dir_5a = epath.Path(self.create_tempdir().full_path) / "t5a"
+    traj_dir_5b = epath.Path(self.create_tempdir().full_path) / "t5b"
+    traj_dir_5c = epath.Path(self.create_tempdir().full_path) / "t5c"
+    meta_5a = trajectory_testing.make_metadata(trajectory_id="t5a")
+    meta_5c = trajectory_testing.make_metadata(trajectory_id="t5c")
+    multi_tasks = [
+        file_store._FileWriteTask(
+            traj_dir=traj_dir_5a,
+            metadata=meta_5a,
+            step=trajectory_testing.make_step(step_id=1),
+        ),
+        file_store._FileWriteTask(
+            traj_dir=traj_dir_5b,
+            trajectory_id="t5b",
+            metrics=trajectory_lib.TrajectoryMetrics(extra={"x": 1}),
+        ),
+        file_store._FileWriteTask(
+            traj_dir=traj_dir_5b,
+            trajectory_id="t5b",
+            metrics=trajectory_lib.TrajectoryMetrics(extra={"y": 2}),
+        ),
+        file_store._FileWriteTask(
+            traj_dir=traj_dir_5c,
+            metadata=meta_5c,
+            step=trajectory_testing.make_step(step_id=1),
+        ),
+    ]
+    orig_write_batch = writer._write_trajectory_batch
+
+    def fail_two_of_three(
+        batch: async_writer.TrajectoryBatch[file_store._FileWriteTask],
+        trajectory_tasks: Sequence[file_store._FileWriteTask],
+    ) -> None:
+      if batch.trajectory_id == "t5b":
+        # Hand off 1 merged metrics task while mapping 2 original source tasks.
+        raise async_writer.RetryableBatchError(
+            (batch.merged_queued_metrics_task,),
+            source_tasks=trajectory_tasks,
+        ) from rate_limit_err
+      if batch.trajectory_id == "t5c":
+        raise RuntimeError("unexpected worker bug")
+      orig_write_batch(batch, trajectory_tasks)
+
+    with mock.patch.object(
+        writer,
+        "_write_trajectory_batch",
+        autospec=True,
+        side_effect=fail_two_of_three,
+    ):
+      writer._execute_batch(multi_tasks)
+
+    self.assertEqual(
+        telemetry.lost_tasks["write_error"], 2 + 2 + 1 + 1 + 1 + 2 + 1
+    )
+    self.assertEqual(telemetry.tasks_written, 2 + 1 + 1 + 1)
 
 
 class FileTrajectoryStoreMetadataClsTest(
@@ -3506,9 +4468,15 @@ class FileTrajectoryStoreStreamingFsTest(parameterized.TestCase):
           OSError("google::cloud::Status(UNAVAILABLE: retry)"),
           True,
       ),
+      ("aborted", OSError("google::cloud::Status(ABORTED: contention)"), True),
       (
-          "aborted",
-          OSError("google::cloud::Status(ABORTED: contention)"),
+          "deadline_exceeded",
+          OSError("google::cloud::Status(DEADLINE_EXCEEDED: timeout)"),
+          True,
+      ),
+      (
+          "internal",
+          OSError("google::cloud::Status(INTERNAL: backend failure)"),
           True,
       ),
       (
@@ -3516,28 +4484,44 @@ class FileTrajectoryStoreStreamingFsTest(parameterized.TestCase):
           Exception("google::cloud::Status(RESOURCE_EXHAUSTED: rate limit)"),
           True,
       ),
-      ("permission_denied", OSError("Permission denied"), False),
+      (
+          "gcs_permission_denied",
+          OSError("google::cloud::Status(PERMISSION_DENIED: forbidden)"),
+          False,
+      ),
+      (
+          "gcs_not_found",
+          OSError("google::cloud::Status(NOT_FOUND: missing bucket)"),
+          False,
+      ),
+      ("permission_denied_plain", OSError("Permission denied"), False),
       (
           "token_only_in_object_path",
           OSError("Permission denied on gs://b/traj_ABORTED_1/step.json"),
           False,
       ),
   )
-  def test_should_batch_on_error_recognizes_streaming_error_status_prefix(
+  def test_is_retryable_error_recognizes_streaming_error_status_prefix(
       self, exc: Exception, expected: bool
   ) -> None:
-    self.assertEqual(
-        self.gcs_store._writer._should_batch_on_error(exc), expected
-    )
+    self.assertEqual(self.gcs_store._writer._is_retryable_error(exc), expected)
 
-  def test_should_batch_on_error_with_non_batchable_structured_code_ignores_msg(
+  def test_is_retryable_error_with_structured_code_ignores_msg(
       self,
   ) -> None:
     class _CodedOsError(OSError):
       code = 403
 
     exc = _CodedOsError("google::cloud::Status(UNAVAILABLE: misleading)")
-    self.assertFalse(self.gcs_store._writer._should_batch_on_error(exc))
+    self.assertFalse(self.gcs_store._writer._is_retryable_error(exc))
+
+    class _UnknownCodedOsError(OSError):
+      code = 418
+
+    unknown_exc = _UnknownCodedOsError(
+        "google::cloud::Status(UNAVAILABLE: misleading)"
+    )
+    self.assertFalse(self.gcs_store._writer._is_retryable_error(unknown_exc))
 
 
 class RealPyArrowFsTest(absltest.TestCase):

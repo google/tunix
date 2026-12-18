@@ -95,7 +95,11 @@ class PerfMetricsExport:
     """
 
     r2d = role_to_devices
-    if r2d["rollout"] == r2d["actor"] == r2d["refer"]:
+    if (
+        r2d["actor"] == r2d["refer"]
+        and r2d["rollout"]
+        and set(r2d["rollout"]).issubset(r2d["actor"])
+    ):
       logging.info(
           "Collecting perf metrics with rollout, actor and reference colocated."
       )
@@ -149,7 +153,7 @@ class PerfMetricsExport:
       A callable function that takes a PerfSpanQuery and returns MetricsT.
     """
 
-    rollo_mesh = cluster_config.role_to_mesh[rl_engine_lib.Role.ROLLOUT]
+    rollo_mesh = rl_engine_lib.effective_rollout_mesh(cluster_config)
     actor_mesh = cluster_config.role_to_mesh[rl_engine_lib.Role.ACTOR]
     refer_mesh = cluster_config.role_to_mesh[rl_engine_lib.Role.REFERENCE]
 

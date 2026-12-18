@@ -408,6 +408,7 @@ class EvalProgramTest(absltest.TestCase):
       step: int = 0,
       fail_on_failed_attempts: bool = True,
       trajectory_log_dir: str = "",
+      on_prompt_finished: Callable[[int], None] | None = None,
   ) -> eval_program.EvalProgram:
     program = eval_program.EvalProgram(
         prompt_items=_prompts(2),
@@ -418,6 +419,7 @@ class EvalProgramTest(absltest.TestCase):
         fail_on_failed_attempts=fail_on_failed_attempts,
         metrics_logging_options=None,
         trajectory_log_dir=trajectory_log_dir,
+        on_prompt_finished=on_prompt_finished,
     )
     self.addCleanup(program.close)
     return program
@@ -495,6 +497,75 @@ class EvalProgramTest(absltest.TestCase):
 
   def test_needs_no_trainer(self):
     self.assertIsNone(self._program().trainer_setup())
+
+  def test_on_prompt_finished_called_once_per_completed_prompt(self):
+    events: list[tuple[str, object]] = []
+    finished: list[int] = []
+
+    def _record_reward(
+        prompts: Sequence[str], completions: Sequence[str], **kwargs
+    ) -> list[float]:
+      del completions, kwargs
+      events.append(("score", tuple(prompts)))
+      return [0.0] * len(prompts)
+
+    def _on_finished(prompt_idx: int) -> None:
+      finished.append(prompt_idx)
+      events.append(("finish", prompt_idx))
+
+    class _InterleavedEngine(_FakeEngine):
+
+      def __init__(self):
+        super().__init__(lambda *_: _Outcome(reward=1.0))
+        self._polls = 0
+
+      async def poll_rollouts(self) -> list[datatypes.TrajectoryItem]:
+        self._polls += 1
+        events.append(("poll", self._polls, list(finished)))
+        if self._polls == 1:
+          by_id = {(r.prompt_id, r.group_index): r for r in self._completed}
+          self._completed.clear()
+          for prompt_id in ("eval_1", "eval_0", "eval_2"):
+            self._completed.append(by_id[(prompt_id, 1)])
+          return [
+              by_id[("eval_0", 0)],
+              by_id[("eval_1", 0)],
+              by_id[("eval_2", 0)],
+          ]
+        if self._polls == 2:
+          return [self._completed.popleft()]
+        return [self._completed.popleft(), self._completed.popleft()]
+
+    program = eval_program.EvalProgram(
+        prompt_items=_prompts(3),
+        config=_config(attempts_per_prompt=2, max_in_flight_attempts=6),
+        algo_config=algorithm_config.AlgorithmConfig(
+            reward_mode="env", reward_num_workers=1
+        ),
+        reward_fns=[_record_reward],
+        step=0,
+        fail_on_failed_attempts=True,
+        metrics_logging_options=None,
+        trajectory_log_dir="",
+        on_prompt_finished=_on_finished,
+    )
+    self.addCleanup(program.close)
+    program.run(_InterleavedEngine())
+    self.assertEqual(finished, [1, 0, 2])
+    self.assertEqual(
+        events,
+        [
+            ("poll", 1, []),
+            ("poll", 2, []),
+            ("score", ("question eval_1", "question eval_1")),
+            ("finish", 1),
+            ("poll", 3, [1]),
+            ("score", ("question eval_0", "question eval_0")),
+            ("finish", 0),
+            ("score", ("question eval_2", "question eval_2")),
+            ("finish", 2),
+        ],
+    )
 
 
 if __name__ == "__main__":

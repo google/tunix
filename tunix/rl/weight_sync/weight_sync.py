@@ -27,9 +27,14 @@ from __future__ import annotations
 
 import abc
 import dataclasses
+import logging
+import math
+import numbers
 from typing import Any, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from tunix.common import datatypes as common_datatypes
+
+_logger = logging.getLogger(__name__)
 
 WeightSyncMode = common_datatypes.WeightSyncMode
 DEFAULT_WEIGHT_SYNC_MODE = common_datatypes.DEFAULT_WEIGHT_SYNC_MODE
@@ -288,6 +293,44 @@ def _parse_delta_device_statuses(raw: Any) -> tuple[str, ...]:
   return tuple(raw)
 
 
+def _sanitize_d2h_s(value: Any) -> Optional[float]:
+  """Sanitizes `WorkUnitMetadata.d2h_s`, dropping invalid values with warning."""
+  if value is None:
+    return None
+  is_numpy_bool = (
+      type(value).__module__ == "numpy"
+      and type(value).__name__ in ("bool", "bool_")
+  )
+  if (
+      isinstance(value, bool)
+      or is_numpy_bool
+      or not isinstance(value, numbers.Real)
+  ):
+    _logger.warning(
+        "Ignoring invalid WorkUnitMetadata.d2h_s (expected non-negative finite"
+        " real number, got %r).",
+        value,
+    )
+    return None
+  try:
+    fval = float(value)
+  except (OverflowError, TypeError, ValueError):
+    _logger.warning(
+        "Ignoring out-of-range WorkUnitMetadata.d2h_s (expected non-negative"
+        " finite real number, got %r).",
+        value,
+    )
+    return None
+  if not math.isfinite(fval) or fval < 0.0:
+    _logger.warning(
+        "Ignoring out-of-range WorkUnitMetadata.d2h_s (expected non-negative"
+        " finite real number, got %r).",
+        value,
+    )
+    return None
+  return 0.0 if fval == 0.0 else fval
+
+
 @dataclasses.dataclass(frozen=True)
 class WorkUnitMetadata:
   """Wire-safe metadata describing one source or destination work unit.
@@ -343,6 +386,10 @@ class WorkUnitMetadata:
       what each of this unit's devices reported after encoding this round's
       patches, as `delta_round_policy.SenderStatus` values ("ok", "overflow",
       "no_base"). Empty for every other unit.
+    d2h_s: Optional source-side device-to-host staging time in seconds for this
+      round, reported by the source work unit (e.g. trainer D2H transfer into
+      host staging). Excluded from equality and hashing because per-round timing
+      varies across rounds. `None` when unreported.
   """
 
   unit: WorkUnitId
@@ -365,6 +412,11 @@ class WorkUnitMetadata:
   )
   auto_h2d: Optional[bool] = None
   delta_device_statuses: tuple[str, ...] = ()
+  # Excluded from `__eq__` and `__hash__`: per-round D2H timing varies every
+  # round and must not affect metadata equality, hashability, or cache keys.
+  d2h_s: Optional[float] = dataclasses.field(
+      default=None, compare=False, hash=False
+  )
 
   def __post_init__(self) -> None:
     if self.global_shape is not None and (
@@ -402,6 +454,8 @@ class WorkUnitMetadata:
           "WorkUnitMetadata.delta_device_statuses entries must be non-empty,"
           f" got {self.delta_device_statuses!r}"
       )
+    if self.d2h_s is not None:
+      object.__setattr__(self, "d2h_s", _sanitize_d2h_s(self.d2h_s))
 
   @classmethod
   def from_dict(cls, d: Any) -> WorkUnitMetadata:
@@ -451,6 +505,7 @@ class WorkUnitMetadata:
         delta_device_statuses=_parse_delta_device_statuses(
             d.get("delta_device_statuses")
         ),
+        d2h_s=d.get("d2h_s"),
     )
 
 
@@ -472,10 +527,14 @@ class TransferOutcomeUnknownError(RuntimeError):
   """The transfer RPC's outcome is unknown, NOT known-failed.
 
   Raised after a controller future has been created when driving that future,
-  waiting for another driver, or reading its final status fails. At that point
-  the controller may still be executing the transfer, with workers still
-  writing into destination staging. Callers must treat this like a transfer
-  deadline -- no rollback, no source release -- never like a failed transfer.
+  waiting for another driver, or reading its final status fails, or when the
+  controller reports `STATUS_FAILED` or a non-terminal status. `STATUS_FAILED`
+  does not guarantee that dispatched worker pushes have drained, and
+  `auto_h2d=True` destinations stream directly into live device memory, so
+  workers may still be writing into shared staging buffers or live device
+  weights may have been partially overwritten. Callers must treat this like a
+  transfer deadline -- no rollback, no source release -- never like a failed
+  transfer.
   """
 
 
@@ -491,10 +550,13 @@ class WeightSyncHandler(abc.ABC):
     """Registers one source or destination work unit with the transport.
 
     Registration is keyed by the unit id, so re-registering the same unit
-    replaces its entry rather than adding one. Both sides re-register every
-    round: the source because each policy version may prepare a new artifact
-    or placement, the destination because replacement registration is how a
-    transport learns of a restarted worker's new resources.
+    replaces its entry rather than adding one. Destination units register on
+    the first round, whenever their registration metadata or worker incarnation
+    changes, and after any uncommitted round; source units register each round
+    and transports whose registrations persist across transfers (such as
+    `RaidenHandler`) may deduplicate unchanged registrations internally.
+    Handlers must not rely on per-round `register_work_unit` side effects for
+    unchanged destination incarnations.
 
     There is deliberately no per-round `unregister`: registration is a
     replace-by-id operation, and handler lifetime cleanup belongs in `close`.
@@ -539,6 +601,20 @@ class WeightSyncHandler(abc.ABC):
     `RaidenHandler`). Keeping destinations registered on their full superset
     avoids re-registering every destination on FULL <-> DELTA switches while
     preserving the transport's plan cache.
+    """
+    return False
+
+  @property
+  def releases_source_after_transfer(self) -> bool:
+    """Whether source staging is unused once `transfer` returns success.
+
+    False by default so pull-on-H2D transports (such as checkpoint-backed
+    `FSHandler`, where destinations read the staged artifact during
+    `weight_sync`) keep source staging alive until the round finishes.
+    Push-to-destination transports whose `transfer` copies bytes into
+    destination memory before returning (such as `RaidenHandler` and
+    `BasicWeightSyncHandler`) override this to True so the coordinator can
+    overlap `release_weight_sync` with destination H2D and publish.
     """
     return False
 
@@ -612,8 +688,11 @@ class WeightSyncDestination(Protocol):
   async def bind_weight_sync(self) -> None:
     """Binds this worker's destination-side transport resources.
 
-    Idempotent and called every round. A network transport normally keeps its
-    listener endpoints stable across calls; a restarted worker binds fresh
+    Idempotent; called for uncached destinations (first round, new or restarted
+    incarnations, `delta_layers` changes, or after any uncommitted round), while
+    steady-state live incarnations reuse cached bind/metadata after pre-quiesce
+    `get_weight_sync_status` verification. A network transport normally keeps
+    its listener endpoints stable across calls; a restarted worker binds fresh
     resources here and the round's replacement registration picks them up.
 
     Deliberately a separate step from `pre_weight_sync`: the metadata is
@@ -711,7 +790,9 @@ class WeightSyncDestination(Protocol):
   async def get_weight_sync_status(self) -> Mapping[str, Any]:
     """The worker's view of its current round: `WorkerRoundTracker.report()`.
 
-    Consulted by the coordinator whenever a phase RPC fails, to distinguish a
-    lost reply from unfinished work.
+    Consulted by the coordinator both before quiescing cached destinations on
+    steady-state rounds (to verify liveness and detect silent in-place restarts)
+    and whenever a phase RPC fails (to distinguish a lost reply from unfinished
+    work).
     """
     ...

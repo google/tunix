@@ -122,8 +122,8 @@ eval_config:
   # loads `<checkpoint_dir>/<checkpoint_step>` when it starts, and the result
   # is logged at step `checkpoint_step`. Set both or neither. With neither,
   # the run evaluates the weights the rollout workers start with (the base
-  # model) and logs the result at step 0. Only a MaxText `inprocess_vllm`
-  # rollout (`rollout_model_config.model_source: maxtext`) can load a
+  # model) and logs the result at step 0. Only a MaxText `inprocess_vllm` or
+  # `vllm` rollout (`rollout_model_config.model_source: maxtext`) can load a
   # checkpoint, and only a MaxText trainer's.
   checkpoint_dir: ""
   checkpoint_step: null
@@ -149,7 +149,7 @@ rl_training_config:
   # Null logs no metrics, and no trajectories unless
   # `dist_training_config.trajectory_log_dir` is set.
   metrics_logging_options:
-    project_name: "tunix-dist-rl"
+    project_name: "tunix-rl"
     run_name: ""
     # Defaults to <cluster_config.artifact_root>/metrics when empty. The
     # orchestrator also logs the trajectories of each step under
@@ -367,7 +367,7 @@ opd_config:
   # without credentials, query strings, or fragments, and the tokenizer of the
   # checkpoint it serves (local path or Hugging Face id), which must assign the
   # student's token IDs and is loaded without `trust_remote_code`. Both are
-  # required when `coefficient > 0`.
+  # required when `coefficient > 0`; `run_mode: eval` needs no URL.
   teacher_url: ""
   teacher_tokenizer_path: ""
   # Socket timeout of a teacher scoring request. Timeouts, connection errors,
@@ -462,6 +462,31 @@ weight_sync_config:
     # pre_weight_sync. Setting `false` requires `weight_sync_config.mode:
     # "raiden"`.
     auto_h2d: true
+    # Reshard converted trainer weights over trainer ICI to align with the
+    # rollout's sharding grid before Raiden transfer (reduces strided/fan-out
+    # blocks on dense layers). Default off preserves existing sharding;
+    # setting `true` requires `weight_sync_config.mode: "raiden"`,
+    # `actor_model_config.model_source: "maxtext"`, and
+    # `rollout_engine: "vllm"` (except in `run_mode: "eval"`).
+    align_trainer_sharding_to_rollout: false
+    # Delta weight sync: send only changed elements of eligible 1-byte (FP8)
+    # and (optionally) 2-byte floating (BF16/FP16) weights after the first
+    # round. Off when `full_round_interval` is null.
+    delta:
+      # Force a FULL round at least once every this many rounds (>= 1).
+      # null leaves delta weight sync off; setting a value requires
+      # `weight_sync_config.mode: "raiden"`,
+      # `actor_model_config.model_source: "maxtext"`,
+      # `rollout_engine: "vllm"` (except in `run_mode: "eval"`), and a trainer
+      # using Raiden's FFI path (`use_ffi: false` is rejected; outside eval,
+      # `target: local` requires `local.trainer_pathways: true`, and `target:
+      # k8s` with a non-Pathways trainer template requires `use_ffi: true`).
+      full_round_interval: null
+      # Per-shard patch capacity as a fraction of shard elements, in (0, 1].
+      capacity_fraction: 0.02
+      # Per-shard patch capacity for 2-byte floating (BF16/FP16) weights as a
+      # fraction of shard elements, in [0.0, 1.0]. 0.0 leaves 2-byte delta off.
+      bf16_capacity_fraction: 0.0
   # Staging directory (gs:// or filesystem path) the trainer writes each round's
   # safetensors to when `mode` is "fs"; must be empty for other modes.
   staging_dir: ""
@@ -516,7 +541,7 @@ cluster_config:
   # metrics, trajectory store) to URIs instead. The models, checkpoints, and
   # metrics default to subdirectories of it. Each task recipe sets its own
   # value.
-  artifact_root: "artifacts/dist_rl"
+  artifact_root: "artifacts/rl"
   run_id: ""
   # Print the commands (local) or manifests (k8s) instead of launching.
   dry_run: false
@@ -534,14 +559,19 @@ cluster_config:
   init_timeout_s: null
   stop_workers_on_exit: true
   # Rollout worker fault tolerance (`FaultToleranceConfig`). When `enabled` is
-  # false, `max_task_retries` resolves to 0, `min_active_rollout_ratio` is
+  # false, `max_task_retries` resolves to 0, `min_active_rollout_workers` is
   # ignored, and a null `poll_retry_budget_s` resolves to 300.0 s instead of
-  # 60.0 s.
+  # 60.0 s. `min_active_rollout_workers` accepts `null` (auto-derive to
+  # `min(ceil(0.5 * rollout_replicas), startup_min_rollout_replicas or
+  # rollout_replicas)`), `0` (disable the capacity-floor abort), or an explicit
+  # int in `1..rollout_replicas` (explicit values may exceed
+  # `startup_min_rollout_replicas`; `min_active_rollout_grace_s` bounds how
+  # long late replicas have to become `ACTIVE`).
   fault_tolerance:
     enabled: true
     max_task_retries: 1
     poll_retry_budget_s: null
-    min_active_rollout_ratio: 0.5
+    min_active_rollout_workers: null
     min_active_rollout_grace_s: 900.0
   # Start a reference inference worker (for the KL penalty). Null means
   # `agentic_grpo_config.beta > 0`. Set false to use a reference worker started
@@ -550,12 +580,12 @@ cluster_config:
   # Rollout workers in the cluster: `k8s.sh` deploys this many, and an external
   # launcher starts this many. `target: local` requires 1 (`local.sh` starts
   # one). With more than one, each rollout reads its 0-based index from the
-  # `DIST_RL_ROLLOUT_REPLICA` environment variable.
+  # `TUNIX_ROLLOUT_REPLICA` environment variable.
   rollout_replicas: 1
   # Minimum rollout workers the orchestrator waits for before starting
   # bring-up; slower initial replicas join in the background and promote to
   # `ACTIVE` on weight sync. Null waits for all `rollout_replicas`.
-  min_rollout_replicas: null
+  startup_min_rollout_replicas: null
   # One block per process. The keys mean the same on every target; a launcher
   # that does not apply one says so below.
   # - `main`: the process's entry point. The orchestrator main is shared by
@@ -563,7 +593,7 @@ cluster_config:
   #   rollout `env_class_path`/`agent_class_path`.
   # - `port`: the port the process listens on. On `target: external`, a worker
   #   (trainer, rollout, or inference) listens on the port in the
-  #   `DIST_RL_WORKER_PORT` environment variable instead; the launcher assigns
+  #   `TUNIX_WORKER_PORT` environment variable instead; the launcher assigns
   #   one to each worker.
   # - `env`: extra `KEY: "VALUE"` string environment variables (`local.sh` and
   #   `k8s.sh`, applied after launcher defaults so `LIBTPU_INIT_ARGS` replaces

@@ -671,6 +671,17 @@ class PPOLearnerTest(parameterized.TestCase):
         expected_rollout_worker_logps_fn_call_at_step,
     )
 
+  def test_rejects_host_local_rollout(self):
+    learner = object.__new__(ppo_lib.PPOLearner)
+    learner.rl_engine = type(
+        '_Engine', (), {'is_host_local_rollout': True}
+    )()
+    with self.assertRaisesRegex(
+        NotImplementedError,
+        'PPOLearner does not yet support the per-host learner',
+    ):
+      learner._init_per_host_learner([], None)
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -148,7 +148,6 @@ def has_registry_decorator(file_path: str) -> bool:
             node.level
             or not node.module
             or "agentic" in node.module
-            or "dist_rl" in node.module
             or "rl.common" in node.module
             or node.module == "registry"
         )
@@ -160,7 +159,7 @@ def has_registry_decorator(file_path: str) -> bool:
       elif isinstance(node, ast.Import):
         for a in node.names:
           if "registry" in a.name and any(
-              marker in a.name for marker in ("agentic", "dist_rl", "rl.common")
+              marker in a.name for marker in ("agentic", "rl.common")
           ):
             names.add(a.asname or a.name)
       elif isinstance(node, ast.Assign):

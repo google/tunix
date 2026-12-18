@@ -27,6 +27,7 @@ import asyncio
 import collections
 from collections.abc import Mapping, Sequence
 import logging
+import math
 import os
 import time
 from typing import Any, TYPE_CHECKING
@@ -50,6 +51,73 @@ Sampler = base_sampler_lib.Sampler
 logger = logging.getLogger(__name__)
 
 
+def _is_missing_worker_method_error(exc: Exception, method_name: str) -> bool:
+  """Returns True when vLLM collective_rpc failed on an absent worker method."""
+  msg = str(exc)
+  return (
+      f"Method '{method_name}' is not implemented" in msg
+      or f'Method "{method_name}" is not implemented' in msg
+      or f"has no attribute '{method_name}'" in msg
+      or f'has no attribute "{method_name}"' in msg
+  )
+
+
+def _parse_worker_mesh_shape(
+    server_id: str, worker_idx: int, key: object, raw_shape: object
+) -> tuple[str, list[int]]:
+  """Validates one `(canonical_key, mesh_shape)` entry from a TPU worker."""
+  if not isinstance(key, str) or not key:
+    raise RuntimeError(
+        f"VllmSampler [{server_id}] worker {worker_idx} returned invalid weight"
+        f" mesh shape key: {key!r}."
+    )
+  if isinstance(raw_shape, (str, bytes, bytearray)) or not isinstance(
+      raw_shape, Sequence
+  ):
+    raise RuntimeError(
+        f"VllmSampler [{server_id}] worker {worker_idx} returned invalid mesh"
+        f" shape for {key!r}: {raw_shape!r}."
+    )
+  shape: list[int] = []
+  for dim in raw_shape:
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+      raise RuntimeError(
+          f"VllmSampler [{server_id}] worker {worker_idx} returned invalid mesh"
+          f" shape for {key!r}: {raw_shape!r}."
+      )
+    shape.append(dim)
+  return key, shape
+
+
+def _merge_worker_mesh_shapes(
+    server_id: str, results: Sequence[object] | None
+) -> dict[str, list[int]] | None:
+  """Merges and validates per-worker weight mesh shape maps."""
+  merged: dict[str, list[int]] = {}
+  for worker_idx, worker_shapes in enumerate(results or ()):
+    if worker_shapes is None:
+      continue
+    if not isinstance(worker_shapes, Mapping):
+      raise RuntimeError(
+          f"VllmSampler [{server_id}] worker {worker_idx} returned"
+          " non-mapping weight mesh shapes:"
+          f" {type(worker_shapes).__name__}."
+      )
+    for raw_key, raw_shape in worker_shapes.items():
+      key, shape = _parse_worker_mesh_shape(
+          server_id, worker_idx, raw_key, raw_shape
+      )
+      existing = merged.get(key)
+      if existing is not None and existing != shape:
+        raise RuntimeError(
+            f"VllmSampler [{server_id}] reported conflicting weight mesh"
+            f" shapes for {key!r}: {existing} vs {shape} (worker"
+            f" {worker_idx})."
+        )
+      merged[key] = shape
+  return merged or None
+
+
 def _sync_request_id(
     sync_request: base_sampler_lib.WeightSyncRequest,
 ) -> Any | None:
@@ -59,6 +127,62 @@ def _sync_request_id(
     if rid:
       return rid
   return sync_request.request_id
+
+
+def _merge_raiden_metrics(
+    raw_metrics: Any, merged: dict[str, float]
+) -> None:
+  """Merges valid numeric receiver metrics (ms) into `merged` via max."""
+  if not isinstance(raw_metrics, Mapping):
+    return
+  for key, val in raw_metrics.items():
+    if not isinstance(key, str) or isinstance(val, (bool, np.bool_)):
+      continue
+    if not isinstance(val, (int, float, np.integer, np.floating)):
+      continue
+    try:
+      fval = float(val)
+    except (OverflowError, TypeError, ValueError):
+      continue
+    if not math.isfinite(fval) or fval < 0.0:
+      continue
+    norm = fval + 0.0
+    merged[key] = max(merged.get(key, 0.0), norm)
+
+
+def _extract_raiden_h2d_payload(
+    h2d_results: Sequence[Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+  """Separates optional checksums and `__raiden_metrics__` from `raiden_h2d`.
+
+  Matches upstream `tpu-inference` PR #4118, where `TPUWorker.raiden_h2d`
+  attaches receiver-side latency metrics (ms) under `"__raiden_metrics__"`.
+  Older worker wheels that omit `"__raiden_metrics__"` produce an empty metrics
+  dict.
+
+  Args:
+    h2d_results: Per-worker `raiden_h2d` reply sequence, or `None`.
+
+  Returns:
+    Tuple `(checksum_dicts, merged_metrics)` where metrics across multiple
+    workers in the same replica are aggregated by `max`.
+  """
+  if not h2d_results:
+    return [], {}
+  checksums: list[dict[str, Any]] = []
+  merged: dict[str, float] = {}
+  for entry in h2d_results:
+    if not isinstance(entry, Mapping):
+      continue
+    if "__raiden_metrics__" in entry:
+      _merge_raiden_metrics(entry["__raiden_metrics__"], merged)
+      entry_checksums = dict(entry)
+      entry_checksums.pop("__raiden_metrics__")
+    else:
+      entry_checksums = dict(entry)
+    if entry_checksums:
+      checksums.append(entry_checksums)
+  return checksums, merged
 
 
 async def _flush_engine_stats_periodically(
@@ -520,7 +644,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
             prompt_token_ids=np.zeros(0, dtype=np.int32),
             logprobs=None,
             routed_experts=None,
-            finish_reason="stop",
+            finish_reason="error",
             error=err_obj,
         )
 
@@ -584,7 +708,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
           prompt_token_ids=np.zeros(0, dtype=np.int32),
           logprobs=None,
           routed_experts=None,
-          finish_reason="stop",
+          finish_reason="error",
           error=err_obj,
       )
 
@@ -790,6 +914,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       parallelism: int = 4,
       job_name: str = "rollout",
       auto_h2d: bool | None = None,
+      delta_layers: Mapping[str, Mapping[str, object]] | None = None,
   ) -> None:
     """Binds Raiden to each TPU worker's live weights, in-process.
 
@@ -809,20 +934,29 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       auto_h2d: Optional override for the TPU worker's Raiden `auto_h2d` mode.
         When None (the default), omits `auto_h2d` from the worker RPC so older
         worker wheels keep their default behavior.
+      delta_layers: Optional mapping from canonical/raw weight name to delta
+        layer spec (`{"capacity": int, "trainer_shards": Sequence[int]}`). When
+        None (the default), omits `delta_layers` from the worker RPC for
+        compatibility with older `tpu_inference` wheels.
     """
     if auto_h2d is not None and not isinstance(auto_h2d, bool):
       raise TypeError(f"auto_h2d must be a bool or None, got {auto_h2d!r}")
-    if auto_h2d is None:
-      await self._call_worker_method(
-          "bind_raiden_sync", worker_index, parallelism, job_name
+    if delta_layers is not None and not isinstance(delta_layers, Mapping):
+      raise TypeError(
+          "delta_layers must be a Mapping or None, got"
+          f" {type(delta_layers).__name__}"
       )
-      return
+    rpc_kwargs: dict[str, object] = {}
+    if auto_h2d is not None:
+      rpc_kwargs["auto_h2d"] = auto_h2d
+    if delta_layers is not None:
+      rpc_kwargs["delta_layers"] = delta_layers
     await self._call_worker_method(
         "bind_raiden_sync",
         worker_index,
         parallelism,
         job_name,
-        auto_h2d=auto_h2d,
+        **rpc_kwargs,
     )
 
   async def refresh_model_state_leaves(self) -> None:
@@ -854,6 +988,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   async def bind_weight_sync(
       self,
       sync_request: base_sampler_lib.WeightSyncRequest | Any = None,
+      *,
+      delta_layers: Mapping[str, Mapping[str, object]] | None = None,
       **kwargs: Any,
   ) -> Any:
     """Idempotent transport binding called while the worker is STILL SERVING."""
@@ -867,6 +1003,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         parallelism=self._parallelism,
         job_name=self.raiden_job_name,
         auto_h2d=auto_h2d,
+        delta_layers=delta_layers,
     )
 
   async def get_weight_sync_metadata(
@@ -960,7 +1097,7 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       self,
       sync_request: base_sampler_lib.WeightSyncRequest,
       **kwargs: Any,
-  ) -> None:
+  ) -> base_sampler_lib.WeightSyncMetricsPayload | None:
     """Phase 2: Flushes/awaits H2D transfers across TPU workers and refreshes state_leaves."""
     del kwargs
     if not self.enable_raiden:
@@ -976,9 +1113,10 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         return None
 
       logger.info("Executing weight_sync barrier on Raiden synchronizers...")
-      checksums = await self.raiden_h2d(
+      h2d_results = await self.raiden_h2d(
           uuid=raiden_weight_sync_delegate.round_uuid(sync_request)
       )
+      checksums, weight_sync_metrics = _extract_raiden_h2d_payload(h2d_results)
       if checksums:
         logger.info("Destination weights checksums: %s", checksums)
 
@@ -989,6 +1127,8 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       await self.refresh_model_state_leaves()
 
       self._tracker.complete(sync_request, "h2d_done")
+      if weight_sync_metrics:
+        return {"weight_sync_metrics": weight_sync_metrics}
       return None
 
   async def post_weight_sync(
@@ -1061,6 +1201,33 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   def get_target_state(self) -> Any:
     """Returns target state shape/dtype pytree for weight conversion."""
     return None
+
+  async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
+    """Returns per-weight logical mesh shapes from TPU workers (read-only).
+
+    Returns `None` when Raiden is disabled, workers return no shapes, or the
+    TPU worker wheel does not implement `get_weight_mesh_shapes`.
+
+    Raises:
+      RuntimeError: If workers return non-mapping/malformed entries or disagree
+        on the mesh shape for the same canonical weight key.
+    """
+    if not self.enable_raiden:
+      return None
+    await self._ensure_started()
+    try:
+      results = await self._call_worker_method("get_weight_mesh_shapes")
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if _is_missing_worker_method_error(exc, "get_weight_mesh_shapes"):
+        logger.warning(
+            "VllmSampler [%s] TPU worker does not implement"
+            " get_weight_mesh_shapes; skipping mesh-shape query: %s",
+            self.server_id,
+            exc,
+        )
+        return None
+      raise
+    return _merge_worker_mesh_shapes(self.server_id, results)
 
   async def get_load_info(self, **kwargs: Any) -> base_sampler_lib.LoadInfo:
     """Returns current load info (num_requests_waiting, num_requests_running, kv_cache_usage_perc)."""

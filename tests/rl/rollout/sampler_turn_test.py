@@ -391,9 +391,10 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
       self,
   ) -> None:
     async def _run() -> None:
-      # 1. Cancel while parked in wait_unpaused: restores env, never calls
-      #    sampler or clock, and does not advance auto turn index.
-      ticks = iter([10.0, 10.4, 20.0, 20.1])
+      # 1. Cancel while parked in wait_unpaused: restores env, records
+      #    pause_wait_s, never calls sampler, and does not advance auto turn
+      #    index.
+      ticks = iter([5.0, 5.2, 10.0, 10.4, 20.0, 20.1])
       entered_sample = asyncio.Event()
 
       def _blocking_sample(
@@ -420,6 +421,7 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
       self.assertEqual(executor.inflight_phase, "env")
       self.assertEmpty(sampler.requests)
       self.assertEqual(executor.sampler_time_s, 0.0)
+      self.assertAlmostEqual(executor.pause_wait_s, 0.2)
 
       # 2. Resume and cancel inside sampler.sample(): restores env and
       #    accumulates elapsed time; auto turn index starts at 0.
@@ -1075,9 +1077,7 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
         executor.pause()
       task = asyncio.create_task(executor.sample_turn(prompt="p", max_tokens=4))
       if release_while_paused:
-        await test_utils.wait_until(
-            lambda: executor.inflight_phase == "paused"
-        )
+        await test_utils.wait_until(lambda: executor.inflight_phase == "paused")
       else:
         await asyncio.wait_for(entered.wait(), timeout=5.0)
 
@@ -1105,7 +1105,9 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
       self, active_phase: otel_registry.RolloutInflightPhase
   ) -> None:
     async def _run() -> None:
-      ticks = iter([10.0, 10.5])
+      ticks = iter(
+          [1.0, 1.25, 10.0, 10.5] if active_phase == "paused" else [10.0, 10.5]
+      )
       entered = asyncio.Event()
       release = asyncio.Event()
 
@@ -1174,6 +1176,46 @@ class SamplerTurnExecutorBehaviorTest(parameterized.TestCase):
     self.assertEqual(id1, "dup_traj#a1:t0:a0")
     self.assertEqual(id2, "dup_traj#b2:t0:a0")
     self.assertNotEqual(id1, id2)
+
+  def test_pause_wait_s_accumulates_and_resets(
+      self,
+  ) -> None:
+    ticks = iter([100.0, 101.5, 10.0, 10.25, 200.0, 200.75])
+    sampler = _FakeSampler()
+    executor = sampler_turn.SamplerTurnExecutor(
+        traj_id="traj_pause_wait",
+        sampler=sampler,
+        clock=lambda: next(ticks),
+    )
+
+    async def _run() -> None:
+      self.assertEqual(executor.pause_wait_s, 0.0)
+      executor.pause()
+      turn_task = asyncio.create_task(
+          executor.sample_turn(prompt="p0", max_tokens=4)
+      )
+      await test_utils.wait_until(lambda: executor.inflight_phase == "paused")
+      executor.resume()
+      await asyncio.wait_for(turn_task, timeout=5.0)
+      self.assertAlmostEqual(executor.pause_wait_s, 1.5)
+      self.assertAlmostEqual(executor.sampler_time_s, 0.25)
+
+      # Cancellation while paused still records pause_wait_s.
+      executor.pause()
+      cancelled_task = asyncio.create_task(
+          executor.sample_turn(prompt="p1", max_tokens=4)
+      )
+      await test_utils.wait_until(lambda: executor.inflight_phase == "paused")
+      cancelled_task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await cancelled_task
+      self.assertAlmostEqual(executor.pause_wait_s, 2.25)
+
+      executor.reset()
+      self.assertEqual(executor.pause_wait_s, 0.0)
+      self.assertTrue(executor.is_paused)
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":

@@ -696,8 +696,113 @@ class SimplePrimitivesTest(absltest.TestCase):
     self.assertIn(
         'reduce_sum', {e.primitive.name for e in jax.make_jaxpr(fn)(x).jaxpr.eqns}
     )
+    fn_none = lambda a: primitives.canon_sum(a, axes=(-1,), out_sharding=None)
+    np.testing.assert_array_equal(jax.jit(fn_none)(x), x.sum(axis=1))
+    empty_shd = jax.sharding.NamedSharding(
+        jax.sharding.AbstractMesh((), ()), jax.sharding.PartitionSpec()
+    )
+    fn_empty = lambda a: primitives.canon_sum(
+        a, axes=(-1,), out_sharding=empty_shd
+    )
+    empty_eqns = jax.make_jaxpr(fn_empty)(x).jaxpr.eqns
+    self.assertEqual([e.primitive.name for e in empty_eqns], ['reduce_sum'])
+    self.assertIsNone(empty_eqns[0].params['out_sharding'])
+    np.testing.assert_array_equal(jax.jit(fn_empty)(x), x.sum(axis=1))
+    np.testing.assert_array_equal(fn_empty(x), x.sum(axis=1))
+    # Empty-mesh NamedSharding is also normalized to None on the float path
+    # (eager and traced), avoiding a spurious `sharding_constraint`.
+    xf = jnp.arange(12, dtype=jnp.float32).reshape(3, 4)
+    self.assertNotIn(
+        'sharding_constraint',
+        {e.primitive.name for e in jax.make_jaxpr(fn_empty)(xf).jaxpr.eqns},
+    )
+    np.testing.assert_allclose(fn_empty(xf), xf.sum(axis=1), atol=1e-5)
+    np.testing.assert_array_equal(
+        _canonicalize_cpu(lambda a: jnp.sum(a, axis=-1))(x), x.sum(axis=1)
+    )
+    x_i8 = jnp.array([[1, 2], [3, 4]], dtype=jnp.int8)
+    out_i8 = jax.jit(lambda a: primitives.canon_sum(a, axes=(-1,)))(x_i8)
+    self.assertEqual(out_i8.dtype, jnp.int8)
+    np.testing.assert_array_equal(out_i8, jnp.array([3, 7], dtype=jnp.int8))
     with self.assertRaisesRegex(ValueError, 'rank >= 1'):
       primitives.canon_sum(jnp.int32(1))
+
+  def test_canon_sum_integer_out_sharding_auto_and_non_named(self):
+    x = jnp.arange(12, dtype=jnp.int32).reshape(3, 4)
+    auto_mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ('x',))
+    auto_named = jax.sharding.NamedSharding(
+        auto_mesh, jax.sharding.PartitionSpec('x')
+    )
+    auto_pspec = jax.sharding.PartitionSpec('x')
+    with jax.set_mesh(auto_mesh):
+      for out_shd, expected_shd in (
+          (auto_named, auto_named),
+          (
+              auto_pspec,
+              jax.sharding.NamedSharding(auto_mesh.abstract_mesh, auto_pspec),
+          ),
+      ):
+        fn = lambda a, s=out_shd: primitives.canon_sum(
+            a, axes=(-1,), out_sharding=s
+        )
+        eqns = jax.make_jaxpr(fn)(x).jaxpr.eqns
+        self.assertEqual(
+            [e.primitive.name for e in eqns],
+            ['reduce_sum', 'sharding_constraint'],
+        )
+        self.assertIsNone(eqns[0].params['out_sharding'])
+        self.assertEqual(eqns[1].params['sharding'], expected_shd)
+        np.testing.assert_array_equal(jax.jit(fn)(x), x.sum(axis=1))
+
+    # Multi-device Auto AbstractMesh verifies sharding_constraint lowering
+    # and `jax.vmap` without passing PartitionSpec into `reduce_sum_p`.
+    auto_abs_mesh = jax.sharding.AbstractMesh(
+        (2,), ('x',), axis_types=(jax.sharding.AxisType.Auto,)
+    )
+    x_aval = jax.ShapeDtypeStruct((4, 6), jnp.int32)
+    with jax.sharding.use_abstract_mesh(auto_abs_mesh):
+      for out_shd in (
+          jax.sharding.NamedSharding(auto_abs_mesh, auto_pspec),
+          auto_pspec,
+      ):
+        fn = lambda a, s=out_shd: primitives.canon_sum(
+            a, axes=(-1,), out_sharding=s
+        )
+        eqns = jax.make_jaxpr(fn)(x_aval).jaxpr.eqns
+        self.assertEqual(
+            [e.primitive.name for e in eqns],
+            ['reduce_sum', 'sharding_constraint'],
+        )
+        self.assertIsNone(eqns[0].params['out_sharding'])
+        self.assertEqual(
+            eqns[1].params['sharding'],
+            jax.sharding.NamedSharding(auto_abs_mesh, auto_pspec),
+        )
+        vmapped = jax.make_jaxpr(jax.vmap(fn))(
+            jax.ShapeDtypeStruct((2, 4, 6), jnp.int32)
+        ).jaxpr.eqns
+        self.assertEqual(
+            [e.primitive.name for e in vmapped],
+            ['reduce_sum', 'sharding_constraint'],
+        )
+
+    # Non-NamedSharding Sharding routes through sharding_constraint and vmap.
+    single_shd = jax.sharding.make_single_device_sharding(jax.devices()[0])
+    fn_single = lambda a: primitives.canon_sum(
+        a, axes=(-1,), out_sharding=single_shd
+    )
+    single_eqns = jax.make_jaxpr(fn_single)(x).jaxpr.eqns
+    self.assertEqual(
+        [e.primitive.name for e in single_eqns],
+        ['reduce_sum', 'sharding_constraint'],
+    )
+    self.assertIsNone(single_eqns[0].params['out_sharding'])
+    self.assertEqual(single_eqns[1].params['sharding'], single_shd)
+    np.testing.assert_array_equal(jax.jit(fn_single)(x), x.sum(axis=1))
+    xs = jnp.stack([x, x + 1])
+    np.testing.assert_array_equal(
+        jax.jit(jax.vmap(fn_single))(xs), xs.sum(axis=-1)
+    )
 
   def test_canon_cumsum_float_reverse_and_int(self):
     rng = np.random.default_rng(43)

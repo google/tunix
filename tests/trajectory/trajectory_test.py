@@ -2,10 +2,11 @@ import collections
 from collections.abc import Iterator
 import copy
 import json
+import math
 import os
 import pickle
 import sys
-from typing import Any
+from typing import Any, ClassVar
 from unittest import mock
 
 from absl.testing import absltest
@@ -4733,6 +4734,144 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     strict_traj = base_meta.create_trajectory(steps=[step1, step2], strict=True)
     self.assertEqual(strict_traj.status, "SUCCEEDED")
     self.assertEqual(strict_traj.total_reward, 7.5)
+
+
+class NonFiniteFloatSerializationTest(absltest.TestCase):
+
+  def test_pack_subclass_non_flat_extensions_preserves_nonfinite_typed_floats(
+      self,
+  ) -> None:
+    class _NestedExtMetadata(trajectory.TrajectoryMetadata):
+      EXTENSIONS_KEY: ClassVar[str] = "_nested_ext"
+      nested_spans: list[list[int]]
+      score: float
+      weights: list[float]
+
+    custom_meta = _NestedExtMetadata(
+        trajectory_id="nested_custom_meta",
+        agent=trajectory.Agent(name="agent", version="1.0"),
+        nested_spans=[[1, 2], [3]],
+        score=float("nan"),
+        weights=[0.5, float("-inf")],
+        extra={"_nested_ext": {"user_nan": float("nan")}},
+    )
+    atif_custom = copy.deepcopy(custom_meta.to_atif_metadata())
+    restored_custom = _NestedExtMetadata.from_atif_metadata(
+        trajectory.TrajectoryMetadata.model_validate_json(
+            atif_custom.model_dump_json(exclude_none=True)
+        )
+    )
+    self.assertEqual(restored_custom.nested_spans, [[1, 2], [3]])
+    self.assertTrue(math.isnan(restored_custom.score))
+    self.assertEqual(restored_custom.weights, [0.5, float("-inf")])
+    self.assertEqual(
+        restored_custom.extra, {"_nested_ext": {"user_nan": None}}
+    )
+
+    env_step = trajectory.TunixEnvStep(
+        step_id=0,
+        source=trajectory.Source.USER,
+        message="obs",
+        reward=float("nan"),
+        extra={
+            trajectory.TUNIX_EXTENSIONS_KEY: {
+                "nested": [[1, 2]],
+                "caller_nan": float("nan"),
+            }
+        },
+    )
+    atif_step = copy.deepcopy(env_step.to_atif_step())
+    restored_step = trajectory.TunixEnvStep.from_atif_step(
+        trajectory.Step.model_validate_json(
+            atif_step.model_dump_json(exclude_none=True)
+        )
+    )
+    self.assertIsNotNone(restored_step.reward)
+    self.assertTrue(math.isnan(restored_step.reward))
+    self.assertEqual(
+        restored_step.extra,
+        {
+            trajectory.TUNIX_EXTENSIONS_KEY: {
+                "nested": [[1, 2]],
+                "caller_nan": None,
+            }
+        },
+    )
+
+    tunix_meta = trajectory.TunixTrajectoryMetadata(
+        trajectory_id="nested_ext_meta",
+        agent=trajectory.Agent(name="agent", version="1.0"),
+        gamma=float("inf"),
+        extra={
+            trajectory.TUNIX_EXTENSIONS_KEY: {
+                "nested": [[1, 2]],
+                "caller_inf": float("inf"),
+            }
+        },
+    )
+    atif_meta = copy.deepcopy(tunix_meta.to_atif_metadata())
+    restored_meta = trajectory.TunixTrajectoryMetadata.from_atif_metadata(
+        trajectory.TrajectoryMetadata.model_validate_json(
+            atif_meta.model_dump_json(exclude_none=True)
+        )
+    )
+    self.assertEqual(restored_meta.gamma, float("inf"))
+    self.assertEqual(
+        restored_meta.extra,
+        {
+            trajectory.TUNIX_EXTENSIONS_KEY: {
+                "nested": [[1, 2]],
+                "caller_inf": None,
+            }
+        },
+    )
+
+  def test_serialize_dict_nonfinite_floats_sanitized_across_extra_and_arguments(
+      self,
+  ) -> None:
+    step = trajectory.Step(
+        step_id=1,
+        source=trajectory.Source.AGENT,
+        message="call tool",
+        tool_calls=[
+            trajectory.ToolCall(
+                tool_call_id="call_1",
+                function_name="calc",
+                arguments={"x": float("nan"), "y": [1.0, float("inf")]},
+            )
+        ],
+        extra={
+            "float_arr": np.array([1.5, np.nan, np.inf], dtype=np.float32),
+            "obj_arr": np.array([2.0, float("-inf")], dtype=object),
+        },
+    )
+    traj = trajectory.Trajectory(
+        trajectory_id="nonfinite_dict_traj",
+        agent=trajectory.Agent(name="agent", version="1.0"),
+        final_metrics=trajectory.FinalMetrics(total_cost_usd=float("nan")),
+        extra={"meta_nan": float("nan"), "ok": 3.0},
+        steps=[step],
+    )
+
+    dumped = traj.to_json_dict()
+    reloaded = trajectory.Trajectory.model_validate_json(
+        traj.model_dump_json(exclude_none=True)
+    )
+    meta = traj.get_metadata()
+
+    self.assertEqual(dumped["extra"], {"meta_nan": None, "ok": 3.0})
+    self.assertEqual(
+        dumped["steps"][0]["tool_calls"][0]["arguments"],
+        {"x": None, "y": [1.0, None]},
+    )
+    self.assertEqual(
+        dumped["steps"][0]["extra"],
+        {"float_arr": [1.5, None, None], "obj_arr": [2.0, None]},
+    )
+    self.assertIsNotNone(reloaded.final_metrics)
+    self.assertIsNotNone(reloaded.final_metrics.total_cost_usd)
+    self.assertTrue(math.isnan(reloaded.final_metrics.total_cost_usd))
+    self.assertEqual(meta.extra, {"meta_nan": None, "ok": 3.0})
 
 
 if __name__ == "__main__":

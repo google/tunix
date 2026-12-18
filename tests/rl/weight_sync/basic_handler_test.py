@@ -165,7 +165,7 @@ class BasicNetworkingTest(absltest.TestCase):
 
   def test_dynamic_address_picks_up_late_weight_sync_host_env(self):
     with mock.patch.dict(os.environ, {}, clear=False):
-      os.environ.pop("DIST_RL_WEIGHT_SYNC_HOST", None)
+      os.environ.pop("TUNIX_WEIGHT_SYNC_HOST", None)
       exporter = basic_handler.BasicSourceExporter(
           job_name="trainer_dyn", bind_port=0
       )
@@ -173,7 +173,7 @@ class BasicNetworkingTest(absltest.TestCase):
       try:
         addr1 = exporter.address
         self.assertIn(":", addr1)
-        os.environ["DIST_RL_WEIGHT_SYNC_HOST"] = "worker-0.example.com"
+        os.environ["TUNIX_WEIGHT_SYNC_HOST"] = "worker-0.example.com"
         self.assertTrue(exporter.address.startswith("worker-0.example.com:"))
         self.assertTrue(receiver.address.startswith("worker-0.example.com:"))
       finally:
@@ -196,6 +196,7 @@ class BasicTransportSyncTest(absltest.TestCase):
 
   def test_mode_reports_basic(self):
     self.assertIs(self.handler.mode, weight_sync.WeightSyncMode.BASIC)
+    self.assertTrue(self.handler.releases_source_after_transfer)
 
   def test_multi_round_sync_success(self):
     # Round 1

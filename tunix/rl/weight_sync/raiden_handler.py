@@ -173,8 +173,11 @@ class _RaidenTransport:
         parallelism=transfer_parallelism
     )
     self._transfer_uuid = transfer_uuid
-    self._registered: set[weight_sync.WorkUnitId] = set()
+    self._registered: dict[
+        weight_sync.WorkUnitId, weight_sync.WorkUnitMetadata
+    ] = {}
     self._registered_lock = threading.Lock()
+    self._unit_locks: dict[weight_sync.WorkUnitId, threading.Lock] = {}
     self._request_lock = threading.Lock()
     self._request_uuids: dict[str, int] = {}
     self._req_counter = 0
@@ -242,24 +245,34 @@ class _RaidenTransport:
           " address; the synchronizer must be constructed before registration"
           " so its assigned ports are known"
       )
-    self._validate_metadata(metadata)
-    self._controller.register_work_unit(
-        unit=self._to_raiden_id(metadata.unit),
-        shards=list(metadata.shards),
-        control_plane_rpc_address=metadata.control_plane_rpc_address or None,
-        mesh_shape=metadata.mesh_shape,
-        layout=metadata.layout,
-        global_shape=metadata.global_shape,
-        itemsize=metadata.item_size,
-        mesh_axes=list(metadata.mesh_axes) if metadata.mesh_axes else None,
-        variables=(
-            [self._to_variable_proto(tensor) for tensor in metadata.variables]
-            if metadata.variables
-            else None
-        ),
+    normalized = dataclasses.replace(
+        metadata, checksums=None, delta_device_statuses=()
     )
     with self._registered_lock:
-      self._registered.add(metadata.unit)
+      unit_lock = self._unit_locks.setdefault(metadata.unit, threading.Lock())
+    with unit_lock:
+      with self._registered_lock:
+        prev = self._registered.get(metadata.unit)
+      if prev == normalized:
+        return
+      self._validate_metadata(metadata)
+      self._controller.register_work_unit(
+          unit=self._to_raiden_id(metadata.unit),
+          shards=list(metadata.shards),
+          control_plane_rpc_address=metadata.control_plane_rpc_address or None,
+          mesh_shape=metadata.mesh_shape,
+          layout=metadata.layout,
+          global_shape=metadata.global_shape,
+          itemsize=metadata.item_size,
+          mesh_axes=list(metadata.mesh_axes) if metadata.mesh_axes else None,
+          variables=(
+              [self._to_variable_proto(tensor) for tensor in metadata.variables]
+              if metadata.variables
+              else None
+          ),
+      )
+      with self._registered_lock:
+        self._registered[metadata.unit] = normalized
 
   @staticmethod
   def _validate_metadata(metadata: weight_sync.WorkUnitMetadata) -> None:
@@ -436,9 +449,9 @@ class _RaidenTransport:
         else:
           future.wait_threadsafe()
         status = self._controller.get_transfer_status(req_id)
-      except BaseException as error:
-        if isinstance(error, (KeyboardInterrupt, SystemExit)):
-          raise
+      except (KeyboardInterrupt, SystemExit):
+        raise
+      except BaseException as error:  # pylint: disable=broad-except
         raise weight_sync.TransferOutcomeUnknownError(
             f"transfer {req_id}: the controller future or final status could"
             " not be observed; the transfer may still be running"
@@ -451,11 +464,18 @@ class _RaidenTransport:
       if status == completed:
         return weight_sync.TransferResult(req_id=req_id, success=True)
       if status == failed:
-        return weight_sync.TransferResult(
-            req_id=req_id,
-            success=False,
-            message="transfer reported STATUS_FAILED",
-        )
+        # STATUS_FAILED does not guarantee worker pushes have drained:
+        # RaidenController reports STATUS_FAILED on the first future exception
+        # while sibling host RPCs and C++ push_pool_ tasks may still be writing
+        # un-sessioned chunks into shared destination buffers (and auto_h2d=True
+        # writes directly into live device HBM). Fail closed until tpu_raiden
+        # guarantees push drain or fences rounds with TransferSession.
+        cause = future.exception()
+        raise weight_sync.TransferOutcomeUnknownError(
+            f"transfer {req_id}: controller reported STATUS_FAILED; worker"
+            " pushes may still be in flight or destination weights may have"
+            " been partially overwritten"
+        ) from cause
       raise weight_sync.TransferOutcomeUnknownError(
           f"transfer {req_id}: controller reported non-terminal status"
           f" {status} after its future resolved"
@@ -546,6 +566,11 @@ class RaidenHandler(weight_sync.WeightSyncHandler):
   @property
   def accepts_destination_superset(self) -> bool:
     """True: Raiden schedules strictly from registered source variables."""
+    return True
+
+  @property
+  def releases_source_after_transfer(self) -> bool:
+    """True: Raiden delivers staged bytes to destination memory in `transfer`."""
     return True
 
   def register_work_unit(self, metadata: weight_sync.WorkUnitMetadata) -> None:

@@ -24,8 +24,9 @@ from tunix.sft import checkpoint_manager
 from tunix.sft import sharding_utils
 from tunix.utils import sharding_utils as core_sharding_utils
 
-# CPU environment setup to simulate multi device env.
-os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=8'
+# CPU environment setup to simulate multi device env. A device count set by
+# the caller wins: CI's SFT step forces 4 devices.
+os.environ.setdefault('XLA_FLAGS', '--xla_force_host_platform_device_count=8')
 
 
 class ShardingUtilsTest(parameterized.TestCase):
@@ -329,6 +330,225 @@ class ShardingUtilsTest(parameterized.TestCase):
     self.assertEqual(mock_from_callback.call_count, 2)
     for out, expected in zip(placed_mh, arrs, strict=True):
       np.testing.assert_array_equal(out, expected)
+
+
+class GetShardingTest(parameterized.TestCase):
+  """`get_sharding`: compound mesh axes and `leading_dim_factor`."""
+
+  def setUp(self):
+    super().setUp()
+    if jax.device_count() < 4:
+      self.skipTest('needs 4 devices')
+    # 4 devices, as in CI: the compound axis ('dp', 'fsdp') has 4 shards
+    # while dp and fsdp have 2 each; tp has 1.
+    self.mesh = shd.Mesh(
+        np.array(jax.devices()[:4]).reshape(2, 2, 1), ('dp', 'fsdp', 'tp')
+    )
+
+  @parameterized.product(
+      rows=[1, 2, 3, 4, 6, 8],
+      pspec=[
+          shd.PartitionSpec('fsdp'),
+          shd.PartitionSpec(('dp', 'fsdp')),
+          shd.PartitionSpec(('dp', 'fsdp'), 'tp'),
+          shd.PartitionSpec(None, 'tp'),
+          shd.PartitionSpec('fsdp', None, 'tp'),
+          shd.PartitionSpec('norm'),
+          shd.PartitionSpec(),
+      ],
+  )
+  def test_by_default_shards_exactly_what_jax_can_place(self, rows, pspec):
+    # leading_dim_factor=1: `pspec` if JAX can place the array with it,
+    # otherwise replicated, never an error.
+    x = np.ones((rows, 2))
+    try:
+      jax.device_put(x, shd.NamedSharding(self.mesh, pspec))
+      want = pspec
+    except ValueError:
+      want = shd.PartitionSpec()
+    self.assertEqual(
+        sharding_utils.get_sharding(x, self.mesh, pspec).spec, want
+    )
+
+  def test_compound_axis_is_judged_by_the_product_of_its_sizes(self):
+    pspec = shd.PartitionSpec(('dp', 'fsdp'))
+    two_rows = np.ones((2, 3))
+    # 2 rows divide dp=2 and fsdp=2 but not the 4 shards of ('dp', 'fsdp'):
+    # JAX rejects that sharding, so it is replicated.
+    with self.assertRaises(ValueError):
+      jax.device_put(two_rows, shd.NamedSharding(self.mesh, pspec))
+    self.assertEqual(
+        sharding_utils.get_sharding(two_rows, self.mesh, pspec).spec,
+        shd.PartitionSpec(),
+    )
+    self.assertEqual(
+        sharding_utils.get_sharding(np.ones((4, 3)), self.mesh, pspec).spec,
+        pspec,
+    )
+    # Process-local rows: 2 rows x 2 processes fill the 4 shards.
+    self.assertEqual(
+        sharding_utils.get_sharding(
+            two_rows, self.mesh, pspec, leading_dim_factor=2
+        ).spec,
+        pspec,
+    )
+    with self.assertRaisesRegex(
+        ValueError, r'axis 0 of size 2 is not divisible by 4'
+    ):
+      sharding_utils.get_sharding(
+          np.ones((1, 3)), self.mesh, pspec, leading_dim_factor=2
+      )
+
+  def test_factor_judges_axis_0_by_its_global_size(self):
+    pspec = shd.PartitionSpec('fsdp')
+    mesh = shd.Mesh(np.array(jax.devices()[:4]).reshape(4, 1), ('fsdp', 'tp'))
+    local = np.ones((2, 5))
+    # 2 local rows alone do not divide fsdp=4: replicated, as on main.
+    self.assertEqual(
+        sharding_utils.get_sharding(local, mesh, pspec).spec,
+        shd.PartitionSpec(),
+    )
+    # 2 local rows x 2 processes do; 3 x 2 do not.
+    self.assertEqual(
+        sharding_utils.get_sharding(
+            local, mesh, pspec, leading_dim_factor=2
+        ).spec,
+        pspec,
+    )
+    with self.assertRaisesRegex(ValueError, 'must not be replicated'):
+      sharding_utils.get_sharding(
+          np.ones((3, 5)), mesh, pspec, leading_dim_factor=2
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='later_axis_does_not_divide',
+          shape=(2, 3),
+          pspec=shd.PartitionSpec('dp', 'fsdp'),
+          stock=shd.PartitionSpec(),
+          reason='axis 1 of size 3 is not divisible by 2',
+      ),
+      dict(
+          testcase_name='axis_0_not_sharded',
+          shape=(2, 2),
+          pspec=shd.PartitionSpec(None, 'tp'),
+          stock=shd.PartitionSpec(None, 'tp'),
+          reason='axis 0 is not sharded',
+      ),
+      dict(
+          testcase_name='empty_spec',
+          shape=(2, 2),
+          pspec=shd.PartitionSpec(),
+          stock=shd.PartitionSpec(),
+          reason='axis 0 is not sharded',
+      ),
+      dict(
+          testcase_name='missing_mesh_axis',
+          shape=(2, 2),
+          pspec=shd.PartitionSpec('norm'),
+          stock=shd.PartitionSpec(),
+          reason="the mesh has no axis 'norm'",
+      ),
+      dict(
+          testcase_name='too_few_axes',
+          shape=(4,),
+          pspec=shd.PartitionSpec('fsdp', 'tp'),
+          stock=shd.PartitionSpec(),
+          reason='fewer than 2 axes',
+      ),
+  )
+  def test_factor_above_1_never_replicates_rows(
+      self, shape, pspec, stock, reason
+  ):
+    x = np.ones(shape)
+    self.assertEqual(
+        sharding_utils.get_sharding(x, self.mesh, pspec).spec, stock
+    )
+    with self.assertRaisesRegex(ValueError, reason):
+      sharding_utils.get_sharding(x, self.mesh, pspec, leading_dim_factor=2)
+
+  def test_rank_0_is_replicated_with_any_factor(self):
+    for factor in (1, 2):
+      sharding = sharding_utils.get_sharding(
+          np.float32(0.5),
+          self.mesh,
+          shd.PartitionSpec('fsdp'),
+          leading_dim_factor=factor,
+      )
+      self.assertEqual(sharding.spec, shd.PartitionSpec())
+
+  def test_factor_must_be_positive(self):
+    x = np.ones((4, 2))
+    with self.assertRaisesRegex(ValueError, 'must be positive'):
+      sharding_utils.get_sharding(
+          x, self.mesh, shd.PartitionSpec('fsdp'), leading_dim_factor=0
+      )
+    with self.mesh, self.assertRaisesRegex(ValueError, 'must be positive'):
+      sharding_utils.shard_input(x, ('fsdp',), leading_dim_factor=0)
+
+
+class ShardInputLeadingDimFactorTest(absltest.TestCase):
+  """`shard_input(..., leading_dim_factor=...)` (one real process)."""
+
+  def setUp(self):
+    super().setUp()
+    if jax.device_count() < 4:
+      self.skipTest('needs 4 devices')
+    self.mesh = shd.Mesh(
+        np.array(jax.devices()[:4]).reshape(4, 1), ('fsdp', 'tp')
+    )
+
+  def test_factor_above_1_passes_the_global_shape(self):
+    batch = {'rows': np.ones((2, 3)), 'scalar': np.float32(0.5)}
+    with (
+        self.mesh,
+        mock.patch.object(
+            sharding_utils.jax, 'make_array_from_process_local_data'
+        ) as make_array,
+    ):
+      sharding_utils.shard_input(batch, ('fsdp',), leading_dim_factor=2)
+    rows_call, scalar_call = make_array.call_args_list
+    sharding, local, global_shape = rows_call.args
+    self.assertEqual(sharding.spec, shd.PartitionSpec('fsdp'))
+    self.assertIs(local, batch['rows'])
+    self.assertEqual(global_shape, (4, 3))
+    # A scalar has no rows: replicated, with its own shape.
+    self.assertEqual(scalar_call.args[0].spec, shd.PartitionSpec())
+    self.assertLen(scalar_call.args, 2)
+
+  def test_default_factor_keeps_the_stock_call(self):
+    x = np.ones((2, 3))
+    with (
+        self.mesh,
+        mock.patch.object(
+            sharding_utils.jax, 'make_array_from_process_local_data'
+        ) as make_array,
+    ):
+      sharding_utils.shard_input(x, ('fsdp',))
+    (sharding, local), kwargs = make_array.call_args
+    # 2 rows do not divide fsdp=4: replicated, as on main.
+    self.assertEqual(sharding.spec, shd.PartitionSpec())
+    self.assertIs(local, x)
+    self.assertEqual(kwargs, {})
+
+  def test_factor_above_1_raises_instead_of_replicating(self):
+    with (
+        self.mesh,
+        mock.patch.object(
+            sharding_utils.jax, 'make_array_from_process_local_data'
+        ) as make_array,
+    ):
+      with self.assertRaisesRegex(ValueError, 'axis 0 of size 6'):
+        sharding_utils.shard_input(
+            np.ones((3, 2)), ('fsdp',), leading_dim_factor=2
+        )
+    make_array.assert_not_called()
+
+  def test_without_a_mesh(self):
+    x = np.ones((4, 3))
+    self.assertIs(sharding_utils.shard_input(x, ('fsdp',)), x)
+    with self.assertRaisesRegex(ValueError, 'needs an active mesh'):
+      sharding_utils.shard_input(x, ('fsdp',), leading_dim_factor=2)
 
 
 if __name__ == '__main__':

@@ -233,9 +233,9 @@ def matmul(
       D]` tied embedding) `y.T` is a free bitcast, so this skips the row-major
       relayout copy of `y` that the `[K, N]` kernel needs; for a row-major `y`
       it would add a transpose copy instead.
-    k_steps: `pallas_matmul`'s contraction sub-blocks per grid step (bitwise
-      neutral); `K` is zero-padded to a multiple of `block_k * k_steps`
-      (trailing exact `+0.0` blocks).
+    k_steps: Contraction sub-blocks per grid step (forwarded as `pallas_matmul`'s
+      `block_k = block_k * k_steps`; bitwise neutral). `K` is zero-padded to a
+      multiple of `block_k * k_steps` (trailing exact `+0.0` blocks).
     vmem_limit_bytes: Optional Mosaic scoped-VMEM limit.
 
   Returns:
@@ -300,10 +300,10 @@ def matmul(
       shape_invariant_numerics=shape_invariant_numerics,
       block_m=block_m,
       block_n=block_n,
-      block_k=block_k,
+      block_k=block_k * k_steps,
+      dot_k=block_k,
       ragged_n=np != n,
       rhs_transposed=transpose_rhs,
-      k_steps=k_steps,
       vmem_limit_bytes=vmem_limit_bytes,
   )
   return out[:m] if mp != m else out

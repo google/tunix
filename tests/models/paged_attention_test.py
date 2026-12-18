@@ -350,8 +350,53 @@ class PagedAttentionJaxTest(parameterized.TestCase):
     )
     self.assertIs(decode_metadata.decode_only, True)
 
-    mock_ragged_paged_attention = mock.Mock(
-        side_effect=lambda q, k, v, cache, *args, **kwargs: (q, cache)
+    def _rpa_sig(
+        q,
+        k,
+        v,
+        cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        *,
+        use_causal_mask=True,
+        sm_scale=1.0,
+        sliding_window=None,
+        soft_cap=None,
+        out_dtype=None,
+        mask_value=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        skip_kv_update=False,
+        decode_only=False,
+        implementation=None,
+    ):
+      del (
+          k,
+          v,
+          kv_lens,
+          page_indices,
+          cu_q_lens,
+          distribution,
+          use_causal_mask,
+          sm_scale,
+          sliding_window,
+          soft_cap,
+          out_dtype,
+          mask_value,
+          q_scale,
+          k_scale,
+          v_scale,
+          skip_kv_update,
+          decode_only,
+          implementation,
+      )
+      return q, cache
+
+    mock_ragged_paged_attention = mock.create_autospec(
+        _rpa_sig, side_effect=_rpa_sig
     )
     fake_tokamax_ops = types.ModuleType("tokamax.ops")
     fake_tokamax_ops.ragged_paged_attention = mock_ragged_paged_attention
@@ -405,6 +450,88 @@ class PagedAttentionJaxTest(parameterized.TestCase):
           mock_ragged_paged_attention.call_args.kwargs["implementation"],
           "mosaic_tpu",
       )
+
+  def test_tpu_backend_omits_decode_only_for_legacy_tokamax(self):
+    called = []
+
+    def _legacy_rpa(
+        q,
+        k,
+        v,
+        kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        *,
+        use_causal_mask=True,
+        sm_scale=1.0,
+        sliding_window=None,
+        soft_cap=None,
+        out_dtype=None,
+        mask_value=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        skip_kv_update=False,
+        implementation=None,
+    ):
+      del (
+          k,
+          v,
+          kv_lens,
+          page_indices,
+          cu_q_lens,
+          distribution,
+          use_causal_mask,
+          sm_scale,
+          sliding_window,
+          soft_cap,
+          mask_value,
+          q_scale,
+          k_scale,
+          v_scale,
+          skip_kv_update,
+          implementation,
+      )
+      called.append(out_dtype)
+      return q, kv_cache
+
+    fake_tokamax = mock.MagicMock()
+    fake_tokamax.ops.ragged_paged_attention = _legacy_rpa
+    with mock.patch.dict(
+        "sys.modules",
+        {"tokamax": fake_tokamax, "tokamax.ops": fake_tokamax.ops},
+    ):
+      q = jnp.zeros((2, 4, 8), dtype=jnp.bfloat16)
+      kv = jnp.zeros((2, 2, 8), dtype=jnp.bfloat16)
+      cache = jnp.zeros((1, 4, 2, 2, 8), dtype=jnp.bfloat16)
+      for requested_out_dtype in (None, jnp.bfloat16, jnp.float32):
+        out, _ = paged_attention._paged_attention(
+            q,
+            kv,
+            kv,
+            cache,
+            jnp.array([2], dtype=jnp.int32),
+            jnp.array([0], dtype=jnp.int32),
+            jnp.array([0, 2], dtype=jnp.int32),
+            jnp.array([0, 0, 1], dtype=jnp.int32),
+            decode_only=True,
+            max_q_len=2,
+            backend="tpu",
+            use_causal_mask=True,
+            update_kv_cache=True,
+            sm_scale=1.0,
+            sliding_window=None,
+            soft_cap=None,
+            out_dtype=requested_out_dtype,
+            mask_value=None,
+            q_scale=None,
+            k_scale=None,
+            v_scale=None,
+        )
+        self.assertEqual(out.shape, q.shape)
+    self.assertEqual(called, [None, None, jnp.float32])
 
 
 _NUM_Q_HEADS = 4

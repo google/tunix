@@ -67,6 +67,7 @@ def build_mock_trainer_worker(
   return worker_service, fake_trainer
 
 
+@node_utils.flush_otel_on_exit
 def trainer_main(
     argv: list[str], context: context_lib.ProcessContext | None = None
 ) -> None:

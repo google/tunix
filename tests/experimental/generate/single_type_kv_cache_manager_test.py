@@ -15,11 +15,11 @@
 """Unit tests for SingleTypeKVCacheManager."""
 
 from collections.abc import Sequence
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
-import jax.numpy as jnp
-import numpy as np
+from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import single_type_kv_cache_manager
 from tunix.experimental.generate import tiered_page_pool
 
@@ -37,13 +37,15 @@ def _create_manager(
   """Creates a SingleTypeKVCacheManager backed by a TieredPagePoolManager."""
   config = tiered_page_pool.TieredPagePoolConfig(
       page_size=page_size,
-      dtype=jnp.float32,
       partition_keys=partition_keys,
       num_device_pages=num_device_pages,
       num_host_pages=num_host_pages,
   )
   return single_type_kv_cache_manager.SingleTypeKVCacheManager(
       page_pool_config=config,
+      model_runner=mock.create_autospec(
+          model_runner_lib.ModelRunner, instance=True
+      ),
       window_size=window_size,
   )
 
@@ -1581,17 +1583,9 @@ class RequestReleaseAndIndicesTest(absltest.TestCase):
       manager.get_page_idxs("req_1")
 
 
-class UpdateDevicePoolAndPropertiesTest(absltest.TestCase):
+class PropertiesAndResetTest(absltest.TestCase):
 
-  def test_update_device_pool_calls_page_manager(self):
-    manager = _create_manager(partition_keys=("cache_0",))
-    new_arr = jnp.ones((10, 4), dtype=jnp.float32)
-    manager.update_device_pool({"cache_0": new_arr})
-    np.testing.assert_array_equal(
-        manager.get_physical_pages()["cache_0"], new_arr
-    )
-
-  def test_properties_and_physical_pages(self):
+  def test_properties(self):
     manager = _create_manager(
         page_size=4,
         window_size=8,
@@ -1599,9 +1593,6 @@ class UpdateDevicePoolAndPropertiesTest(absltest.TestCase):
     )
     self.assertEqual(manager.cache_names, ("cache_0", "cache_1"))
     self.assertEqual(manager.window_size, 8)
-    pages = manager.get_physical_pages()
-    self.assertIn("cache_0", pages)
-    self.assertIn("cache_1", pages)
 
   def test_reset_kv_caches_frees_all_pages(self):
     manager = _create_manager(page_size=4, num_device_pages=5, num_host_pages=5)

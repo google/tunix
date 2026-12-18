@@ -56,6 +56,7 @@ def _create_mock_cluster_config_with_perf_metrics(
 
   # Setup mock configuration
   cluster_config = mock.create_autospec(rl_engine_lib.ClusterConfig, instance=True)
+  cluster_config.host_local_rollout = None
   cluster_config.role_to_mesh = {
       rl_engine_lib.Role.ROLLOUT: mock_mesh,
       rl_engine_lib.Role.ACTOR: mock_mesh,
@@ -390,6 +391,66 @@ class ExportTest(parameterized.TestCase):
       actual_metrics[k] = float(v[0])
 
     self.assertDictAlmostEqual(actual_metrics, expected_metrics)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="colocated",
+          colocated=True,
+          expected_fn=PerfMetricsExport._grpo_metrics_colocated,
+      ),
+      dict(
+          testcase_name="disaggregated",
+          colocated=False,
+          expected_fn=PerfMetricsExport._grpo_metrics_rollout_1_actor_2_reference_2,
+      ),
+  )
+  def test_from_cluster_config_host_local_rollout(self, colocated, expected_fn):
+    def _dev(dev_id, proc_idx):
+      d = mock.create_autospec(jax.Device, instance=True)
+      d.platform = "tpu"
+      d.id = dev_id
+      d.process_index = proc_idx
+      return d
+
+    d0, d1 = _dev(0, 0), _dev(1, 1)
+    d2, d3 = _dev(2, 0), _dev(3, 1)
+    global_rollout = mock.create_autospec(jax.sharding.Mesh, instance=True)
+    global_rollout.devices = np.array([[d0, d1]])
+    local_rollout = mock.create_autospec(jax.sharding.Mesh, instance=True)
+    local_rollout.devices = np.array([[d0]])
+
+    actor_mesh = mock.create_autospec(jax.sharding.Mesh, instance=True)
+    actor_mesh.devices = (
+        np.array([[d0, d1]]) if colocated else np.array([[d2, d3]])
+    )
+
+    cluster_config = mock.create_autospec(
+        rl_engine_lib.ClusterConfig, instance=True
+    )
+    cluster_config.role_to_mesh = {
+        rl_engine_lib.Role.ROLLOUT: global_rollout,
+        rl_engine_lib.Role.ACTOR: actor_mesh,
+        rl_engine_lib.Role.REFERENCE: actor_mesh,
+    }
+    cluster_config.host_local_rollout = rl_engine_lib.HostLocalRolloutConfig()
+    cluster_config.training_config = mock.create_autospec(
+        rl_engine_lib.RLTrainingConfig, instance=True
+    )
+    cluster_config.training_config.perf_metrics_options = None
+
+    with mock.patch.object(
+        rl_engine_lib,
+        "resolve_host_local_rollout_mesh",
+        return_value=(local_rollout, (1, 1, 1)),
+        autospec=True,
+    ):
+      export_fn = PerfMetricsExport.from_cluster_config(cluster_config)
+
+    self.assertIs(export_fn.func, expected_fn)
+    extract_fn = export_fn.args[0]
+    self.assertEqual(
+        extract_fn.keywords["role_to_devices"]["rollout"], ["tpu0"]
+    )
 
 
 if __name__ == "__main__":

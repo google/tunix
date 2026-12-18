@@ -25,11 +25,12 @@ import pickle
 import signal
 import sys
 import tempfile
-from typing import Literal
 import threading
+from typing import Literal
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax
 import transformers
 from tunix.deployment.launch import resolve_config
@@ -377,7 +378,7 @@ class WorkerIdAndPortTest(absltest.TestCase):
         self.assertEqual(
             node_utils.worker_id(hp, role, local_worker_id), local_worker_id
         )
-    # Trainer and inference ignore `DIST_RL_ROLLOUT_REPLICA`; a single rollout
+    # Trainer and inference ignore `TUNIX_ROLLOUT_REPLICA`; a single rollout
     # accepts index "0" (still returning `local_worker_id`) and rejects an
     # out-of-range or malformed index.
     with mock.patch.dict(os.environ, {replica_env: "5"}):
@@ -552,7 +553,7 @@ class SetupOtelMetricsTest(absltest.TestCase):
     self.assertTrue(
         any(
             "builder/dash-99;filters=type:mlabel,key:tunix_run_id,"
-            "val:run_a%5C%2Cb%5C%2Bc?project=proj-1"
+            "val:run_a%5C%2Cb%5C%2Bc,var:tunix_run_id?project=proj-1"
             in msg
             for msg in logs.output
         ),
@@ -603,6 +604,82 @@ class SetupOtelMetricsTest(absltest.TestCase):
         "gs://test-bucket/trajs/run_coloc/otel",
     )
     self.assertEqual(sm.call_args.kwargs["jsonl_flush_interval_ms"], 15000)
+
+
+class FlushOtelOnExitTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ("normal_installed", True, True, None, 1),
+      ("disabled", False, True, None, 0),
+      ("pre_setup_error", True, False, RuntimeError("bad config"), 0),
+      ("post_setup_error", True, True, RuntimeError("boom"), 1),
+      ("post_setup_sigterm", True, True, SystemExit(143), 1),
+  )
+  def test_flushes_only_when_setup_succeeded(
+      self,
+      installed: bool,
+      call_setup: bool,
+      exc: BaseException | None,
+      expected_shutdown_calls: int,
+  ):
+    hp = resolve_config.initialize(["cluster_config.run_id=run_1"])
+    events: list[str] = []
+
+    @node_utils.flush_otel_on_exit
+    def _run() -> str:
+      if call_setup:
+        node_utils.setup_otel_metrics(hp, "orchestrator", worker_id_str=None)
+      events.append("body")
+      if exc is not None:
+        raise exc
+      return "ok"
+
+    with (
+        mock.patch.object(otel_setup, "setup_metrics", return_value=installed),
+        mock.patch.object(
+            otel_setup,
+            "shutdown_metrics",
+            side_effect=lambda: events.append("shutdown"),
+        ) as shutdown_metrics,
+    ):
+      if exc is not None:
+        with self.assertRaises(type(exc)):
+          _run()
+      else:
+        self.assertEqual(_run(), "ok")
+    self.assertEqual(shutdown_metrics.call_count, expected_shutdown_calls)
+    expected_events = (
+        ["body", "shutdown"] if expected_shutdown_calls else ["body"]
+    )
+    self.assertEqual(events, expected_events)
+
+  def test_isolates_sibling_threads(self):
+    hp = resolve_config.initialize(["cluster_config.run_id=run_1"])
+    ready, release = threading.Event(), threading.Event()
+
+    @node_utils.flush_otel_on_exit
+    def _installed_thread() -> None:
+      node_utils.setup_otel_metrics(hp, "orchestrator", worker_id_str=None)
+      ready.set()
+      release.wait(timeout=5.0)
+
+    @node_utils.flush_otel_on_exit
+    def _failing_pre_setup() -> None:
+      raise RuntimeError("pre-setup")
+
+    with (
+        mock.patch.object(otel_setup, "setup_metrics", return_value=True),
+        mock.patch.object(otel_setup, "shutdown_metrics") as shutdown_metrics,
+    ):
+      worker_thread = threading.Thread(target=_installed_thread)
+      worker_thread.start()
+      self.assertTrue(ready.wait(timeout=5.0))
+      with self.assertRaises(RuntimeError):
+        _failing_pre_setup()
+      shutdown_metrics.assert_not_called()
+      release.set()
+      worker_thread.join(timeout=5.0)
+    shutdown_metrics.assert_called_once_with()
 
 
 class OptionalBoolTest(absltest.TestCase):

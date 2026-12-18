@@ -382,7 +382,7 @@ class LauncherTestCase(parameterized.TestCase):
         config["tokenizer_config"]["tokenizer_path"], expected.model_id
     )
     # Every example overrides the shared artifact root.
-    self.assertNotEqual(pathlib.Path(cluster["artifact_root"]).name, "dist_rl")
+    self.assertNotEqual(pathlib.Path(cluster["artifact_root"]).name, "rl")
 
     self.assertIn(f"--process_main={ORCHESTRATOR_MAIN}", run.stdout)
     self.assertIn(f"cluster_config.run_id={RUN_ID}", run.stdout)

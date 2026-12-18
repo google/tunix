@@ -13,6 +13,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
 from tunix.trajectory import async_writer
+from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 
@@ -37,7 +38,7 @@ class _TestAsyncWriter(async_writer.AsyncWriter[_TestWriteTask]):
       self,
       thread_name: str | None = None,
       fail_on_step_id: int | None = None,
-      batchable_error_step_ids: Sequence[int] = (),
+      retryable_error_step_ids: Sequence[int] = (),
       batch_error_on_call: int | None = None,
       block_on_batch_call: int | None = None,
       max_queue_size: int = async_writer.DEFAULT_MAX_QUEUE_SIZE,
@@ -47,6 +48,8 @@ class _TestAsyncWriter(async_writer.AsyncWriter[_TestWriteTask]):
       ),
       copy_step: bool = False,
       exclude_step_arrays: Sequence[str] = (),
+      backend: str | None = None,
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ):
     super().__init__(
         thread_name=thread_name,
@@ -55,12 +58,17 @@ class _TestAsyncWriter(async_writer.AsyncWriter[_TestWriteTask]):
         batching=batching,
         copy_step=copy_step,
         exclude_step_arrays=exclude_step_arrays,
+        backend=backend,
+        telemetry=telemetry,
     )
     self.processed_tasks: list[_TestWriteTask] = []
     self.processed_batches: list[tuple[_TestWriteTask, ...]] = []
+    self.failed_batches: list[
+        tuple[tuple[_TestWriteTask, ...], BaseException]
+    ] = []
     self.processing_thread_ids: list[int] = []
     self.fail_on_step_id = fail_on_step_id
-    self.batchable_error_step_ids: set[int] = set(batchable_error_step_ids)
+    self.retryable_error_step_ids: set[int] = set(retryable_error_step_ids)
     self.batch_error_on_call = batch_error_on_call
     self.block_on_batch_call = block_on_batch_call
     self.batch_started_event = threading.Event()
@@ -111,12 +119,20 @@ class _TestAsyncWriter(async_writer.AsyncWriter[_TestWriteTask]):
     self.processed_batches.append(tuple(tasks))
     super()._process_batch(tasks)
 
-  def _should_batch_on_error(self, exc: BaseException) -> bool:
-    return "429" in str(exc)
+  def _on_batch_failed(
+      self, tasks: Sequence[_TestWriteTask], exc: BaseException
+  ) -> None:
+    self.failed_batches.append((tuple(tasks), exc))
+    super()._on_batch_failed(tasks, exc)
+
+  def _is_retryable_error(self, exc: BaseException) -> bool:
+    if "429" in str(exc):
+      return True
+    return super()._is_retryable_error(exc)
 
   def _process_task(self, task: _TestWriteTask) -> None:
     if task.step is not None and task.step.step_id is not None:
-      if task.step.step_id in self.batchable_error_step_ids:
+      if task.step.step_id in self.retryable_error_step_ids:
         raise RuntimeError(f"429 ResourceExhausted on step {task.step.step_id}")
       if (
           self.fail_on_step_id is not None
@@ -136,7 +152,7 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
       self,
       thread_name: str | None = None,
       fail_on_step_id: int | None = None,
-      batchable_error_step_ids: Sequence[int] = (),
+      retryable_error_step_ids: Sequence[int] = (),
       batch_error_on_call: int | None = None,
       block_on_batch_call: int | None = None,
       max_queue_size: int = async_writer.DEFAULT_MAX_QUEUE_SIZE,
@@ -151,7 +167,7 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     writer = _TestAsyncWriter(
         thread_name=thread_name,
         fail_on_step_id=fail_on_step_id,
-        batchable_error_step_ids=batchable_error_step_ids,
+        retryable_error_step_ids=retryable_error_step_ids,
         batch_error_on_call=batch_error_on_call,
         block_on_batch_call=block_on_batch_call,
         max_queue_size=max_queue_size,
@@ -1270,17 +1286,19 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
           async_writer.DEFAULT_BATCH_CONFIG
       ),
       fail_on_step_id: int | None = None,
-      batchable_error_step_ids: Sequence[int] = (),
+      retryable_error_step_ids: Sequence[int] = (),
       batch_error_on_call: int | None = None,
       block_on_batch_call: int | None = None,
+      telemetry: telemetry_lib.StoreTelemetry | None = None,
   ) -> _TestAsyncWriter:
     """Creates a test writer with guaranteed cleanup on test completion."""
     writer = _TestAsyncWriter(
         batching=batching,
         fail_on_step_id=fail_on_step_id,
-        batchable_error_step_ids=batchable_error_step_ids,
+        retryable_error_step_ids=retryable_error_step_ids,
         batch_error_on_call=batch_error_on_call,
         block_on_batch_call=block_on_batch_call,
+        telemetry=telemetry,
     )
     self.addCleanup(writer.close)
     self.addCleanup(writer.unblock_batch_event.set)
@@ -1547,16 +1565,10 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
         ),
     )
 
-  def test_should_batch_on_error_with_non_batchable_error_keeps_zero_wait(
+  def test_enqueue_with_non_retryable_error_keeps_zero_wait(
       self,
   ) -> None:
     writer = self._create_writer(fail_on_step_id=1)
-
-    self.assertFalse(
-        async_writer.AsyncWriter._should_batch_on_error(
-            writer, RuntimeError("429 ResourceExhausted")
-        )
-    )
 
     with self.assertLogs(level=logging.ERROR) as log_output:
       writer.enqueue(step_id=1)
@@ -1568,7 +1580,8 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
             for msg in log_output.output
         )
     )
-    # Non-batchable ValueError on step 1 leaves `batch_wait_s` at 0.0.
+    self.assertEmpty(writer.failed_batches)
+    # Non-retryable ValueError on step 1 leaves `batch_wait_s` at 0.0.
     self.assertEqual(writer.batch_wait_s, 0.0)
 
   def test_enqueue_when_batch_wait_is_zero_writes_idle_tasks_immediately(
@@ -1667,10 +1680,12 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     )
     self.assertEqual(writer._queue.unfinished_tasks, 0)
 
-  def test_enqueue_after_batchable_error_batches_tasks_and_decays_wait_to_zero(
+  def test_enqueue_after_retryable_error_hands_off_batches_and_decays_wait_to_zero(
       self,
   ) -> None:
     config = async_writer.BatchConfig(max_items=4, max_wait_s=0.25)
+    # Call 1 fails with 429 and hands step 1 to `_on_batch_failed`, call 2
+    # blocks on step 2 so steps 3..6 coalesce into batch 3.
     writer = self._create_writer(
         batching=config,
         batch_error_on_call=1,
@@ -1678,13 +1693,14 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     )
 
     with self.assertLogs(level=logging.ERROR) as log_output:
-      # 1. Step 1 triggers a batch-level 429 error (`batch_wait_s` -> 0.05s).
+      # 1. Step 1 triggers a retryable 429 (`batch_wait_s` -> 0.05s) and hands
+      # off to `_on_batch_failed`.
       writer.enqueue(step_id=1)
       writer.flush()
       self.assertAlmostEqual(writer.batch_wait_s, 0.05)
 
-      # 2. Step 2 starts batch 2; while it runs, enqueue steps 3..6 so the
-      # worker collects all 4 together up to `max_items=4` on batch 3.
+      # 2. Step 2 starts call 2; while it runs, enqueue steps 3..6 so the
+      # worker collects all 4 together up to `max_items=4`.
       writer.enqueue(step_id=2)
       self.assertTrue(
           writer.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
@@ -1694,7 +1710,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
       writer.unblock_batch_event.set()
       writer.flush()
 
-      # 2 clean batches completed (batch 2 and batch 3) -> `0.03s`.
+      # 2 clean batches completed (step 2 and steps 3..6) -> `0.03s`.
       self.assertAlmostEqual(writer.batch_wait_s, 0.03)
       self.assertEqual([len(b) for b in writer.processed_batches], [1, 4])
 
@@ -1709,6 +1725,16 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
             for msg in log_output.output
         )
     )
+    self.assertLen(writer.failed_batches, 1)
+    failed_tasks, failed_exc = writer.failed_batches[0]
+    self.assertEqual(
+        [t.step.step_id for t in failed_tasks if t.step is not None], [1]
+    )
+    self.assertIn("429", str(failed_exc))
+    self.assertEqual(
+        [t.step.step_id for t in writer.processed_tasks if t.step is not None],
+        [2, 3, 4, 5, 6, 7, 8, 9],
+    )
     self.assertEqual(writer.batch_wait_s, 0.0)
 
   def test_increase_and_decrease_batch_wait_adjust_wait_s_and_cap_at_max(
@@ -1718,7 +1744,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
         batching=async_writer.BatchConfig(max_items=8, max_wait_s=0.25)
     )
 
-    # 1 batchable error -> +0.05s (`batch_wait_s == 0.05s`).
+    # 1 retryable error -> +0.05s (`batch_wait_s == 0.05s`).
     writer._increase_batch_wait()
     self.assertAlmostEqual(writer.batch_wait_s, 0.05)
 
@@ -1885,40 +1911,12 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     (processed_task,) = writer.processed_tasks
     self.assertEqual(processed_task.step.step_id, 1)
 
-  @parameterized.named_parameters(
-      dict(
-          testcase_name="non_batchable_error_decays_wait",
-          fail_on_step_id=3,
-          batchable_error_step_ids=(),
-          expected_batch_wait_s=0.03,
-          expected_processed_step_ids=[1, 2, 4, 5],
-      ),
-      dict(
-          testcase_name="batchable_error_increases_wait",
-          fail_on_step_id=None,
-          batchable_error_step_ids=(3,),
-          expected_batch_wait_s=0.09,
-          expected_processed_step_ids=[1, 2, 4, 5],
-      ),
-      dict(
-          testcase_name="multiple_batchable_errors_increase_wait_once",
-          fail_on_step_id=None,
-          batchable_error_step_ids=(2, 3, 4),
-          expected_batch_wait_s=0.09,
-          expected_processed_step_ids=[1, 5],
-      ),
-  )
-  def test_process_batch_when_tasks_fail_isolates_errors_and_updates_wait(
+  def test_process_batch_when_task_raises_permanent_error_isolates_and_decays_wait(
       self,
-      fail_on_step_id: int | None,
-      batchable_error_step_ids: Sequence[int],
-      expected_batch_wait_s: float,
-      expected_processed_step_ids: Sequence[int],
   ) -> None:
     writer = self._create_writer(
         batching=async_writer.BatchConfig(max_items=4, max_wait_s=0.25),
-        fail_on_step_id=fail_on_step_id,
-        batchable_error_step_ids=batchable_error_step_ids,
+        fail_on_step_id=3,
         block_on_batch_call=1,
     )
     writer._increase_batch_wait()
@@ -1939,10 +1937,74 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
             for msg in log_output.output
         )
     )
-    self.assertAlmostEqual(writer.batch_wait_s, expected_batch_wait_s)
+    self.assertEmpty(writer.failed_batches)
+    self.assertAlmostEqual(writer.batch_wait_s, 0.03)
+    self.assertEqual(
+        [t.step.step_id for t in writer.processed_tasks if t.step is not None],
+        [1, 2, 4, 5],
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="mid_batch_error_hands_off_fifo_tail",
+          retryable_error_step_ids=(3,),
+          expected_processed_step_ids=[1, 2],
+          expected_failed_step_ids=[3, 4, 5],
+      ),
+      dict(
+          testcase_name="first_task_error_hands_off_full_batch",
+          retryable_error_step_ids=(2, 3, 4),
+          expected_processed_step_ids=[1],
+          expected_failed_step_ids=[2, 3, 4, 5],
+      ),
+  )
+  def test_process_batch_when_task_raises_retryable_error_hands_off_fifo_tail(
+      self,
+      retryable_error_step_ids: Sequence[int],
+      expected_processed_step_ids: Sequence[int],
+      expected_failed_step_ids: Sequence[int],
+  ) -> None:
+    telemetry = trajectory_testing.RecordingTelemetry()
+    writer = self._create_writer(
+        batching=async_writer.BatchConfig(max_items=4, max_wait_s=0.25),
+        retryable_error_step_ids=retryable_error_step_ids,
+        block_on_batch_call=1,
+        telemetry=telemetry,
+    )
+    writer._increase_batch_wait()
+
+    with self.assertLogs(level=logging.ERROR) as log_output:
+      writer.enqueue(step_id=1)
+      self.assertTrue(
+          writer.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+      )
+      for step_id in (2, 3, 4, 5):
+        writer.enqueue(step_id=step_id)
+      writer.unblock_batch_event.set()
+      writer.flush()
+
+    self.assertTrue(
+        any(
+            "failed to process a write batch" in msg
+            for msg in log_output.output
+        )
+    )
+    self.assertLen(writer.failed_batches, 1)
+    failed_tasks, failed_exc = writer.failed_batches[0]
+    self.assertIsInstance(failed_exc, RuntimeError)
+    self.assertIn("429", str(failed_exc))
+    self.assertEqual(
+        [t.step.step_id for t in failed_tasks if t.step is not None],
+        expected_failed_step_ids,
+    )
+    self.assertAlmostEqual(writer.batch_wait_s, 0.09)
     self.assertEqual(
         [t.step.step_id for t in writer.processed_tasks if t.step is not None],
         expected_processed_step_ids,
+    )
+    self.assertEqual(telemetry.tasks_written, len(expected_processed_step_ids))
+    self.assertEqual(
+        telemetry.lost_tasks["write_error"], len(expected_failed_step_ids)
     )
 
   def test_worker_loop_when_to_atif_raises_logs_error_and_processes_siblings(
@@ -2002,6 +2064,529 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(
         [t.step.step_id for t in writer.processed_tasks if t.step is not None],
         [1, 2, 4],
+    )
+
+  def test_telemetry_tracks_queue_full_and_close_timeout(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    # Item-limit overflow (`max_queue_size=2`) plus close_timeout while worker
+    # thread is blocked on batch 1.
+    stalled = _TestAsyncWriter(
+        max_queue_size=2,
+        block_on_batch_call=1,
+        telemetry=telemetry,
+    )
+    self.addCleanup(stalled.close)
+    self.addCleanup(stalled.unblock_batch_event.set)
+    lock_free_on_queue_full: list[bool] = []
+    orig_record_lost = telemetry.record_lost_tasks
+
+    def _record_lost_and_check_lock(reason: str, count: int = 1) -> None:
+      if reason == "queue_full":
+        acquired = stalled._lock.acquire(blocking=False)
+        if acquired:
+          stalled._lock.release()
+        lock_free_on_queue_full.append(acquired)
+      orig_record_lost(reason, count)
+
+    telemetry.record_lost_tasks = _record_lost_and_check_lock
+    stalled.enqueue(step_id=1)
+    self.assertTrue(
+        stalled.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+    )
+    stalled.enqueue(step_id=2)  # Queued (qsize=1).
+    stalled.enqueue(step_id=3)  # Queued (qsize=2 == max_queue_size).
+    stalled.enqueue(step_id=4)  # Dropped: item limit.
+    stalled.enqueue(
+        metrics=trajectory_lib.TrajectoryMetrics(extra={"k": 1})
+    )  # Dropped: item limit.
+    stalled.enqueue(
+        metadata=trajectory_testing.METADATA_1
+    )  # Dropped: item limit.
+    stalled.close(timeout=_CLOSE_TIMEOUT_S)
+    stalled.unblock_batch_event.set()
+    stalled.close(timeout=_WORKER_START_TIMEOUT_S)
+
+    self.assertEqual(lock_free_on_queue_full, [True, True, True])
+    self.assertEqual(telemetry.lost_tasks["queue_full"], 3)
+    self.assertEqual(telemetry.lost_tasks["close_timeout"], 2)
+    self.assertEqual(telemetry.lost_tasks["write_error"], 0)
+    self.assertEqual(telemetry.tasks_written, 1)
+    self.assertGreater(telemetry.bytes_written["step"], 0)
+    self.assertGreaterEqual(telemetry.caller_ops["close"], 1)
+
+    # Byte-limit overflow (`max_queue_bytes=1`) also records `queue_full`.
+    byte_telemetry = trajectory_testing.RecordingTelemetry()
+    byte_capped = _TestAsyncWriter(
+        max_queue_size=10,
+        max_queue_bytes=1,
+        block_on_batch_call=1,
+        telemetry=byte_telemetry,
+    )
+    self.addCleanup(byte_capped.close)
+    self.addCleanup(byte_capped.unblock_batch_event.set)
+    byte_capped.enqueue(step_id=1)
+    self.assertTrue(
+        byte_capped.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+    )
+    byte_capped.enqueue(step_id=2)  # Queued (queued_bytes >= 1).
+    byte_capped.enqueue(step_id=3)  # Dropped: byte limit.
+    byte_capped.unblock_batch_event.set()
+    byte_capped.flush()
+    self.assertEqual(byte_telemetry.lost_tasks["queue_full"], 1)
+    self.assertEqual(byte_telemetry.tasks_written, 2)
+
+  def test_telemetry_tracks_per_task_write_error(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    failing = _TestAsyncWriter(fail_on_step_id=2, telemetry=telemetry)
+    self.addCleanup(failing.close)
+    failing.enqueue(step_id=1)
+    failing.enqueue(step_id=2)
+    failing.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 1)
+    self.assertEqual(telemetry.tasks_written, 1)
+    self.assertGreater(telemetry.bytes_written["step"], 0)
+
+  def test_telemetry_tracks_whole_batch_write_error(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    batch_failing = _TestAsyncWriter(
+        batch_error_on_call=2,
+        block_on_batch_call=1,
+        telemetry=telemetry,
+    )
+    self.addCleanup(batch_failing.close)
+    self.addCleanup(batch_failing.unblock_batch_event.set)
+    batch_failing.enqueue(step_id=1)
+    self.assertTrue(
+        batch_failing.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+    )
+    batch_failing.enqueue(step_id=2)
+    batch_failing.enqueue(step_id=3)
+    batch_failing.enqueue(step_id=4)
+    batch_failing.unblock_batch_event.set()
+    batch_failing.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 3)
+    self.assertEqual(telemetry.tasks_written, 1)
+
+  def test_telemetry_does_not_double_count_partial_then_batch_write_error(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    writer = _TestAsyncWriter(block_on_batch_call=1, telemetry=telemetry)
+    self.addCleanup(writer.close)
+    self.addCleanup(writer.unblock_batch_event.set)
+    orig_process_batch = writer._process_batch
+    call_count = 0
+
+    def _partial_then_raise(tasks):
+      nonlocal call_count
+      call_count += 1
+      if call_count == 2:
+        writer._record_batch_write_errors([tasks[0]])
+        raise TimeoutError("batch boom after partial failure")
+      orig_process_batch(tasks)
+
+    with mock.patch.object(
+        writer, "_process_batch", side_effect=_partial_then_raise
+    ):
+      writer.enqueue(step_id=1)
+      self.assertTrue(
+          writer.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+      )
+      writer.enqueue(step_id=2)
+      writer.enqueue(step_id=3)
+      writer.enqueue(step_id=4)
+      writer.unblock_batch_event.set()
+      writer.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 3)
+    self.assertEqual(telemetry.tasks_written, 1)
+
+  def test_telemetry_tracks_atif_projection_error_without_write_sec(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    proj_failing = _TestAsyncWriter(telemetry=telemetry)
+    self.addCleanup(proj_failing.close)
+    bad_task = _TestWriteTask(
+        metadata=trajectory_testing.METADATA_1,
+        step=trajectory_testing.make_step(step_id=1),
+    )
+    with mock.patch.object(
+        _TestWriteTask, "to_atif", side_effect=ValueError("bad atif")
+    ):
+      proj_failing._enqueue(bad_task)
+      proj_failing.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 1)
+    self.assertEqual(telemetry.tasks_written, 0)
+    self.assertEqual(telemetry.write_count, 0)
+
+  def test_telemetry_adapter_error_in_success_callback_does_not_misreport_loss(
+      self,
+  ):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    writer = _TestAsyncWriter(telemetry=telemetry)
+    self.addCleanup(writer.close)
+    with mock.patch.object(
+        telemetry,
+        "record_tasks_written",
+        side_effect=RuntimeError("telemetry boom"),
+    ):
+      writer.enqueue(step_id=1)
+      writer.flush()
+    writer.enqueue(step_id=2)
+    writer.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 0)
+    self.assertEqual(writer.batch_wait_s, 0.0)
+    self.assertEqual(telemetry.tasks_written, 1)
+    self.assertLen(writer.processed_tasks, 2)
+
+  def test_telemetry_counts_step_array_bytes_after_atif_projection_flush(self):
+    telemetry = trajectory_testing.RecordingTelemetry()
+    writer = _TestAsyncWriter(telemetry=telemetry)
+    self.addCleanup(writer.close)
+    arr = np.zeros(32, dtype=np.int32)
+    step = trajectory_lib.TunixAgentStep(
+        step_id=1,
+        source=trajectory_lib.Source.AGENT,
+        message="hello",
+        reasoning_content="think",
+        assistant_tokens=arr,
+    )
+    writer._enqueue(
+        _TestWriteTask(metadata=trajectory_testing.METADATA_1, step=step)
+    )
+    writer.flush()
+
+    self.assertLen(writer.processed_tasks, 1)
+    self.assertIs(type(writer.processed_tasks[0].step), trajectory_lib.Step)
+    self.assertEqual(
+        telemetry.bytes_written["step"],
+        async_writer._BASE_TASK_OVERHEAD_BYTES + 5 + 5 + arr.nbytes,
+    )
+    self.assertEqual(telemetry.tasks_written, 1)
+    self.assertEqual(telemetry.write_count, 1)
+
+  def test_estimate_task_bytes_counts_text_and_excludable_arrays(self):
+    meta_task = _TestWriteTask(metadata=trajectory_testing.METADATA_1)
+    self.assertEqual(
+        async_writer._estimate_task_bytes(meta_task),
+        async_writer._BASE_TASK_OVERHEAD_BYTES,
+    )
+    arr = np.zeros(32, dtype=np.int32)
+    step = trajectory_lib.TunixAgentStep(
+        step_id=1,
+        source=trajectory_lib.Source.AGENT,
+        message="hello",
+        reasoning_content="think",
+        assistant_tokens=arr,
+    )
+    step_task = _TestWriteTask(
+        metadata=trajectory_testing.METADATA_1, step=step
+    )
+    self.assertEqual(
+        async_writer._estimate_task_bytes(step_task),
+        async_writer._BASE_TASK_OVERHEAD_BYTES + 5 + 5 + arr.nbytes,
+    )
+
+  def test_telemetry_close_guard_handles_exited_repeat_and_timed_out_workers(
+      self,
+  ):
+    telemetry = trajectory_testing.RecordingTelemetry()
+
+    # 1. First close after the started worker already exited still records once.
+    exited = _TestAsyncWriter(telemetry=telemetry)
+    self.addCleanup(exited.close)
+    exited.enqueue(step_id=1)
+    exited.flush()
+    exited_worker = exited._worker_thread
+    if exited_worker is None:
+      self.fail("Expected exited writer worker thread to start.")
+    exited._queue.put(None)
+    exited_worker.join(timeout=_WORKER_START_TIMEOUT_S)
+    self.assertFalse(exited_worker.is_alive())
+    exited.close()
+    self.assertEqual(telemetry.caller_ops["close"], 1)
+
+    # 2. Repeat close on an already-exited worker does not double-count.
+    exited.close()
+    self.assertEqual(telemetry.caller_ops["close"], 1)
+
+    # 3. Follow-up close after a timed-out close still joins the live worker.
+    blocked = _TestAsyncWriter(block_on_batch_call=1, telemetry=telemetry)
+    self.addCleanup(blocked.close)
+    self.addCleanup(blocked.unblock_batch_event.set)
+    blocked.enqueue(step_id=1)
+    self.assertTrue(
+        blocked.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+    )
+    blocked.close(timeout=_CLOSE_TIMEOUT_S)
+    blocked_worker = blocked._worker_thread
+    if blocked_worker is None:
+      self.fail("Expected blocked writer worker thread to start.")
+    self.assertTrue(blocked_worker.is_alive())
+    self.assertEqual(telemetry.caller_ops["close"], 2)
+
+    orig_join = blocked_worker.join
+
+    def unblock_and_join(timeout: float | None = None) -> None:
+      blocked.unblock_batch_event.set()
+      orig_join(timeout=timeout)
+
+    with mock.patch.object(
+        blocked_worker, "join", side_effect=unblock_and_join
+    ):
+      blocked.close(timeout=_WORKER_START_TIMEOUT_S)
+    self.assertFalse(blocked_worker.is_alive())
+    self.assertEqual(telemetry.caller_ops["close"], 3)
+
+  @parameterized.named_parameters(
+      ("timeout_error", TimeoutError("timed out"), True),
+      ("connection_reset", ConnectionResetError("reset"), True),
+      ("value_error", ValueError("bad"), False),
+      ("runtime_error", RuntimeError("bug"), False),
+      ("bare_os_error", OSError("generic io error"), False),
+  )
+  def test_default_is_retryable_error_matches_network_and_timeout_only(
+      self, exc: Exception, expected: bool
+  ) -> None:
+    writer = self._create_writer()
+    self.assertEqual(
+        async_writer.AsyncWriter._is_retryable_error(writer, exc), expected
+    )
+
+  def test_whole_batch_retryable_error_calls_on_batch_failed_with_all_tasks(
+      self,
+  ) -> None:
+    class _FailingBatchWriter(_TestAsyncWriter):
+
+      def _process_batch(self, tasks: Sequence[_TestWriteTask]) -> None:
+        if len(tasks) > 1:
+          raise TimeoutError("persistent storage timeout")
+        super()._process_batch(tasks)
+
+    writer = _FailingBatchWriter(
+        batching=async_writer.BatchConfig(max_items=4, max_wait_s=0.25),
+        block_on_batch_call=1,
+    )
+    self.addCleanup(writer.close)
+    self.addCleanup(writer.unblock_batch_event.set)
+
+    with self.assertLogs(level=logging.ERROR) as log_output:
+      writer.enqueue(step_id=0)
+      self.assertTrue(
+          writer.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+      )
+      writer.enqueue(step_id=1)
+      writer.enqueue(step_id=2)
+      writer.unblock_batch_event.set()
+      writer.flush()
+
+    self.assertLen(writer.failed_batches, 1)
+    failed_tasks, failed_exc = writer.failed_batches[0]
+    self.assertEqual(
+        [t.step.step_id for t in failed_tasks if t.step is not None], [1, 2]
+    )
+    self.assertIsInstance(failed_exc, TimeoutError)
+    self.assertAlmostEqual(writer.batch_wait_s, 0.05)
+    self.assertTrue(
+        any(
+            "failed to process a write batch" in msg
+            for msg in log_output.output
+        )
+    )
+
+  def test_unknown_runtime_error_fails_fast_without_calling_on_batch_failed(
+      self,
+  ) -> None:
+    attempts = 0
+
+    class _BuggyWriter(_TestAsyncWriter):
+
+      def _process_task(self, task: _TestWriteTask) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("unexpected programming bug")
+
+    writer = _BuggyWriter()
+    self.addCleanup(writer.close)
+
+    with self.assertLogs(level=logging.ERROR) as log_output:
+      writer.enqueue(step_id=1)
+      writer.flush()
+
+    self.assertEqual(attempts, 1)
+    self.assertEmpty(writer.failed_batches)
+    self.assertTrue(
+        any(
+            "failed to write step (step_id=1)" in msg
+            for msg in log_output.output
+        )
+    )
+
+  def test_non_retryable_batch_error_isolates_poison_pill(self) -> None:
+    batch_attempts = 0
+
+    class _PoisonBatchWriter(_TestAsyncWriter):
+
+      def _process_batch(self, tasks: Sequence[_TestWriteTask]) -> None:
+        nonlocal batch_attempts
+        if len(tasks) > 1:
+          batch_attempts += 1
+          raise ValueError("poison batch payload")
+        super()._process_batch(tasks)
+
+      def _process_task(self, task: _TestWriteTask) -> None:
+        if task.step is not None and task.step.step_id == 2:
+          raise ValueError("poison step 2")
+        super()._process_task(task)
+
+    writer = _PoisonBatchWriter(
+        batching=async_writer.BatchConfig(max_items=4, max_wait_s=0.25),
+        block_on_batch_call=1,
+    )
+    self.addCleanup(writer.close)
+    self.addCleanup(writer.unblock_batch_event.set)
+
+    with self.assertLogs(level=logging.ERROR) as log_output:
+      # Hold the worker on step 0 so steps 1..3 drain together as one batch.
+      writer.enqueue(step_id=0)
+      self.assertTrue(
+          writer.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+      )
+      writer.enqueue(step_id=1)
+      writer.enqueue(step_id=2)
+      writer.enqueue(step_id=3)
+      writer.unblock_batch_event.set()
+      writer.flush()
+
+    # Non-retryable batch fails once, then isolates step 2 via per-task replay.
+    self.assertEqual(batch_attempts, 1)
+    self.assertEmpty(writer.failed_batches)
+    self.assertEqual(
+        [t.step.step_id for t in writer.processed_tasks if t.step is not None],
+        [0, 1, 3],
+    )
+    self.assertTrue(
+        any(
+            "failed to write step (step_id=2)" in msg
+            for msg in log_output.output
+        )
+    )
+
+  def test_on_batch_failed_raising_keeps_worker_alive_and_flush_completes(
+      self,
+  ) -> None:
+    class _BrokenHandoffWriter(_TestAsyncWriter):
+
+      def _process_task(self, task: _TestWriteTask) -> None:
+        if task.step is not None and task.step.step_id == 1:
+          raise TimeoutError("transient storage timeout")
+        super()._process_task(task)
+
+      def _on_batch_failed(
+          self, tasks: Sequence[_TestWriteTask], exc: BaseException
+      ) -> None:
+        raise OSError("local disk full")
+
+    writer = _BrokenHandoffWriter()
+    self.addCleanup(writer.close)
+
+    with self.assertLogs(level=logging.ERROR) as log_output:
+      writer.enqueue(step_id=1)
+      writer.flush()
+      writer.enqueue(step_id=2)
+      writer.flush()
+
+    self.assertTrue(
+        any(
+            "failed while handling a failed write batch" in msg
+            for msg in log_output.output
+        )
+    )
+    self.assertEqual(
+        [t.step.step_id for t in writer.processed_tasks if t.step is not None],
+        [2],
+    )
+
+  def test_single_task_non_retryable_process_batch_error_logs_directly(
+      self,
+  ) -> None:
+    task_calls = 0
+
+    class _SingleBatchFailWriter(_TestAsyncWriter):
+
+      def _process_batch(self, tasks: Sequence[_TestWriteTask]) -> None:
+        raise ValueError("direct single-task batch error")
+
+      def _process_task(self, task: _TestWriteTask) -> None:
+        nonlocal task_calls
+        task_calls += 1
+
+    telemetry = trajectory_testing.RecordingTelemetry()
+    writer = _SingleBatchFailWriter(telemetry=telemetry)
+    self.addCleanup(writer.close)
+
+    with self.assertLogs(level=logging.ERROR) as log_output:
+      writer.enqueue(step_id=1)
+      writer.flush()
+
+    self.assertEqual(task_calls, 0)
+    self.assertEmpty(writer.failed_batches)
+    self.assertEqual(writer.batch_wait_s, 0.0)
+    self.assertEqual(telemetry.lost_tasks["write_error"], 1)
+    self.assertEqual(telemetry.tasks_written, 0)
+    self.assertTrue(
+        any(
+            "failed to write step (step_id=1)" in msg
+            for msg in log_output.output
+        )
+    )
+
+  def test_execute_batch_unexpected_error_records_remaining_loss_and_stays_alive(
+      self,
+  ) -> None:
+    telemetry = trajectory_testing.RecordingTelemetry()
+    writer = _TestAsyncWriter(block_on_batch_call=1, telemetry=telemetry)
+    self.addCleanup(writer.close)
+    self.addCleanup(writer.unblock_batch_event.set)
+    orig_try_process_batch = writer._try_process_batch
+    call_count = 0
+
+    def _partial_then_unexpected(tasks: Sequence[_TestWriteTask]) -> None:
+      nonlocal call_count
+      call_count += 1
+      if call_count == 2:
+        writer._record_batch_write_errors([tasks[0]])
+        raise RuntimeError("unexpected internal error")
+      orig_try_process_batch(tasks)
+
+    with (
+        mock.patch.object(
+            writer,
+            "_try_process_batch",
+            autospec=True,
+            side_effect=_partial_then_unexpected,
+        ),
+        self.assertLogs(level=logging.ERROR),
+    ):
+      writer.enqueue(step_id=1)
+      self.assertTrue(
+          writer.batch_started_event.wait(timeout=_WORKER_START_TIMEOUT_S)
+      )
+      writer.enqueue(step_id=2)
+      writer.enqueue(step_id=3)
+      writer.enqueue(step_id=4)
+      writer.unblock_batch_event.set()
+      writer.flush()
+      writer.enqueue(step_id=5)
+      writer.flush()
+
+    self.assertEqual(telemetry.lost_tasks["write_error"], 3)
+    self.assertEqual(telemetry.tasks_written, 2)
+    self.assertEqual(
+        [t.step.step_id for t in writer.processed_tasks if t.step is not None],
+        [1, 5],
     )
 
 

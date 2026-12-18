@@ -14,7 +14,7 @@ further below.
   * **[DPO](https://arxiv.org/abs/2305.18290)** (Direct Preference Optimization, `DPOTrainer`)
   * **[ORPO](https://arxiv.org/abs/2403.07691)** (Odds Ratio Preference Optimization, `ORPOTrainer` with `ORPOTrainingConfig(algorithm="orpo", ...)`)
 
-* **Knowledge Distillation** (`DistillationTrainer` in `tunix.distillation`)
+* **[Knowledge Distillation](distillation.md#knowledge-distillation)** (`DistillationTrainer` in `tunix.distillation`)
 
   * **Logit Distillation**: `LogitStrategy`
   * **Feature Distillation**: `FeatureProjectionStrategy`, `FeaturePoolingStrategy`
@@ -27,6 +27,7 @@ further below.
   * **[GSPO-Token](https://arxiv.org/abs/2507.18071)** (Token-level Group Sequence Policy Optimization, configured via `GRPOConfig(loss_algo="gspo-token")`)
   * **[DAPO](https://arxiv.org/abs/2503.14476)** (Decoupled Clip and Dynamic sAmpling Policy Optimization, `DAPOLearner` / `DAPOConfig`)
   * **[Dr.GRPO](https://arxiv.org/abs/2503.20783)** (Dr. GRPO: GRPO Done Right, `DrGRPOLearner` / `DrGRPOConfig`)
+  * **[OPD](distillation.md#on-policy-distillation)** (On-Policy Distillation from a frozen teacher on the student's own rollouts, configured via `opd_config` in distributed RL)
   * **[Agentic RL](agentic_rl.md)** (`AgenticGRPOLearner` / `AgenticRLLearner` for multi-turn tool-using and asynchronous RL rollouts)
 
 ## Add a New RL Algorithm

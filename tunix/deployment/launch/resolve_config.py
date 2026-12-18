@@ -28,6 +28,7 @@ Provides:
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping, Sequence
+import dataclasses
 import datetime
 import getpass
 import hashlib
@@ -48,7 +49,7 @@ from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
 from tunix.deployment import yaml_generator
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_lib
-from tunix.rl.common import datatypes as dist_rl_datatypes
+from tunix.rl.common import datatypes as rl_datatypes
 from tunix.rl.common import env_utils
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
@@ -64,7 +65,7 @@ DEFAULT_BASE_CONFIG_PATH = LAUNCH_DIR / "base_dist_config.yaml"
 
 # Program name (`argv[0]`) that `DistHyperParameters` passes to
 # `HyperParameters`; dist callers pass overrides only.
-_DIST_PROG: Final[str] = "dist_rl"
+_DIST_PROG: Final[str] = "tunix_rl"
 
 _MODEL_SECTIONS: Final[tuple[str, ...]] = (
     "model_config",
@@ -120,8 +121,7 @@ _RETIRED_KEYS: Final[Mapping[str, str]] = types.MappingProxyType({
         )
     },
     "training_config": (
-        "the distributed RL nodes never read it; set rl_training_config"
-        " instead"
+        "the distributed RL nodes never read it; set rl_training_config instead"
     ),
     "optimizer_config": (
         "the distributed RL nodes never read it; set"
@@ -205,6 +205,15 @@ _RETIRED_KEYS: Final[Mapping[str, str]] = types.MappingProxyType({
     "weight_sync_config.raiden_data_nics": (
         "moved to weight_sync_config.raiden.data_nics"
     ),
+    "cluster_config.min_active_rollout_ratio": (
+        "removed; use cluster_config.fault_tolerance.min_active_rollout_workers"
+    ),
+    "cluster_config.fault_tolerance.min_active_rollout_ratio": (
+        "removed; use cluster_config.fault_tolerance.min_active_rollout_workers"
+    ),
+    "cluster_config.min_rollout_replicas": (
+        "renamed to cluster_config.startup_min_rollout_replicas"
+    ),
     **{
         f"cluster_config.{key}": (
             f"moved to cluster_config.fault_tolerance.{key}"
@@ -212,7 +221,6 @@ _RETIRED_KEYS: Final[Mapping[str, str]] = types.MappingProxyType({
         for key in (
             "max_task_retries",
             "poll_retry_budget_s",
-            "min_active_rollout_ratio",
             "min_active_rollout_grace_s",
         )
     },
@@ -1069,16 +1077,22 @@ def _validate_k8s_worker_jobsets(
     )
 
 
+def startup_rollout_replicas(cluster: Mapping[str, Any]) -> int:
+  """Returns `startup_min_rollout_replicas` if set, else `rollout_replicas`."""
+  startup_min = cluster["startup_min_rollout_replicas"]
+  return cluster["rollout_replicas"] if startup_min is None else startup_min
+
+
 def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
-  """Checks `cluster_config.{rollout_replicas,min_rollout_replicas}`.
+  """Checks `cluster_config.{rollout_replicas,startup_min_rollout_replicas}`.
 
   Args:
     hp: Loaded configuration.
 
   Raises:
     ValueError: If `rollout_replicas` is not an int >= 1 (or != 1 on
-      `cluster_config.target: local`), or `min_rollout_replicas` is neither
-      null nor an int in `1..rollout_replicas`.
+      `cluster_config.target: local`), or `startup_min_rollout_replicas` is
+      neither null nor an int in `1..rollout_replicas`.
   """
   cluster = hp.config_mapping("cluster_config")
   replicas = cluster["rollout_replicas"]
@@ -1096,7 +1110,7 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
         "cluster_config.target=local runs one rollout (local.sh starts one), so"
         f" cluster_config.rollout_replicas must be 1, got {replicas}."
     )
-  min_replicas = cluster["min_rollout_replicas"]
+  min_replicas = cluster["startup_min_rollout_replicas"]
   if min_replicas is None:
     return
   if (
@@ -1105,13 +1119,13 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
       or min_replicas < 1
   ):
     raise ValueError(
-        "cluster_config.min_rollout_replicas must be null or an int >= 1, got"
-        f" {min_replicas!r}."
+        "cluster_config.startup_min_rollout_replicas must be null or an int"
+        f" >= 1, got {min_replicas!r}."
     )
   if min_replicas > replicas:
     raise ValueError(
-        f"cluster_config.min_rollout_replicas ({min_replicas}) must be <="
-        f" cluster_config.rollout_replicas ({replicas})."
+        f"cluster_config.startup_min_rollout_replicas ({min_replicas}) must be"
+        f" <= cluster_config.rollout_replicas ({replicas})."
     )
 
 
@@ -1231,18 +1245,28 @@ def _validate_rollout_logps_settings(hp: cli_config.HyperParameters) -> None:
 
 
 def _validate_fault_tolerance(hp: cli_config.HyperParameters) -> None:
-  """Checks the `cluster_config.fault_tolerance` settings.
+  """Checks and resolves the `cluster_config.fault_tolerance` settings.
+
+  When `min_active_rollout_workers` is null, auto-derives it to
+  `min(math.ceil(0.5 * rollout_replicas), startup_limit)` where `startup_limit`
+  is `startup_min_rollout_replicas` if set, else `rollout_replicas`. Setting
+  `0` disables the capacity-floor abort (`FaultToleranceConfig` receives
+  `None`).
 
   Args:
-    hp: Loaded configuration.
+    hp: Loaded configuration; `min_active_rollout_workers` is resolved in place
+      when null.
 
   Raises:
-    TypeError: If `enabled` is not a bool, `max_task_retries` is not an int, or
-      `poll_retry_budget_s`, `min_active_rollout_ratio`, or
-      `min_active_rollout_grace_s` is not a number (the first two may be null).
-    ValueError: If a setting is non-finite or out of range.
+    TypeError: If `enabled` is not a bool, `max_task_retries` is not an int,
+      `min_active_rollout_workers` is not an int or null, or
+      `poll_retry_budget_s` / `min_active_rollout_grace_s` is not a number
+      (`poll_retry_budget_s` may be null).
+    ValueError: If a setting is non-finite or out of range, or
+      `min_active_rollout_workers` exceeds `rollout_replicas`.
   """
-  ft = hp.config_mapping("cluster_config")["fault_tolerance"]
+  cluster = _mutable_section(hp, "cluster_config")
+  ft = cluster["fault_tolerance"]
   enabled = ft["enabled"]
   if not isinstance(enabled, bool):
     raise TypeError(
@@ -1253,7 +1277,7 @@ def _validate_fault_tolerance(hp: cli_config.HyperParameters) -> None:
   for key, allowed, type_desc in (
       ("max_task_retries", int, "an int"),
       ("poll_retry_budget_s", nullable_number, "a number or null"),
-      ("min_active_rollout_ratio", nullable_number, "a number or null"),
+      ("min_active_rollout_workers", (int, type(None)), "an int or null"),
       ("min_active_rollout_grace_s", (int, float), "a number"),
   ):
     value = ft[key]
@@ -1274,11 +1298,29 @@ def _validate_fault_tolerance(hp: cli_config.HyperParameters) -> None:
         "cluster_config.fault_tolerance.poll_retry_budget_s must be finite and"
         f" >= 0, got {budget}."
     )
-  ratio = ft["min_active_rollout_ratio"]
-  if ratio is not None and not (0.0 < ratio <= 1.0):
+  replicas = cluster["rollout_replicas"]
+  startup_limit = startup_rollout_replicas(cluster)
+  min_workers = ft["min_active_rollout_workers"]
+  # Null preserves the retired 50% static default (for integer active counts,
+  # active < ceil(N / 2) iff active / N < 0.5) and caps the auto-derived default
+  # at startup_limit so low startup_min_rollout_replicas runs do not abort if
+  # late replicas take longer than min_active_rollout_grace_s. Explicit values
+  # are allowed up to rollout_replicas so callers can opt into a higher fleet
+  # floor (e.g. startup_min_rollout_replicas=1, min_active_rollout_workers=16).
+  if min_workers is None:
+    ft["min_active_rollout_workers"] = min(
+        math.ceil(0.5 * replicas), startup_limit
+    )
+  elif min_workers < 0:
     raise ValueError(
-        "cluster_config.fault_tolerance.min_active_rollout_ratio must be in"
-        f" (0.0, 1.0], got {ratio}."
+        "cluster_config.fault_tolerance.min_active_rollout_workers must be"
+        f" >= 0 (0 disables), got {min_workers}."
+    )
+  elif min_workers > replicas:
+    raise ValueError(
+        "cluster_config.fault_tolerance.min_active_rollout_workers"
+        f" ({min_workers}) must be <= cluster_config.rollout_replicas"
+        f" ({replicas})."
     )
   grace = ft["min_active_rollout_grace_s"]
   if not (0.0 <= grace < math.inf):
@@ -1381,8 +1423,8 @@ _FORBIDDEN_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
     "WEIGHT_SYNC_PARALLEL_H2H": (
         "set weight_sync_config.raiden.auto_h2d instead"
     ),
-    "DIST_RL_WORKER_PORT": "launcher-managed worker identity",
-    "DIST_RL_ROLLOUT_REPLICA": "launcher-managed worker identity",
+    "TUNIX_WORKER_PORT": "launcher-managed worker identity",
+    "TUNIX_ROLLOUT_REPLICA": "launcher-managed worker identity",
 })
 _SANDBOX_ROLE_ENVS: Final[Mapping[str, str]] = types.MappingProxyType({
     "ORCHESTRATOR_ID": (
@@ -1690,6 +1732,7 @@ def _validate_local_settings(hp: cli_config.HyperParameters) -> None:
   for bool_key in (
       "auto_detect_devices",
       "download_model_weights",
+      "trainer_pathways",
   ):
     if not isinstance(local[bool_key], bool):
       raise TypeError(
@@ -1749,7 +1792,7 @@ def _validate_drop_zero_variance_settings(grpo: Mapping[str, Any]) -> None:
       )
     if (
         grpo["trajectory_group_order"]
-        == dist_rl_datatypes.GroupOrder.PROMPT_ARRIVAL.value
+        == rl_datatypes.GroupOrder.PROMPT_ARRIVAL.value
     ):
       raise ValueError(
           "agentic_grpo_config.drop_zero_variance_groups is only supported"
@@ -1790,15 +1833,14 @@ def _validate_score_centering_settings(hp: cli_config.HyperParameters) -> None:
     return
   if any((
       num_logprobs < max(2, top_k),
-      rl_train["max_seq_tokens_per_device"],
       int(rl_train["mini_batch_size"]) != int(hp.config["batch_size"]),
       grpo["sampler_rs"] is not None,
       grpo["sampler_is"] == "token" and grpo["sampler_is_threshold"] is None,
   )):
     raise ValueError(
         "score_centering=true requires num_logprobs >= max(2, top_k),"
-        " mini_batch_size == batch_size, no max_seq_tokens_per_device, no"
-        " sampler_rs, and clipped or disabled sampler_is."
+        " mini_batch_size == batch_size, no sampler_rs, and clipped or"
+        " disabled sampler_is."
     )
 
 
@@ -1884,7 +1926,7 @@ def _validate_dist_invariants(
   _check_choice(
       "agentic_grpo_config.trajectory_group_order",
       grpo["trajectory_group_order"],
-      tuple(order.value for order in dist_rl_datatypes.GroupOrder),
+      tuple(order.value for order in rl_datatypes.GroupOrder),
   )
   max_version_span = grpo["max_version_span"]
   if max_version_span is not None:
@@ -1895,7 +1937,7 @@ def _validate_dist_invariants(
       )
     if (
         grpo["trajectory_group_order"]
-        == dist_rl_datatypes.GroupOrder.PROMPT_ARRIVAL.value
+        == rl_datatypes.GroupOrder.PROMPT_ARRIVAL.value
     ):
       raise ValueError(
           "agentic_grpo_config.max_version_span is only supported with"
@@ -1913,6 +1955,8 @@ def _validate_dist_invariants(
         f"{common_datatypes.WeightSyncMode.RAIDEN.value!r}, got"
         f" {ws['mode']!r}."
     )
+  _validate_raiden_align_settings(hp)
+  _validate_raiden_delta_settings(hp)
   if ws["mode"] == common_datatypes.WeightSyncMode.BASIC.value:
     rollout_engine = hp.config["rollout_engine"]
     if rollout_engine != "inprocess_vllm":
@@ -2083,7 +2127,12 @@ def _validate_opd_config(hp: cli_config.HyperParameters) -> None:
   }
   if opd_cfg.coefficient > 0:
     launcher_requirements |= {
-        "a non-empty opd_config.teacher_url": has_teacher_url,
+        # An evaluation run turns OPD off (`_resolve_eval_run`) and contacts no
+        # teacher, so it does not need the URL that a recipe leaves to the
+        # command line.
+        "a non-empty opd_config.teacher_url": (
+            has_teacher_url or hp.config["run_mode"] == "eval"
+        ),
         "a non-empty opd_config.teacher_tokenizer_path": bool(
             teacher_tokenizer_path.strip()
         ),
@@ -2203,16 +2252,15 @@ def rollout_init_with_random_weights(hp: cli_config.HyperParameters) -> bool:
 
 
 def _reject_ray_multihost_rollout(
-    hp: cli_config.HyperParameters, setting: str
+    hp: cli_config.HyperParameters, setting: str, *, reason: str
 ) -> None:
   """Rejects a Ray multi-host rollout for `setting`.
 
-  `setting` needs the rollout's live model weights in the rollout process,
-  which an `inprocess_vllm` rollout behind an external executor does not have.
-
   Args:
     hp: Loaded configuration.
-    setting: The setting that needs the weights in-process, for the error.
+    setting: The setting that cannot run on a Ray multi-host rollout.
+    reason: Why `setting` is rejected, appended to the `TPU_MULTIHOST_BACKEND`
+      error.
 
   Raises:
     ValueError: If the rollout runs on a Ray multi-host backend.
@@ -2224,8 +2272,7 @@ def _reject_ray_multihost_rollout(
     raise ValueError(
         f"{setting} does not support"
         " cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND="
-        f"{multihost_env!r}: inprocess_vllm cannot bind live local model"
-        " weights through an external executor."
+        f"{multihost_env!r}: {reason}"
     )
   cluster = hp.config_mapping("cluster_config")
   rollout_yaml = str(cluster["k8s"]["rollout"]["jobset_yaml"])
@@ -2234,7 +2281,8 @@ def _reject_ray_multihost_rollout(
         f"{setting} does not support Ray rollout"
         f" template cluster_config.k8s.rollout.jobset_yaml={rollout_yaml!r}"
         " (which sets TPU_MULTIHOST_BACKEND=ray); use a non-Ray template such"
-        " as 'jobset.mcjax.yaml' or 'jobset.pathways.yaml'."
+        " as 'jobset.tpu.yaml', 'jobset.mcjax.yaml', or"
+        " 'jobset.pathways.yaml'."
     )
 
 
@@ -2250,7 +2298,14 @@ def _validate_fs_rollout_deployment(
         " actor_model_config.model_name and rollout_model_config.model_name;"
         f" got {actor_name!r} and {rollout_name!r}."
     )
-  _reject_ray_multihost_rollout(hp, f"weight_sync_config.mode={mode!r}")
+  _reject_ray_multihost_rollout(
+      hp,
+      f"weight_sync_config.mode={mode!r}",
+      reason=(
+          "inprocess_vllm cannot bind live local model weights through an"
+          " external executor."
+      ),
+  )
 
 
 _FS_VALID_VLLM_DTYPES: Final[frozenset[str]] = frozenset({
@@ -2385,11 +2440,9 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
       `rollout_model_config.model_source: maxtext` without `raiden`,
       `mode: none` + `load_parameters_path`, or `run_mode: eval` + `mode: none`
       + `eval_config.checkpoint_step`, or `rollout_engine` is `"inprocess_vllm"`
-      with `vllm_config.init_with_random_weights` true and
+      with `vllm_config.init_with_random_weights` true in a non-eval run and
       `weight_sync_config.mode` is not one of `"raiden"`, `"fs"`, or `"basic"`
-      (except `run_mode: eval` + `mode: none` + MaxText
-      `eval_config.checkpoint_step`, which replaces the random weights at
-      startup).
+      (`_resolve_eval_run` validates `run_mode: eval`).
   """
   load_parameters_path = _rollout_maxtext_load_parameters_path(hp)
   random_init = rollout_init_with_random_weights(hp)
@@ -2439,15 +2492,7 @@ def _validate_rollout_weights(hp: cli_config.HyperParameters) -> None:
       common_datatypes.WeightSyncMode.BASIC.value,
   ):
     return
-  if (
-      random_init
-      and rollout_engine == "inprocess_vllm"
-      and not (
-          has_eval_checkpoint
-          and rollout_source == "maxtext"
-          and mode == common_datatypes.WeightSyncMode.NONE.value
-      )
-  ):
+  if not is_eval and random_init and rollout_engine == "inprocess_vllm":
     raise ValueError(
         "vllm_config.init_with_random_weights=true starts the inprocess_vllm"
         f" rollout from random weights, and weight_sync_config.mode={mode!r}"
@@ -2849,6 +2894,14 @@ def eval_checkpoint_path(hp: cli_config.HyperParameters) -> str | None:
   )
 
 
+# vLLM and tpu_inference `load_format` values that initialize random weights.
+_DUMMY_VLLM_LOAD_FORMATS: Final[frozenset[str]] = frozenset({
+    "dummy",
+    "jax_dummy",
+    "pathways_dummy",
+})
+
+
 def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   """Turns a training config into the config of its evaluation run.
 
@@ -2869,7 +2922,10 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
       workers cannot load.
     ValueError: If both `eval_config.checkpoint_step` and
       `maxtext_config.load_parameters_path` are set, or if the rollout workers
-      would evaluate random weights.
+      would evaluate random weights (including
+      `vllm_config.init_with_random_weights=true` or, for vLLM rollouts, a
+      dummy `vllm_config.engine_kwargs.load_format` such as `"dummy"`,
+      `"jax_dummy"`, or `"pathways_dummy"`).
   """
   eval_config = hp.config_mapping("eval_config")
   rollout_model = hp.config_mapping("rollout_model_config")
@@ -2886,33 +2942,25 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
           "load_parameters_path; set only one checkpoint source."
       )
     # TODO(noghabi): Load checkpoints into the other rollouts:
-    # - `rollout_engine: vllm`, which the MaxText recipes train with. Its
-    #   weights live in the vLLM engine process, so the TPU worker there has
-    #   to load the checkpoint.
     # - Checkpoints of the Tunix trainer. A vLLM rollout cannot read its Orbax
     #   parameter tree; evaluate the Hugging Face safetensors that
     #   `CheckpointManager.export_safetensors` writes.
     # - LoRA checkpoints.
     if (
         not maxtext_rollout
-        or rollout_engine != "inprocess_vllm"
+        or rollout_engine not in ("inprocess_vllm", "vllm")
         or rollout_model["lora_config"]
     ):
       raise NotImplementedError(
           "run_mode=eval can only load a MaxText training checkpoint into a"
-          " MaxText inprocess_vllm rollout without LoRA"
+          " MaxText inprocess_vllm or vllm rollout without LoRA"
           " (rollout_model_config.model_source='maxtext',"
-          " rollout_engine='inprocess_vllm'); got model_source="
+          " rollout_engine in ('inprocess_vllm', 'vllm')); got model_source="
           f"{rollout_model['model_source']!r}, rollout_engine="
           f"{rollout_engine!r}, lora_config={rollout_model['lora_config']!r}."
           " Leave eval_config.checkpoint_dir and eval_config.checkpoint_step"
           " unset to evaluate the weights the rollout workers start with."
       )
-    # Each rollout worker loads the checkpoint into its in-process weights.
-    _reject_ray_multihost_rollout(hp, "eval_config.checkpoint_step")
-    # The rollout starts from random weights, which the checkpoint replaces
-    # before the worker registers.
-    vllm["init_with_random_weights"] = True
   elif (
       maxtext_rollout
       and rollout_engine != "vanilla"
@@ -2925,12 +2973,31 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
         " vllm_config.engine_kwargs.additional_config.maxtext_config."
         "load_parameters_path."
     )
-  elif vllm["init_with_random_weights"]:
+  if vllm["init_with_random_weights"]:
     raise ValueError(
         "run_mode=eval with vllm_config.init_with_random_weights=true would"
-        " evaluate random weights: no trainer runs to sync any. Set it to"
-        " false or null."
+        " evaluate random weights (on inprocess_vllm it sets"
+        " load_format='dummy' and skips loading weights): no trainer runs to"
+        " sync any. Set it to false or null."
     )
+  engine_kwargs = vllm["engine_kwargs"]
+  if rollout_engine != "vanilla" and isinstance(engine_kwargs, Mapping):
+    load_format = engine_kwargs.get("load_format")
+    if (
+        isinstance(load_format, str)
+        and load_format.lower() in _DUMMY_VLLM_LOAD_FORMATS
+    ):
+      raise ValueError(
+          "run_mode=eval with"
+          f" vllm_config.engine_kwargs.load_format={load_format!r} would"
+          " evaluate random weights: no trainer runs to sync any. Remove"
+          " load_format or use a non-dummy load format."
+      )
+  if eval_config["checkpoint_step"] is not None:
+    # Materialize an implicit null as explicit False in the resolved config; on
+    # `inprocess_vllm`, True sets `load_format="dummy"` and skips
+    # `MaxTextForCausalLM.load_weights`.
+    vllm["init_with_random_weights"] = False
   _mutable_section(hp, "rollout_config")["temperature"] = float(
       eval_config["temperature"]
   )
@@ -2945,9 +3012,14 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   # No weight updates run in eval; keep `partial_rollout` off so eval checkpoint
   # loads reallocate the KV cache.
   weight_sync["in_flight_weight_updates"] = False
-  # `auto_h2d=false` is a Raiden setting, which `RolloutConfig` rejects
-  # without Raiden.
-  weight_sync["raiden"]["auto_h2d"] = True
+  # `auto_h2d=false`, `align_trainer_sharding_to_rollout=true`, and delta sync
+  # are Raiden-only settings; reset them when eval turns weight sync off so
+  # rollout/orchestrator nodes stay inert and the resolved config stays valid.
+  raiden = weight_sync["raiden"]
+  raiden["auto_h2d"] = True
+  raiden["align_trainer_sharding_to_rollout"] = False
+  raiden["delta"]["full_round_interval"] = None
+  raiden["delta"]["bf16_capacity_fraction"] = 0.0
   _mutable_section(hp, "cluster_config")["run_inference_node"] = False
 
 
@@ -2958,7 +3030,9 @@ def _finalize_eval_config(hp: cli_config.HyperParameters) -> None:
   config plus `run_mode=eval`, so that config must be valid for training too,
   except where `_validate_rollout_weights` accepts eval-only checkpoint configs
   (`mode: none` with `eval_config.checkpoint_step`, or `mode: raiden` with
-  `maxtext_config.load_parameters_path`).
+  `maxtext_config.load_parameters_path`) and defers random-weight checks to
+  `_resolve_eval_run`, and where `_validate_opd_config` does not ask for
+  `opd_config.teacher_url`.
 
   Args:
     hp: Loaded configuration; updated in place.
@@ -3219,6 +3293,160 @@ def _validate_library_settings(hp: cli_config.HyperParameters) -> None:
     )
 
 
+def _validate_unit_fraction(
+    key: str, value: object, *, allow_zero: bool
+) -> float:
+  """Checks `value` is a finite non-bool number in `(0, 1]` or `[0, 1]`."""
+  bound = "[0, 1]" if allow_zero else "(0, 1]"
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    raise TypeError(f"{key} must be a float in {bound}, got {value!r}.")
+  fraction = float(value)
+  lower_ok = fraction >= 0.0 if allow_zero else fraction > 0.0
+  if not (math.isfinite(fraction) and lower_ok and fraction <= 1.0):
+    raise ValueError(f"{key} must be in {bound}, got {value!r}.")
+  return fraction
+
+
+def _validate_raiden_maxtext_vllm_setting(
+    hp: cli_config.HyperParameters, key: str
+) -> None:
+  """Checks that a Raiden MaxText+vLLM setting has compatible mode/roles."""
+  ws = hp.config_mapping("weight_sync_config")
+  raiden_mode = common_datatypes.WeightSyncMode.RAIDEN.value
+  if ws["mode"] != raiden_mode:
+    raise ValueError(
+        f"{key} requires weight_sync_config.mode={raiden_mode!r}, got"
+        f" {ws['mode']!r}."
+    )
+  actor_source = hp.config_mapping("actor_model_config")["model_source"]
+  if actor_source != "maxtext":
+    raise ValueError(
+        f"{key} requires actor_model_config.model_source='maxtext', got"
+        f" {actor_source!r}."
+    )
+  rollout_engine = hp.config["rollout_engine"]
+  if hp.config["run_mode"] != "eval" and rollout_engine != "vllm":
+    raise ValueError(
+        f"{key} requires rollout_engine='vllm', got {rollout_engine!r}."
+    )
+
+
+def _validate_raiden_align_settings(hp: cli_config.HyperParameters) -> None:
+  """Validates `weight_sync_config.raiden` trainer ICI alignment settings."""
+  raiden = hp.config_mapping("weight_sync_config")["raiden"]
+  align = raiden["align_trainer_sharding_to_rollout"]
+  if not isinstance(align, bool):
+    raise TypeError(
+        "weight_sync_config.raiden.align_trainer_sharding_to_rollout must be a"
+        f" bool, got {align!r}."
+    )
+  if align:
+    _validate_raiden_maxtext_vllm_setting(
+        hp, "weight_sync_config.raiden.align_trainer_sharding_to_rollout"
+    )
+
+
+# `tpu_raiden`'s delta D2H FFI does not support direct device buffers;
+# matches `tpu_raiden`'s `_use_direct_device_buffer()` truthy parsing.
+RAIDEN_DIRECT_DEVICE_BUFFER_ENV: Final[str] = (
+    "RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER"
+)
+RAIDEN_DIRECT_DEVICE_BUFFER_TRUTHY_VALUES: Final[frozenset[str]] = frozenset(
+    {"1", "true", "yes", "on"}
+)
+
+
+def _validate_raiden_delta_launcher_env(
+    hp: cli_config.HyperParameters, *, use_ffi: bool | None
+) -> None:
+  """Checks non-eval launcher and trainer env requirements for Raiden delta."""
+  cluster = hp.config_mapping("cluster_config")
+  target = cluster["target"]
+  if (
+      target == "k8s"
+      and cluster["k8s"]["trainer"]["jobset_yaml"] != "jobset.pathways.yaml"
+      and use_ffi is None
+  ):
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval requires"
+        " Raiden FFI on cluster_config.target='k8s': use"
+        " cluster_config.k8s.trainer.jobset_yaml='jobset.pathways.yaml'"
+        " (or set weight_sync_config.raiden.use_ffi=true), got"
+        f" jobset_yaml={cluster['k8s']['trainer']['jobset_yaml']!r} with"
+        " use_ffi=null."
+    )
+  if target == "local" and not cluster["local"]["trainer_pathways"]:
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval requires"
+        " Raiden FFI; on cluster_config.target='local', set"
+        " cluster_config.local.trainer_pathways=true."
+    )
+  trainer_env = role_env(hp)["trainer"]
+  if RAIDEN_DIRECT_DEVICE_BUFFER_ENV in trainer_env:
+    direct_buf = trainer_env[RAIDEN_DIRECT_DEVICE_BUFFER_ENV]
+    if (
+        direct_buf.strip().lower()
+        in RAIDEN_DIRECT_DEVICE_BUFFER_TRUTHY_VALUES
+    ):
+      raise ValueError(
+          f"cluster_config.roles.trainer.env.{RAIDEN_DIRECT_DEVICE_BUFFER_ENV}"
+          f"={direct_buf!r} cannot be enabled with"
+          " weight_sync_config.raiden.delta.full_round_interval set; Raiden"
+          " delta D2H FFI does not support direct device buffers."
+      )
+
+
+def _validate_raiden_delta_settings(hp: cli_config.HyperParameters) -> None:
+  """Validates `weight_sync_config.raiden.delta` settings."""
+  raiden = hp.config_mapping("weight_sync_config")["raiden"]
+  delta = raiden["delta"]
+  if not isinstance(delta, Mapping):
+    raise TypeError(
+        "weight_sync_config.raiden.delta must be a mapping, got"
+        f" {type(delta).__name__}."
+    )
+  _validate_unit_fraction(
+      "weight_sync_config.raiden.delta.capacity_fraction",
+      delta["capacity_fraction"],
+      allow_zero=False,
+  )
+  bf16_fraction = _validate_unit_fraction(
+      "weight_sync_config.raiden.delta.bf16_capacity_fraction",
+      delta["bf16_capacity_fraction"],
+      allow_zero=True,
+  )
+  interval = delta["full_round_interval"]
+  if interval is None:
+    if bf16_fraction > 0.0:
+      raise ValueError(
+          "weight_sync_config.raiden.delta.bf16_capacity_fraction > 0 requires"
+          " weight_sync_config.raiden.delta.full_round_interval to be set."
+      )
+    return
+  if not _is_int(interval):
+    raise TypeError(
+        "weight_sync_config.raiden.delta.full_round_interval must be an int"
+        f" or null, got {interval!r}."
+    )
+  if interval < 1:
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval must be >= 1,"
+        f" got {interval}."
+    )
+  _validate_raiden_maxtext_vllm_setting(
+      hp, "weight_sync_config.raiden.delta.full_round_interval"
+  )
+  use_ffi = raiden["use_ffi"]
+  if use_ffi is not None and not use_ffi:
+    raise ValueError(
+        "weight_sync_config.raiden.delta.full_round_interval requires"
+        " Raiden FFI and cannot be used with"
+        " weight_sync_config.raiden.use_ffi=false."
+    )
+  if hp.config["run_mode"] != "eval":
+    _validate_raiden_delta_launcher_env(hp, use_ffi=use_ffi)
+
+
 def initialize(overrides: Sequence[str]) -> DistHyperParameters:
   """Initializes `DistHyperParameters` from overrides only (no program name)."""
   return DistHyperParameters(overrides)
@@ -3371,6 +3599,30 @@ def rollout_cache_params(
           or hp.config_mapping("weight_sync_config")["in_flight_weight_updates"]
       ),
       vllm_async_scheduling=bool(vllm["async_scheduling"]),
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class RaidenDeltaConfig:
+  """Resolved `weight_sync_config.raiden.delta` settings when delta is on."""
+
+  full_round_interval: int
+  capacity_fraction: float
+  bf16_capacity_fraction: float
+
+
+def raiden_delta_config(
+    hp: cli_config.HyperParameters,
+) -> RaidenDeltaConfig | None:
+  """Returns the resolved Raiden delta config, or None when delta is off."""
+  delta = hp.config_mapping("weight_sync_config")["raiden"]["delta"]
+  interval = delta["full_round_interval"]
+  if interval is None:
+    return None
+  return RaidenDeltaConfig(
+      full_round_interval=int(interval),
+      capacity_fraction=float(delta["capacity_fraction"]),
+      bf16_capacity_fraction=float(delta["bf16_capacity_fraction"]),
   )
 
 

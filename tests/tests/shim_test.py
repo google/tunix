@@ -15,15 +15,15 @@
 """Tests for the deprecated module aliases (shims) kept after a module moves.
 
 A shim keeps a moved module importable under its old path by making the old
-name the same module object as the new one (see `tunix/rl/reshard.py`). To
-cover a new shim, add one entry to `_SHIMS`; every test below then checks it.
+name the same module object as the new one (see
+`tunix/rl/function_registry.py`). To cover a new shim, add one entry to
+`_SHIMS`; every test below then checks it.
 """
 
 import ast
 import importlib
 import inspect
 import os
-import runpy
 import subprocess
 import sys
 import types
@@ -63,17 +63,9 @@ rl_pkg = tunix.rl
 loaded = [m for m in sys.modules if m.split('.')[0] in ('jax', 'flax')]
 assert not loaded, f'unexpected eager imports: {loaded}'
 
-# Ordered so that no read binds a later name as a side effect: reading
-# `algo_core` imports `tunix.rl.common.train_common`, which binds `common`.
 new_modules = {
     'common': 'tunix.rl.common',
-    'packing': 'tunix.rl.common.packing',
-    'reshard': 'tunix.utils.reshard',
     'function_registry': 'tunix.rl.algo.function_registry',
-    'advantages': 'tunix.rl.algo.advantages',
-    'algorithm_config': 'tunix.rl.algo.algorithm_config',
-    'reward_manager': 'tunix.rl.algo.reward_manager',
-    'algo_core': 'tunix.rl.algo.algo_core',
 }
 assert set(new_modules) == rl_pkg._SHIMMED_SUBMODULES, rl_pkg._SHIMMED_SUBMODULES
 for name, new_module in new_modules.items():
@@ -106,7 +98,7 @@ class _Shim(NamedTuple):
   """A deprecated import path and the module it aliases.
 
   Attributes:
-    old: The deprecated import path, e.g. `tunix.rl.reshard`.
+    old: The deprecated import path, e.g. `tunix.rl.function_registry`.
     new: The import path of the module that now holds the code.
     attr: A public attribute of the new module, used to probe the alias.
   """
@@ -118,109 +110,14 @@ class _Shim(NamedTuple):
 
 _SHIMS: tuple[_Shim, ...] = (
     _Shim(
-        old='tunix.rl.reshard',
-        new='tunix.utils.reshard',
-        attr='reshard_pytree',
-    ),
-    _Shim(
-        old='tunix.rl.advantages',
-        new='tunix.rl.algo.advantages',
-        attr='compute_rloo_advantages',
-    ),
-    _Shim(
-        old='tunix.rl.algorithm_config',
-        new='tunix.rl.algo.algorithm_config',
-        attr='AlgorithmConfig',
-    ),
-    _Shim(
-        old='tunix.rl.algo_core',
-        new='tunix.rl.algo.algo_core',
-        attr='ppo_policy_loss_fn',
-    ),
-    _Shim(
         old='tunix.rl.function_registry',
         new='tunix.rl.algo.function_registry',
         attr='FunctionRegistry',
     ),
     _Shim(
-        old='tunix.rl.reward_manager',
-        new='tunix.rl.algo.reward_manager',
-        attr='SequenceRewardManager',
-    ),
-    _Shim(
-        old='tunix.rl.queue.data_queue',
-        new='tunix.rl.infra.queue.data_queue',
-        attr='SimpleDataQueue',
-    ),
-    _Shim(
         old='tunix.rl.agentic.trajectory.trajectory_collect_engine',
         new='tunix.rl.rollout.trajectory_collect_engine',
         attr='TrajectoryCollectEngine',
-    ),
-    _Shim(
-        old='tunix.dist_rl.common.datatypes',
-        new='tunix.rl.common.datatypes',
-        attr='RolloutRequest',
-    ),
-    _Shim(
-        old='tunix.dist_rl.train.abstract_trainer',
-        new='tunix.rl.train.abstract_trainer',
-        attr='AbstractTrainer',
-    ),
-    _Shim(
-        old='tunix.dist_rl.weight_sync.raiden_synchronizer',
-        new='tunix.rl.weight_sync.raiden_synchronizer',
-        attr='RaidenSynchronizer',
-    ),
-    _Shim(
-        old='tunix.dist_rl.worker.trainer_worker',
-        new='tunix.rl.infra.worker.trainer_worker',
-        attr='TrainerWorker',
-    ),
-    _Shim(
-        old='tunix.dist_rl.orchestrator.batch_assembly',
-        new='tunix.rl.infra.orchestrator.batch_assembly',
-        attr='PaddedBatchAssembler',
-    ),
-    _Shim(
-        old='tunix.dist_rl.orchestrator.payload_builder',
-        new='tunix.rl.infra.orchestrator.payload_builder',
-        attr='create_trainer_payloads',
-    ),
-    _Shim(
-        old='tunix.dist_rl.launch.common.resolve_config',
-        new='tunix.deployment.launch.resolve_config',
-        attr='initialize',
-    ),
-    _Shim(
-        old='tunix.dist_rl.launch.nodes.node_utils',
-        new='tunix.deployment.nodes.node_utils',
-        attr='ensure_repo_root_on_path',
-    ),
-    _Shim(
-        old='tunix.dist_rl.launch.nodes.orchestrator',
-        new='tunix.deployment.nodes.orchestrator',
-        attr='build_grpo_config',
-    ),
-    _Shim(
-        old='tunix.dist_rl.launch.nodes.trainer',
-        new='tunix.deployment.nodes.trainer',
-        attr='main',
-    ),
-    _Shim(
-        old='tunix.dist_rl.distributed.runtime.main',
-        new='tunix.deployment.runtime.main',
-        attr='split_process_argv',
-    ),
-    _Shim(
-        old='tunix.rl.packing',
-        new='tunix.rl.common.packing',
-        attr='align_offset',
-    ),
-    _Shim(
-        old='tunix.rl.metrics.mldiag_backend',
-        new='tunix.rl.infra.metrics.mldiag_backend',
-        attr='MLDiagScalarBackend',
     ),
 )
 
@@ -264,20 +161,6 @@ class ShimTest(parameterized.TestCase):
     new_module = _import(shim.new)
     with mock.patch(f'{shim.old}.{shim.attr}') as patched:
       self.assertIs(getattr(new_module, shim.attr), patched)
-
-  def test_running_old_runtime_main_runs_the_new_entry_point(self):
-    # MaxText launches `python -m tunix.dist_rl.distributed.runtime.main`.
-    old = 'tunix.dist_rl.distributed.runtime.main'
-    new_main = _import('tunix.deployment.runtime.main')
-    with (
-        mock.patch.object(new_main, 'main') as patched,
-        mock.patch.dict(sys.modules),
-    ):
-      # Drop the alias so `runpy` runs the shim file itself, as `python -m`
-      # does in a fresh interpreter.
-      sys.modules.pop(old, None)
-      runpy.run_module(old, run_name='__main__')
-    patched.assert_called_once_with(sys.argv)
 
   def test_rl_package_resolves_shims_on_first_read(self):
     self._run_in_fresh_interpreter('_TUNIX_SHIM_LAZY_RL_SUBPROCESS')

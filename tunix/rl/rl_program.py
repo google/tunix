@@ -636,6 +636,7 @@ class StandardRLProgram(RLProgram):
       group_order: GroupOrder | str = GroupOrder.TRAJECTORY_COMPLETION,
       on_step_begin: Callable[[int], None] | None = None,
       on_step_end: Callable[[int, Any], None] | None = None,
+      on_prompt_finished: Callable[[int], None] | None = None,
       use_routed_experts_relay: bool | None = None,
       staging_overcommit_factor: float = 1.0,
       otel_logger_provider: "otel_logs_types.LoggerProvider | None" = None,
@@ -864,6 +865,7 @@ class StandardRLProgram(RLProgram):
       )
     self.on_step_begin = on_step_begin
     self.on_step_end = on_step_end
+    self.on_prompt_finished = on_prompt_finished
     self._in_flight_rollouts = 0
     # The weight sync round the trainer is no longer waiting on, if any. It is
     # the one fact both lags below are derived from: while it is set the
@@ -1007,6 +1009,24 @@ class StandardRLProgram(RLProgram):
     if self._relay is not None:
       self._relay.release_dropped_refs(group.payloads)
 
+  def _notify_prompt_finished(self, prompt_idx: object) -> None:
+    """Invokes `on_prompt_finished(prompt_idx)` when configured."""
+    if self.on_prompt_finished is None:
+      return
+    if not isinstance(prompt_idx, int) or isinstance(prompt_idx, bool):
+      raise ValueError(
+          f"on_prompt_finished requires an int prompt_idx, got {prompt_idx!r}."
+      )
+    self.on_prompt_finished(prompt_idx)
+
+  def _notify_group_prompt_finished(
+      self, group: Sequence[datatypes.TrajectoryItem]
+  ) -> None:
+    """Notifies `on_prompt_finished` for a completed or filtered group."""
+    if self.on_prompt_finished is None or not group:
+      return
+    self._notify_prompt_finished(group[0].metadata.get("prompt_idx"))
+
   def _on_raw_group_filtered(
       self,
       group: list[datatypes.TrajectoryItem],
@@ -1022,6 +1042,7 @@ class StandardRLProgram(RLProgram):
     )
     if self._relay is not None:
       self._relay.release_dropped_refs(group)
+    self._notify_group_prompt_finished(group)
 
   def _lineage_metadata(
       self, metadata: Mapping[str, Any] | None
@@ -1188,6 +1209,7 @@ class StandardRLProgram(RLProgram):
           self.dataset,
           skip_count=self.dispatch_window.dataset_skip_count,
           prefetch_size=max(1, self.full_batch_size),
+          on_skip=self.on_prompt_finished,
       ):
         prompt_id, normalized_item = _normalize_prompt_item(
             prompt_idx, prompt_item, self.max_response_length
@@ -1206,6 +1228,8 @@ class StandardRLProgram(RLProgram):
               coordinates,
               tagging.tag_prompt(normalized_item, coordinates),
           ))
+        else:
+          self._notify_prompt_finished(prompt_idx)
         # Flush at the wave cap, at prompt-batch boundaries, or whenever the
         # dispatch window is full so pending prompts run before `admit()` parks.
         is_batch_end = (prompt_idx + 1) % self.full_batch_size == 0
@@ -1471,6 +1495,7 @@ class StandardRLProgram(RLProgram):
       if scored_group is None:
         self._drop_tied_group(group)
         continue
+      self._notify_group_prompt_finished(group)
       self._consecutive_tied_groups = 0
       if self._relay is not None:
         self._relay.release_unreferenced_critique_refs(

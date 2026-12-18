@@ -32,6 +32,7 @@ import safetensors.torch
 import torch
 from torchtitan.experiments.tpu import qwen3 as tpu_qwen3
 from torchtitan.experiments.tpu.components import unflatten_shim
+from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.rope import CosSinRoPE
 from torchtitan.models.qwen3.state_dict_adapter import Qwen3StateDictAdapter
 from tunix.experimental.torchtitan.engine import TorchTitanEngine
@@ -65,22 +66,12 @@ class _Qwen3HfConfig:
   model_type: str = "qwen3"
 
 
-def _set_ffn_dims(ffn_cfg: Any, *, dim: int, hidden_dim: int) -> None:
-  """Resizes a TorchTitan feed-forward config.
-
-  TorchTitan fuses the gate (`w1`) and up (`w3`) projections into one `w13`
-  projection with twice the hidden size; older versions keep them separate.
-  """
-  if hasattr(ffn_cfg, "w13"):
-    ffn_cfg.w13.in_features = dim
-    ffn_cfg.w13.out_features = 2 * hidden_dim
-  else:
-    # TODO(jeremiahhsu): Remove this branch once the TorchTitan sync that fuses
-    # `w1`/`w3` into `w13` has landed.
-    ffn_cfg.w1.in_features = dim
-    ffn_cfg.w1.out_features = hidden_dim
-    ffn_cfg.w3.in_features = dim
-    ffn_cfg.w3.out_features = hidden_dim
+def _set_ffn_dims(
+    ffn_cfg: FeedForward.Config, *, dim: int, hidden_dim: int
+) -> None:
+  """Resizes a TorchTitan stacked-`w13` feed-forward config."""
+  ffn_cfg.w13.in_features = dim
+  ffn_cfg.w13.out_features = hidden_dim
   ffn_cfg.w2.in_features = hidden_dim
   ffn_cfg.w2.out_features = dim
 
@@ -374,14 +365,14 @@ class WeightSyncE2ETest(absltest.TestCase):
     self.temp_dir = self.create_tempdir().full_path
 
     # Build dummy HF assets
-    model_spec = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
-    model_spec.model.enable_weight_tying = False
-    dummy_model = model_spec.model.build().to(torch.float32)
+    model_cfg = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
+    model_cfg.enable_weight_tying = False
+    dummy_model = model_cfg.build().to(torch.float32)
     torch.manual_seed(42)
     with torch.no_grad():
       for p in dummy_model.parameters():
         p.data.normal_(0.0, 0.02)
-    adapter = Qwen3StateDictAdapter(model_spec.model, None)
+    adapter = Qwen3StateDictAdapter(model_cfg, None)
     hf_sd = adapter.to_hf(dummy_model.state_dict())
 
     # Save to temp safetensors
@@ -413,7 +404,7 @@ class WeightSyncE2ETest(absltest.TestCase):
     self.trainer_worker.initialize()
 
     # Destination sampler double with vLLM-JAX 3D/transposed layout.
-    self.qwen3_hf_cfg = _qwen3_hf_config_from_titan(model_spec.model)
+    self.qwen3_hf_cfg = _qwen3_hf_config_from_titan(model_cfg)
     self.mock_sampler = FakeVllmQwen3Sampler(
         self.qwen3_hf_cfg, tp_size=2, dtype=jnp.float32
     )
@@ -504,8 +495,7 @@ class WeightSyncE2ETest(absltest.TestCase):
     self.assertEqual(self.coordinator.last_committed_version, 2)
 
   def test_e2e_padded_vocab_head_dim_and_kv_repeat_logit_parity(self):
-    custom_spec = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
-    cfg_m = custom_spec.model
+    cfg_m = tpu_qwen3.model_registry("debugmodel", attn_backend="sdpa")
     cfg_m.vocab_size = 1003
     cfg_m.dim = 128
     cfg_m.enable_weight_tying = False
@@ -697,17 +687,17 @@ class WeightSyncE2ETest(absltest.TestCase):
         "Qwen/Qwen3-0.6B"
     )
     self.assertEqual((name, flavor), ("qwen3", "0.6B"))
-    spec = model_registry.resolve_model_spec(
+    cfg = model_registry.resolve_model_config(
         name, flavor, max_context_length=2048
     )
-    self.assertIsInstance(spec.model, tpu_qwen3.Qwen3Model.Config)
-    assert isinstance(spec.model, tpu_qwen3.Qwen3Model.Config)
-    self.assertTrue(spec.model.enable_weight_tying)
-    self.assertEqual(spec.model.vocab_size, 151936)
-    self.assertEqual(spec.model.dim, 1024)
-    self.assertLen(spec.model.layers, 28)
+    self.assertIsInstance(cfg, tpu_qwen3.Qwen3Model.Config)
+    assert isinstance(cfg, tpu_qwen3.Qwen3Model.Config)
+    self.assertTrue(cfg.enable_weight_tying)
+    self.assertEqual(cfg.vocab_size, 151936)
+    self.assertEqual(cfg.dim, 1024)
+    self.assertLen(cfg.layers, 28)
 
-    hf_cfg = _qwen3_hf_config_from_titan(spec.model)
+    hf_cfg = _qwen3_hf_config_from_titan(cfg)
     self.assertEqual(hf_cfg.num_attention_heads, 16)
     self.assertEqual(hf_cfg.num_key_value_heads, 8)
     self.assertEqual(hf_cfg.head_dim, 128)

@@ -294,13 +294,14 @@ class FaultToleranceConfig:
       in-flight tasks (`ft/rollout/task_retries_total` counts both cross-worker
       re-dispatches and in-place retry probes/resends). When `False`, fault
       tolerance is disabled (`effective_max_task_retries` is `0` and
-      `min_active_rollout_ratio` / `min_active_rollout_workers` are ignored).
-      Known limitations when `True`:
-      weight_sync: `TaskSession` detects failures only on workers holding
-        in-flight tasks, so a rollout worker that dies with none (after its last
-        delivery and before or during the next weight-sync round) is noticed
-        only by the next weight-sync round, which fails and aborts the program,
-        as with `enabled=False`. If the worker restarts and re-registers through
+      `min_active_rollout_workers` is ignored). Known limitations when `True`:
+      weight_sync: `TaskSession` long-polls every `ACTIVE` rollout worker,
+        including idle ones, so a worker that dies between weight-sync rounds is
+        evicted once its poll fails past `effective_poll_retry_budget_s`, before
+        the next round starts. A worker that dies during a round, before its
+        failed poll is noticed, or while still `PENDING_WEIGHT_SYNC` (not yet
+        polled) still fails that round and aborts the program, as with
+        `enabled=False`. If the worker restarts and re-registers through
         discovery before that round starts, it re-enters `REGISTERED` ->
         `PENDING_WEIGHT_SYNC` and rejoins without failing the round (provided at
         least one rollout worker is `ACTIVE` or `PENDING_WEIGHT_SYNC` when the
@@ -308,14 +309,15 @@ class FaultToleranceConfig:
         the weight-sync redesign.
       sampler_errors: Detects worker failures only via transport errors (e.g.
         process exit or unreachability). If the worker process stays up, a hung
-        generation never returns (the first turn has no episode timeout) and
-        sampler errors return `FAILED` trajectories without evicting the worker.
-        TODO(b/577214994): Make fatal sampler errors exit the worker process so
-        they surface as worker failures.
+        generation is cut off once `episode_timeout` is spent (the rollout ends
+        `TIMEOUT`, or fails if it has no turn yet) and sampler errors fail the
+        rollout, both without evicting the worker. TODO(b/577214994): Make fatal
+        sampler errors exit the worker process so they surface as worker
+        failures.
       live_evicted_workers: Rollout workers register with discovery only once at
         startup, so a live worker evicted after exhausting its retry budget does
         not rejoin (sustained pool shrink is bounded by
-        `min_active_rollout_ratio` and `min_active_rollout_workers`).
+        `min_active_rollout_workers`).
       poison_prompts: A prompt that deterministically crashes workers evicts up
         to `max_task_retries + 1` workers before surfacing the terminal error
         and aborting the program (as with `enabled=False`).
@@ -332,24 +334,11 @@ class FaultToleranceConfig:
       resolves to `60.0` when `enabled=True` (gRPC keepalive ~30s plus margin;
       bounds step stall when a pod is rescheduled to a new IP) and `300.0` when
       `enabled=False` (matching `TaskSession`'s standalone default budget).
-    min_active_rollout_ratio: Minimum ratio of currently `ACTIVE` rollout
-      workers to the peak `ACTIVE` rollout worker count observed since startup,
-      in `(0.0, 1.0]`, or `None` to disable the capacity-floor guardrail;
-      defaults to `0.5`. When `enabled=True` and set, `FaultToleranceManager`
-      raises `RolloutCapacityError` once `active / peak_active <
-      min_active_rollout_ratio` (strictly below; e.g. `1 / 2` and `2 / 4` at
-      `0.5` do not trigger) continuously for at least
-      `min_active_rollout_grace_s` seconds after the first rollout worker has
-      reached `ACTIVE`. Ignored when `enabled=False`.
     min_active_rollout_workers: Minimum absolute number of currently `ACTIVE`
       rollout workers (`>= 1`), or `None` (default) to disable the absolute
-      worker-count guardrail. Mutually exclusive with
-      `min_active_rollout_ratio`: callers must set
-      `min_active_rollout_ratio=None` when configuring
-      `min_active_rollout_workers`. Intended for elastic/autoscaled rollout
-      pools where planned scale-in below `peak * ratio` is expected, while still
-      aborting if active rollout capacity drops below the configured minimum
-      replica count. When `enabled=True` and set, `FaultToleranceManager` raises
+      worker-count guardrail (the launcher derives a default from
+      `rollout_replicas` and `startup_min_rollout_replicas`). When
+      `enabled=True` and set, `FaultToleranceManager` raises
       `RolloutCapacityError` once `active < min_active_rollout_workers`
       (strictly below; e.g. `1` at `1` does not trigger) continuously for at
       least `min_active_rollout_grace_s` seconds after the first rollout worker
@@ -361,22 +350,21 @@ class FaultToleranceConfig:
       default `900.0`) that active rollout capacity may remain below its floor
       before `RolloutCapacityError` is raised, allowing crashed workers time to
       restart and rejoin. When `enabled=True`, this grace applies to
-      `min_active_rollout_ratio`, `min_active_rollout_workers`, and any Relay
-      staging-slot floor installed via
-      `DistributedRLEngine.configure_staging_liveness` (during a staging
+      `min_active_rollout_workers` and any Relay staging-slot floor installed
+      via `DistributedRLEngine.configure_staging_liveness` (during a staging
       shortfall, surviving rollout workers may block in
       `RolloutStagingBuffer.reserve()` until capacity recovers or grace elapses;
-      when `enabled=False`, staging-slot shortfalls fail fast). All timers start
-      immediately on worker eviction and are checked at `DistributedRLEngine`
-      construction, after each `poll_rollouts()`, and after `sync_weights()`
-      promotion, so `RolloutCapacityError` surfaces on the first poll or
-      weight-sync boundary once `min_active_rollout_grace_s` has elapsed.
+      when `enabled=False`, staging-slot shortfalls fail fast). Both timers
+      start immediately on worker eviction and are checked at
+      `DistributedRLEngine` construction, after each `poll_rollouts()`, and
+      after `sync_weights()` promotion, so `RolloutCapacityError` surfaces on
+      the first poll or weight-sync boundary once `min_active_rollout_grace_s`
+      has elapsed.
   """
 
   enabled: bool = True
   max_task_retries: int = 1
   poll_retry_budget_s: float | None = None
-  min_active_rollout_ratio: float | None = 0.5
   min_active_rollout_workers: int | None = None
   min_active_rollout_grace_s: float = 900.0
 
@@ -388,13 +376,6 @@ class FaultToleranceConfig:
     if self.poll_retry_budget_s is not None and self.poll_retry_budget_s < 0.0:
       raise ValueError(
           f"poll_retry_budget_s must be >= 0, got {self.poll_retry_budget_s}"
-      )
-    if self.min_active_rollout_ratio is not None and not (
-        0.0 < self.min_active_rollout_ratio <= 1.0
-    ):
-      raise ValueError(
-          "min_active_rollout_ratio must be in (0.0, 1.0], got"
-          f" {self.min_active_rollout_ratio}"
       )
     if self.min_active_rollout_workers is not None:
       if isinstance(self.min_active_rollout_workers, bool) or not isinstance(
@@ -408,12 +389,6 @@ class FaultToleranceConfig:
         raise ValueError(
             "min_active_rollout_workers must be >= 1, got"
             f" {self.min_active_rollout_workers}"
-        )
-      if self.min_active_rollout_ratio is not None:
-        raise ValueError(
-            "min_active_rollout_ratio and min_active_rollout_workers are"
-            " mutually exclusive; set min_active_rollout_ratio=None when"
-            " configuring min_active_rollout_workers."
         )
     if (
         math.isnan(self.min_active_rollout_grace_s)
@@ -454,7 +429,9 @@ class RolloutRequest(Request):
     prompt_id: Unique identifier for this prompt within a task or dataset.
     group_index: Optional index within a group for group-based algorithms (e.g.,
       GRPO). Defaults to 0 for ungrouped.
-    max_turns: Maximum number of conversation turns for environment interaction.
+    max_turns: Optional maximum number of conversation turns for environment or
+      session interaction (`>= 1` when set). Defaults to `None` so worker/recipe
+      defaults apply without a silent cap.
     max_response_length: Optional cumulative response token budget across all
       turns of the rollout episode.
     target_policy_version: Policy model version identifier to use for rollout
@@ -467,12 +444,24 @@ class RolloutRequest(Request):
   prompt: Any = ""
   prompt_id: str = ""
   group_index: int = 0
-  max_turns: int = 10
+  max_turns: int | None = None
   max_response_length: int | None = None
   target_policy_version: int = 0
   stage_routed_experts: bool = False
 
   def __post_init__(self) -> None:
+    if self.max_turns is not None:
+      if isinstance(self.max_turns, bool) or not isinstance(
+          self.max_turns, int
+      ):
+        raise TypeError(
+            "RolloutRequest.max_turns must be an int or None, got"
+            f" {self.max_turns!r}."
+        )
+      if self.max_turns < 1:
+        raise ValueError(
+            f"RolloutRequest.max_turns must be >= 1, got {self.max_turns}."
+        )
     if not isinstance(self.stage_routed_experts, bool):
       raise TypeError(
           "RolloutRequest.stage_routed_experts must be a bool, got"
@@ -659,6 +648,13 @@ class SFTTrainerPayload(TrainerPayload):
   segment_positions: np.ndarray | None = None
 
 
+# Metadata keys stamped by `BatchAssembler` onto `RLTrainerPayload.metadata`
+# (and forwarded into `TrainRequest.metadata` by `DistributedRLEngine`) for
+# `TrainerWorker` OpenTelemetry metrics.
+VALID_TOKENS_METADATA_KEY = "valid_tokens"
+CAPACITY_TOKENS_METADATA_KEY = "capacity_tokens"
+
+
 # TODO(tunix-dev): Introduce PPOTrainerPayload to replace generic
 # RLTrainerPayload when PPO specific fields are needed.
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -710,7 +706,9 @@ class RLTrainerPayload(TrainerPayload):
       rows (static field, see `STATIC_FIELD_METADATA`).
     sampler_agreement_applied: Whether the orchestrator already scored the batch
       against the trainer (static field).
-    metadata: Extra payload metadata dictionary (static field).
+    metadata: Extra payload metadata dictionary (static field). `BatchAssembler`
+      stamps `VALID_TOKENS_METADATA_KEY` and `CAPACITY_TOKENS_METADATA_KEY` here
+      for trainer token telemetry.
   """
 
   prompt_ids: np.ndarray

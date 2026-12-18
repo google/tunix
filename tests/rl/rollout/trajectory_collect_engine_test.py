@@ -741,6 +741,7 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
           100.0,
           100.01,
           100.02,  # _reset
+          100.025,  # _one_step: first-turn budget check
           100.03,
           100.04,
           100.2,  # _one_step: 100.2 - 100.02 = 0.18 > 0.1
@@ -809,26 +810,34 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     with self.assertRaisesRegex(TimeoutError, 'sampler RPC timed out'):
       asyncio.run(self._run_collect(engine))
 
-  def test_first_model_call_is_not_cut_by_episode_timeout(self):
-    async def slow_first_call(*args, **kwargs):
-      if not self.trajectory.steps:
-        await asyncio.sleep(0.3)
+  def test_first_model_call_cut_by_episode_timeout_raises(self):
+    async def hanging_first_call(*args, **kwargs):
+      await asyncio.sleep(10)
       return self.mock_model_call(*args, **kwargs)
 
     engine = trajectory_collect_engine.TrajectoryCollectEngine(
         agent=self.mock_agent,
         env=self.mock_env,
-        model_call=slow_first_call,
+        model_call=hanging_first_call,
         timeout=0.1,
     )
-    result_traj = asyncio.run(self._run_collect(engine))
+    started_at = time.perf_counter()
+    # An episode that produced nothing raises, like a reset timeout, instead
+    # of pinning the rollout forever or returning an empty trajectory.
+    with self.assertRaisesRegex(
+        asyncio.TimeoutError, 'before the first model turn finished'
+    ):
+      asyncio.run(self._run_collect(engine))
 
-    # The over-budget first turn still lands, so the trajectory is never empty,
-    # but leaves no time for env.step: TIMEOUT, not ENV_TIMEOUT.
-    self.assertLen(result_traj.steps, 1)
-    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
-    self.assertTrue(result_traj.steps[-1].done)
+    self.assertLess(time.perf_counter() - started_at, 5.0)
+    self.assertEqual(
+        self.trajectory.status, agent_types.TrajectoryStatus.TIMEOUT
+    )
+    self.assertEmpty(self.trajectory.steps)
+    self.assertEqual(self.trajectory.step_idx, -1)
     self.mock_env.step.assert_not_called()
+    self.mock_env.final_reward_fn.assert_not_called()
+    self.mock_env.close.assert_called_once()
 
   def test_env_step_outlasting_budget_is_env_timeout(self):
     self.mock_env.step.side_effect = lambda action: time.sleep(0.6)
@@ -845,6 +854,34 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
         result_traj.status, agent_types.TrajectoryStatus.ENV_TIMEOUT
     )
     self.assertTrue(result_traj.steps[-1].done)
+
+  def test_budget_spent_before_first_model_call_raises(self):
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=self.mock_model_call,
+        timeout=60.0,
+    )
+    reset = engine._reset
+
+    async def reset_then_spend_budget():
+      await reset()
+      engine._start_ts -= engine.timeout  # Before turn 0's budget check.
+
+    with mock.patch.object(
+        engine, '_reset', side_effect=reset_then_spend_budget
+    ):
+      with self.assertRaisesRegex(
+          asyncio.TimeoutError, 'before the first model turn finished'
+      ):
+        asyncio.run(self._run_collect(engine))
+
+    self.mock_model_call.assert_not_called()
+    self.assertEqual(
+        self.trajectory.status, agent_types.TrajectoryStatus.TIMEOUT
+    )
+    self.assertEmpty(self.trajectory.steps)
+    self.mock_env.close.assert_called_once()
 
   def test_spent_budget_skips_next_model_call(self):
     async def instant_call(*args, **kwargs):  # Never yields to the loop.
@@ -1013,14 +1050,13 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     self.assertLen(result_traj.steps, 2)
     self.assertEqual(self.mock_env.step.call_count, 2)
 
-  def test_turn_zero_stays_exempt_after_pause_and_resume(self):
+  def test_first_turn_deadline_is_rearmed_after_pause_and_resume(self):
     async def run():
       first_call_started = asyncio.Event()
 
       async def model_call(*args, **kwargs):
-        if not self.trajectory.steps:
-          first_call_started.set()
-          await asyncio.sleep(0.7)  # Outlasts the budget after resume.
+        first_call_started.set()
+        await asyncio.sleep(10)
         return self.mock_model_call(*args, **kwargs)
 
       engine = trajectory_collect_engine.TrajectoryCollectEngine(
@@ -1032,17 +1068,24 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
       collect_task = asyncio.create_task(self._run_collect(engine))
       await first_call_started.wait()
       engine.pause_budget()
-      await asyncio.sleep(0.1)
+      await asyncio.sleep(0.6)  # Twice the budget, all of it paused.
+      self.assertFalse(collect_task.done())
       engine.resume_budget()
-      return await collect_task
+      resumed_at = time.perf_counter()
+      with self.assertRaises(asyncio.TimeoutError):
+        await collect_task
+      return time.perf_counter() - resumed_at
 
-    result_traj = asyncio.run(run())
+    after_resume_s = asyncio.run(run())
 
-    # Turn 0 is never cut, even though resume re-arms budgets, so the
-    # trajectory keeps its first step; the spent budget then skips env.step.
-    self.assertLen(result_traj.steps, 1)
-    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
-    self.assertTrue(result_traj.steps[-1].done)
+    # The paused time is not charged, and the unspent budget still cuts off
+    # the hung first turn after resume.
+    self.assertEqual(
+        self.trajectory.status, agent_types.TrajectoryStatus.TIMEOUT
+    )
+    self.assertEmpty(self.trajectory.steps)
+    self.assertGreater(after_resume_s, 0.15)
+    self.assertLess(after_resume_s, 0.6)
     self.mock_env.step.assert_not_called()
 
   def test_pause_before_episode_start_is_not_counted(self):
