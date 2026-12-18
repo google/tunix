@@ -18,12 +18,14 @@ Supervises WorkerRegistry, LifecycleDriver, HealthMonitor, and StartupValidator.
 Provides supervised RL program execution (`run`).
 """
 
+from __future__ import annotations
+
 from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 import signal
 import threading
 import types
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from absl import logging
 from tunix.rl.common import datatypes
@@ -40,6 +42,9 @@ from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.trajectory import store as trajectory_store_lib
+
+if TYPE_CHECKING:
+  from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 
 class ClusterOrchestrator:
@@ -60,6 +65,7 @@ class ClusterOrchestrator:
       weight_sync_delta_full_round_interval: int | None = None,
       weight_sync_align_trainer_sharding: bool = False,
       weight_sync_replicate_max_bytes: int | None = None,
+      otel_meter_provider: otel_api_types.MeterProvider | None = None,
   ):
     """Initializes ClusterOrchestrator.
 
@@ -93,6 +99,10 @@ class ClusterOrchestrator:
         override below which trainer ICI alignment leaves unused trainer mesh
         axes replicated. When None (default), defers to the trainer backend's
         default threshold.
+      otel_meter_provider: Optional OpenTelemetry `MeterProvider` override for
+        testing; forwarded to `FaultToleranceOtelMetrics`,
+        `ClusterOtelMetrics`, and `WeightSyncCoordinator`, defaulting to the
+        global `MeterProvider` when None.
     """
     if weight_sync_delta_full_round_interval is not None and (
         isinstance(weight_sync_delta_full_round_interval, bool)
@@ -154,6 +164,7 @@ class ClusterOrchestrator:
         weight_sync_align_trainer_sharding
     )
     self._weight_sync_replicate_max_bytes = validated_replicate_max_bytes
+    self._otel_meter_provider = otel_meter_provider
     # The sole construction site for this process's Trajectory Store: one
     # ClusterOrchestrator exists per orchestrator process, so building it
     # here — once, in __init__ — is the whole guard. Its lifetime is meant
@@ -216,9 +227,15 @@ class ClusterOrchestrator:
           )
       ]
 
-    ft_metrics = otel_metrics.FaultToleranceOtelMetrics(_live_ft_metrics)
+    ft_metrics = otel_metrics.FaultToleranceOtelMetrics(
+        _live_ft_metrics,
+        meter_provider=self._otel_meter_provider,
+    )
     try:
-      cluster_metrics = otel_metrics.ClusterOtelMetrics(_live_worker_chips)
+      cluster_metrics = otel_metrics.ClusterOtelMetrics(
+          _live_worker_chips,
+          meter_provider=self._otel_meter_provider,
+      )
     except BaseException:
       ft_metrics.close()
       raise
@@ -437,6 +454,7 @@ class ClusterOrchestrator:
           on_destination_failed=(
               self.fault_tolerance_manager.on_weight_sync_destination_failed
           ),
+          meter_provider=self._otel_meter_provider,
       )
 
     return distributed_rl_engine.DistributedRLEngine(

@@ -216,8 +216,97 @@ class FaultInjectionTest(absltest.TestCase):
       self.assertEqual(block_result, ["unblock_me"])
       self.assertEqual(worker.counter, 3)
 
+      # 6. PollResponses Raise fault aborts long-poll with UNAVAILABLE while
+      # keeping the worker server alive for subsequent RPCs.
+      injector.on(
+          worker_id="worker_test_0",
+          method_name="poll_responses",
+          action=fault_injection.Raise(ConnectionError("partitioned poll")),
+          times=1,
+      )
+      with self.assertRaises(
+          remote_execution.TransientTransportError
+      ) as poll_ctx:
+        asyncio.run(handle.poll_responses(timeout_s=1.0))
+      self.assertIn("UNAVAILABLE", str(poll_ctx.exception))
+      self.assertIn("partitioned poll", str(poll_ctx.exception))
+      self.assertEqual(handle.submit("ping", "still_alive"), "still_alive")
+
+      # 7. PollResponses Block fault pauses poll until gate release.
+      poll_gate = fault_injection.FaultGate()
+      injector.on(
+          worker_id="worker_test_0",
+          method_name="poll_responses",
+          action=fault_injection.Block(poll_gate),
+          times=1,
+      )
+      poll_done = threading.Event()
+      poll_errors: list[BaseException] = []
+
+      def _blocked_poll():
+        try:
+          asyncio.run(handle.poll_responses(timeout_s=0.1))
+        except BaseException as exc:  # pylint: disable=broad-exception-caught
+          poll_errors.append(exc)
+        finally:
+          poll_done.set()
+
+      pt = threading.Thread(target=_blocked_poll, daemon=True)
+      pt.start()
+      self.assertTrue(poll_gate.entered.wait(timeout=5.0))
+      self.assertFalse(poll_done.is_set())
+      poll_gate.release()
+      self.assertTrue(poll_done.wait(timeout=5.0))
+      pt.join(timeout=5.0)
+      self.assertEmpty(poll_errors)
+
     finally:
       running.stop()
+
+  def test_poll_responses_rejects_after_super_and_unsupported_actions(self):
+    worker = _DummyWorker()
+    injector = fault_injection.FaultInjector()
+    server = fault_injection.FaultInjectingServer(
+        worker, worker_id="worker_bad_poll", injector=injector
+    )
+
+    injector.on(
+        worker_id="worker_bad_poll",
+        method_name="poll_responses",
+        action=fault_injection.Block(
+            fault_injection.FaultGate(), after_super=True
+        ),
+        times=1,
+    )
+    with self.assertRaisesRegex(ValueError, "after_super=True"):
+      asyncio.run(server._handle_poll_responses(b"", None).__anext__())  # pylint: disable=protected-access
+
+    injector.on(
+        worker_id="worker_bad_poll",
+        method_name="poll_responses",
+        action=fault_injection.Return("bad"),
+        times=1,
+    )
+    with self.assertRaisesRegex(TypeError, "Unsupported poll_responses"):
+      asyncio.run(server._handle_poll_responses(b"", None).__anext__())  # pylint: disable=protected-access
+
+  def test_running_worker_server_stop_reraises_callback_error_after_teardown(
+      self,
+  ):
+    worker = _DummyWorker()
+    server = fault_injection.FaultInjectingServer(
+        worker, worker_id="worker_stop_err"
+    )
+    running = fault_injection.RunningWorkerServer(server, port=0)
+    running.start()
+
+    def _boom() -> None:
+      raise RuntimeError("callback boom")
+
+    with self.assertRaisesRegex(RuntimeError, "callback boom"):
+      running.stop(grace=0.0, on_after_stop_serving=_boom)
+    # Teardown still completed cleanly despite the callback error.
+    self.assertIsNone(running._thread)  # pylint: disable=protected-access
 
 
 if __name__ == "__main__":
