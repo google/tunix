@@ -1695,10 +1695,13 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
     disabled_worker._otel.unregister_inflight()
 
     # Only the enabled worker from `setUp` is observed, and only through the
-    # `requests_inflight` gauge it registered.
+    # `requests_inflight` gauge (staging metrics stay Absent until the first
+    # `reserve()`).
     metrics = otel_testing.collect_metrics(self.reader)
     self.assertNotIn("tunix.worker.trajectories.completed", metrics)
     self.assertNotIn("tunix.worker.weight_sync.duration", metrics)
+    self.assertNotIn("tunix.worker.staging.bytes", metrics)
+    self.assertNotIn("tunix.worker.staging.zombie_evictions.total", metrics)
     self.assertCountEqual(
         [attrs for _, _, attrs in metrics["tunix.worker.requests_inflight"]],
         [
@@ -1707,6 +1710,50 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
             {"worker_id": "rollout_otel_0", "phase": "paused"},
         ],
     )
+
+  def test_staging_otel_metrics_track_real_buffer_and_stop(self):
+    self.addCleanup(self.worker.stop)
+
+    def _staging_snapshot():
+      collected = otel_testing.collect_metrics(self.reader)
+      bytes_by_state = {
+          attrs["state"]: val
+          for val, _, attrs in collected.get("tunix.worker.staging.bytes", [])
+      }
+      evictions = collected.get(
+          "tunix.worker.staging.zombie_evictions.total", []
+      )
+      return bytes_by_state, evictions
+
+    # Absent before the first accepted reserve() (e.g. dense runs).
+    self.assertEqual(_staging_snapshot(), ({}, []))
+
+    buf = self.worker._staging_buffer  # pylint: disable=protected-access
+    reservation = asyncio.run(buf.reserve(256))
+    self.assertEqual(
+        _staging_snapshot(),
+        (
+            {"used": 0, "reserved": 256},
+            [(0, None, {"worker_id": "rollout_otel_0"})],
+        ),
+    )
+
+    arr = np.zeros((16,), dtype=np.uint8)
+    ref = buf.commit(reservation, arr, traj_id="traj_staging_0")
+    self.assertEqual(_staging_snapshot()[0], {"used": 16, "reserved": 0})
+
+    buf.on_post_weight_sync(1, min_retained_policy_version=1)
+    self.assertEqual(
+        _staging_snapshot(),
+        (
+            {"used": 0, "reserved": 0},
+            [(1, None, {"worker_id": "rollout_otel_0"})],
+        ),
+    )
+    self.assertEqual(self.worker.release_staged([ref.ref_id]), 0)
+
+    self.worker.stop()
+    self.assertEqual(_staging_snapshot(), ({}, []))
 
   def test_emits_rollout_worker_otel_events_without_mutating_lineage(self):
     exporter = sdk_logs_export.InMemoryLogRecordExporter()

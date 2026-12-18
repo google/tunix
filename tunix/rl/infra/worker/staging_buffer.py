@@ -189,6 +189,7 @@ class RolloutStagingBuffer:
     self._clear_epoch: int = 0
     self._is_clearing: bool = False
     self._closed: bool = False
+    self._has_staged: bool = False
     self._progress_seq: int = 0
     self._entries: dict[int, _StagedEntry] = {}
     self._waiters: collections.deque[_Waiter] = collections.deque()
@@ -225,12 +226,20 @@ class RolloutStagingBuffer:
     with self._lock:
       return self._is_clearing
 
+  @property
+  def has_staged(self) -> bool:
+    """Whether `reserve()` has ever been accepted on this buffer."""
+    with self._lock:
+      return self._has_staged
+
   def metrics(self) -> dict[str, int | float]:
     with self._lock:
       return {
-          "staging/used_bytes": self._used_bytes,
-          "staging/reserved_bytes": self._reserved_bytes,
-          "staging/zombie_evictions_total": self._zombie_evictions_total,
+          datatypes.STAGING_USED_BYTES_METRIC_KEY: self._used_bytes,
+          datatypes.STAGING_RESERVED_BYTES_METRIC_KEY: self._reserved_bytes,
+          datatypes.STAGING_ZOMBIE_EVICTIONS_TOTAL_METRIC_KEY: (
+              self._zombie_evictions_total
+          ),
       }
 
   def _deliver_grant(self, waiter: _Waiter) -> None:
@@ -389,6 +398,7 @@ class RolloutStagingBuffer:
         raise RuntimeError(
             f"RolloutStagingBuffer [{self._worker_id}] is clearing or closed."
         )
+      self._has_staged = True
       epoch = self._clear_epoch
       if (
           not self._waiters
