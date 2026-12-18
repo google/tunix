@@ -111,6 +111,7 @@ class RolloutWorker(abstract_worker.Worker):
       jax_cache_config: Optional[gcs_cache.JaxCacheConfig] = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
       otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
+      vllm_stats_reader: otel_metrics.VllmPrometheusStatsReader | None = None,
   ):
     """Initializes the RolloutWorker.
 
@@ -132,6 +133,9 @@ class RolloutWorker(abstract_worker.Worker):
         testing; defaults to the global MeterProvider when None.
       otel_logger_provider: Optional OpenTelemetry LoggerProvider override for
         testing; defaults to the global LoggerProvider when None.
+      vllm_stats_reader: Optional `VllmPrometheusStatsReader` override for
+        testing; defaults to `RolloutWorkerOtelMetrics`'s default reader when
+        None.
     """
     super().__init__()
     self.worker_id = worker_id
@@ -197,6 +201,7 @@ class RolloutWorker(abstract_worker.Worker):
         worker_id=worker_id,
         inflight_phase_counts_fn=self.manager.inflight_phase_counts,
         meter_provider=otel_meter_provider,
+        vllm_stats_reader=vllm_stats_reader,
     )
 
   @property
