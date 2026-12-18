@@ -41,6 +41,7 @@ from tunix.rl.common import registry
 from tunix.rl.infra.worker import otel_metrics
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.infra.worker import rollout_worker
+from tunix.rl.infra.worker import traffic_controller
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import test_utils as mocks
@@ -1928,7 +1929,7 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
       self.assertTrue(row["timestamp"])
 
 
-class RolloutWorkerStagingRpcTest(absltest.TestCase):
+class RolloutWorkerStagingRpcTest(parameterized.TestCase):
 
   def _make_moe_worker(
       self,
@@ -2347,6 +2348,325 @@ class RolloutWorkerStagingRpcTest(absltest.TestCase):
         restarted.fetch_staged([1], expected_instance_id="stale-instance")
     )
     self.assertEqual(restarted.state, datatypes.WorkerState.PENDING)
+
+  def _make_drain_worker(
+      self,
+  ) -> tuple[rollout_worker.RolloutWorker, mock.MagicMock]:
+    worker = _worker()
+    mock_store = mock.MagicMock()
+    worker._trajectory_store = mock_store  # pylint: disable=protected-access
+    worker.initialize()
+    return worker, mock_store
+
+  def _track_synthetic_task(
+      self,
+      worker: rollout_worker.RolloutWorker,
+      task_id: str,
+      coro,
+  ) -> asyncio.Task[object]:
+    worker.manager._traffic  # pylint: disable=protected-access,pointless-statement
+    task = asyncio.create_task(coro)
+    worker.manager._active_tasks[task_id] = task  # pylint: disable=protected-access
+    worker.manager._traffic.track(task)  # pylint: disable=protected-access
+    task.add_done_callback(
+        lambda _: worker.manager._active_tasks.pop(task_id, None)  # pylint: disable=protected-access
+    )
+    return task
+
+  async def _wait_for_staging_waiter(self, buf) -> None:
+    for _ in range(100):
+      if buf._waiters:  # pylint: disable=protected-access
+        break
+      await asyncio.sleep(0)
+    self.assertLen(buf._waiters, 1)  # pylint: disable=protected-access
+
+  def test_drain_closes_admission_waits_inflight_flushes_and_allows_stop(self):
+    async def _run():
+      worker, mock_store = self._make_drain_worker()
+      gate, started = asyncio.Event(), asyncio.Event()
+
+      async def _inflight():
+        started.set()
+        await gate.wait()
+
+      self._track_synthetic_task(worker, "traj-0", _inflight())
+      await started.wait()
+
+      drain_task = asyncio.create_task(worker.drain(timeout_s=5.0))
+      await asyncio.sleep(0.01)
+      self.assertEqual(worker.state, datatypes.WorkerState.DRAINING)
+      self.assertFalse(drain_task.done())
+
+      with self.assertRaisesRegex(RuntimeError, "rollout worker is draining"):
+        await worker.generate(
+            datatypes.RolloutRequest(
+                request_id="req-new", prompt="hi", prompt_id="p-new"
+            )
+        )
+
+      gate.set()
+      resp = await asyncio.wait_for(drain_task, timeout=2.0)
+      self.assertTrue(resp.metadata["drained"])
+      self.assertEqual(resp.metadata["remaining"], 0)
+      self.assertEqual(
+          resp.metadata["state"], datatypes.WorkerState.DRAINING.value
+      )
+      mock_store.flush.assert_called_once()
+
+      # Idempotent when already DRAINING; stop() succeeds afterwards.
+      self.assertTrue((await worker.drain(timeout_s=0.0)).metadata["drained"])
+      self.assertTrue(worker.stop().metadata["stopped"])
+      self.assertEqual(worker.state, datatypes.WorkerState.STOPPED)
+
+    asyncio.run(_run())
+
+  def test_drain_timeout_and_invalid_timeout_or_state(self):
+    async def _run():
+      worker = _worker()
+      with self.assertRaisesRegex(
+          RuntimeError, "Invalid transition from PENDING to DRAINING"
+      ):
+        await worker.drain()
+      self.assertEqual(worker.state, datatypes.WorkerState.PENDING)
+
+      mock_store = mock.MagicMock()
+      worker._trajectory_store = mock_store  # pylint: disable=protected-access
+      worker.initialize()
+      for bad_timeout in (-1.0, float("nan"), float("inf"), True):
+        with self.assertRaisesRegex(ValueError, "timeout_s"):
+          await worker.drain(timeout_s=bad_timeout)  # pyrefly: ignore[bad-argument-type]
+
+      gate = asyncio.Event()
+      task = self._track_synthetic_task(worker, "stuck", gate.wait())
+      try:
+        resp = await worker.drain(timeout_s=0.02)
+        self.assertFalse(resp.metadata["drained"])
+        self.assertEqual(resp.metadata["remaining"], 1)
+        mock_store.flush.assert_not_called()
+
+        # Late pre/weight_sync reject without leaving DRAINING (even if
+        # _pre_already_handled would return True); post/abort stay in DRAINING.
+        with mock.patch.object(
+            worker,
+            "_pre_already_handled",
+            new=mock.AsyncMock(return_value=True),
+        ) as mock_check:
+          for op in (worker.pre_weight_sync, worker.weight_sync):
+            with self.assertRaisesRegex(
+                traffic_controller.AdmissionClosedError,
+                "Invalid transition from DRAINING to SYNCING",
+            ):
+              await op(datatypes.WeightSyncRequest())
+            self.assertEqual(worker.state, datatypes.WorkerState.DRAINING)
+          mock_check.assert_not_called()
+        for op in (worker.post_weight_sync, worker.abort_weight_sync):
+          await op(datatypes.WeightSyncRequest())
+          self.assertEqual(worker.state, datatypes.WorkerState.DRAINING)
+        self.assertFalse(
+            (await worker.drain(timeout_s=0.0)).metadata["drained"]
+        )
+      finally:
+        gate.set()
+        await task
+        worker.stop()
+
+      with self.assertRaisesRegex(
+          RuntimeError, "Invalid transition from STOPPED to DRAINING"
+      ):
+        await worker.drain()
+      for op in (worker.pre_weight_sync, worker.weight_sync):
+        with self.assertRaisesRegex(
+            traffic_controller.AdmissionClosedError,
+            "Invalid transition from STOPPED to SYNCING",
+        ):
+          await op(datatypes.WeightSyncRequest())
+        self.assertEqual(worker.state, datatypes.WorkerState.STOPPED)
+
+    asyncio.run(_run())
+
+  def test_drain_wakes_and_rejects_generate_waiting_in_reserve(self):
+    async def _run():
+      worker = self._make_moe_worker()
+      worker.initialize()
+      buf = worker._staging_buffer  # pylint: disable=protected-access
+      r_staged = await buf.reserve(16)
+      ref = buf.commit(r_staged, np.ones(16, dtype=np.uint8), traj_id="done-0")
+      held = await buf.reserve(buf.max_bytes - 16)
+      self.assertTrue(held.attach_to_task())
+      try:
+        gen_task = asyncio.create_task(
+            worker.generate(
+                datatypes.RolloutRequest(
+                    request_id="req-wait",
+                    prompt="hi",
+                    prompt_id="p-wait",
+                    max_response_length=16,
+                    stage_routed_experts=True,
+                )
+            )
+        )
+        await self._wait_for_staging_waiter(buf)
+        await worker.drain(timeout_s=0.0)
+        with self.assertRaisesRegex(
+            traffic_controller.AdmissionClosedError,
+            "rollout worker is draining",
+        ):
+          await asyncio.wait_for(gen_task, timeout=1.0)
+        self.assertEmpty(buf._waiters)  # pylint: disable=protected-access
+        self.assertFalse(held.is_revoked)
+        self.assertEqual(buf.reserved_bytes, held.nbytes)
+        self.assertIn(ref.ref_id, buf.fetch_staged([ref.ref_id]))
+      finally:
+        held.cancel()
+        self.assertEqual(buf.reserved_bytes, 0)
+        worker.stop()
+
+    asyncio.run(_run())
+
+  def test_pre_weight_sync_rejects_if_drain_starts_mid_check(self):
+    async def _run():
+      worker, _ = self._make_drain_worker()
+      entered, release = asyncio.Event(), asyncio.Event()
+
+      async def _slow_check(sync_request):
+        del sync_request
+        entered.set()
+        await release.wait()
+        return False
+
+      with mock.patch.object(
+          worker, "_pre_already_handled", side_effect=_slow_check
+      ):
+        pre_task = asyncio.create_task(
+            worker.pre_weight_sync(datatypes.WeightSyncRequest())
+        )
+        await entered.wait()
+        await worker.drain(timeout_s=0.0)
+        release.set()
+        with self.assertRaisesRegex(
+            traffic_controller.AdmissionClosedError,
+            "Invalid transition from DRAINING to SYNCING",
+        ):
+          await pre_task
+      self.assertEqual(worker.state, datatypes.WorkerState.DRAINING)
+      await worker.abort_weight_sync(datatypes.WeightSyncRequest())
+      self.assertEqual(worker.state, datatypes.WorkerState.DRAINING)
+      worker.stop()
+
+    asyncio.run(_run())
+
+  @parameterized.named_parameters(
+      ("during_ready_with_task", False),
+      ("during_syncing", True),
+  )
+  def test_concurrent_stop_wakes_drain_without_flushing(
+      self, while_syncing: bool
+  ):
+    async def _run():
+      worker, mock_store = self._make_drain_worker()
+      if while_syncing:
+        await worker.pre_weight_sync(datatypes.WeightSyncRequest())
+      else:
+        self._track_synthetic_task(worker, "t0", asyncio.Event().wait())
+      drain_task = asyncio.create_task(worker.drain(timeout_s=5.0))
+      await asyncio.sleep(0.01)
+      self.assertFalse(drain_task.done())
+      worker.stop()
+      resp = await asyncio.wait_for(drain_task, timeout=2.0)
+      self.assertFalse(resp.metadata["drained"])
+      self.assertEqual(resp.metadata["remaining"], 0)
+      self.assertEqual(worker.state, datatypes.WorkerState.STOPPED)
+      self.assertEqual(
+          worker.manager._traffic.state, datatypes.WorkerState.STOPPED  # pylint: disable=protected-access
+      )
+      mock_store.flush.assert_not_called()
+
+    asyncio.run(_run())
+
+  @parameterized.named_parameters(
+      ("post_weight_sync", "post"),
+      ("abort_weight_sync", "abort"),
+  )
+  def test_drain_during_syncing_exits_atomically_and_drains_episodes(
+      self, exit_op: str
+  ):
+    async def _run():
+      worker, mock_store = self._make_drain_worker()
+      req = datatypes.WeightSyncRequest(
+          policy_version=1, extra_config={"req_id": "r1", "uuid": 1}
+      )
+      await worker.pre_weight_sync(req)
+      self.assertEqual(worker.state, datatypes.WorkerState.SYNCING)
+
+      ep_gate = asyncio.Event()
+      self._track_synthetic_task(worker, "ep-0", ep_gate.wait())
+      try:
+        # Short/zero timeouts mid-SYNCING return drained=False, skip flush, and
+        # keep drain latched while remaining in SYNCING.
+        for timeout_s in (0.0, 0.01):
+          resp = await worker.drain(timeout_s=timeout_s)
+          self.assertFalse(resp.metadata["drained"])
+          self.assertEqual(worker.state, datatypes.WorkerState.SYNCING)
+        mock_store.flush.assert_not_called()
+
+        # Concurrent idempotent drain() calls wait for sync exit + ep-0.
+        drains = [
+            asyncio.create_task(worker.drain(timeout_s=5.0)) for _ in range(2)
+        ]
+        await asyncio.sleep(0.01)
+        self.assertTrue(all(not d.done() for d in drains))
+
+        with self.assertRaisesRegex(
+            traffic_controller.AdmissionClosedError, "draining"
+        ):
+          await worker.generate(
+              datatypes.RolloutRequest(
+                  request_id="req-sync", prompt="hi", prompt_id="p-sync"
+              )
+          )
+        with self.assertRaisesRegex(
+            traffic_controller.AdmissionClosedError,
+            r"SYNCING \(drain requested\)",
+        ):
+          await worker.pre_weight_sync(
+              datatypes.WeightSyncRequest(
+                  policy_version=2, extra_config={"req_id": "r2", "uuid": 2}
+              )
+          )
+        status = await worker.get_weight_sync_status()
+        self.assertEqual(
+            (status["req_id"], status["uuid"], status["phase"]),
+            ("r1", 1, "prepared"),
+        )
+        await worker.weight_sync(req)
+        await (
+            worker.post_weight_sync(req)
+            if exit_op == "post"
+            else worker.abort_weight_sync(req)
+        )
+
+        # Atomically SYNCING -> DRAINING (never READY); still waiting on ep-0.
+        self.assertEqual(worker.state, datatypes.WorkerState.DRAINING)
+        with self.assertRaises(traffic_controller.AdmissionClosedError):
+          await worker.pre_weight_sync(datatypes.WeightSyncRequest())
+        await asyncio.sleep(0.01)
+        self.assertTrue(all(not d.done() for d in drains))
+
+        ep_gate.set()
+        resp1, resp2 = await asyncio.wait_for(
+            asyncio.gather(*drains), timeout=2.0
+        )
+        self.assertTrue(resp1.metadata["drained"] and resp2.metadata["drained"])
+        self.assertEqual(resp1.metadata["remaining"], 0)
+        self.assertEqual(
+            resp1.metadata["state"], datatypes.WorkerState.DRAINING.value
+        )
+        self.assertGreaterEqual(mock_store.flush.call_count, 1)
+      finally:
+        ep_gate.set()
+        worker.stop()
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":
