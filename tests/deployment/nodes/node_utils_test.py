@@ -121,6 +121,24 @@ class LogResolvedConfigTest(absltest.TestCase):
     # Exact toggle names are not prefixes.
     self.assertNotIn("VERIFY_WEIGHTS_EXTRA", record["env"])
 
+  def test_log_resolved_config_uses_fingerprint_hp_override(self):
+    root_hp = resolve_config.initialize(
+        [*_EXTERNAL, "rollout_config.temperature=0.8"]
+    )
+    pool_hp = resolve_config.initialize(
+        [*_EXTERNAL, "rollout_config.temperature=0.1"]
+    )
+    with self.assertLogs(level="INFO") as logs:
+      fingerprint = node_utils.log_resolved_config(
+          pool_hp, "rollout", fingerprint_hp=root_hp
+      )
+    self.assertEqual(fingerprint, resolve_config.config_fingerprint(root_hp))
+    marker = node_utils.RESOLVED_CONFIG_LOG_MARKER + " "
+    (line,) = [m for m in logs.output if marker in m]
+    record = json.loads(line.split(marker, 1)[1])
+    self.assertEqual(record["config_sha256"], fingerprint)
+    self.assertEqual(record["config"]["rollout_config"]["temperature"], 0.1)
+
 
 # The variables `apply_library_env` sets.
 _LIBRARY_ENV_VARS = (
@@ -404,6 +422,10 @@ class WorkerIdAndPortTest(absltest.TestCase):
     )
     replica_env = node_utils.ROLLOUT_REPLICA_ENV
     with mock.patch.dict(os.environ, {replica_env: "2"}):
+      self.assertEqual(
+          node_utils.worker_id(hp, "rollout", "rollout-0", pool_name="judge"),
+          "rollout-judge-2",
+      )
       self.assertEqual(
           node_utils.worker_id(hp, "rollout", "rollout-0"), "rollout-2"
       )

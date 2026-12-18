@@ -57,6 +57,10 @@ ProcessRole = resolve_config.ProcessRole
 # (0-based) when `cluster_config.rollout_replicas > 1`, instead of giving each
 # replica its own config.
 ROLLOUT_REPLICA_ENV = "TUNIX_ROLLOUT_REPLICA"
+# Environment variable naming the auxiliary rollout pool (`rollout_pools.<name>`)
+# that a rollout node process serves; unset or empty serves the primary
+# `"rollout"` pool.
+POOL_NAME_ENV = "TUNIX_POOL_NAME"
 # Environment variable holding the worker's gRPC port on
 # `cluster_config.target: external`, where the launcher assigns each process
 # its own port (e.g. one a job scheduler allocates), instead of giving each
@@ -75,6 +79,7 @@ CONFIG_SHA256_METADATA_KEY = "config_sha256"
 # nodes set; the prefixes are whole namespaces.
 _LOGGED_ENV_VARS = frozenset({
     ROLLOUT_REPLICA_ENV,
+    POOL_NAME_ENV,
     WORKER_PORT_ENV,
     "ALLOW_MULTIPLE_LIBTPU_LOAD",
     "DISABLE_JAX_CACHE",
@@ -222,7 +227,10 @@ def _logged_env() -> dict[str, str]:
 
 
 def log_resolved_config(
-    hp: resolve_config.DistHyperParameters, role: ProcessRole
+    hp: resolve_config.DistHyperParameters,
+    role: ProcessRole,
+    *,
+    fingerprint_hp: resolve_config.DistHyperParameters | None = None,
 ) -> str:
   """Logs the resolved config as one JSON record and returns its fingerprint.
 
@@ -232,13 +240,18 @@ def log_resolved_config(
   variables, and the full resolved `config`.
 
   Args:
-    hp: Validated distributed RL configuration.
+    hp: Validated distributed RL configuration to log.
     role: Process that resolved `hp`.
+    fingerprint_hp: Optional configuration to fingerprint instead of `hp` (used
+      by auxiliary rollout pools to log their pool view while keeping the
+      orchestrator's root `config_sha256`).
 
   Returns:
-    `resolve_config.config_fingerprint(hp)`.
+    `resolve_config.config_fingerprint(fingerprint_hp or hp)`.
   """
-  fingerprint = resolve_config.config_fingerprint(hp)
+  fingerprint = resolve_config.config_fingerprint(
+      hp if fingerprint_hp is None else fingerprint_hp
+  )
   record: ResolvedConfigRecord = {
       "role": role,
       "config_sha256": fingerprint,
@@ -394,6 +407,8 @@ def worker_id(
     hp: resolve_config.DistHyperParameters,
     role: NodeRole,
     local_worker_id: str,
+    *,
+    pool_name: str | None = None,
 ) -> str:
   """Returns the worker id this node registers with.
 
@@ -406,12 +421,13 @@ def worker_id(
   `target: local` rejects), each rollout replica takes its index from
   `ROLLOUT_REPLICA_ENV`, so the replicas share one config: on k8s it appends
   `-<index>` to its id, matching its JobSet name; on external its id is
-  `rollout-<index>`.
+  `rollout-<index>` (or `rollout-<pool_name>-<index>` when `pool_name` is set).
 
   Args:
     hp: Validated distributed RL configuration.
     role: Node role, which selects the `cluster_config.k8s.<role>_id` key.
     local_worker_id: Worker id used on `target: local` and `target: external`.
+    pool_name: Optional auxiliary rollout pool name.
 
   Returns:
     The worker id.
@@ -432,7 +448,11 @@ def worker_id(
   if int(cluster["rollout_replicas"]) == 1:
     return role_id
   # `rollout-<i>` matches `rollout.LOCAL_WORKER_ID = "rollout-0"`.
-  return f"{role_id}-{replica}" if target == "k8s" else f"{role}-{replica}"
+  if target == "k8s":
+    return f"{role_id}-{replica}"
+  if pool_name:
+    return f"{role}-{pool_name}-{replica}"
+  return f"{role}-{replica}"
 
 
 def service_port(hp: resolve_config.DistHyperParameters, role: NodeRole) -> int:

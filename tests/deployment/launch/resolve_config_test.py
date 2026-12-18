@@ -5147,6 +5147,853 @@ class EvalRunTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "needs eval_config.temperature"):
       resolve_config.initialize(["eval_config.attempts_per_prompt=2"])
 
+  def test_rollout_pools_validation_and_pool_view(self):
+    judge_yaml = self.create_tempfile(
+        "judge_pool.yaml",
+        content="""
+rollout_model_config:
+  model_name: Qwen3-32B
+  model_id: Qwen/Qwen3-32B
+registry_module: my_pkg.judge_reg
+env_class_path: judge_env
+agent_class_path: judge_agent
+env_kwargs:
+  timeout_s: 30
+""",
+    )
+    recipe = self.create_tempfile(
+        "multi_pool.yaml",
+        content=f"""
+cluster_config:
+  target: k8s
+  run_id: run_pools
+  k8s:
+    tunix_image: test-img
+    rollout_id: user-roll
+    rollout:
+      jobset_yaml: jobset.mcjax.ray.yaml
+      tpu_slice: tpuv5e:2x4
+weight_sync_config:
+  mode: raiden
+rollout_pools:
+  critic:
+    - cluster_config.rollout_replicas=2
+    - cluster_config.startup_min_rollout_replicas=1
+    - cluster_config.k8s.rollout.tpu_slice=tpuv5e:2x2
+  judge:
+    - override_config_file={judge_yaml.full_path}
+    - cluster_config.rollout_replicas=2
+    - cluster_config.k8s.rollout.tpu_slice=tpuv5e:4x4
+""",
+    )
+    hp = resolve_config.initialize([f"override_config_file={recipe.full_path}"])
+    self.assertEqual(resolve_config.rollout_pool_names(hp), ("critic", "judge"))
+
+    root_sha_before = resolve_config.config_fingerprint(hp)
+    critic_view = resolve_config.pool_view(hp, "critic")
+    judge_view = resolve_config.pool_view(hp, "judge")
+    self.assertEqual(resolve_config.config_fingerprint(hp), root_sha_before)
+    self.assertEqual(critic_view.config["weight_sync_config"]["mode"], "none")
+    self.assertFalse(
+        resolve_config.rollout_init_with_random_weights(critic_view)
+    )
+    self.assertEqual(
+        critic_view.config["cluster_config"]["startup_min_rollout_replicas"], 1
+    )
+    self.assertEqual(
+        judge_view.config["rollout_model_config"]["model_id"], "Qwen/Qwen3-32B"
+    )
+    self.assertEqual(
+        judge_view.config["tokenizer_config"]["tokenizer_path"],
+        "Qwen/Qwen3-32B",
+    )
+    self.assertEqual(judge_view.config["env_class_path"], "judge_env")
+    self.assertEqual(judge_view.config["env_kwargs"], {"timeout_s": 30})
+    self.assertEqual(
+        judge_view.config["cluster_config"]["k8s"]["rollout_id"],
+        "user-roll-judge",
+    )
+
+    id_only_recipe = self.create_tempfile(
+        "model_id_only_pool.yaml",
+        content="""
+cluster_config:
+  target: k8s
+rollout_pools:
+  judge:
+    - rollout_model_config.model_id=Qwen/Qwen3-32B
+""",
+    )
+    id_only_hp = resolve_config.initialize(
+        [f"override_config_file={id_only_recipe.full_path}"]
+    )
+    id_only_view = resolve_config.pool_view(id_only_hp, "judge")
+    self.assertTrue(
+        id_only_view.config["rollout_model_config"][
+            "model_download_path"
+        ].endswith("/models/pool_judge")
+    )
+
+    self.assertIn(
+        "export AUX_ROLLOUT_POOLS='critic judge'\n",
+        resolve_config.render_bash_exports(hp),
+    )
+
+  @parameterized.named_parameters(
+      (
+          "reserved_name",
+          "rollout_pools:\n  rollout: []\n",
+          ValueError,
+          "cannot reserve 'rollout'",
+      ),
+      (
+          "uppercase_name",
+          "cluster_config:\n  target: k8s\nrollout_pools:\n  Judge: []\n",
+          ValueError,
+          "Invalid rollout_pools name",
+      ),
+      (
+          "trailing_newline_name",
+          'cluster_config:\n  target: k8s\nrollout_pools:\n  "judge\\n": []\n',
+          ValueError,
+          "Invalid rollout_pools name",
+      ),
+      (
+          "non_list_pool_value",
+          "cluster_config:\n  target: k8s\nrollout_pools:\n  judge: {}\n",
+          TypeError,
+          "list of override strings",
+      ),
+      (
+          "local_missing_devices",
+          "rollout_pools:\n  judge: []\n",
+          ValueError,
+          r"cluster_config\.local\.rollout_devices",
+      ),
+      (
+          "unknown_override_key",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n    -"
+              " vllm_config.bogus_vllm_flag=true\n"
+          ),
+          ValueError,
+          "bogus_vllm_flag",
+      ),
+      (
+          "weight_sync_enabled_rejected",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n    -"
+              " weight_sync_config.mode=raiden\n"
+          ),
+          ValueError,
+          "must remain frozen",
+      ),
+      (
+          "k8s_id_collides_with_primary_replica",
+          (
+              "cluster_config:\n  target: k8s\n  rollout_replicas: 2\n  k8s:\n "
+              "   rollout_id: my-roll\nrollout_pools:\n  '0': []\n"
+          ),
+          ValueError,
+          "collides with existing k8s resource",
+      ),
+      (
+          "k8s_id_collides_with_otel_id",
+          (
+              "cluster_config:\n  target: k8s\n  k8s:\n    otel_id:"
+              " shared-otel\nrollout_pools:\n  judge:\n    -"
+              " cluster_config.k8s.rollout_id=shared-otel\n"
+          ),
+          ValueError,
+          "collides with existing k8s resource",
+      ),
+      (
+          "random_weights_rejected",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n    -"
+              " vllm_config.init_with_random_weights=true\n"
+          ),
+          ValueError,
+          "init_with_random_weights=true",
+      ),
+      (
+          "invalid_k8s_id_label",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n    -"
+              " cluster_config.k8s.rollout_id=Bad_ID\n"
+          ),
+          ValueError,
+          "RFC-1123",
+      ),
+      (
+          "trailing_newline_k8s_id",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n"
+              '    - "cluster_config.k8s.rollout_id=good-id\\n"\n'
+          ),
+          ValueError,
+          "RFC-1123",
+      ),
+      (
+          "jobset_yaml_path_separator",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n    -"
+              " cluster_config.k8s.rollout.jobset_yaml=../other.yaml\n"
+          ),
+          ValueError,
+          r"plain \.yaml filename",
+      ),
+      (
+          "trailing_newline_jobset_yaml",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n"
+              '    - "cluster_config.k8s.rollout.jobset_yaml='
+              'jobset.mcjax.yaml\\n"\n'
+          ),
+          ValueError,
+          r"plain \.yaml filename",
+      ),
+      (
+          "nested_rollout_pools_rejected",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n    -"
+              " 'rollout_pools={\"sub\": []}'\n"
+          ),
+          ValueError,
+          "Nested rollout_pools",
+      ),
+      (
+          "maxtext_pool_missing_load_parameters_path",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n    -"
+              " rollout_model_config.model_source=maxtext\n    -"
+              " rollout_model_config.kwargs.maxtext_model_name=qwen3-0.6b\n"
+          ),
+          ValueError,
+          "load_parameters_path",
+      ),
+      (
+          "maxtext_pool_missing_model_name",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n"
+              "    - rollout_model_config.model_source=maxtext\n"
+          ),
+          ValueError,
+          r"rollout_pools\.judge: .*maxtext_model_name",
+      ),
+      (
+          "vanilla_pool_with_routed_experts",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n"
+              "    - rollout_engine=vanilla\n"
+              "    - vllm_config.return_routed_experts=true\n"
+          ),
+          ValueError,
+          "return_routed_experts needs a vLLM rollout_engine",
+      ),
+      (
+          "pool_lora_missing_rank",
+          (
+              "cluster_config:\n  target: k8s\nrollout_pools:\n  judge:\n"
+              "    - rollout_model_config.lora_config.alpha=8\n"
+          ),
+          ValueError,
+          "lora_config is missing 'rank'",
+      ),
+  )
+  def test_rollout_pools_rejects_invalid_configurations(
+      self, content, exc_type, pattern
+  ):
+    f = self.create_tempfile("bad_pool.yaml", content=content)
+    with self.assertRaisesRegex(exc_type, pattern):
+      resolve_config.initialize([f"override_config_file={f.full_path}"])
+
+  def test_root_maxtext_error_not_misattributed_to_rollout_pool(self):
+    recipe = self.create_tempfile(
+        "root_maxtext_with_pool.yaml",
+        content="""
+cluster_config:
+  target: k8s
+actor_model_config:
+  model_source: maxtext
+  model_path: /ckpt/qwen3-1.7b/0/items
+rollout_pools:
+  judge: []
+""",
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"^actor_model_config\.model_source='maxtext' requires"
+    ):
+      resolve_config.initialize([f"override_config_file={recipe.full_path}"])
+
+  def test_colocated_auto_detect_defers_aux_pool_local_devices(self):
+    recipe = self.create_tempfile(
+        "colocated_auto.yaml",
+        content="""
+cluster_config:
+  target: local
+  local:
+    auto_detect_devices: true
+    trainer_devices: "0,1"
+execution_targets:
+  placement: colocated
+rollout_pools:
+  judge: []
+""",
+    )
+    hp = resolve_config.initialize([f"override_config_file={recipe.full_path}"])
+    view = resolve_config.pool_view(hp, "judge")
+    self.assertEqual(
+        view.config["cluster_config"]["local"]["rollout_devices"], ""
+    )
+
+  def test_aux_pool_skips_eval_run_and_clears_fs_staging_and_preserves_tokenizer(
+      self,
+  ):
+    eval_recipe = self.create_tempfile(
+        "eval_with_aux_pool.yaml",
+        content="""
+run_mode: eval
+cluster_config:
+  target: k8s
+  k8s:
+    rollout:
+      jobset_yaml: jobset.mcjax.yaml
+actor_model_config:
+  model_source: maxtext
+  model_path: /ckpt/actor
+  kwargs:
+    maxtext_model_name: qwen3-0.6b
+rollout_model_config:
+  model_source: maxtext
+  model_path: /ckpt/actor
+  kwargs:
+    maxtext_model_name: qwen3-0.6b
+rl_training_config:
+  max_seq_tokens_per_device: 1024
+eval_config:
+  checkpoint_dir: /ckpt/eval
+  checkpoint_step: 10
+  temperature: 0.0
+rollout_pools:
+  judge:
+    - rollout_model_config.model_source=huggingface
+    - rollout_config.temperature=0.7
+""",
+    )
+    eval_hp = resolve_config.initialize(
+        [f"override_config_file={eval_recipe.full_path}"]
+    )
+    judge_eval = resolve_config.pool_view(eval_hp, "judge")
+    self.assertEqual(judge_eval.config["rollout_config"]["temperature"], 0.7)
+    self.assertEqual(judge_eval.config["eval_config"]["checkpoint_dir"], "")
+    self.assertIsNone(judge_eval.config["eval_config"]["checkpoint_step"])
+
+    fs_recipe = self.create_tempfile(
+        "fs_sync_and_blank_model_id.yaml",
+        content="""
+cluster_config:
+  target: k8s
+  k8s:
+    rollout:
+      jobset_yaml: jobset.mcjax.yaml
+weight_sync_config:
+  mode: fs
+  staging_dir: /tmp/stage
+tokenizer_config:
+  tokenizer_path: /models/shared_tok
+rollout_pools:
+  judge:
+    - rollout_model_config.model_id=""
+""",
+    )
+    fs_hp = resolve_config.initialize(
+        [f"override_config_file={fs_recipe.full_path}"]
+    )
+    judge_fs = resolve_config.pool_view(fs_hp, "judge")
+    self.assertEqual(judge_fs.config["weight_sync_config"]["staging_dir"], "")
+    self.assertEqual(
+        judge_fs.config["tokenizer_config"]["tokenizer_path"],
+        "/models/shared_tok",
+    )
+
+  def test_aux_pool_disables_inherited_opd_and_rejects_pool_opd_enable(self):
+    opd_recipe = self.create_tempfile(
+        "opd_with_aux_pool.yaml",
+        content="""
+cluster_config:
+  target: k8s
+  k8s:
+    rollout:
+      jobset_yaml: jobset.mcjax.yaml
+weight_sync_config:
+  mode: raiden
+opd_config:
+  enabled: true
+  teacher_url: http://teacher:8000
+  teacher_tokenizer_path: /models/teacher
+rollout_pools:
+  judge:
+    - rollout_engine=vanilla
+    - rollout_config.top_p=0.9
+""",
+    )
+    opd_hp = resolve_config.initialize(
+        [f"override_config_file={opd_recipe.full_path}"]
+    )
+    self.assertTrue(opd_hp.config["opd_config"]["enabled"])
+    judge_view = resolve_config.pool_view(opd_hp, "judge")
+    self.assertFalse(judge_view.config["opd_config"]["enabled"])
+    self.assertEqual(judge_view.config["rollout_engine"], "vanilla")
+    self.assertEqual(judge_view.config["rollout_config"]["top_p"], 0.9)
+
+    bad_pool_recipe = self.create_tempfile(
+        "opd_reenabled_in_pool.yaml",
+        content="""
+cluster_config:
+  target: k8s
+opd_config:
+  enabled: true
+  coefficient: 0.0
+rollout_pools:
+  judge:
+    - opd_config.enabled=true
+""",
+    )
+    with self.assertRaisesRegex(ValueError, r"opd_config\.enabled=true"):
+      resolve_config.initialize(
+          [f"override_config_file={bad_pool_recipe.full_path}"]
+      )
+
+  def test_aux_pool_resets_training_flags_open_mappings_and_eval_invariants(
+      self,
+  ):
+    pool_file = self.create_tempfile(
+        "pool_override.yaml",
+        content="agent_kwargs:\n  role: grader\n",
+    )
+    recipe = self.create_tempfile(
+        "aux_pool_resets.yaml",
+        content=f"""
+cluster_config:
+  target: k8s
+  run_inference_node: true
+  roles:
+    inference:
+      env:
+        INF_ONLY: "1"
+vllm_config:
+  return_routed_experts: true
+  engine_kwargs:
+    base_opt: 1
+agentic_grpo_config:
+  score_centering: true
+  score_centering_top_k: 4
+  overlong_filter: true
+env_class_path: pkg.ActorEnv
+env_kwargs:
+  a: 1
+  b: 2
+agent_kwargs:
+  base_agent: true
+rollout_pools:
+  additive:
+    - env_kwargs.c=3
+  cleared:
+    - 'env_kwargs={{}}'
+    - 'agent_kwargs={{only: 9}}'
+  swapped:
+    - env_class_path=pkg.JudgeEnv
+    - env_kwargs.j=7
+    - rollout_engine=vanilla
+    - override_config_file={pool_file.full_path}
+""",
+    )
+    hp = resolve_config.initialize([f"override_config_file={recipe.full_path}"])
+    self.assertEqual(hp.config["rollout_config"]["num_logprobs"], 4)
+
+    additive = resolve_config.pool_view(hp, "additive")
+    self.assertFalse(additive.config["vllm_config"]["return_routed_experts"])
+    self.assertFalse(additive.config["agentic_grpo_config"]["score_centering"])
+    self.assertFalse(additive.config["agentic_grpo_config"]["overlong_filter"])
+    self.assertEqual(additive.config["rollout_config"]["num_logprobs"], 1)
+    self.assertEqual(additive.config["env_kwargs"], {"a": 1, "b": 2, "c": 3})
+    self.assertEqual(
+        additive.config["vllm_config"]["engine_kwargs"], {"base_opt": 1}
+    )
+    self.assertEqual(
+        additive.config["cluster_config"]["roles"]["inference"]["env"], {}
+    )
+
+    cleared = resolve_config.pool_view(hp, "cleared")
+    self.assertEqual(cleared.config["env_kwargs"], {})
+    self.assertEqual(cleared.config["agent_kwargs"], {"only": 9})
+
+    swapped = resolve_config.pool_view(hp, "swapped")
+    self.assertEqual(swapped.config["env_kwargs"], {"j": 7})
+    self.assertEqual(swapped.config["agent_kwargs"], {"role": "grader"})
+    self.assertEqual(swapped.config["vllm_config"]["engine_kwargs"], {})
+
+    # Eval finalization runs before pool validation; inherited temperature
+    # reflects finalized eval_config.temperature and inference.env is cleared.
+    eval_recipe = self.create_tempfile(
+        "eval_inherited_temp.yaml",
+        content="""
+run_mode: eval
+cluster_config:
+  target: k8s
+  run_inference_node: true
+  roles:
+    inference:
+      env:
+        INF_ONLY: "1"
+rollout_config:
+  temperature: 0.9
+eval_config:
+  temperature: 0.2
+  attempts_per_prompt: 1
+rollout_pools:
+  judge:
+    - rollout_engine=vanilla
+""",
+    )
+    eval_hp = resolve_config.initialize(
+        [f"override_config_file={eval_recipe.full_path}"]
+    )
+    self.assertEqual(
+        resolve_config.pool_view(eval_hp, "judge").config["rollout_config"][
+            "temperature"
+        ],
+        0.2,
+    )
+
+    # Root multi-replica fault_tolerance.min_active_rollout_workers reset
+    # lets default 1-replica auxiliary pools validate cleanly.
+    ft_recipe = self.create_tempfile(
+        "aux_pool_fault_tolerance_reset.yaml",
+        content="""
+cluster_config:
+  target: k8s
+  rollout_replicas: 3
+rollout_pools:
+  judge: []
+  scaled:
+    - cluster_config.rollout_replicas=3
+""",
+    )
+    ft_hp = resolve_config.initialize(
+        [f"override_config_file={ft_recipe.full_path}"]
+    )
+    self.assertEqual(
+        ft_hp.config["cluster_config"]["fault_tolerance"][
+            "min_active_rollout_workers"
+        ],
+        2,
+    )
+    ft_judge = resolve_config.pool_view(ft_hp, "judge")
+    self.assertEqual(ft_judge.config["cluster_config"]["rollout_replicas"], 1)
+    self.assertEqual(
+        ft_judge.config["cluster_config"]["fault_tolerance"][
+            "min_active_rollout_workers"
+        ],
+        1,
+    )
+    ft_scaled = resolve_config.pool_view(ft_hp, "scaled")
+    self.assertEqual(
+        ft_scaled.config["cluster_config"]["fault_tolerance"][
+            "min_active_rollout_workers"
+        ],
+        2,
+    )
+
+    # Shared cluster-wide sections may not be overridden by a pool.
+    for key, val in (
+        ("trajectory_store_config.dir", "/tmp/other_store"),
+        ("cluster_config.target", "external"),
+        ("cluster_config.run_id", "other_run"),
+        ("cluster_config.dry_run", "true"),
+        ("cluster_config.roles.orchestrator.port", "29999"),
+        ("cluster_config.k8s.orchestrator_id", "other-orch"),
+        ("cluster_config.k8s.namespace", "other-ns"),
+    ):
+      with self.subTest(key=key):
+        bad = self.create_tempfile(
+            f"bad_{key.replace('.', '_')}.yaml",
+            content=f"""
+cluster_config:
+  target: k8s
+  artifact_root: /tmp/artifacts
+rollout_pools:
+  judge:
+    - {key}={val}
+""",
+        )
+        with self.assertRaisesRegex(ValueError, "must not override"):
+          resolve_config.initialize([f"override_config_file={bad.full_path}"])
+
+  def test_aux_pool_resets_raiden_align_delta_and_propagates_model_config(
+      self,
+  ):
+    pool_model_recipe = self.create_tempfile(
+        "pool_model_recipe.yaml",
+        content="""
+model_config:
+  model_source: huggingface
+  model_name: Qwen3-32B
+  model_id: Qwen/Qwen3-32B
+  dtype: float16
+""",
+    )
+    raiden_recipe = self.create_tempfile(
+        "raiden_align_delta_pool.yaml",
+        content=f"""
+cluster_config:
+  target: k8s
+  k8s:
+    trainer:
+      jobset_yaml: jobset.pathways.yaml
+model_config:
+  model_source: maxtext
+  model_path: /ckpt/qwen3-1.7b/0/items
+  kwargs:
+    maxtext_model_name: qwen3-1.7b
+rollout_engine: vllm
+weight_sync_config:
+  mode: raiden
+  raiden:
+    auto_h2d: false
+    align_trainer_sharding_to_rollout: true
+    delta:
+      full_round_interval: 4
+      bf16_capacity_fraction: 0.5
+vllm_config:
+  engine_kwargs:
+    maxtext_opt: 1
+rollout_pools:
+  judge:
+    - override_config_file={pool_model_recipe.full_path}
+    - rollout_model_config.dtype=bfloat16
+""",
+    )
+    hp = resolve_config.initialize(
+        [f"override_config_file={raiden_recipe.full_path}"]
+    )
+    judge = resolve_config.pool_view(hp, "judge")
+    raiden = judge.config["weight_sync_config"]["raiden"]
+    self.assertTrue(raiden["auto_h2d"])
+    self.assertFalse(raiden["align_trainer_sharding_to_rollout"])
+    self.assertIsNone(raiden["delta"]["full_round_interval"])
+    self.assertEqual(raiden["delta"]["bf16_capacity_fraction"], 0.0)
+    self.assertEqual(
+        judge.config["rollout_model_config"]["model_source"], "huggingface"
+    )
+    self.assertEqual(
+        judge.config["rollout_model_config"]["model_id"], "Qwen/Qwen3-32B"
+    )
+    self.assertEqual(judge.config["rollout_model_config"]["dtype"], "bfloat16")
+    self.assertEqual(judge.config["vllm_config"]["engine_kwargs"], {})
+
+    # Verify interpolation, flow-style engine_kwargs reset, mesh pairing,
+    # nested kwargs merging, and explicit rollout_model_config assignments.
+    rich_recipe = self.create_tempfile(
+        "pool_rich_model_config.yaml",
+        content="""
+cluster_config:
+  target: k8s
+  run_id: shared_run
+model_config:
+  model_source: maxtext
+  model_path: /ckpt/qwen3-1.7b/0/items
+  mesh:
+    shape: "(1,2)"
+    axis_names: "('fsdp','tp')"
+  kwargs:
+    maxtext_model_name: qwen3-1.7b
+    shared_opt: keep
+rollout_model_config:
+  mesh:
+    shape: "(1,2)"
+    axis_names: "('dp','tp')"
+rollout_engine: vllm
+weight_sync_config:
+  mode: raiden
+vllm_config:
+  engine_kwargs:
+    maxtext_opt: 1
+rollout_pools:
+  flow_and_mesh:
+    - 'model_config={model_source: huggingface, model_name: Qwen3-32B, model_id: "${cluster_config.run_id}-model"}'
+    - model_config.mesh.shape=(1,4)
+    - model_config.kwargs.pool_opt=2
+    - rollout_model_config.kwargs.role_opt=3
+  mesh_blocked_by_rollout:
+    - model_config.model_source=huggingface
+    - model_config.mesh.shape=(1,8)
+    - rollout_model_config.mesh.axis_names=('tp','dp')
+  assigned_kwargs_blocked:
+    - model_config.model_source=huggingface
+    - model_config.kwargs.pool_opt=9
+    - 'rollout_model_config.kwargs={}'
+  flow_vllm_kwargs:
+    - 'vllm_config={engine_kwargs: {additional_config: {maxtext_config: {load_parameters_path: /ckpt/judge/0/items}}}}'
+  assigned_section_blocked:
+    - model_config.model_id=Qwen/Other
+    - model_config.dtype=bfloat16
+    - 'rollout_model_config={model_source: huggingface, model_id: Qwen/Explicit}'
+""",
+    )
+    rich_hp = resolve_config.initialize(
+        [f"override_config_file={rich_recipe.full_path}"]
+    )
+    flow_view = resolve_config.pool_view(rich_hp, "flow_and_mesh")
+    self.assertEqual(
+        flow_view.config["rollout_model_config"]["model_source"], "huggingface"
+    )
+    self.assertEqual(
+        flow_view.config["rollout_model_config"]["model_id"], "shared_run-model"
+    )
+    self.assertEqual(flow_view.config["vllm_config"]["engine_kwargs"], {})
+    self.assertEqual(
+        flow_view.config["rollout_model_config"]["mesh"],
+        {"shape": "(1,4)", "axis_names": "('fsdp','tp')"},
+    )
+    self.assertEqual(
+        flow_view.config["rollout_model_config"]["kwargs"]["pool_opt"], 2
+    )
+    self.assertEqual(
+        flow_view.config["rollout_model_config"]["kwargs"]["role_opt"], 3
+    )
+
+    flow_vllm = resolve_config.pool_view(rich_hp, "flow_vllm_kwargs")
+    self.assertEqual(
+        flow_vllm.config["vllm_config"]["engine_kwargs"],
+        {
+            "additional_config": {
+                "maxtext_config": {
+                    "load_parameters_path": "/ckpt/judge/0/items"
+                }
+            }
+        },
+    )
+
+    blocked_mesh = resolve_config.pool_view(rich_hp, "mesh_blocked_by_rollout")
+    self.assertEqual(
+        blocked_mesh.config["rollout_model_config"]["mesh"],
+        {"shape": "(1,2)", "axis_names": "('tp','dp')"},
+    )
+
+    blocked_kwargs = resolve_config.pool_view(
+        rich_hp, "assigned_kwargs_blocked"
+    )
+    self.assertNotIn(
+        "pool_opt", blocked_kwargs.config["rollout_model_config"]["kwargs"]
+    )
+
+    blocked_section = resolve_config.pool_view(
+        rich_hp, "assigned_section_blocked"
+    )
+    self.assertEqual(
+        blocked_section.config["rollout_model_config"]["model_id"],
+        "Qwen/Explicit",
+    )
+    self.assertEqual(
+        blocked_section.config["rollout_model_config"]["dtype"],
+        "bfloat16",
+    )
+
+    # Pool overrides cannot re-enable eval checkpoint loading.
+    for run_mode in ("train", "eval"):
+      with self.subTest(run_mode=run_mode):
+        if run_mode == "eval":
+          root_eval = (
+              "eval_config:\n"
+              "  checkpoint_dir: /runs/1/checkpoints\n"
+              "  checkpoint_step: 20\n"
+          )
+          pool_model = ""
+        else:
+          root_eval = ""
+          pool_model = (
+              "    - model_config.model_source=huggingface\n"
+              "    - model_config.model_name=Qwen3-1.7B\n"
+              "    - model_config.model_id=Qwen/Qwen3-1.7B\n"
+          )
+        bad_eval = self.create_tempfile(
+            f"bad_pool_eval_{run_mode}.yaml",
+            content=f"""
+run_mode: {run_mode}
+cluster_config:
+  target: k8s
+  k8s:
+    rollout:
+      jobset_yaml: jobset.mcjax.yaml
+model_config:
+  model_source: maxtext
+  model_path: /ckpt/qwen3-1.7b/0/items
+  kwargs:
+    maxtext_model_name: qwen3-1.7b
+weight_sync_config:
+  mode: raiden
+{root_eval}rollout_pools:
+  judge:
+{pool_model}    - eval_config.checkpoint_dir=/runs/1/checkpoints
+    - eval_config.checkpoint_step=20
+""",
+        )
+        with self.assertRaisesRegex(
+            ValueError, "must not set eval_config.checkpoint_dir"
+        ):
+          resolve_config.initialize(
+              [f"override_config_file={bad_eval.full_path}"]
+          )
+
+    # Per-pool placement controls local rollout_devices requirements.
+    coloc_root_disagg_pool = self.create_tempfile(
+        "coloc_root_disagg_pool.yaml",
+        content="""
+cluster_config:
+  target: local
+  local:
+    trainer_devices: "0,1"
+execution_targets:
+  placement: colocated
+rollout_pools:
+  judge:
+    - execution_targets.placement=disaggregated
+""",
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"cluster_config\.local\.rollout_devices"
+    ):
+      resolve_config.initialize(
+          [f"override_config_file={coloc_root_disagg_pool.full_path}"]
+      )
+
+    disagg_root_coloc_pool = self.create_tempfile(
+        "disagg_root_coloc_pool.yaml",
+        content="""
+cluster_config:
+  target: local
+  local:
+    auto_detect_devices: true
+    rollout_devices: "2,3"
+execution_targets:
+  placement: disaggregated
+rollout_pools:
+  judge:
+    - execution_targets.placement=colocated
+""",
+    )
+    disagg_hp = resolve_config.initialize(
+        [f"override_config_file={disagg_root_coloc_pool.full_path}"]
+    )
+    self.assertEqual(
+        resolve_config.pool_view(disagg_hp, "judge").config["cluster_config"][
+            "local"
+        ]["rollout_devices"],
+        "",
+    )
+
 
 # The minimal enabled OPD run: a teacher and Raiden weight sync.
 _OPD = (

@@ -228,6 +228,7 @@
           "env_config": {},
           "env_name": "gsm8kenv",
           "max_concurrency": 256,
+          "pool_name": null,
           "sampler": "<tunix.rl.rollout.inprocess_vllm_sampler.InprocessVllmSampler()>",
           "tokenizer": "<tunix.generate.tokenizer_adapter.TokenizerAdapter()>",
           "worker_id": "rollout-0"

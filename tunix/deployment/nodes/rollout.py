@@ -874,7 +874,11 @@ _SAMPLER_BUILDERS: Mapping[str, SamplerBuilder] = {
 
 
 def _create_rollout_worker(
-    hp: resolve_config.DistHyperParameters, worker_id: str, tokenizer: Tokenizer
+    hp: resolve_config.DistHyperParameters,
+    worker_id: str,
+    tokenizer: Tokenizer,
+    *,
+    pool_name: str | None = None,
 ) -> rollout_worker.RolloutWorker:
   """Builds the `RolloutConfig` and sampler, and wraps them in a worker."""
   from tunix.generate import (  # pylint: disable=g-import-not-at-top
@@ -898,6 +902,7 @@ def _create_rollout_worker(
       max_concurrency=int(
           hp.config_mapping("agentic_grpo_config")["max_concurrency"]
       ),
+      pool_name=pool_name,
   )
 
 
@@ -918,11 +923,23 @@ def main(
       force=True,
   )
 
-  hp = resolve_config.initialize(argv)
+  root_hp = resolve_config.initialize(argv)
+  pool_name = os.environ.get(node_utils.POOL_NAME_ENV, "").strip() or None
+  hp = (
+      root_hp
+      if pool_name is None
+      else resolve_config.pool_view(root_hp, pool_name)
+  )
   resolve_config.validate_task(hp)
+  local_worker_id = (
+      LOCAL_WORKER_ID if pool_name is None else f"rollout-{pool_name}-0"
+  )
+
   node_utils.apply_library_env(hp, "rollout")
   _validate_rollout_config(hp)
-  worker_id = node_utils.worker_id(hp, "rollout", LOCAL_WORKER_ID)
+  worker_id = node_utils.worker_id(
+      hp, "rollout", local_worker_id, pool_name=pool_name
+  )
   port = node_utils.service_port(hp, "rollout")
   # Before the slow startup below (registry import, JAX cache restore, JAX
   # initialization), so a malformed port or OpenTelemetry setting fails fast.
@@ -955,7 +972,14 @@ def main(
     os.environ.setdefault("NEW_MODEL_DESIGN", "1")
   # Logged after the defaults above, so the record holds the effective env, and
   # before the JAX initialization, which can block on the other processes.
-  config_sha256 = node_utils.log_resolved_config(hp, "rollout")
+  # Log the pool's effective config `hp`, while fingerprinting `root_hp` so
+  # auxiliary rollout pools match the orchestrator's shared config_sha256.
+  if pool_name is not None:
+    config_sha256 = node_utils.log_resolved_config(
+        hp, "rollout", fingerprint_hp=root_hp
+    )
+  else:
+    config_sha256 = node_utils.log_resolved_config(hp, "rollout")
 
   sampler_type = str(hp.config["rollout_engine"])
   # On JAX, vLLM samplers (`inprocess_vllm`, `vllm`) initialize the JAX/Ray
@@ -971,7 +995,9 @@ def main(
 
   async def grpc_server_main() -> None:
     logging.info("Creating rollout worker service...")
-    worker_service = _create_rollout_worker(hp, worker_id, tokenizer)
+    worker_service = _create_rollout_worker(
+        hp, worker_id, tokenizer, pool_name=pool_name
+    )
 
     async def _drain() -> None:
       # Cancel in-flight trajectory collections, then shut down the engine. The
@@ -982,6 +1008,15 @@ def main(
       finally:
         await worker_service.sampler.stop()
 
+    extra_metadata: dict[str, object] = {
+        "trajectory_store_config": (
+            worker_service.trajectory_store.to_config()
+            if worker_service.trajectory_store is not None
+            else None
+        ),
+    }
+    if pool_name is not None:
+      extra_metadata["roles"] = sorted(worker_service.info().roles)
     await node_utils.serve_worker(
         worker_service,
         process_context=process_context,
@@ -989,13 +1024,7 @@ def main(
         worker_id_str=worker_id,
         port=port,
         config_sha256=config_sha256,
-        extra_metadata={
-            "trajectory_store_config": (
-                worker_service.trajectory_store.to_config()
-                if worker_service.trajectory_store is not None
-                else None
-            ),
-        },
+        extra_metadata=extra_metadata,
         drain_fn=_drain,
     )
 
