@@ -367,9 +367,10 @@ def deep_copy(model: _ModelT) -> _ModelT:
   """Returns a deep copy of `model`, copying plain lists and dicts faster.
 
   The copy matches `copy.deepcopy(model)` in types, values, and the sharing of
-  nested objects, so for models without extra or private attributes, such as
-  all models in this module, it also matches `model.model_copy(deep=True)`.
-  See `_deep_copy_into_memo` for how the copy is made faster.
+  nested objects, so for models without extra attributes or mutable private
+  attributes, such as all models in this module, it also matches
+  `model.model_copy(deep=True)`. See `_deep_copy_into_memo` for how the copy is
+  made faster.
 
   Args:
     model: The model to copy.
@@ -1673,8 +1674,9 @@ class TrajectoryMetadata(pydantic.BaseModel):
         before validation.
       strict: Whether to raise on validation or step-sequence errors. When
         False, skips corrupt items, retains the longest contiguous step prefix
-        starting from `trajectory_cls.STEP_ID_START`, and resets `status` and
-        `total_reward` to `None` when incomplete.
+        starting from `trajectory_cls.STEP_ID_START`, and, when incomplete,
+        resets `status` and `total_reward` to `None` and sets
+        `Trajectory.is_incomplete`.
       is_incomplete: Whether any step was already skipped as corrupted before
         calling this method.
 
@@ -1782,7 +1784,7 @@ class TrajectoryMetadata(pydantic.BaseModel):
       num_input_steps: int,
       is_incomplete: bool,
   ) -> None:
-    """Clears completion fields on `trajectory` when steps are incomplete."""
+    """Clears completion fields and marks `trajectory` if it is incomplete."""
     num_valid_steps = len(trajectory.steps)
     expected_total = (
         self.final_metrics.total_steps
@@ -1796,6 +1798,7 @@ class TrajectoryMetadata(pydantic.BaseModel):
     if is_incomplete or num_valid_steps < num_input_steps or tail_mismatch:
       trajectory.status = None
       trajectory.total_reward = None
+      trajectory._is_incomplete = True  # pylint: disable=protected-access
 
   @classmethod
   def _get_or_create_paired_trajectory_cls(cls) -> type[Trajectory[Any]]:
@@ -1854,8 +1857,9 @@ class TrajectoryMetadata(pydantic.BaseModel):
       subagent_trajectories: Sequence of subagent trajectory instances, or None.
       strict: Whether to enforce strict sequential step IDs and raise on step
         validation errors. When False, skips corrupted steps, retains the
-        longest contiguous prefix starting from `STEP_ID_START`, and resets
-        `status` and `total_reward` to `None` when incomplete.
+        longest contiguous prefix starting from `STEP_ID_START`, and, when
+        incomplete, resets `status` and `total_reward` to `None` and sets
+        `Trajectory.is_incomplete`.
       is_incomplete: Whether any step was already skipped as corrupted before
         calling this method.
 
@@ -1890,6 +1894,24 @@ class Trajectory(TrajectoryMetadata, Generic[StepT]):
       default=None,
       description="Array of embedded subagent trajectories.",
   )
+  _is_incomplete: bool = pydantic.PrivateAttr(default=False)
+
+  @property
+  def is_incomplete(self) -> bool:
+    """Whether steps were missing or unreadable in tolerant construction.
+
+    Set by `create_trajectory(..., strict=False)` in three cases: a step was
+    skipped or the steps were clipped at a gap; the caller passed
+    `is_incomplete=True` for a step it could not read; or a `COMPLETED` or
+    `SUCCEEDED` trajectory has fewer steps than `final_metrics.total_steps`, or
+    no step when that total is unset. The same cases reset `status` and
+    `total_reward`.
+
+    The flag describes the steps of this trajectory, not those of its subagent
+    trajectories. It is not serialized, and a trajectory rebuilt from this one,
+    for instance by `from_atif_trajectory`, does not carry it. Copies do.
+    """
+    return self._is_incomplete
 
   @pydantic.field_validator("steps")
   @classmethod
@@ -2322,8 +2344,9 @@ class TunixTrajectoryMetadata(TrajectoryMetadata):
         or 1-indexed ATIF trajectories (rehydrated recursively), or None.
       strict: Whether to enforce sequential step IDs and raise on step or
         subagent rehydration errors. When False, skips corrupted items, retains
-        the longest contiguous prefix from `STEP_ID_START`, and resets `status`
-        and `total_reward` to `None` when incomplete.
+        the longest contiguous prefix from `STEP_ID_START`, and, when
+        incomplete, resets `status` and `total_reward` to `None` and sets
+        `Trajectory.is_incomplete`.
       is_incomplete: Whether any step was already skipped as corrupted before
         calling this method.
 

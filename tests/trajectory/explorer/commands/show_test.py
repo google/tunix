@@ -20,6 +20,7 @@ import io
 import json
 import textwrap
 from typing import Any, ClassVar
+from unittest import mock
 
 from absl.testing import absltest
 from tunix.trajectory import trajectory as trajectory_lib
@@ -43,6 +44,15 @@ def _trajectory_id(trajectory: trajectory_lib.Trajectory[Any]) -> str:
   return trajectory.trajectory_id
 
 
+def _parse_standard_json(text: str) -> Any:
+  """Parses `text` as standard JSON, which has no `NaN` and no `Infinity`."""
+
+  def reject(constant: str) -> None:
+    raise ValueError(f"{constant} is not standard JSON")
+
+  return json.loads(text, parse_constant=reject)
+
+
 class ShowTest(absltest.TestCase):
 
   def setUp(self) -> None:
@@ -50,6 +60,27 @@ class ShowTest(absltest.TestCase):
     self.mem_store = testing.create_store(
         trajectories=[_NO_OUTCOME_TRAJECTORY, _TOOL_CALLING_TRAJECTORY]
     )
+
+  def _show_step(self, max_chars: int = 200, **update: Any) -> str:
+    """Returns what `show` prints for a trajectory of one step.
+
+    Args:
+      max_chars: The `--max_chars` value.
+      **update: The fields to set on the step, an agent step that says "Hello
+        world".
+    """
+    step = trajectory_testing.STEP_1_1.model_copy(update=update)
+    trajectory = trajectory_testing.TRAJECTORY_1.model_copy(
+        update={"steps": [step]}
+    )
+    cmd = show.ShowCommand(
+        trajectory_id=[_trajectory_id(trajectory)], max_chars=max_chars
+    )
+    exit_code, out = testing.execute_command(
+        cmd, testing.create_store(trajectories=[trajectory])
+    )
+    self.assertEqual(exit_code, 0)
+    return out
 
   def test_unknown_trajectory_exits_1_with_message_on_stderr(self) -> None:
     cmd = show.ShowCommand(trajectory_id=["nope"])
@@ -139,6 +170,77 @@ class ShowTest(absltest.TestCase):
     self.assertIn(
         'tool call[call_1]: search({"cursor": "abc", "limit": 3, "query": "tunix"})',
         out,
+    )
+
+  def test_tool_call_arguments_keep_the_whitespace_of_their_values(
+      self,
+  ) -> None:
+    out = self._show_step(
+        tool_calls=[
+            trajectory_lib.ToolCall(
+                tool_call_id="call_1",
+                function_name="run",
+                arguments={"code": "def f(x):\n    if x:\n        return 1"},
+            )
+        ]
+    )
+    self.assertIn(
+        r'tool call[call_1]: run({"code": "def f(x):\n    if x:\n        return'
+        r' 1"})',
+        out,
+    )
+
+  def test_tool_call_arguments_show_non_ascii_text_as_it_is(self) -> None:
+    out = self._show_step(
+        tool_calls=[
+            trajectory_lib.ToolCall(
+                tool_call_id="call_1",
+                function_name="search",
+                arguments={"query": "中文搜索 café"},
+            )
+        ]
+    )
+    self.assertIn('tool call[call_1]: search({"query": "中文搜索 café"})', out)
+
+  def test_max_chars_cuts_tool_call_arguments(self) -> None:
+    out = self._show_step(
+        max_chars=12,
+        tool_calls=[
+            trajectory_lib.ToolCall(
+                tool_call_id="call_1",
+                function_name="search",
+                arguments={"query": "tunix"},
+            )
+        ],
+    )
+    self.assertIn('tool call[call_1]: search({"query": "…)', out)
+
+  def test_texts_are_collapsed_onto_one_line_by_default(self) -> None:
+    out = self._show_step(message="a\n  b\t c")
+    self.assertIn("\n  message: a b c\n", out)
+
+  def test_max_chars_zero_shows_texts_in_full(self) -> None:
+    out = self._show_step(
+        max_chars=0,
+        message="def f(x):\n    return 1\n",
+        reasoning_content="One line  with two spaces",
+        observation=trajectory_lib.Observation(
+            results=[trajectory_lib.ObservationResult(content="a.py\n  b.py")]
+        ),
+    )
+    # A text of several lines starts below its label, and keeps its layout.
+    self.assertEndsWith(
+        out,
+        textwrap.dedent("""\
+            [1] agent
+              message:
+                def f(x):
+                    return 1
+              reasoning: One line  with two spaces
+              observation:
+                a.py
+                  b.py
+        """),
     )
 
   def test_observations_are_labeled_with_their_source_call_id(self) -> None:
@@ -345,6 +447,28 @@ class ShowTest(absltest.TestCase):
     self.assertEqual(data["stats"]["tool_call_names"], ["search"])
     self.assertEqual(data["stats"]["tokens"]["total"], 150)
 
+  def test_json_output_has_null_for_non_finite_floats(self) -> None:
+    # A NaN total reward, and an infinite reward on the last step.
+    last_step = _SUCCEEDED_TRAJECTORY.steps[-1].model_copy(
+        update={"reward": float("inf")}
+    )
+    trajectory = _SUCCEEDED_TRAJECTORY.model_copy(
+        update={
+            "total_reward": float("nan"),
+            "steps": [*_SUCCEEDED_TRAJECTORY.steps[:-1], last_step],
+        }
+    )
+    mem_store = testing.create_store(trajectories=[trajectory])
+    cmd = show.ShowCommand(trajectory_id=[_trajectory_id(trajectory)])
+
+    exit_code, out = testing.execute_command(cmd, mem_store, output_json=True)
+
+    self.assertEqual(exit_code, 0)
+    data = _parse_standard_json(out)
+    self.assertIsNone(data["trajectory"]["total_reward"])
+    self.assertIsNone(data["trajectory"]["steps"][-1]["reward"])
+    self.assertIsNone(data["stats"]["total_reward"])
+
   def test_multiple_trajectories_human_output_separated_by_delimiter(
       self,
   ) -> None:
@@ -422,6 +546,46 @@ class ShowTest(absltest.TestCase):
     self.assertEqual(exit_code, 1)
     self.assertEmpty(out)
     self.assertIn("trajectory not found: missing_traj", stderr.getvalue())
+
+  def test_every_unknown_trajectory_is_named(self) -> None:
+    cmd = show.ShowCommand(
+        trajectory_id=["nope", _trajectory_id(_NO_OUTCOME_TRAJECTORY), "gone"]
+    )
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      exit_code, out = testing.execute_command(cmd, self.mem_store)
+    self.assertEqual(exit_code, 1)
+    self.assertEmpty(out)
+    self.assertEqual(
+        stderr.getvalue(),
+        "trajectory-explore: error: trajectory not found: nope, gone\n",
+    )
+
+  def test_a_trajectory_with_a_step_gap_is_shown_up_to_the_gap(self) -> None:
+    # The store holds steps 1 and 3 of the trajectory.
+    mem_store = testing.create_store(
+        trajectories=[testing.drop_step(_TOOL_CALLING_TRAJECTORY, 2)]
+    )
+    cmd = show.ShowCommand(
+        trajectory_id=[_trajectory_id(_TOOL_CALLING_TRAJECTORY)]
+    )
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      exit_code, out = testing.execute_command(cmd, mem_store)
+
+    self.assertEqual(exit_code, 0)
+    # It is left with its first step, and without its status and reward.
+    self.assertIn(
+        "Status: -\nReward: -\nSteps: 1 (agent 0, user 1, system 0, other 0)\n",
+        out,
+    )
+    self.assertIn("\n[1] user\n", out)
+    self.assertNotIn("\n[3] user\n", out)
+    self.assertEqual(
+        stderr.getvalue(),
+        "trajectory-explore: warning: 1 trajectory incomplete in the store,"
+        " read only in part: t_atif\n",
+    )
 
   def test_empty_trajectory_id_list_exits_2(self) -> None:
     for raw_ids in ([], ["", ","]):
@@ -677,23 +841,64 @@ class ShowGroupTest(absltest.TestCase):
 
     self.assertEqual([p["group"] for p in json.loads(json_out)], [{}, {}])
 
+  def test_a_group_member_with_a_step_gap_is_read_up_to_the_gap(self) -> None:
+    # The store holds steps 0 and 2 of `traj_p1_g1`, which is not shown.
+    self.reader = testing.TrackingReader(
+        testing.create_store(
+            trajectories=[
+                _PROMPT_GROUP[0],
+                testing.drop_step(_PROMPT_GROUP[1], 1),
+                *_PROMPT_GROUP[2:],
+            ]
+        )
+    )
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      out = self._show("traj_p1_g0")
 
-class TruncateToLineTest(absltest.TestCase):
+    # Without its agent step, the rollout is no longer valid.
+    self.assertIn(", valid 6/8)\n", out)
+    self.assertEqual(
+        stderr.getvalue(),
+        "trajectory-explore: warning: 1 trajectory incomplete in the store,"
+        " read only in part: traj_p1_g1\n",
+    )
 
-  def test_collapses_whitespace(self) -> None:
-    self.assertEqual(show._truncate_to_line("a\n  b\t c", 10), "a b c")
+  def test_a_group_member_that_left_the_store_is_left_out(self) -> None:
+    # The listing still names `traj_p1_g8`, which can no longer be loaded.
+    listing = self.reader.get_trajectories_metadata()
+    listing["traj_p1_g8"] = listing["traj_p1_g7"].model_copy(
+        update={"trajectory_id": "traj_p1_g8"}
+    )
+    stderr = io.StringIO()
+    with (
+        mock.patch.object(
+            self.reader, "get_trajectories_metadata", return_value=listing
+        ),
+        contextlib.redirect_stderr(stderr),
+    ):
+      out = self._show("traj_p1_g0")
+
+    self.assertIn(f"prompt group {_PROMPT_GROUP_STATS})\n", out)
+    self.assertEmpty(stderr.getvalue())
+
+
+class CutTest(absltest.TestCase):
+
+  def test_keeps_whitespace(self) -> None:
+    self.assertEqual(show._cut("a\n  b\t c", 10), "a\n  b\t c")
 
   def test_cuts_with_ellipsis(self) -> None:
-    self.assertEqual(show._truncate_to_line("abcdef", 4), "abc…")
-    self.assertEqual(show._truncate_to_line("abcd", 4), "abcd")
+    self.assertEqual(show._cut("abcdef", 4), "abc…")
+    self.assertEqual(show._cut("abcd", 4), "abcd")
 
   def test_zero_keeps_everything(self) -> None:
-    self.assertEqual(show._truncate_to_line("a" * 500, 0), "a" * 500)
+    self.assertEqual(show._cut("a" * 500, 0), "a" * 500)
 
   def test_negative_keeps_everything(self) -> None:
     # A negative limit must not fall through to Python's negative slicing.
-    self.assertEqual(show._truncate_to_line("abcdef", -1), "abcdef")
-    self.assertEqual(show._truncate_to_line("a" * 500, -3), "a" * 500)
+    self.assertEqual(show._cut("abcdef", -1), "abcdef")
+    self.assertEqual(show._cut("a" * 500, -3), "a" * 500)
 
 
 if __name__ == "__main__":
