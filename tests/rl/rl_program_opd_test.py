@@ -146,6 +146,7 @@ class OPDProgramTest(_ProgramTestCase):
     program.engine = mock.create_autospec(
         rl_engine_interface.AbstractRLEngine, instance=True
     )
+    program.engine.active_rollout_workers = 1
     for item in group:
       await program.raw_q.put(item)
     await program.raw_q.close()
@@ -238,6 +239,7 @@ class OPDProgramTest(_ProgramTestCase):
     program.engine = mock.create_autospec(
         rl_engine_interface.AbstractRLEngine, instance=True
     )
+    program.engine.active_rollout_workers = 1
     for item in [*_group(prompt_id="p0"), *_group(prompt_id="p1")]:
       await program.raw_q.put(item)
     await program.raw_q.close()
@@ -288,6 +290,7 @@ class OPDProgramTest(_ProgramTestCase):
     program.engine = mock.create_autospec(
         rl_engine_interface.AbstractRLEngine, instance=True
     )
+    program.engine.active_rollout_workers = 1
     for item in [*_group(prompt_id="p0"), *_group(prompt_id="p1")]:
       await program.raw_q.put(item)
     await program.raw_q.close()
@@ -594,6 +597,7 @@ class _CpuEngine:
     self.before_updates = []
     self.after_updates = []
     self.restored_checkpoint_metadata = None
+    self.active_rollout_workers = 1
 
   async def resume_from_checkpoint(self, **kwargs):
     del kwargs

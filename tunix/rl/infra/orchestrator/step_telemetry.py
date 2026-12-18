@@ -217,6 +217,17 @@ def _env_time_s(traj: Mapping[str, Any]) -> float | None:
   )
 
 
+def _completion_tokens(traj: Mapping[str, Any]) -> int | None:
+  """Returns generated completion tokens from `traj`, or None when absent."""
+  turn_lengths = traj.get("assistant_turn_lengths")
+  if turn_lengths is not None:
+    return int(sum(turn_lengths))
+  masks = traj.get("conversation_masks")
+  if masks is not None:
+    return int(np.count_nonzero(masks))
+  return None
+
+
 def _num_turns(traj: Mapping[str, Any]) -> int | None:
   """Counts the assistant turns in a Token-mode rollout's message list.
 
@@ -253,6 +264,9 @@ class RolloutFacts:
     task_name: Semantic task name from lineage, or `""` when unset.
     env_time_s: Total environment interaction wall time (`reset` + `step` +
       `close`) in seconds, or None without `env_time`.
+    completion_tokens: Total sampled assistant/completion tokens, summed from
+      `assistant_turn_lengths` when present or counted from non-zero
+      `conversation_masks` otherwise; None when neither is present.
   """
 
   traj_id: str
@@ -263,6 +277,7 @@ class RolloutFacts:
   prompt_id: Hashable | None = None
   task_name: str = ""
   env_time_s: float | None = None
+  completion_tokens: int | None = None
 
   @classmethod
   def of(cls, item: datatypes.TrajectoryItem) -> "RolloutFacts":
@@ -298,6 +313,7 @@ class RolloutFacts:
         window=_rollout_window(item),
         task_name=task_name,
         env_time_s=_env_time_s(traj),
+        completion_tokens=_completion_tokens(traj),
     )
 
 
@@ -508,3 +524,202 @@ def slowest_rollouts_summary(
     fields.append(f"worker={window.worker_id}")
     described.append(" ".join(fields))
   return f"slowest {len(described)} of {len(timed)}: " + " | ".join(described)
+
+
+@dataclasses.dataclass
+class RolloutWorkTotals:
+  """Lightweight scalar totals of rollout work for utilization & throughput.
+
+  Accumulates completion tokens, worker execution time, environment time, and
+  distinct worker IDs as scalars so dropped zero-variance groups are counted
+  without retaining `TrajectoryItem`s in host RAM.
+
+  Attributes:
+    completion_tokens: Total assistant/completion tokens generated.
+    execution_sec: Sum of worker-side episode execution durations in seconds.
+    env_time_sec: Sum of environment (`reset` + `step` + `close`) wall times in
+      seconds.
+    worker_ids: Distinct rollout `worker_id`s observed in lineage.
+  """
+
+  completion_tokens: int = 0
+  execution_sec: float = 0.0
+  env_time_sec: float = 0.0
+  worker_ids: set[str] = dataclasses.field(default_factory=set)
+
+  def _record(
+      self,
+      completion_tokens: int | None,
+      env_time_s: float | None,
+      window: RolloutWindow | None,
+  ) -> None:
+    """Adds one trajectory's tokens, env time, and lineage window."""
+    if completion_tokens is not None and completion_tokens > 0:
+      self.completion_tokens += completion_tokens
+    if env_time_s is not None and env_time_s > 0.0:
+      self.env_time_sec += env_time_s
+    if window is None:
+      return
+    self.worker_ids.add(window.worker_id)
+    if window.execution_time_s is not None and window.execution_time_s > 0.0:
+      self.execution_sec += window.execution_time_s
+
+  def add_items(self, items: Sequence[datatypes.TrajectoryItem]) -> None:
+    """Accumulates work totals from raw or scored `TrajectoryItem`s."""
+    for item in items:
+      traj = item.traj
+      tokens = _completion_tokens(traj) if isinstance(traj, Mapping) else None
+      env_s = _env_time_s(traj) if isinstance(traj, Mapping) else None
+      self._record(tokens, env_s, _rollout_window(item))
+
+  def add_facts(self, facts: Sequence[RolloutFacts]) -> None:
+    """Accumulates work totals from already-parsed `RolloutFacts`."""
+    for fact in facts:
+      self._record(fact.completion_tokens, fact.env_time_s, fact.window)
+
+  def add_totals(self, other: "RolloutWorkTotals") -> None:
+    """Merges another `RolloutWorkTotals` into this instance."""
+    self.completion_tokens += other.completion_tokens
+    self.execution_sec += other.execution_sec
+    self.env_time_sec += other.env_time_sec
+    self.worker_ids.update(other.worker_ids)
+
+
+def trainer_utilization_metrics(
+    *,
+    step_time_sec: float,
+    trainer_data_wait_time: float | None = None,
+    weight_sync_time: float = 0.0,
+    valid_tokens: float | None = None,
+    padding_ratio: float | None = None,
+) -> dict[str, float]:
+  """Computes trainer utilization and throughput metrics for one step.
+
+  Args:
+    step_time_sec: Wall-clock duration of the training step in seconds.
+    trainer_data_wait_time: Total seconds the trainer waited for data in the
+      step (`perf/trainer_data_wait_time`), or None when waits were not
+      reported.
+    weight_sync_time: Seconds spent in weight sync during the step.
+    valid_tokens: Total non-padding tokens processed by the trainer in the step,
+      or None when padding stats were not reported.
+    padding_ratio: Token-weighted padding fraction in `[0.0, 1.0]`, or None when
+      padding stats were not reported.
+
+  Returns:
+    Fully-qualified `efficiency/trainer/*` and `perf/trainer/*` metrics:
+      * `efficiency/trainer/busy_time_sec`: `max(0, step_time - wait - sync)`.
+      * `efficiency/trainer/utilization`: `busy_time / step_time` in `[0, 1]`.
+      * `efficiency/trainer/idle_frac`: `wait / step_time` in `[0, 1]`.
+      * `efficiency/trainer/effective_utilization`: `utilization * (1 - pad)`.
+      * `perf/trainer/throughput_tokens_per_sec`: `valid_tokens / step_time`.
+      * `perf/trainer/busy_tokens_per_sec`: `valid_tokens / busy_time`.
+    Empty when `step_time_sec <= 0`.
+  """
+  if step_time_sec <= 0.0:
+    return {}
+  metrics: dict[str, float] = {}
+  if valid_tokens is not None:
+    metrics["perf/trainer/throughput_tokens_per_sec"] = (
+        valid_tokens / step_time_sec
+    )
+  if trainer_data_wait_time is None:
+    return metrics
+  busy_time_sec = max(
+      0.0, step_time_sec - trainer_data_wait_time - weight_sync_time
+  )
+  utilization = min(1.0, max(0.0, busy_time_sec / step_time_sec))
+  metrics["efficiency/trainer/busy_time_sec"] = busy_time_sec
+  metrics["efficiency/trainer/utilization"] = utilization
+  metrics["efficiency/trainer/idle_frac"] = min(
+      1.0, max(0.0, trainer_data_wait_time / step_time_sec)
+  )
+  if padding_ratio is not None:
+    metrics["efficiency/trainer/effective_utilization"] = utilization * (
+        1.0 - padding_ratio
+    )
+  if valid_tokens is not None and busy_time_sec > 0.0:
+    metrics["perf/trainer/busy_tokens_per_sec"] = valid_tokens / busy_time_sec
+  return metrics
+
+
+def rollout_utilization_metrics(
+    *,
+    facts: Sequence[RolloutFacts],
+    step_time_sec: float,
+    num_rollouts: int,
+    filtered_trajectories_count: int,
+    filtered_groups: Sequence[Sequence[datatypes.TrajectoryItem]] = (),
+    tied_dropped_totals: RolloutWorkTotals | None = None,
+    active_rollout_replicas: int | None = None,
+    fallback_kept_completion_tokens: int = 0,
+) -> dict[str, float]:
+  """Computes rollout utilization and throughput metrics for one step.
+
+  Includes work from kept rollouts (`facts`), version/queue-filtered groups
+  (`filtered_groups`), and tied-reward dropped groups (`tied_dropped_totals`).
+
+  Args:
+    facts: Parsed `RolloutFacts` for the step's kept rollouts.
+    step_time_sec: Wall-clock duration of the training step in seconds.
+    num_rollouts: Number of kept trajectories consumed by the step.
+    filtered_trajectories_count: Total filtered + tied-dropped trajectories.
+    filtered_groups: Groups filtered by the raw queue during the step.
+    tied_dropped_totals: Scalar work totals for zero-variance groups dropped
+      during the step.
+    active_rollout_replicas: Active rollout worker count reported by the engine;
+      falls back to distinct lineage `worker_id` count when None or `<= 0`.
+    fallback_kept_completion_tokens: Total kept completion tokens to use when no
+      kept `RolloutFacts` carried `assistant_turn_lengths` or
+      `conversation_masks`.
+
+  Returns:
+    Fully-qualified `perf/rollout/*` and `efficiency/rollout/*` metrics:
+      * `perf/rollout/gen_tokens_per_sec`
+      * `perf/rollout/gen_tokens_per_sec_per_replica`
+      * `efficiency/rollout/kept_trajectory_frac`
+      * `efficiency/rollout/env_time_frac`
+      * `efficiency/rollout/avg_active_episodes_per_replica`
+  """
+  totals = RolloutWorkTotals()
+  totals.add_facts(facts)
+  if (
+      all(fact.completion_tokens is None for fact in facts)
+      and fallback_kept_completion_tokens > 0
+  ):
+    totals.completion_tokens += fallback_kept_completion_tokens
+  for group in filtered_groups:
+    totals.add_items(group)
+  if tied_dropped_totals is not None:
+    totals.add_totals(tied_dropped_totals)
+
+  replicas = (
+      active_rollout_replicas
+      if active_rollout_replicas is not None and active_rollout_replicas > 0
+      else len(totals.worker_ids)
+  )
+
+  metrics: dict[str, float] = {}
+  total_trajectories = num_rollouts + filtered_trajectories_count
+  if total_trajectories > 0:
+    metrics["efficiency/rollout/kept_trajectory_frac"] = (
+        num_rollouts / total_trajectories
+    )
+  if totals.env_time_sec > 0.0 and totals.execution_sec > 0.0:
+    metrics["efficiency/rollout/env_time_frac"] = (
+        totals.env_time_sec / totals.execution_sec
+    )
+  if step_time_sec <= 0.0:
+    return metrics
+  if totals.completion_tokens > 0:
+    gen_tps = totals.completion_tokens / step_time_sec
+    metrics["perf/rollout/gen_tokens_per_sec"] = gen_tps
+    if replicas > 0:
+      metrics["perf/rollout/gen_tokens_per_sec_per_replica"] = (
+          gen_tps / replicas
+      )
+  if replicas > 0 and totals.execution_sec > 0.0:
+    metrics["efficiency/rollout/avg_active_episodes_per_replica"] = (
+        totals.execution_sec / (step_time_sec * replicas)
+    )
+  return metrics

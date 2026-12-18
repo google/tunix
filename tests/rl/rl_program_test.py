@@ -32,6 +32,7 @@ from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
+from tunix.rl import rl_program
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
@@ -51,12 +52,11 @@ from tunix.rl.infra.orchestrator import step_telemetry
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import inference_worker as exp_inference_worker
 from tunix.rl.infra.worker import remote_execution
-from tunix.rl import rl_program
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.sft import utils as sft_utils
+from tunix.tests import test_common
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing
-from tunix.tests import test_common
 from tunix.trajectory import in_memory_store
 
 
@@ -295,6 +295,7 @@ class RLProgramTest(parameterized.TestCase):
     self.mock_engine = mock.MagicMock(
         spec=distributed_rl_engine.DistributedRLEngine
     )
+    self.mock_engine.active_rollout_workers = 1
     self.mock_engine.dispatch_rollouts = mock.AsyncMock()
     self.mock_engine.train_step = mock.AsyncMock(return_value="step_done")
     self.mock_engine.save_checkpoint = mock.AsyncMock(
@@ -1965,6 +1966,7 @@ class RLProgramTest(parameterized.TestCase):
             return_value=restored_step
         )
         engine.restored_checkpoint_metadata = ckpt_meta
+        engine.active_rollout_workers = 1
         engine.prepare_rollout_policy = mock.AsyncMock(
             return_value=restored_step
         )
@@ -5454,9 +5456,7 @@ class RLProgramTest(parameterized.TestCase):
 
   def test_distributed_engine_train_step_and_get_metrics(self):
     async def _run():
-      metrics_buf = datatypes.MetricsBuffer(
-          id=1, scalar_metrics={"loss": 0.1}
-      )
+      metrics_buf = datatypes.MetricsBuffer(id=1, scalar_metrics={"loss": 0.1})
       mock_worker = mock.MagicMock(spec=remote_execution.ActorHandle)
       mock_worker.asubmit.side_effect = lambda method, *args, **kwargs: {
           "fwd_bwd": "fwd_bwd_done",
@@ -9752,7 +9752,9 @@ class RLProgramTest(parameterized.TestCase):
             if r.log_record.event_name == otel_events.STEP_COMMIT_EVENT_NAME
         ]
         self.assertLen(commits, 1)
-        self.assertEqual(commits[0].attributes["tunix.consumed_policy_version"], 2)
+        self.assertEqual(
+            commits[0].attributes["tunix.consumed_policy_version"], 2
+        )
         self.assertEqual(commits[0].attributes["tunix.policy_version"], 3)
         self.assertEqual(
             commits[0].body["metrics"]["orchestrator/policy_version"], 3.0
@@ -10667,6 +10669,7 @@ class StandardRLProgramRoutedExpertsCleanupTest(absltest.TestCase):
           side_effect=_fake_save_checkpoint
       )
       mock_engine.sync_weights = mock.AsyncMock(side_effect=_fake_sync_weights)
+      mock_engine.active_rollout_workers = 1
       program.engine = mock_engine
       program.trajectory_logger = mock.MagicMock()
 
@@ -10784,6 +10787,7 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
     self.mock_engine.sync_weights.return_value = None
     self.mock_engine.resume_from_checkpoint.return_value = 0
     self.mock_engine.restored_checkpoint_metadata = None
+    self.mock_engine.active_rollout_workers = 1
 
   def _make_scored_item(
       self,
@@ -10947,9 +10951,7 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
 
       self.mock_engine.train_step.side_effect = _train_step
 
-      with mock.patch.object(
-          rl_program.time, "monotonic", return_value=12.25
-      ):
+      with mock.patch.object(rl_program.time, "monotonic", return_value=12.25):
         await program.train_stage()
 
       logged = {
@@ -12228,6 +12230,482 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
       self.assertEqual(dummy.old_topk_logps.shape[-1], 16)
     finally:
       program.close()
+
+
+class EfficiencyMetricsTest(absltest.TestCase):
+  """Covers trainer and rollout utilization & throughput metrics."""
+
+  def _make_item(
+      self,
+      prompt_id: str,
+      group_index: int,
+      *,
+      reward: float,
+      turn_lengths: list[int] | None = None,
+      worker_id: str | None = None,
+      execution_time_s: float | None = None,
+      env_time: dict[str, Any] | None = None,
+      policy_version: int = 0,
+  ) -> datatypes.TrajectoryItem:
+    traj: dict[str, Any] = {
+        "policy_versions": [policy_version],
+        "trajectory_reward": reward,
+        "status": datatypes.TrajectoryStatus.SUCCEEDED,
+        "prompt_tokens": np.array([1, 2], dtype=np.int32),
+        "conversation_tokens": np.array([3, 4, 5], dtype=np.int32),
+        "conversation_masks": np.ones(3, dtype=np.float32),
+        "old_logprobs": np.zeros(3, dtype=np.float32),
+        "conversation_text": [
+            {"role": "user", "content": f"q-{prompt_id}"},
+            {"role": "assistant", "content": f"a-{group_index}"},
+        ],
+    }
+    if turn_lengths is not None:
+      traj["assistant_turn_lengths"] = list(turn_lengths)
+    if env_time is not None:
+      traj["env_time"] = env_time
+    metadata: dict[str, Any] = {
+        "prompt_id": prompt_id,
+        "group_index": group_index,
+        "policy_version": policy_version,
+    }
+    if worker_id is not None:
+      finish_attrs: dict[str, Any] = {"worker_id": worker_id}
+      if execution_time_s is not None:
+        finish_attrs["execution_time_s"] = execution_time_s
+      metadata["lineage"] = lineage.LineageContext(
+          tracking_id=f"traj_{prompt_id}_g{group_index}",
+          events=[
+              lineage.LineageEvent(
+                  component="engine.dispatch",
+                  operation="rollout",
+                  timestamp_s=100.0,
+              ),
+              lineage.LineageEvent(
+                  component="worker.rollout",
+                  operation="generate",
+                  timestamp_s=100.0 + (execution_time_s or 1.0),
+                  attributes=finish_attrs,
+              ),
+          ],
+      )
+    return datatypes.TrajectoryItem(
+        prompt_id=prompt_id,
+        group_index=group_index,
+        traj=traj,
+        metadata=metadata,
+    )
+
+  def _make_program(
+      self,
+      *,
+      drop_zero_variance_groups: bool = False,
+      max_steps: int = 1,
+      dataset: Sequence[Any] = ("p0",),
+      metrics_logging_options: rl_program.MetricsLoggerOptions | None = None,
+  ) -> rl_program.StandardRLProgram:
+    algo_cfg = algorithm_config.GRPOConfig(
+        num_generations=2,
+        beta=0.0,
+        reward_mode="env",
+        use_rollout_logps=True,
+        drop_zero_variance_groups=drop_zero_variance_groups,
+    )
+    batch_cfg = batch_assembly.BatchConfig(
+        mini_batch_size=1,
+        train_micro_batch_size=2,
+        max_prompt_length=4,
+        max_response_length=4,
+        pad_id=0,
+    )
+    assembler = batch_assembly.PaddedBatchAssembler(
+        batch_size=1,
+        num_generations=2,
+        mini_batch_size=1,
+        max_prompt_length=4,
+        max_response_length=4,
+        pad_id=0,
+    )
+    return rl_program.StandardRLProgram(
+        dataset=dataset,
+        max_steps=max_steps,
+        algo_config=algo_cfg,
+        rollout_temperature=1.0,
+        rollout_returns_routed_experts=False,
+        assembler=assembler,
+        batch_config=batch_cfg,
+        sync_weights=False,
+        metrics_logging_options=metrics_logging_options,
+    )
+
+  def test_collect_and_log_step_metrics_emits_prefixed_efficiency_metrics(self):
+    recorded: dict[str, float] = {}
+
+    class _CaptureBackend:
+
+      def log_scalar(self, event, value, **kwargs):
+        del kwargs
+        recorded[event] = float(value)
+
+      def close(self):
+        pass
+
+    options = rl_program.MetricsLoggerOptions(
+        log_dir="/tmp",
+        backend_kwargs={"custom_backend": [_CaptureBackend]},
+    )
+    program = self._make_program(metrics_logging_options=options)
+    self.addCleanup(program.close)
+
+    kept_items = [
+        self._make_item(
+            "p0",
+            0,
+            reward=1.0,
+            turn_lengths=[100, 100],
+            worker_id="w0",
+            execution_time_s=10.0,
+            env_time={
+                "reset_latency": 1.0,
+                "step_latency": [1.0],
+                "close_latency": 0.0,
+            },
+        ),
+        self._make_item(
+            "p0",
+            1,
+            reward=0.0,
+            turn_lengths=[200],
+            worker_id="w1",
+            execution_time_s=10.0,
+            env_time={
+                "reset_latency": 0.5,
+                "step_latency": [1.5],
+                "close_latency": 0.0,
+            },
+        ),
+    ]
+    filtered_groups = [[
+        self._make_item(
+            "p_filt",
+            0,
+            reward=0.0,
+            turn_lengths=[100],
+            worker_id="w1",
+            execution_time_s=5.0,
+            env_time={
+                "reset_latency": 0.5,
+                "step_latency": [0.5],
+                "close_latency": 0.0,
+            },
+        ),
+    ]]
+    tied_dropped = step_telemetry.RolloutWorkTotals()
+    tied_dropped.add_items([
+        self._make_item(
+            "p_tied",
+            0,
+            reward=1.0,
+            turn_lengths=[300],
+            worker_id="w2",
+            execution_time_s=15.0,
+            env_time={
+                "reset_latency": 1.0,
+                "step_latency": [2.0],
+                "close_latency": 0.0,
+            },
+        ),
+    ])
+
+    program._collect_and_log_step_metrics(
+        all_step_items=kept_items,
+        prompt_lengths=[100, 100],
+        completion_lengths=[200, 200],
+        num_rollouts=2,
+        num_microbatches=1,
+        padding_stats=[
+            _padding_stats(row_valid_tokens=(600, 600), row_capacity=800)
+        ],
+        packing_time_sec=0.1,
+        step_time_sec=20.0,
+        consumed_policy_version=0,
+        log_step=0,
+        filtered_groups=filtered_groups,
+        tied_dropped_groups_count=1,
+        tied_dropped_trajectories_count=1,
+        tied_dropped_work_totals=tied_dropped,
+        active_rollout_replicas=4,
+        step_times=step_telemetry.StepTimes(weight_sync_time=2.0),
+        trainer_data_waits=[(6.0, 1.0)],
+    )
+
+    # Trainer: step=20, wait=6, sync=2 -> busy=12, util=0.6, idle=0.3,
+    # pad_ratio=0.25 -> eff_util=0.45, valid=1200 -> tps=60, busy_tps=100.
+    self.assertAlmostEqual(
+        recorded["efficiency/train/trainer/busy_time_sec"], 12.0
+    )
+    self.assertAlmostEqual(
+        recorded["efficiency/train/trainer/utilization"], 0.6
+    )
+    self.assertAlmostEqual(recorded["efficiency/train/trainer/idle_frac"], 0.3)
+    self.assertAlmostEqual(
+        recorded["efficiency/train/trainer/effective_utilization"], 0.45
+    )
+    self.assertAlmostEqual(
+        recorded["perf/train/trainer/throughput_tokens_per_sec"], 60.0
+    )
+    self.assertAlmostEqual(
+        recorded["perf/train/trainer/busy_tokens_per_sec"], 100.0
+    )
+    # Rollout: tokens = 200+200+100+300 = 800 -> 40 tok/s, 10 tok/s/replica;
+    # kept_frac = 2 / (2 + 2) = 0.5;
+    # env_time = 2+2+1+3 = 8s, exec = 10+10+5+15 = 40s -> env_frac = 0.2;
+    # avg_active_episodes_per_replica = 40 / (20 * 4) = 0.5.
+    self.assertAlmostEqual(
+        recorded["perf/train/rollout/gen_tokens_per_sec"], 40.0
+    )
+    self.assertAlmostEqual(
+        recorded["perf/train/rollout/gen_tokens_per_sec_per_replica"], 10.0
+    )
+    self.assertAlmostEqual(
+        recorded["efficiency/train/rollout/kept_trajectory_frac"], 0.5
+    )
+    self.assertAlmostEqual(
+        recorded["efficiency/train/rollout/env_time_frac"], 0.2
+    )
+    self.assertAlmostEqual(
+        recorded["efficiency/train/rollout/avg_active_episodes_per_replica"],
+        0.5,
+    )
+
+  def test_collect_and_log_step_metrics_handles_missing_inputs_and_zero_step_time(
+      self,
+  ):
+    program = self._make_program()
+    self.addCleanup(program.close)
+
+    # Zero step time with missing waits, padding, and rollout lineage.
+    program._collect_and_log_step_metrics(
+        all_step_items=[self._make_item("p0", 0, reward=1.0)],
+        num_rollouts=1,
+        num_microbatches=1,
+        padding_stats=[],
+        packing_time_sec=0.0,
+        step_time_sec=0.0,
+        consumed_policy_version=0,
+        log_step=0,
+    )
+
+    logger = program.metrics_logger
+    self.assertAlmostEqual(
+        logger.get_metric(
+            "efficiency", "rollout/kept_trajectory_frac", "train"
+        ),
+        1.0,
+    )
+    for prefix, name in (
+        ("efficiency", "trainer/busy_time_sec"),
+        ("efficiency", "trainer/utilization"),
+        ("efficiency", "trainer/idle_frac"),
+        ("efficiency", "trainer/effective_utilization"),
+        ("perf", "trainer/throughput_tokens_per_sec"),
+        ("perf", "trainer/busy_tokens_per_sec"),
+        ("perf", "rollout/gen_tokens_per_sec"),
+        ("perf", "rollout/gen_tokens_per_sec_per_replica"),
+        ("efficiency", "rollout/env_time_frac"),
+        ("efficiency", "rollout/avg_active_episodes_per_replica"),
+    ):
+      self.assertFalse(
+          logger.metric_exists(prefix, name, "train"),
+          msg=f"{prefix}/{name} should be omitted",
+      )
+
+  def test_run_with_drop_zero_variance_groups_tracks_and_resets_dropped_work(
+      self,
+  ):
+    async def _run():
+      program = self._make_program(
+          drop_zero_variance_groups=True,
+          max_steps=2,
+          dataset=[
+              {"prompt_id": "p_tied", "prompt": "q0"},
+              {"prompt_id": "p_kept_0", "prompt": "q1"},
+              {"prompt_id": "p_kept_1", "prompt": "q2"},
+          ],
+      )
+      self.addCleanup(program.close)
+
+      engine = mock.MagicMock(spec=distributed_rl_engine.DistributedRLEngine)
+      engine.active_rollout_workers = 2
+      engine.resume_from_checkpoint = mock.AsyncMock(return_value=0)
+      engine.restored_checkpoint_metadata = None
+      engine.prepare_rollout_policy = mock.AsyncMock(return_value=0)
+      engine.sync_weights = mock.AsyncMock(return_value=1)
+      engine.save_checkpoint = mock.AsyncMock(return_value={})
+      engine.train_step = mock.AsyncMock(
+          return_value={
+              "train_step": 1,
+              "metrics": datatypes.MetricsBuffer(
+                  id=1, microbatch_data_waits=(2.0,)
+              ),
+          }
+      )
+
+      batches = [
+          # Tied group (dropped on step 0): 400 tokens, 20s exec, 6s env.
+          [
+              self._make_item(
+                  "p_tied",
+                  0,
+                  reward=1.0,
+                  turn_lengths=[200],
+                  worker_id="w0",
+                  execution_time_s=10.0,
+                  env_time={
+                      "reset_latency": 1.0,
+                      "step_latency": [2.0],
+                      "close_latency": 0.0,
+                  },
+              ),
+              self._make_item(
+                  "p_tied",
+                  1,
+                  reward=1.0,
+                  turn_lengths=[200],
+                  worker_id="w1",
+                  execution_time_s=10.0,
+                  env_time={
+                      "reset_latency": 1.0,
+                      "step_latency": [2.0],
+                      "close_latency": 0.0,
+                  },
+              ),
+          ],
+          # Kept group for step 0: 200 tokens, 20s exec, 2s env.
+          [
+              self._make_item(
+                  "p_kept_0",
+                  0,
+                  reward=1.0,
+                  turn_lengths=[100],
+                  worker_id="w0",
+                  execution_time_s=10.0,
+                  env_time={
+                      "reset_latency": 0.5,
+                      "step_latency": [0.5],
+                      "close_latency": 0.0,
+                  },
+              ),
+              self._make_item(
+                  "p_kept_0",
+                  1,
+                  reward=0.0,
+                  turn_lengths=[100],
+                  worker_id="w1",
+                  execution_time_s=10.0,
+                  env_time={
+                      "reset_latency": 0.5,
+                      "step_latency": [0.5],
+                      "close_latency": 0.0,
+                  },
+              ),
+          ],
+          # Kept group for step 1 (no drops): 100 tokens, 10s exec, 5s env.
+          [
+              self._make_item(
+                  "p_kept_1",
+                  0,
+                  reward=1.0,
+                  turn_lengths=[50],
+                  worker_id="w0",
+                  execution_time_s=5.0,
+                  env_time={
+                      "reset_latency": 1.0,
+                      "step_latency": [1.5],
+                      "close_latency": 0.0,
+                  },
+              ),
+              self._make_item(
+                  "p_kept_1",
+                  1,
+                  reward=0.0,
+                  turn_lengths=[50],
+                  worker_id="w1",
+                  execution_time_s=5.0,
+                  env_time={
+                      "reset_latency": 1.0,
+                      "step_latency": [1.5],
+                      "close_latency": 0.0,
+                  },
+              ),
+          ],
+      ]
+      dispatched: list[str] = []
+
+      async def _dispatch(prompts, **_):
+        dispatched.extend(p["prompt_id"] for p in prompts)
+        return []
+
+      async def _poll():
+        while batches and len(dispatched) > 3 - len(batches):
+          return batches.pop(0)
+        await asyncio.sleep(0.01)
+        return []
+
+      engine.dispatch_rollouts = mock.AsyncMock(side_effect=_dispatch)
+      engine.poll_rollouts = mock.AsyncMock(side_effect=_poll)
+
+      await program.run_async(engine)
+
+      logger = program.metrics_logger
+      kept_fracs = logger.get_metric_history(
+          "efficiency", "rollout/kept_trajectory_frac", "train"
+      )
+      env_fracs = logger.get_metric_history(
+          "efficiency", "rollout/env_time_frac", "train"
+      )
+      gen_tps = logger.get_metric_history(
+          "perf", "rollout/gen_tokens_per_sec", "train"
+      )
+      gen_tps_per_rep = logger.get_metric_history(
+          "perf", "rollout/gen_tokens_per_sec_per_replica", "train"
+      )
+      step_times = logger.get_metric_history(
+          "perf", "global_step_time", "train"
+      )
+      avg_active = logger.get_metric_history(
+          "efficiency", "rollout/avg_active_episodes_per_replica", "train"
+      )
+
+      # Step 0 had 2 kept + 2 tied-dropped -> kept_frac = 0.5;
+      # env = 6+2 = 8s, exec = 20+20 = 40s -> env_frac = 0.2; tokens = 600.
+      self.assertAlmostEqual(kept_fracs[0], 0.5)
+      self.assertAlmostEqual(env_fracs[0], 0.2)
+      self.assertAlmostEqual(gen_tps[0], 600.0 / step_times[0], places=4)
+      self.assertAlmostEqual(gen_tps_per_rep[0], gen_tps[0] / 2.0, places=4)
+      self.assertAlmostEqual(
+          avg_active[0], 40.0 / (step_times[0] * 2.0), places=4
+      )
+
+      # Step 1 had 2 kept + 0 dropped (step 0 totals were reset) ->
+      # kept_frac = 1.0; env = 5s, exec = 10s -> env_frac = 0.5; tokens = 100.
+      self.assertAlmostEqual(kept_fracs[1], 1.0)
+      self.assertAlmostEqual(env_fracs[1], 0.5)
+      self.assertAlmostEqual(gen_tps[1], 100.0 / step_times[1], places=4)
+      self.assertAlmostEqual(
+          avg_active[1], 10.0 / (step_times[1] * 2.0), places=4
+      )
+      # Trainer utilization metrics were also logged.
+      self.assertTrue(
+          logger.metric_exists("efficiency", "trainer/utilization", "train")
+      )
+      self.assertTrue(
+          logger.metric_exists(
+              "perf", "trainer/throughput_tokens_per_sec", "train"
+          )
+      )
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":

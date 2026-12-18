@@ -503,6 +503,11 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     return self._restored_checkpoint_metadata
 
   @property
+  def active_rollout_workers(self) -> int:
+    """Returns the number of currently ACTIVE rollout workers."""
+    return len(self._registry.handles(datatypes.Role.ROLLOUT))
+
+  @property
   def evicted_release_skips_total(self) -> int:
     """Returns staged refs skipped during release due to worker eviction."""
     return self._evicted_release_skips_total
@@ -854,15 +859,13 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     if not requests:
       return []
 
-    results = await asyncio.gather(
-        *(
-            self._rollout_session.route(req.traj_id).asubmit(
-                "generate",
-                requests=[req],
-            )
-            for req in requests
+    results = await asyncio.gather(*(
+        self._rollout_session.route(req.traj_id).asubmit(
+            "generate",
+            requests=[req],
         )
-    )
+        for req in requests
+    ))
     raw_items = [
         item
         for sublist in results

@@ -543,7 +543,6 @@ def score_group(
   return rewards, log_metrics
 
 
-
 class RLProgram(abc.ABC):
   """Base class for multi-stage DAG workflows."""
 
@@ -680,10 +679,7 @@ class StandardRLProgram(RLProgram):
       )
     self.algo_config.temperature = rollout_temperature
     self._relay: relay_coordinator.RelayCoordinator | None = None
-    if (
-        rollout_returns_routed_experts
-        and use_routed_experts_relay is not False
-    ):
+    if rollout_returns_routed_experts and use_routed_experts_relay is not False:
       try:
         datatypes.resolve_routed_experts_wire_encoding(
             self.algo_config.routed_experts_encode_mode,
@@ -767,10 +763,7 @@ class StandardRLProgram(RLProgram):
         and self.algo_config.num_iterations == 1
         and self.mini_batch_size >= self.full_batch_size
     )
-    if (
-        self.algo_config.score_centering
-        and not self.can_fuse_agreement_in_loss
-    ):
+    if self.algo_config.score_centering and not self.can_fuse_agreement_in_loss:
       raise ValueError(
           "score_centering needs one on-policy update per batch:"
           " policy_loss_fn='grpo', num_iterations=1, and"
@@ -812,6 +805,7 @@ class StandardRLProgram(RLProgram):
     # never retained in host RAM across the step.
     self._tied_dropped_groups_count = 0
     self._tied_dropped_trajectories_count = 0
+    self._tied_dropped_work_totals = step_telemetry.RolloutWorkTotals()
     self._tied_dropped_trajectory_ids: list[str] = []
     self._consecutive_tied_groups = 0
     self.max_staleness = max_staleness
@@ -994,9 +988,7 @@ class StandardRLProgram(RLProgram):
 
   def trainer_setup(self) -> rl_engine_interface.TrainerSetup:
     dummy = (
-        self._build_trainer_dummy_payload()
-        if self.precompile_trainer
-        else None
+        self._build_trainer_dummy_payload() if self.precompile_trainer else None
     )
     return self._actor_setup(compile_dummy=dummy)
 
@@ -1422,6 +1414,7 @@ class StandardRLProgram(RLProgram):
     )
     self._tied_dropped_groups_count += 1
     self._tied_dropped_trajectories_count += len(group)
+    self._tied_dropped_work_totals.add_items(group)
     if self._otel_event_logs.enabled:
       self._tied_dropped_trajectory_ids.extend(
           item.traj_id for item in group if item.traj_id
@@ -1624,6 +1617,8 @@ class StandardRLProgram(RLProgram):
       filtered_groups: Sequence[Sequence[datatypes.TrajectoryItem]] = (),
       tied_dropped_groups_count: int = 0,
       tied_dropped_trajectories_count: int = 0,
+      tied_dropped_work_totals: step_telemetry.RolloutWorkTotals | None = None,
+      active_rollout_replicas: int | None = None,
       step_times: step_telemetry.StepTimes | None = None,
       reward_log_metrics: Sequence[RewardLogMetrics] = (),
       trainer_data_waits: Sequence[tuple[float, float | None]] = (),
@@ -1795,7 +1790,10 @@ class StandardRLProgram(RLProgram):
       log_metric(name, val, log_step)
     # A step whose groups all lack valid trajectories has no reward summary.
     reward_mean, reward_std = (
-        (step_reward_metrics["rewards/mean"], step_reward_metrics["rewards/std"])
+        (
+            step_reward_metrics["rewards/mean"],
+            step_reward_metrics["rewards/std"],
+        )
         if "rewards/mean" in step_reward_metrics
         else (0.0, 0.0)
     )
@@ -1837,14 +1835,15 @@ class StandardRLProgram(RLProgram):
     if step_times is not None:
       for tag, val in dataclasses.asdict(step_times).items():
         log_metric(f"perf/{tag}", val, log_step)
-    for tag, val in step_telemetry.aggregate_trainer_data_wait(
+    wait_metrics = step_telemetry.aggregate_trainer_data_wait(
         trainer_data_waits
-    ).items():
+    )
+    for tag, val in wait_metrics.items():
       log_metric(tag, val, log_step)
+    padding_summary: dict[str, float] | None = None
     if padding_stats:
-      for tag, val in batch_assembly.summarize_padding_stats(
-          padding_stats
-      ).items():
+      padding_summary = batch_assembly.summarize_padding_stats(padding_stats)
+      for tag, val in padding_summary.items():
         log_metric(f"efficiency/padding/{tag}", val, log_step)
       packing_stats = {
           "time_sec_total": float(packing_time_sec),
@@ -1852,6 +1851,39 @@ class StandardRLProgram(RLProgram):
       }
       for tag, val in packing_stats.items():
         log_metric(f"efficiency/packing/{tag}", val, log_step)
+    utilization_metrics = {
+        **step_telemetry.trainer_utilization_metrics(
+            step_time_sec=step_time_sec,
+            trainer_data_wait_time=wait_metrics.get(
+                "perf/trainer_data_wait_time"
+            ),
+            weight_sync_time=(
+                step_times.weight_sync_time if step_times is not None else 0.0
+            ),
+            valid_tokens=(
+                padding_summary["valid_tokens"]
+                if padding_summary is not None
+                else None
+            ),
+            padding_ratio=(
+                padding_summary["ratio"]
+                if padding_summary is not None
+                else None
+            ),
+        ),
+        **step_telemetry.rollout_utilization_metrics(
+            facts=rollout_facts,
+            step_time_sec=step_time_sec,
+            num_rollouts=num_rollouts,
+            filtered_trajectories_count=filtered_trajectories_count,
+            filtered_groups=filtered_groups,
+            tied_dropped_totals=tied_dropped_work_totals,
+            active_rollout_replicas=active_rollout_replicas,
+            fallback_kept_completion_tokens=sum(completion_lengths),
+        ),
+    }
+    for tag, val in utilization_metrics.items():
+      log_metric(tag, val, log_step)
 
     # --- 4. Actor Trainer Metrics ---
     loss_val = None
@@ -2541,6 +2573,7 @@ class StandardRLProgram(RLProgram):
         if not all_step_items:
           self._tied_dropped_groups_count = 0
           self._tied_dropped_trajectories_count = 0
+          self._tied_dropped_work_totals = step_telemetry.RolloutWorkTotals()
           self._tied_dropped_trajectory_ids.clear()
           logging.info(
               "Dataset exhausted at step %d before max_steps.", current_step
@@ -2587,9 +2620,11 @@ class StandardRLProgram(RLProgram):
 
         tied_dropped_groups_count = self._tied_dropped_groups_count
         tied_dropped_trajectories_count = self._tied_dropped_trajectories_count
+        tied_dropped_work_totals = self._tied_dropped_work_totals
         tied_dropped_trajectory_ids = list(self._tied_dropped_trajectory_ids)
         self._tied_dropped_groups_count = 0
         self._tied_dropped_trajectories_count = 0
+        self._tied_dropped_work_totals = step_telemetry.RolloutWorkTotals()
         self._tied_dropped_trajectory_ids.clear()
         step_scalars: dict[str, float] | None = (
             {} if self._otel_event_logs.enabled else None
@@ -2629,6 +2664,8 @@ class StandardRLProgram(RLProgram):
             filtered_groups=filtered_groups,
             tied_dropped_groups_count=tied_dropped_groups_count,
             tied_dropped_trajectories_count=tied_dropped_trajectories_count,
+            tied_dropped_work_totals=tied_dropped_work_totals,
+            active_rollout_replicas=self.engine.active_rollout_workers,
             step_times=step_times,
             reward_log_metrics=step_reward_log_metrics,
             trainer_data_waits=trainer_data_waits,
@@ -2804,6 +2841,7 @@ class StandardRLProgram(RLProgram):
         self.assembler.reset()
       self._tied_dropped_groups_count = 0
       self._tied_dropped_trajectories_count = 0
+      self._tied_dropped_work_totals = step_telemetry.RolloutWorkTotals()
       self._tied_dropped_trajectory_ids.clear()
       self._consecutive_tied_groups = 0
       if self._relay is not None:

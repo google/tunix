@@ -168,9 +168,7 @@ def _make_engine(
       registry if registry is not None else worker_registry.WorkerRegistry()
   )
   for idx, handle in enumerate(rollout_workers):
-    registry.register_handle(
-        f"rollout-{idx}", [datatypes.Role.ROLLOUT], handle
-    )
+    registry.register_handle(f"rollout-{idx}", [datatypes.Role.ROLLOUT], handle)
   for role, handle in (trainer_workers or {}).items():
     registry.register_handle(f"trainer-{role}", [role], handle)
   for role, handle in (inference_workers or {}).items():
@@ -256,9 +254,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           for req in mock.generate.call_args.kwargs["requests"]
       ]
       self.assertCountEqual([req.prompt for req in dispatched], ["p1", "p2"])
-      self.assertCountEqual(
-          [req.prompt_id for req in dispatched], ["p1", "p2"]
-      )
+      self.assertCountEqual([req.prompt_id for req in dispatched], ["p1", "p2"])
 
     asyncio.run(_run())
 
@@ -832,9 +828,7 @@ class DistributedRLEngineTest(absltest.TestCase):
       self.mock_rollout_1.get_target_state.side_effect = RuntimeError(
           "Worker connection timed out"
       )
-      with self.assertRaisesRegex(
-          RuntimeError, "Worker connection timed out"
-      ):
+      with self.assertRaisesRegex(RuntimeError, "Worker connection timed out"):
         await self.engine._maybe_configure_trainer_target_state(
             datatypes.Role.ACTOR
         )
@@ -874,9 +868,7 @@ class DistributedRLEngineTest(absltest.TestCase):
 
       # No trajectory is dropped or duplicated.
       self.assertEqual(
-          sorted(
-              r.group_index for r in (*dispatched_1, *dispatched_2)
-          ),
+          sorted(r.group_index for r in (*dispatched_1, *dispatched_2)),
           [0, 1, 2, 3],
       )
 
@@ -913,9 +905,7 @@ class DistributedRLEngineTest(absltest.TestCase):
 
       # Both requests in the batch resolve to the same least-loaded worker.
       landed = dispatched_1 or dispatched_2
-      self.assertEqual(
-          [r.request_id for r in landed], ["first", "retry"]
-      )
+      self.assertEqual([r.request_id for r in landed], ["first", "retry"])
       self.assertEmpty(dispatched_2 if dispatched_1 else dispatched_1)
 
     asyncio.run(_run())
@@ -1921,6 +1911,19 @@ class DistributedRLEngineTest(absltest.TestCase):
 
   def test_distributed_rl_engine_implements_protocol(self):
     self.assertIsInstance(self.engine, rl_engine_interface.AbstractRLEngine)
+
+  def test_active_rollout_workers_counts_only_active_rollout_workers(self):
+    self.assertEqual(self.engine.active_rollout_workers, 2)
+    extra = MockActorHandle()
+    self.engine._registry.register_handle("rollout_pending", ["rollout"], extra)
+    # Still REGISTERED, not ACTIVE.
+    self.assertEqual(self.engine.active_rollout_workers, 2)
+    worker_registry_testing.set_status(
+        self.engine._registry,
+        "rollout_pending",
+        worker_registry.AdmissionStatus.ACTIVE,
+    )
+    self.assertEqual(self.engine.active_rollout_workers, 3)
 
   def test_abstract_rl_engine_omits_fault_tolerance_metrics(self):
     self.assertFalse(
@@ -3517,9 +3520,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           sorted(item.group_index for item in completed), list(range(32))
       )
       self.assertNotIn("rollout-0", registry)
-      retried_per_survivor = [
-          w.generate.call_count - 8 for w in (w1, w2, w3)
-      ]
+      retried_per_survivor = [w.generate.call_count - 8 for w in (w1, w2, w3)]
       self.assertEqual(sum(retried_per_survivor), 8)
       # Retries hash distinct traj_id strings across all 3 survivors instead of
       # collapsing all 8 orphaned tasks onto a single k % (N - 1) survivor.
