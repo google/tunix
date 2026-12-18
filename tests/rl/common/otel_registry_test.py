@@ -198,6 +198,34 @@ class OtelRegistryTest(absltest.TestCase):
         mem_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_MEAN"),)
     )
 
+  def test_rollout_staging_specs_contracts(self):
+    self.assertEqual(
+        otel_registry.ROLLOUT_STAGING_BYTE_STATES, ("used", "reserved")
+    )
+    bytes_spec = otel_registry.ROLLOUT_STAGING_BYTES_SPEC
+    self.assertEqual(bytes_spec.name, "tunix.worker.staging.bytes")
+    self.assertEqual(bytes_spec.kind, "gauge")
+    self.assertEqual(bytes_spec.role, "rollout")
+    self.assertEqual(bytes_spec.unit, "By")
+    self.assertEqual(bytes_spec.y_label, "bytes")
+    self.assertEqual(bytes_spec.group_by, ("state",))
+    self.assertEqual(bytes_spec.plot_type, "STACKED_AREA")
+    self.assertEqual(
+        bytes_spec.effective_aggregations, (("ALIGN_MEAN", "REDUCE_SUM"),)
+    )
+
+    evict_spec = otel_registry.ROLLOUT_STAGING_ZOMBIE_EVICTIONS_TOTAL_SPEC
+    self.assertEqual(
+        evict_spec.name, "tunix.worker.staging.zombie_evictions.total"
+    )
+    self.assertEqual(evict_spec.kind, "counter")
+    self.assertEqual(evict_spec.role, "rollout")
+    self.assertEqual(evict_spec.unit, "{eviction}")
+    self.assertEqual(evict_spec.y_label, "evictions/s")
+    self.assertEqual(
+        evict_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+    )
+
   def test_fault_tolerance_specs_contracts(self):
     workers = otel_registry.FT_FLEET_WORKERS_SPEC
     self.assertEqual(workers.name, "tunix.ft.fleet.workers")

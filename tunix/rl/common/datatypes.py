@@ -658,6 +658,12 @@ class SFTTrainerPayload(TrainerPayload):
 VALID_TOKENS_METADATA_KEY = "valid_tokens"
 CAPACITY_TOKENS_METADATA_KEY = "capacity_tokens"
 
+# Metric dict keys returned by `RolloutStagingBuffer.metrics()` and consumed by
+# `RolloutWorkerOtelMetrics` and `RelayCoordinator.log_staging_metrics()`.
+STAGING_USED_BYTES_METRIC_KEY = "staging/used_bytes"
+STAGING_RESERVED_BYTES_METRIC_KEY = "staging/reserved_bytes"
+STAGING_ZOMBIE_EVICTIONS_TOTAL_METRIC_KEY = "staging/zombie_evictions_total"
+
 
 # TODO(tunix-dev): Introduce PPOTrainerPayload to replace generic
 # RLTrainerPayload when PPO specific fields are needed.

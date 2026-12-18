@@ -193,10 +193,16 @@ class RolloutWorker(abstract_worker.Worker):
         staging_buffer=self._staging_buffer,
         event_logger=self._events,
     )
+    # Capture the buffer instead of `self` so `_otel` does not retain a cycle
+    # back to `RolloutWorker` while weakly referenced by the metric registry.
+    staging_buffer = self._staging_buffer
     self._otel = otel_metrics.RolloutWorkerOtelMetrics(
         worker_id=worker_id,
         inflight_phase_counts_fn=self.manager.inflight_phase_counts,
         meter_provider=otel_meter_provider,
+        staging_metrics_fn=lambda: (
+            staging_buffer.metrics() if staging_buffer.has_staged else None
+        ),
     )
 
   @property

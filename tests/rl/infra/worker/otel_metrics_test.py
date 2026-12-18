@@ -1032,6 +1032,165 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         {"read": 2.5e12, "write": 5.0e10},
     )
 
+  @staticmethod
+  def _idle_inflight():
+    return {"sampling": 0, "env": 0, "paused": 0}
+
+  def test_rollout_staging_metrics_absent_when_unconfigured(self):
+    worker = otel_metrics.RolloutWorkerOtelMetrics(
+        worker_id="rollout_no_staging",
+        inflight_phase_counts_fn=self._idle_inflight,
+        meter_provider=self.provider,
+    )
+    unused_worker = otel_metrics.RolloutWorkerOtelMetrics(
+        worker_id="rollout_unused_staging",
+        inflight_phase_counts_fn=self._idle_inflight,
+        meter_provider=self.provider,
+        staging_metrics_fn=lambda: None,
+    )
+    self.addCleanup(worker.unregister_inflight)
+    self.addCleanup(unused_worker.unregister_inflight)
+
+    with self.assertNoLogs("opentelemetry", level="WARNING"):
+      metrics_absent = otel_testing.collect_metrics(self.reader)
+    self.assertNotIn("tunix.worker.staging.bytes", metrics_absent)
+    self.assertNotIn(
+        "tunix.worker.staging.zombie_evictions.total", metrics_absent
+    )
+
+  def test_rollout_staging_metrics_emit_multi_worker_and_atomic_read(self):
+    state_0 = {
+        datatypes.STAGING_USED_BYTES_METRIC_KEY: 1024,
+        datatypes.STAGING_RESERVED_BYTES_METRIC_KEY: 4096,
+        datatypes.STAGING_ZOMBIE_EVICTIONS_TOTAL_METRIC_KEY: 2,
+    }
+    state_1 = {
+        datatypes.STAGING_USED_BYTES_METRIC_KEY: 512,
+        datatypes.STAGING_RESERVED_BYTES_METRIC_KEY: 0,
+        datatypes.STAGING_ZOMBIE_EVICTIONS_TOTAL_METRIC_KEY: 0,
+    }
+    w0_calls = 0
+
+    def _read_w0():
+      nonlocal w0_calls
+      w0_calls += 1
+      return dict(state_0)
+
+    w0 = otel_metrics.RolloutWorkerOtelMetrics(
+        worker_id="rollout_0",
+        inflight_phase_counts_fn=self._idle_inflight,
+        meter_provider=self.provider,
+        staging_metrics_fn=_read_w0,
+    )
+    w1 = otel_metrics.RolloutWorkerOtelMetrics(
+        worker_id="rollout_1",
+        inflight_phase_counts_fn=self._idle_inflight,
+        meter_provider=self.provider,
+        staging_metrics_fn=lambda: state_1,
+    )
+    self.addCleanup(w0.unregister_inflight)
+    self.addCleanup(w1.unregister_inflight)
+
+    with self.assertNoLogs("opentelemetry", level="WARNING"):
+      metrics = otel_testing.collect_metrics(self.reader)
+    # One call for staging.bytes (both states) + one for zombie_evictions.total.
+    self.assertEqual(w0_calls, 2)
+    self.assertCountEqual(
+        metrics["tunix.worker.staging.bytes"],
+        [
+            (1024, None, {"worker_id": "rollout_0", "state": "used"}),
+            (4096, None, {"worker_id": "rollout_0", "state": "reserved"}),
+            (512, None, {"worker_id": "rollout_1", "state": "used"}),
+            (0, None, {"worker_id": "rollout_1", "state": "reserved"}),
+        ],
+    )
+    self.assertCountEqual(
+        metrics["tunix.worker.staging.zombie_evictions.total"],
+        [
+            (2, None, {"worker_id": "rollout_0"}),
+            (0, None, {"worker_id": "rollout_1"}),
+        ],
+    )
+
+  def test_rollout_staging_metrics_detached_after_unregister(self):
+    w0_calls = 0
+
+    def _read_w0():
+      nonlocal w0_calls
+      w0_calls += 1
+      return {
+          datatypes.STAGING_USED_BYTES_METRIC_KEY: 1024,
+          datatypes.STAGING_RESERVED_BYTES_METRIC_KEY: 4096,
+          datatypes.STAGING_ZOMBIE_EVICTIONS_TOTAL_METRIC_KEY: 2,
+      }
+
+    state_1 = {
+        datatypes.STAGING_USED_BYTES_METRIC_KEY: 512,
+        datatypes.STAGING_RESERVED_BYTES_METRIC_KEY: 0,
+        datatypes.STAGING_ZOMBIE_EVICTIONS_TOTAL_METRIC_KEY: 0,
+    }
+    w0 = otel_metrics.RolloutWorkerOtelMetrics(
+        worker_id="rollout_0",
+        inflight_phase_counts_fn=self._idle_inflight,
+        meter_provider=self.provider,
+        staging_metrics_fn=_read_w0,
+    )
+    w1 = otel_metrics.RolloutWorkerOtelMetrics(
+        worker_id="rollout_1",
+        inflight_phase_counts_fn=self._idle_inflight,
+        meter_provider=self.provider,
+        staging_metrics_fn=lambda: state_1,
+    )
+    self.addCleanup(w1.unregister_inflight)
+
+    with self.assertNoLogs("opentelemetry", level="WARNING"):
+      otel_testing.collect_metrics(self.reader)
+    self.assertEqual(w0_calls, 2)
+
+    w0.unregister_inflight()
+    with self.assertNoLogs("opentelemetry", level="WARNING"):
+      after_stop = otel_testing.collect_metrics(self.reader)
+    self.assertEqual(w0_calls, 2)
+    self.assertCountEqual(
+        after_stop["tunix.worker.staging.bytes"],
+        [
+            (512, None, {"worker_id": "rollout_1", "state": "used"}),
+            (0, None, {"worker_id": "rollout_1", "state": "reserved"}),
+        ],
+    )
+    self.assertEqual(
+        after_stop["tunix.worker.staging.zombie_evictions.total"],
+        [(0, None, {"worker_id": "rollout_1"})],
+    )
+
+  def test_rollout_staging_metrics_missing_key_raises(self):
+    full_snapshot = {
+        datatypes.STAGING_USED_BYTES_METRIC_KEY: 1024,
+        datatypes.STAGING_RESERVED_BYTES_METRIC_KEY: 4096,
+        datatypes.STAGING_ZOMBIE_EVICTIONS_TOTAL_METRIC_KEY: 2,
+    }
+    cases = (
+        (datatypes.STAGING_USED_BYTES_METRIC_KEY, "_emit_staging_bytes"),
+        (datatypes.STAGING_RESERVED_BYTES_METRIC_KEY, "_emit_staging_bytes"),
+        (
+            datatypes.STAGING_ZOMBIE_EVICTIONS_TOTAL_METRIC_KEY,
+            "_emit_staging_zombie_evictions",
+        ),
+    )
+    for missing_key, method_name in cases:
+      with self.subTest(missing_key=missing_key):
+        partial = {k: v for k, v in full_snapshot.items() if k != missing_key}
+        bad = otel_metrics.RolloutWorkerOtelMetrics(
+            worker_id=f"rollout_bad_{missing_key}",
+            inflight_phase_counts_fn=self._idle_inflight,
+            meter_provider=self.provider,
+            staging_metrics_fn=lambda s=partial: s,
+        )
+        self.addCleanup(bad.unregister_inflight)
+        with self.assertRaises(KeyError) as ctx:
+          list(getattr(bad, method_name)(otel_api.Observation))
+        self.assertEqual(ctx.exception.args, (missing_key,))
+
 
 class TrainerWorkerOtelMetricsDeviceDurationTest(absltest.TestCase):
 
