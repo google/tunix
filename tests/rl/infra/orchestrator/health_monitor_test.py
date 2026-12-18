@@ -19,6 +19,7 @@ import threading
 from unittest import mock
 from absl.testing import absltest
 from tunix.rl.common import datatypes
+from tunix.rl.infra.orchestrator import fault_tolerance_manager
 from tunix.rl.infra.orchestrator import health_monitor
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import mock_worker
@@ -311,6 +312,131 @@ class HealthMonitorTest(absltest.TestCase):
         reports = monitor.poll()
 
     self.assertLen(reports, 3)
+
+  def test_poll_with_ft_callback_absorbs_blip_resets_and_evicts_past_budget(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    ready = datatypes.HealthReport(state=WorkerState.READY)
+    actor_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    actor_h.submit.return_value = ready
+    r0_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    r1_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    r1_h.submit.return_value = ready
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], actor_h)
+    registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], r0_h)
+    registry.register_handle("rollout-1", [datatypes.Role.ROLLOUT], r1_h)
+
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True, poll_retry_budget_s=10.0
+        ),
+    )
+    caller_tid = threading.get_ident()
+    callback_tids: list[int] = []
+
+    def _on_result(handle, exc):
+      callback_tids.append(threading.get_ident())
+      return ftm.on_heartbeat_result(handle, exc)
+
+    now = [0.0]
+    with (
+        mock.patch.object(
+            fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+        ),
+        health_monitor.HealthMonitor(
+            registry, on_heartbeat_result=_on_result
+        ) as monitor,
+    ):
+      r0_h.submit.side_effect = ConnectionError("blip")
+      self.assertCountEqual(monitor.poll(), ["actor-0", "rollout-1"])
+      self.assertIn("rollout-0", registry)
+
+      now[0] = 5.0
+      r0_h.submit.side_effect = None
+      r0_h.submit.return_value = ready
+      self.assertCountEqual(
+          monitor.poll(), ["actor-0", "rollout-0", "rollout-1"]
+      )
+
+      now[0] = 10.0
+      r0_h.submit.side_effect = ConnectionError("dead")
+      self.assertCountEqual(monitor.poll(), ["actor-0", "rollout-1"])
+      self.assertIn("rollout-0", registry)
+
+      now[0] = 20.0
+      self.assertCountEqual(monitor.poll(), ["actor-0", "rollout-1"])
+      self.assertNotIn("rollout-0", registry)
+      r0_h.sync_close.assert_called_once_with()
+      self.assertIn("rollout-1", registry)
+      self.assertIn("actor-0", registry)
+
+    self.assertTrue(callback_tids)
+    self.assertEqual(set(callback_tids), {caller_tid})
+
+  def test_poll_with_ft_callback_raises_on_actor_and_fused_failure(self):
+    for wid, roles in (
+        ("actor-0", [datatypes.Role.ACTOR]),
+        ("fused-0", [datatypes.Role.ACTOR, datatypes.Role.ROLLOUT]),
+    ):
+      with self.subTest(wid=wid):
+        registry = worker_registry.WorkerRegistry()
+        handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+        handle.submit.side_effect = RuntimeError(f"{wid} boom")
+        registry.register_handle(wid, roles, handle)
+        ftm = fault_tolerance_manager.FaultToleranceManager(
+            registry,
+            config=datatypes.FaultToleranceConfig(
+                enabled=True, poll_retry_budget_s=0.0
+            ),
+        )
+        with health_monitor.HealthMonitor(
+            registry, on_heartbeat_result=ftm.on_heartbeat_result
+        ) as monitor:
+          with self.assertRaisesRegex(RuntimeError, f"{wid} boom"):
+            monitor.poll()
+        self.assertIn(wid, registry)
+
+  def test_poll_default_raises_on_rollout_and_base_exception_bypasses_callback(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    handle.submit.side_effect = RuntimeError("rollout failed")
+    registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], handle)
+    with health_monitor.HealthMonitor(registry) as default_monitor:
+      with self.assertRaisesRegex(RuntimeError, "rollout failed"):
+        default_monitor.poll()
+
+    on_result = mock.MagicMock(return_value=True)
+    handle.submit.side_effect = KeyboardInterrupt()
+    with health_monitor.HealthMonitor(
+        registry, on_heartbeat_result=on_result
+    ) as monitor:
+      with self.assertRaises(KeyboardInterrupt):
+        monitor.poll()
+    on_result.assert_not_called()
+
+  def test_poll_displaced_handle_does_not_invoke_result_callback(self):
+    registry = worker_registry.WorkerRegistry()
+    old_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    new_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+
+    def _displace(_):
+      registry.register_handle(
+          "rollout-0", [datatypes.Role.ROLLOUT], new_h, override=True
+      )
+      raise RuntimeError("closed")
+
+    old_h.submit.side_effect = _displace
+    registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], old_h)
+    on_result = mock.MagicMock(return_value=True)
+    with health_monitor.HealthMonitor(
+        registry, on_heartbeat_result=on_result
+    ) as monitor:
+      self.assertEmpty(monitor.poll())
+    on_result.assert_not_called()
 
 
 if __name__ == "__main__":

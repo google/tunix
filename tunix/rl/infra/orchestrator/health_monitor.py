@@ -17,7 +17,7 @@
 Concurrently polls each worker's `heartbeat()` across the WorkerRegistry.
 """
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 import concurrent.futures
 import threading
 import time
@@ -44,6 +44,10 @@ class HealthMonitor:
       *,
       max_workers: int = _DEFAULT_MAX_WORKERS,
       executor: concurrent.futures.ThreadPoolExecutor | None = None,
+      on_heartbeat_result: (
+          Callable[[remote_execution.ActorHandle, Exception | None], bool]
+          | None
+      ) = None,
   ):
     """Initializes the monitor.
 
@@ -52,6 +56,15 @@ class HealthMonitor:
       max_workers: Maximum number of concurrent heartbeat RPCs for the owned
         executor. Ignored when `executor` is provided.
       executor: Optional caller-owned executor; not shut down by `close()`.
+      on_heartbeat_result: Optional `(handle, exc) -> bool` callback invoked on
+        the calling thread of `poll()` after each still-current worker's
+        heartbeat completes (`exc=None` on success, whose return value is
+        ignored; the raised `Exception` on failure). On failure, return `True`
+        to absorb/handle the error and continue polling remaining workers, or
+        `False` to abort and re-raise (aborting remaining queued workers in
+        subsequent waves when `len(targets) > max_workers` is best-effort
+        because the callback runs on the calling thread). When `None`, any
+        heartbeat failure sets `abort_event` on the worker thread and re-raises.
 
     Raises:
       TypeError: If `max_workers` is not an `int`.
@@ -65,6 +78,7 @@ class HealthMonitor:
       raise ValueError(f"max_workers must be >= 1, got {max_workers}.")
     self._registry = registry
     self._max_workers = max_workers
+    self._on_heartbeat_result = on_heartbeat_result
     if executor is not None:
       self._executor = executor
       self._owns_executor = False
@@ -120,28 +134,35 @@ class HealthMonitor:
       info: datatypes.WorkerInfo,
       handle: remote_execution.ActorHandle,
       abort_event: threading.Event,
-  ) -> tuple[str, datatypes.HealthReport | None]:
+  ) -> tuple[
+      str,
+      remote_execution.ActorHandle,
+      datatypes.HealthReport | None,
+      Exception | None,
+  ]:
     """Polls `handle` if still current, skipping concurrent displacements."""
     wid = info.worker_id
     if abort_event.is_set():
-      return wid, None
+      return wid, handle, None, None
     if not self._is_current_handle(wid, handle):
       logging.warning(
           "Worker %r unregistered or re-registered concurrently, skipping"
           " poll.",
           wid,
       )
-      return wid, None
+      return wid, handle, None, None
     try:
-      return wid, handle.submit("heartbeat")
-    except Exception:  # pylint: disable=broad-exception-caught
+      return wid, handle, handle.submit("heartbeat"), None
+    except Exception as exc:  # pylint: disable=broad-exception-caught
       if not self._is_current_handle(wid, handle):
         logging.warning(
             "Worker %r unregistered or re-registered during heartbeat, skipping"
             " poll.",
             wid,
         )
-        return wid, None
+        return wid, handle, None, None
+      if self._on_heartbeat_result is not None:
+        return wid, handle, None, exc
       abort_event.set()
       raise
     except BaseException:
@@ -173,9 +194,17 @@ class HealthMonitor:
     ]
     try:
       for future in concurrent.futures.as_completed(futures):
-        wid, report = future.result()
+        wid, handle, report, exc = future.result()
+        if exc is not None:
+          assert self._on_heartbeat_result is not None
+          if not self._on_heartbeat_result(handle, exc):
+            abort_event.set()
+            raise exc
+          continue
         if report is None:
           continue
+        if self._on_heartbeat_result is not None:
+          self._on_heartbeat_result(handle, None)
         reports[wid] = report
     finally:
       abort_event.set()

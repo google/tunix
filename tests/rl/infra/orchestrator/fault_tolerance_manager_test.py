@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
+import threading
 from unittest import mock
 
 from absl.testing import absltest
@@ -718,6 +720,227 @@ class FaultToleranceManagerTest(absltest.TestCase):
       now[0] = 15.0
       with self.assertRaises(fault_tolerance_manager.RolloutCapacityError):
         enabled_ftm.check_rollout_capacity()
+
+  def test_on_heartbeat_result_disabled_non_rollout_and_absent(self):
+    registry = worker_registry.WorkerRegistry()
+    rollout_h = self._register_rollout(registry, "r-0")
+    actor_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    ref_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    fused_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle("a-0", [datatypes.Role.ACTOR], actor_h)
+    registry.register_handle("ref-0", [datatypes.Role.REFERENCE], ref_h)
+    registry.register_handle(
+        "fused-0", [datatypes.Role.ACTOR, datatypes.Role.ROLLOUT], fused_h
+    )
+    exc = ConnectionError("heartbeat lost")
+
+    disabled_ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=False, poll_retry_budget_s=0.0
+        ),
+    )
+    self.assertFalse(disabled_ftm.on_heartbeat_result(rollout_h, exc))
+    self.assertTrue(disabled_ftm.on_heartbeat_result(rollout_h, None))
+    self.assertIn("r-0", registry)
+    rollout_h.sync_close.assert_not_called()
+
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True, poll_retry_budget_s=0.0
+        ),
+    )
+    for wid, handle in (
+        ("a-0", actor_h),
+        ("ref-0", ref_h),
+        ("fused-0", fused_h),
+    ):
+      self.assertFalse(ftm.on_heartbeat_result(handle, exc))
+      self.assertIn(wid, registry)
+      handle.sync_close.assert_not_called()
+
+    absent_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    self.assertTrue(ftm.on_heartbeat_result(absent_h, exc))
+    self.assertEmpty(ftm._heartbeat_failed_since)
+
+  def test_on_heartbeat_result_budget_recovery_eviction_and_capacity_floor(
+      self,
+  ):
+    registry = worker_registry.WorkerRegistry()
+    rollout_h = self._register_rollout(registry, "r-0")
+    now = [0.0]
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            poll_retry_budget_s=10.0,
+            min_active_rollout_workers=1,
+            min_active_rollout_grace_s=5.0,
+        ),
+    )
+    exc = TimeoutError("heartbeat timeout")
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      ftm.check_rollout_capacity()
+      self.assertTrue(ftm.on_heartbeat_result(rollout_h, exc))
+      now[0] = 9.9
+      self.assertTrue(ftm.on_heartbeat_result(rollout_h, exc))
+      self.assertIn("r-0", registry)
+      rollout_h.sync_close.assert_not_called()
+
+      # A healthy heartbeat resets the consecutive failure timer.
+      self.assertTrue(ftm.on_heartbeat_result(rollout_h, None))
+      self.assertEmpty(ftm._heartbeat_failed_since)
+      now[0] = 10.0
+      self.assertTrue(ftm.on_heartbeat_result(rollout_h, exc))
+      now[0] = 19.9
+      self.assertTrue(ftm.on_heartbeat_result(rollout_h, exc))
+      self.assertIn("r-0", registry)
+
+      # Reaching effective_poll_retry_budget_s evicts the rollout worker.
+      now[0] = 20.0
+      self.assertTrue(ftm.on_heartbeat_result(rollout_h, exc))
+      self.assertNotIn("r-0", registry)
+      rollout_h.sync_close.assert_called_once_with()
+      self.assertEmpty(ftm._heartbeat_failed_since)
+
+      # Eviction arms the capacity grace timer immediately.
+      now[0] = 24.9
+      ftm.check_rollout_capacity()
+      now[0] = 25.0
+      with self.assertRaises(fault_tolerance_manager.RolloutCapacityError):
+        ftm.check_rollout_capacity()
+
+  def test_on_heartbeat_result_default_and_zero_budget(self):
+    registry = worker_registry.WorkerRegistry()
+    h_default = self._register_rollout(registry, "r-default")
+    now = [0.0]
+    default_ftm = fault_tolerance_manager.FaultToleranceManager(registry)
+    exc = ConnectionError("down")
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      self.assertTrue(default_ftm.on_heartbeat_result(h_default, exc))
+      now[0] = 59.9
+      self.assertTrue(default_ftm.on_heartbeat_result(h_default, exc))
+      self.assertIn("r-default", registry)
+      now[0] = 60.0
+      self.assertTrue(default_ftm.on_heartbeat_result(h_default, exc))
+      self.assertNotIn("r-default", registry)
+      h_default.sync_close.assert_called_once_with()
+
+    h_zero = self._register_rollout(registry, "r-zero")
+    zero_ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(poll_retry_budget_s=0.0),
+    )
+    self.assertTrue(zero_ftm.on_heartbeat_result(h_zero, exc))
+    self.assertNotIn("r-zero", registry)
+    h_zero.sync_close.assert_called_once_with()
+    self.assertEmpty(zero_ftm._heartbeat_failed_since)
+
+  def test_on_heartbeat_result_aba_safe_and_prunes_stale_entries(self):
+    registry = worker_registry.WorkerRegistry()
+    now = [0.0]
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(poll_retry_budget_s=10.0),
+    )
+    exc = ConnectionError("down")
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      h1 = self._register_rollout(registry, "r-aba")
+      self.assertTrue(ftm.on_heartbeat_result(h1, exc))
+      h2 = mock.MagicMock(spec=remote_execution.ActorHandle)
+      registry.register_handle(
+          "r-aba", [datatypes.Role.ROLLOUT], h2, override=True
+      )
+      now[0] = 100.0
+      self.assertTrue(ftm.on_heartbeat_result(h1, exc))
+      self.assertIs(registry.handle("r-aba"), h2)
+      h2.sync_close.assert_not_called()
+      self.assertNotIn(h1, ftm._heartbeat_failed_since)
+
+      h_ts = self._register_rollout(registry, "r-ts")
+      self.assertTrue(ftm.on_heartbeat_result(h_ts, exc))
+      ftm.on_worker_unreachable(h_ts, exc)
+      self.assertNotIn(h_ts, ftm._heartbeat_failed_since)
+
+      h_ws = self._register_rollout(registry, "r-ws")
+      self.assertTrue(ftm.on_heartbeat_result(h_ws, exc))
+      self.assertTrue(ftm.on_weight_sync_destination_failed(h_ws, "boom"))
+      self.assertNotIn(h_ws, ftm._heartbeat_failed_since)
+
+      # A concurrent failure arriving before unregister_handle removes the
+      # entry is pruned again once unregister_handle returns.
+      h_race = self._register_rollout(registry, "r-race")
+      self.assertTrue(ftm.on_heartbeat_result(h_race, exc))
+      orig_unregister = registry.unregister_handle
+
+      def _reinsert_then_unregister(handle, **kwargs):
+        with ftm._lock:
+          ftm._heartbeat_failed_since[handle] = now[0]
+        return orig_unregister(handle, **kwargs)
+
+      now[0] = 110.0
+      with mock.patch.object(
+          registry, "unregister_handle", side_effect=_reinsert_then_unregister
+      ):
+        self.assertTrue(ftm.on_heartbeat_result(h_race, exc))
+      self.assertNotIn("r-race", registry)
+      self.assertNotIn(h_race, ftm._heartbeat_failed_since)
+
+      h_ext = self._register_rollout(registry, "r-ext")
+      self.assertTrue(ftm.on_heartbeat_result(h_ext, exc))
+      registry.unregister("r-ext")
+      del h_ext
+      gc.collect()
+      self.assertEmpty(ftm._heartbeat_failed_since)
+
+  def test_update_rollout_capacity_state_serializes_concurrent_calls(self):
+    registry = worker_registry.WorkerRegistry()
+    self._register_rollout(registry, "r-0")
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_workers=1,
+            min_active_rollout_grace_s=10.0,
+        ),
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    second_done = threading.Event()
+    overlap = []
+
+    def _slots_fn(targets):
+      if not entered.is_set():
+        entered.set()
+        release.wait(timeout=5.0)
+      else:
+        overlap.append(not release.is_set())
+      return len(targets)
+
+    ftm.set_staging_slot_floor(_slots_fn, required_slots=1)
+    t1 = threading.Thread(target=ftm.check_rollout_capacity)
+    t1.start()
+    self.assertTrue(entered.wait(timeout=5.0))
+    # `metrics()` must not block on `_capacity_lock` while `slots_fn` runs.
+    self.assertEqual(ftm.metrics()["ft/fleet/rollout_active"], 1.0)
+    t2 = threading.Thread(
+        target=lambda: (ftm.check_rollout_capacity(), second_done.set())
+    )
+    t2.start()
+    self.assertFalse(second_done.wait(timeout=0.05))
+    release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    self.assertFalse(t1.is_alive())
+    self.assertFalse(t2.is_alive())
+    self.assertEqual(overlap, [False])
 
 
 if __name__ == "__main__":

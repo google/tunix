@@ -19,6 +19,7 @@ from collections.abc import Callable, Sequence
 import threading
 import time
 from typing import Literal
+import weakref
 
 from absl import logging
 from tunix.rl.common import datatypes
@@ -30,6 +31,7 @@ from tunix.rl.infra.worker import task_session
 
 _monotonic: Callable[[], float] = time.monotonic
 _GraceTransition = Literal["recovered", "dropped"]
+_ROLLOUT_ONLY_ROLES: frozenset[str] = frozenset({datatypes.Role.ROLLOUT.value})
 
 StagingSlotsFn = Callable[
     [Sequence[tuple[datatypes.WorkerInfo, remote_execution.ActorHandle]]],
@@ -86,8 +88,16 @@ class FaultToleranceManager:
     )
     self._lifecycle_driver = lifecycle_driver
     self._lock = threading.Lock()
+    # Serializes `_update_rollout_capacity_state()` outside `self._lock` so
+    # `slots_fn` never blocks `metrics()` while concurrent callers cannot commit
+    # stale capacity snapshots. Lock order: `_capacity_lock` -> `registry._lock`
+    # / `self._lock`.
+    self._capacity_lock = threading.Lock()
     self._task_session_evictions_total = 0
     self._weight_sync_evictions_total = 0
+    self._heartbeat_failed_since: weakref.WeakKeyDictionary[
+        remote_execution.ActorHandle, float
+    ] = weakref.WeakKeyDictionary()
     self._promoted_total = 0
     self._peak_active_rollout_workers = 0
     self._below_min_workers_since: float | None = None
@@ -298,7 +308,9 @@ class FaultToleranceManager:
 
   def _update_rollout_capacity_state(self) -> Exception | None:
     """Updates rollout capacity watermarks/timers and returns any floor error."""
-    # Invoked exclusively on the orchestrator's single event-loop thread.
+    # Serialized by `_capacity_lock` so concurrent callers (for example, a
+    # periodic health-monitor poll thread and `check_rollout_capacity()`) cannot
+    # commit a stale capacity snapshot over a newer recovery.
     grace_s = self._config.min_active_rollout_grace_s
     now: float | None = None
 
@@ -308,43 +320,44 @@ class FaultToleranceManager:
         now = _monotonic()
       return now
 
-    targets = self._registry.targets(
-        datatypes.Role.ROLLOUT,
-        statuses=(worker_registry.AdmissionStatus.ACTIVE,),
-    )
-    with self._lock:
-      slots_fn = self._staging_slots_fn
-      required_slots = self._required_staging_slots
-
-    total_slots = 0
-    slots_exc: Exception | None = None
-    if slots_fn is not None and required_slots > 0:
-      try:
-        total_slots = slots_fn(targets)
-      except (ValueError, RuntimeError) as exc:
-        slots_exc = exc
-
-    active = len(targets)
-    slots_event: _GraceTransition | None = None
-    slots_err: Exception | None = None
-    with self._lock:
-      if active > self._peak_active_rollout_workers:
-        self._peak_active_rollout_workers = active
-      peak = self._peak_active_rollout_workers
-      # Evaluate both floors before combining so each grace timer advances.
-      min_workers_event, min_workers_err = (
-          self._evaluate_min_workers_floor_locked(active, peak, _now)
+    with self._capacity_lock:
+      targets = self._registry.targets(
+          datatypes.Role.ROLLOUT,
+          statuses=(worker_registry.AdmissionStatus.ACTIVE,),
       )
-      if (
-          slots_fn is not None
-          and required_slots > 0
-          and self._staging_slots_fn is slots_fn
-          and self._required_staging_slots == required_slots
-      ):
-        slots_event, slots_err = self._evaluate_staging_floor_locked(
-            active, total_slots, required_slots, slots_exc, _now
+      with self._lock:
+        slots_fn = self._staging_slots_fn
+        required_slots = self._required_staging_slots
+
+      total_slots = 0
+      slots_exc: Exception | None = None
+      if slots_fn is not None and required_slots > 0:
+        try:
+          total_slots = slots_fn(targets)
+        except (ValueError, RuntimeError) as exc:
+          slots_exc = exc
+
+      active = len(targets)
+      slots_event: _GraceTransition | None = None
+      slots_err: Exception | None = None
+      with self._lock:
+        if active > self._peak_active_rollout_workers:
+          self._peak_active_rollout_workers = active
+        peak = self._peak_active_rollout_workers
+        # Evaluate both floors before combining so each grace timer advances.
+        min_workers_event, min_workers_err = (
+            self._evaluate_min_workers_floor_locked(active, peak, _now)
         )
-      error: Exception | None = min_workers_err or slots_err
+        if (
+            slots_fn is not None
+            and required_slots > 0
+            and self._staging_slots_fn is slots_fn
+            and self._required_staging_slots == required_slots
+        ):
+          slots_event, slots_err = self._evaluate_staging_floor_locked(
+              active, total_slots, required_slots, slots_exc, _now
+          )
+        error: Exception | None = min_workers_err or slots_err
 
     if min_workers_event == "recovered":
       logging.info(
@@ -386,8 +399,9 @@ class FaultToleranceManager:
     rollout worker has reached `AdmissionStatus.ACTIVE`) and any Relay
     staging-slot floor installed via `set_staging_slot_floor`. Under
     `config.enabled=True`, starts monotonic grace timers on shortfall
-    (including at worker eviction via `on_worker_unreachable()` or
-    `on_weight_sync_destination_failed()`), resets them on recovery, and raises
+    (including at worker eviction via `on_worker_unreachable()`,
+    `on_weight_sync_destination_failed()`, or `on_heartbeat_result()`), resets
+    them on recovery, and raises
     `RolloutCapacityError` once `config.min_active_rollout_grace_s` elapses.
 
     Raises:
@@ -432,6 +446,7 @@ class FaultToleranceManager:
     # or weight-sync boundary once the grace window elapses.
     self._update_rollout_capacity_state()
     with self._lock:
+      self._heartbeat_failed_since.pop(handle, None)
       self._task_session_evictions_total += 1
 
   def on_weight_sync_destination_failed(
@@ -487,5 +502,91 @@ class FaultToleranceManager:
     )
     self._update_rollout_capacity_state()
     with self._lock:
+      self._heartbeat_failed_since.pop(handle, None)
       self._weight_sync_evictions_total += 1
+    return True
+
+  def on_heartbeat_result(
+      self,
+      handle: remote_execution.ActorHandle,
+      exc: Exception | None,
+  ) -> bool:
+    """Records a heartbeat outcome and evicts a rollout-only worker past budget.
+
+    When `exc is None` (healthy heartbeat), clears any consecutive-failure timer
+    for `handle` and returns `True`. When `exc` is an exception, returns `False`
+    if `config.enabled=False` or `handle` is not a rollout-only worker (for
+    example, `ACTOR` or a fused `ACTOR` + `ROLLOUT` worker) so the caller fails
+    fast. Already-absent handles return `True` after clearing any stale timer.
+    Registered rollout-only workers start a monotonic timer on the first
+    consecutive failure and are evicted (ABA-safe) once elapsed time reaches
+    `config.effective_poll_retry_budget_s` (`0.0` evicts on the first failure).
+
+    Args:
+      handle: The exact `ActorHandle` whose heartbeat RPC completed (ABA-safe).
+      exc: Exception raised by the heartbeat RPC, or `None` on success.
+
+    Returns:
+      True if the outcome was handled (success, already absent, still within
+      retry budget, or evicted); False if the caller should propagate `exc`.
+    """
+    if exc is None:
+      with self._lock:
+        self._heartbeat_failed_since.pop(handle, None)
+      return True
+    if not self._config.enabled:
+      return False
+    match = next(
+        (
+            info
+            for info, registered in self._registry.targets(statuses=None)
+            if registered is handle
+        ),
+        None,
+    )
+    if match is None:
+      with self._lock:
+        self._heartbeat_failed_since.pop(handle, None)
+      return True
+    if match.roles != _ROLLOUT_ONLY_ROLES:
+      return False
+    budget_s = self._config.effective_poll_retry_budget_s
+    with self._lock:
+      now = _monotonic()
+      first_failed_at = self._heartbeat_failed_since.get(handle, now)
+      elapsed_s = now - first_failed_at
+      should_evict = elapsed_s >= budget_s
+      if should_evict:
+        self._heartbeat_failed_since.pop(handle, None)
+      else:
+        self._heartbeat_failed_since[handle] = first_failed_at
+    if not should_evict:
+      logging.warning(
+          "Rollout worker %r heartbeat failed (%.1fs/%.1fs retry budget"
+          " elapsed): %s",
+          match.worker_id,
+          elapsed_s,
+          budget_s,
+          exc,
+      )
+      return True
+    worker_id = self._registry.unregister_handle(
+        handle,
+        allowed_roles=(datatypes.Role.ROLLOUT,),
+    )
+    # Pop again after removal so a concurrent call arriving before
+    # `unregister_handle()` completed cannot leave a stale timer behind.
+    with self._lock:
+      self._heartbeat_failed_since.pop(handle, None)
+    if worker_id is None:
+      return True
+    logging.warning(
+        "Evicted failed rollout worker %r from WorkerRegistry (heartbeat,"
+        " unhealthy for %.1fs >= %.1fs): %s",
+        worker_id,
+        elapsed_s,
+        budget_s,
+        exc,
+    )
+    self._update_rollout_capacity_state()
     return True
