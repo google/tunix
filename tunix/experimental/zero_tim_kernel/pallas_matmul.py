@@ -87,36 +87,6 @@ def adaptive_row_bucket(m: int, default_bm: int = BM) -> tuple[int, int]:
   return mp, default_bm
 
 
-def tile_policy(
-    m: int, k: int, n: int, tiles: tuple[int, int, int] = (BM, BN, BK)
-) -> tuple[int, int, int]:
-  """Returns `(block_m, block_n, dot_k)` for an `[m, k] @ [k, n]` bf16 matmul.
-
-  `block_m` is promoted from `BM` (`128`) to `256` when `m % 256 == 0` (smaller
-  adaptive decode `block_m` values are preserved); `block_n` is promoted to the
-  first candidate in `BLOCK_N_CANDIDATES` dividing `n`; `dot_k` is kept
-  unchanged so the per-element accumulation order never changes.
-
-  Args:
-    m: Rows of the left operand.
-    k: Contracted extent (unused; kept for signature parity).
-    n: Columns of the right operand.
-    tiles: The caller's `(block_m, block_n, dot_k)`.
-
-  Returns:
-    The `(block_m, block_n, dot_k)` the kernel runs with.
-  """
-  del k
-  block_m, block_n, dot_k = tiles
-  if block_m == BM and m % 256 == 0:
-    block_m = 256
-  for candidate in BLOCK_N_CANDIDATES:
-    if n % candidate == 0:
-      block_n = candidate
-      break
-  return block_m, block_n, dot_k
-
-
 def _is_power_of_two(n: int) -> bool:
   return n >= 1 and (n & (n - 1)) == 0
 
@@ -570,16 +540,15 @@ def matmul(
     dot_k: int = BK,
     k_groups: int = 1,
     out_dtype: jax.typing.DTypeLike = jnp.bfloat16,
-    ragged_n: bool = False,
     rhs_transposed: bool = False,
     vmem_limit_bytes: int | None = None,
 ) -> jax.Array:
   """Computes `lhs @ rhs` (or `lhs @ rhs.T`) with fixed K contraction order.
 
   Args:
-    lhs: `[M, K]` (`bf16` or `f32`); `M % block_m == 0`. Contractions use
-      `lax.Precision.DEFAULT` with `f32` accumulation (matching JAX's default
-      TPU `jnp.dot` precision for both `bf16` and `f32`).
+    lhs: `[M, K]` (`bf16` or `f32`). Contractions use `lax.Precision.DEFAULT`
+      with `f32` accumulation (matching JAX's default TPU `jnp.dot` precision
+      for both `bf16` and `f32`).
     rhs: `[K, N]`, or `[N, K]` (`rhs.T` of the right operand) when
       `rhs_transposed`. Must match `lhs.dtype`.
     interpret: Run the kernel in Pallas interpret mode (CPU tests).
@@ -595,9 +564,6 @@ def matmul(
       order (default `1`, plain left-to-right accumulation). Each group
       accumulates in `f32` and rounds to `out_dtype` before the tree reduction.
     out_dtype: Output dtype (`bf16` or `f32`; default `bf16`).
-    ragged_n: Allow `N % block_n != 0`: the last column block is partial (Pallas
-      pads its out-of-bounds `rhs` lanes with unspecified values and discards its
-      out-of-bounds stores).
     rhs_transposed: `rhs` is `[N, K]`: reads `[block_n, block_k]` blocks and
       contracts both minor dims, avoiding an HBM relayout copy of `rhs.T`.
     vmem_limit_bytes: Optional Mosaic scoped-VMEM limit for wide blocks.
@@ -631,21 +597,13 @@ def matmul(
         f"pallas_matmul contracted dimensions differ: {k} vs {k_rhs}"
     )
 
-  is_adaptive_small_m = (
-      MIN_BLOCK_M <= block_m < BM
-      and block_m % MIN_BLOCK_M == 0
-      and block_m == m
-      and (block_n, dot_k) in CONTRACT_NK_TILES
-  )
-  if (block_m, block_n, dot_k) in CONTRACT_TILES or is_adaptive_small_m:
-    # A ragged `N` picks its tiles like the zero-padded `N` it replaces.
-    n_tiled = pl.cdiv(n, block_n) * block_n if ragged_n else n
-    block_m, block_n, dot_k = tile_policy(
-        m, k, n_tiled, (block_m, block_n, dot_k)
-    )
-
   if min(block_m, block_n, block_k, dot_k) <= 0:
     raise ValueError("pallas_matmul block sizes must be positive")
+  if m <= 0 or n <= 0:
+    raise ValueError(
+        f"pallas_matmul requires positive M and N, got {(m, k, n)}"
+    )
+
   if not _is_power_of_two(k_groups):
     raise ValueError(
         f"pallas_matmul requires power-of-two k_groups, got {k_groups}"
@@ -654,11 +612,6 @@ def matmul(
     raise ValueError(
         f"pallas_matmul block_k ({block_k}) must divide evenly by dot_k"
         f" ({dot_k})"
-    )
-  if m % block_m or (n % block_n and not ragged_n):
-    raise ValueError(
-        "pallas_matmul shape must divide block_m/block_n="
-        f"{block_m}/{block_n}, got {(m, k, n)}"
     )
   if k <= 0 or k % k_groups:
     raise ValueError(
@@ -729,7 +682,7 @@ def matmul(
               else pl.BlockSpec((block_k, block_n), lambda _i, j, q: (q, j)),
           ],
           out_specs=pl.BlockSpec((block_m, block_n), lambda i, j, _q: (i, j)),
-          grid=(m // block_m, pl.cdiv(n, block_n), pl.cdiv(k, block_k)),
+          grid=(pl.cdiv(m, block_m), pl.cdiv(n, block_n), pl.cdiv(k, block_k)),
           scratch_shapes=scratch_shapes,
       ),
       compiler_params=pltpu.CompilerParams(

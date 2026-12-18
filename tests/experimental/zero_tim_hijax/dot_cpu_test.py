@@ -116,12 +116,11 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
       out_nt = canon_dot._local_dot(
           x_nt, w_nt, jnp.bfloat16, num_blocks=2, w_nk=True
       )
-      # 2. w_nk=False, per-group unaligned K (192 // 2 = 96 -> 128), dot_k=128,
-      # and tile_policy promotion (N=512 -> block_n=512).
+      # 2. w_nk=False, per-group unaligned K (192 // 2 = 96 -> 128), dot_k=128.
       x_odd = jnp.asarray(rng.standard_normal((8, 192)) * 0.1, jnp.bfloat16)
       w_odd = jnp.asarray(rng.standard_normal((192, 512)) * 0.1, jnp.bfloat16)
       out_odd = canon_dot._local_dot(x_odd, w_odd, jnp.bfloat16, num_blocks=2)
-      # 3. Leading weight dims [*L, K, N] with ragged_n=False and f32 output.
+      # 3. Leading weight dims [*L, K, N] with aligned N and f32 output.
       x_lead = jnp.asarray(rng.standard_normal((8, 256)) * 0.1, jnp.bfloat16)
       w_lead = jnp.asarray(
           rng.standard_normal((2, 256, 128)) * 0.1, jnp.bfloat16
@@ -144,7 +143,7 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
           jnp.bfloat16,
           num_blocks=1,
       )
-      # 5. N=640: rounding `n_tiled` to BN (768) avoids selecting block_n=640.
+      # 5. N=640: uses default BN=256 directly.
       x_640 = jnp.asarray(rng.standard_normal((8, 256)) * 0.1, jnp.bfloat16)
       w_640 = jnp.asarray(rng.standard_normal((256, 640)) * 0.1, jnp.bfloat16)
       out_640 = canon_dot._local_dot(x_640, w_640, jnp.bfloat16, num_blocks=1)
@@ -213,26 +212,24 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
         rtol=2e-2,
     )
 
-    # Verify forwarded shapes and tile kwargs (K=352 is passed unpadded).
-    self.assertEqual(calls[0][:2], ((16, 352), (160, 352)))
+    # Verify forwarded shapes and tile kwargs (M=10 and K=352 are unpadded).
+    self.assertEqual(calls[0][:2], ((10, 352), (160, 352)))
     self.assertEqual(
-        {k: calls[0][3][k] for k in ('block_m', 'block_n', 'block_k', 'dot_k', 'k_groups', 'ragged_n', 'rhs_transposed')},
-        dict(block_m=16, block_n=256, block_k=256, dot_k=256, k_groups=2, ragged_n=True, rhs_transposed=True),
+        {k: calls[0][3][k] for k in ('block_m', 'block_n', 'block_k', 'dot_k', 'k_groups', 'rhs_transposed')},
+        dict(block_m=16, block_n=256, block_k=256, dot_k=256, k_groups=2, rhs_transposed=True),
     )
     self.assertEqual(calls[1][:2], ((8, 192), (192, 512)))
     self.assertEqual(
-        {k: calls[1][3][k] for k in ('block_m', 'block_n', 'block_k', 'dot_k', 'k_groups', 'ragged_n', 'rhs_transposed')},
-        dict(block_m=8, block_n=512, block_k=128, dot_k=128, k_groups=2, ragged_n=False, rhs_transposed=False),
+        {k: calls[1][3][k] for k in ('block_m', 'block_n', 'block_k', 'dot_k', 'k_groups', 'rhs_transposed')},
+        dict(block_m=8, block_n=256, block_k=128, dot_k=128, k_groups=2, rhs_transposed=False),
     )
     self.assertEqual(calls[2][:2], ((8, 256), (256, 256)))
-    self.assertFalse(calls[2][3]['ragged_n'])
     self.assertFalse(calls[2][3]['rhs_transposed'])
     self.assertEqual(calls[3][2], jnp.dtype(jnp.float32))
     self.assertEqual(calls[3][3]['block_k'], 512)
     self.assertEqual(calls[4][2], jnp.dtype(jnp.float32))
     self.assertEqual(calls[5][3]['block_k'], 1024)
     self.assertEqual(calls[6][3]['block_n'], 256)
-    self.assertTrue(calls[6][3]['ragged_n'])
     self.assertEqual(calls[7][3]['block_k'], 512)
     self.assertEqual(calls[7][3]['dot_k'], 256)
     self.assertEqual(calls[8][3]['block_k'], 128)
@@ -275,7 +272,7 @@ class CanonDotPlanCpuTest(absltest.TestCase):
 
   def test_plan_keeps_n_sharding_when_lane_aligned(self):
     mesh = AbstractMesh((4,), ('tp',), axis_types=(jax.sharding.AxisType.Auto,))
-    # N=6144 over 4 chips -> 1536 per chip (kept sharded on N via `ragged_n`).
+    # N=6144 over 4 chips -> 1536 per chip (kept sharded on N via ragged N).
     plan = canon_dot._plan(
         mesh, (64, 1536), (1536, 6144), P(None, None), P(None, 'tp'), w_nk=False
     )

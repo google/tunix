@@ -327,8 +327,8 @@ class PrimitivesTest(parameterized.TestCase):
   def test_decode_block_m_8_matches_train_block_m_256_bitwise(
       self, k: int, n: int
   ):
-    # `pallas_matmul.tile_policy` promotes `block_m` to 256 when `m % 256 == 0`;
-    # verify bitwise parity against decode `m=8` (`block_m=8`) on TPU v6e.
+    # Verify bitwise parity on TPU v6e between decode `m=8` (`block_m=8`) and
+    # train `m=256` (both through `_canon_dot` and directly at `block_m=256`).
     rng = np.random.default_rng(306 + k)
     x_np = test_utils.random_bf16(rng, (256, k))
     w_np = test_utils.random_bf16(rng, (k, n))
@@ -336,6 +336,17 @@ class PrimitivesTest(parameterized.TestCase):
     full = fn(x_np, w_np)
     decode = fn(x_np[:8], w_np)
     test_utils.assert_bitwise_equal(decode, full[:8])
+
+  @parameterized.parameters(1, 10, 300)
+  def test_ragged_m_matches_aligned_bitwise(self, m: int):
+    rng = np.random.default_rng(308 + m)
+    k, n = 1536, 300
+    x_np = test_utils.random_bf16(rng, (512, k))
+    w_np = test_utils.random_bf16(rng, (k, n))
+    fn = jax.jit(lambda a, b: _canon_dot(a, b, out_dtype=jnp.bfloat16))
+    full = fn(x_np, w_np)
+    part = fn(x_np[:m], w_np)
+    test_utils.assert_bitwise_equal(part, full[:m])
 
   @parameterized.parameters(300, 3)
   def test_w_nk_ragged_n_and_1d_rhs_parity(self, n: int):
@@ -355,7 +366,7 @@ class PrimitivesTest(parameterized.TestCase):
         np.asarray(ref, np.float32),
         atol=3e-2 * np.abs(np.asarray(ref, np.float32)).max(),
     )
-    # 1D rhs (`n_total=1`, ragged_n=True).
+    # 1D rhs (`n_total=1`, ragged N).
     w_1d = test_utils.random_bf16(rng, (k,))
     fn_1d = jax.jit(
         lambda a, b: primitives.canon_dot_general(

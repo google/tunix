@@ -284,6 +284,23 @@ class PaddedMatmulTest(parameterized.TestCase):
     )(x, y)
     self.assertEqual(str(jaxpr).count(" pad["), 0 if m == expected_bm else 1)
 
+  def test_tile_policy_promotion_and_non_contract_override(self):
+    rng = np.random.default_rng(256)
+    x = test_utils.exact_bf16(rng, (256, 512))
+    y = test_utils.exact_bf16(rng, (512, 1024))
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      padded_matmul.matmul(x, y, interpret=True)
+    self.assertLen(spy.call_args_list, 1)
+    self.assertEqual(
+        spy.call_args_list[0].kwargs["name"], "canon_matmul_bm256_bn1024_bk256"
+    )
+    with mock.patch.object(pl, "pallas_call", wraps=pl.pallas_call) as spy:
+      padded_matmul.matmul(x, y, block_n=128, interpret=True)
+    self.assertLen(spy.call_args_list, 1)
+    self.assertEqual(
+        spy.call_args_list[0].kwargs["name"], "canon_matmul_bm128_bn128_bk256"
+    )
+
   @parameterized.parameters(
       # 6 full 256-column blocks + a 96-column tail (matching 37984 % 256 = 96).
       (8, "qwen8b", 1632, 256, 7),

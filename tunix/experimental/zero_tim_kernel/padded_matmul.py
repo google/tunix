@@ -18,7 +18,7 @@ decode batches (`M < 128`) or a multiple of `BM = 128` otherwise and `K` to a
 multiple of `block_k`, runs `pallas_matmul.matmul` with `block_n` chosen for `N`
 rounded up to a multiple of `block_n` (or to a 256-aligned wide-`N` tile when
 within 10% padding overhead) and a partial last column block instead of a
-padded `N` (`ragged_n`), and slices `[:M]`.
+padded `N`, and slices `[:M]`.
 
 Why zero-padding and adaptive `block_m` preserve Zero-TIM bitwise invariance:
 - `M` rows are independent and `block_m` only partitions output rows across
@@ -46,6 +46,17 @@ WIDE_N_MAX_PADDING_NUM, WIDE_N_MAX_PADDING_DEN = 11, 10  # np <= 1.1 * n
 # `matmul_tiles` on validated TPU chips (`fused_tiles.device_spec`).
 WIDE_BLOCK_M: int = 512
 WIDE_K_STEPS: int = 4
+
+
+def _tile_policy(mp: int, np: int, bm: int, bn: int) -> tuple[int, int]:
+  """Promotes `(bm, bn)` for `padded_matmul` when `mp`/`np` divide candidates."""
+  if bm == BM and mp % 256 == 0:
+    bm = 256
+  for candidate in pallas_matmul.BLOCK_N_CANDIDATES:
+    if np % candidate == 0:
+      bn = candidate
+      break
+  return bm, bn
 
 
 def _admits_contract_tiles(tiles: tuple[int, int, int]) -> bool:
@@ -169,7 +180,7 @@ def matmul_tiles(
     if bm == BM and mp % 256 == 0:
       bm = 256
   elif admits_policy:
-    bm, bn, bk = pallas_matmul.tile_policy(mp, kp, np, (bm, bn, bk))
+    bm, bn = _tile_policy(mp, np, bm, bn)
   else:
     return bm, bn, bk, 1
 
@@ -267,9 +278,11 @@ def matmul(
 
   wide = wide_n_tiles(mp, kp, n, (block_m, block_n, block_k))
   if wide is not None:
-    np, block_n = wide
+    _, block_n = wide
     if block_m == BM and mp % 256 == 0:
       block_m = 256
+  elif _admits_contract_tiles((block_m, block_n, block_k)):
+    block_m, block_n = _tile_policy(mp, np, block_m, block_n)
 
   x_in = (
       jnp.pad(x, ((0, mp - m), (0, kp - k)), constant_values=0)
@@ -277,11 +290,11 @@ def matmul(
       else x
   )
   # `N` is not padded: the kernel runs `cdiv(n, block_n)` column blocks with
-  # a partial last block (`ragged_n`), which leaves the in-bounds columns
-  # bitwise equal to the zero-padded `np`-column program while skipping the
-  # `[kp, np]` copy of `y` (for the vocab-sharded LM head a full 312 MB weight
-  # copy per call) and the `[:, :n]` output slice. `np` only selects `block_n`
-  # (bitwise neutral). Aligned `n` runs the same program as before.
+  # a partial last block, which leaves the in-bounds columns bitwise equal to
+  # the zero-padded `np`-column program while skipping the `[kp, np]` copy of
+  # `y` (for the vocab-sharded LM head a full 312 MB weight copy per call) and
+  # the `[:, :n]` output slice. `np` only selects `block_n` (bitwise neutral).
+  # Aligned `n` runs the same program as before.
   if transpose_rhs:
     y_t = y.T
     y_in = (
@@ -302,7 +315,6 @@ def matmul(
       block_n=block_n,
       block_k=block_k * k_steps,
       dot_k=block_k,
-      ragged_n=np != n,
       rhs_transposed=transpose_rhs,
       vmem_limit_bytes=vmem_limit_bytes,
   )

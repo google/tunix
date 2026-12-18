@@ -923,21 +923,11 @@ def _local_dot(
   # TODO(yatlas): Avoid the `moveaxis` HBM copy for multi-axis `[*L, K, N]`
   # weights once multi-lead / `padded_matmul` support lands.
   w_2d = w if w.ndim == 2 else jnp.moveaxis(w, -2, 0).reshape(k, -1)
-  n_total = w_2d.shape[0] if w_nk else w_2d.shape[1]
 
   # Select `(block_m, block_n, block_k, dot_k)` for `pallas_matmul.matmul`.
   # `dot_k` depends only on `group_size` (invariant across TP); unaligned
   # `group_size % 128 != 0` shapes (e.g. Gemma 4 `K=2816/1536`) are stitched in
   # VMEM inside `pallas_matmul` without an HBM K-padding copy.
-  # Calls `tile_policy` directly because `(256, 128)` is not in
-  # `pallas_matmul.CONTRACT_NK_TILES`: passing `block_n=BN` keeps
-  # `block_n >= 256` for `dot_k=128`, and rounding `n_tiled` to `BN` (mirroring
-  # `pallas_matmul.matmul`'s ragged-`N` handling) keeps `block_n` a multiple of
-  # 256 given the `BLOCK_N_CANDIDATES` order. Caps `block_k` conservatively for
-  # default scoped VMEM (`k_groups <= 8`).
-  # TODO(yatlas): Move `block_k`/`tile_policy` selection behind a
-  # `zero_tim_kernel` helper (with VMEM budgeting) once `padded_matmul` wiring
-  # lands.
   group_size = k // num_blocks
   group_size_pad = -(-group_size // _LANES) * _LANES
   dot_k = pallas_matmul.BK if group_size_pad % pallas_matmul.BK == 0 else _LANES
@@ -948,13 +938,8 @@ def _local_dot(
     if dot_k * mult <= max_block_k and align_target % (dot_k * mult) == 0:
       block_k = dot_k * mult
       break
-  m_pad, block_m = pallas_matmul.adaptive_row_bucket(m)
-  if m_pad != m:
-    x = jnp.pad(x, ((0, m_pad - m), (0, 0)))
-  n_tiled = -(-n_total // pallas_matmul.BN) * pallas_matmul.BN
-  block_m, block_n, dot_k = pallas_matmul.tile_policy(
-      m_pad, k, n_tiled, (block_m, pallas_matmul.BN, dot_k)
-  )
+  _, block_m = pallas_matmul.adaptive_row_bucket(m)
+  block_n = pallas_matmul.BN
   matmul_out_dt = (
       out_dt
       if out_dt in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
@@ -970,11 +955,8 @@ def _local_dot(
       dot_k=dot_k,
       k_groups=num_blocks,
       out_dtype=matmul_out_dt,
-      ragged_n=n_total % block_n != 0,
       rhs_transposed=w_nk,
   )
-  if m_pad != m:
-    out = out[:m]
   if matmul_out_dt != out_dt:
     out = out.astype(out_dt)
   return out.reshape(m, *lead, n) if lead else out

@@ -39,22 +39,7 @@ def _launches(fn):
   ]
 
 
-class TilePolicyTest(parameterized.TestCase):
-
-  @parameterized.parameters(
-      # (m, k, n, caller tiles, expected tiles)
-      (256, 4096, 6144, (128, 256, 256), (256, 1024, 256)),
-      (128, 4096, 2560, (128, 256, 256), (128, 1280, 256)),
-      (512, 1216, 1280, (128, 128, 128), (256, 1280, 128)),
-      (384, 256, 768, (128, 256, 256), (128, 256, 256)),
-      (256, 4096, 1024, (128, 128, 128), (256, 1024, 128)),
-      (256, 2560, 640, (128, 256, 256), (256, 640, 256)),
-      (256, 2048, 1536, (128, 256, 256), (256, 512, 256)),
-      (8, 2048, 1024, (8, 256, 256), (8, 1024, 256)),
-      (32, 2048, 1536, (32, 128, 128), (32, 512, 128)),
-  )
-  def test_tile_policy(self, m, k, n, tiles, expected):
-    self.assertEqual(pallas_matmul.tile_policy(m, k, n, tiles), expected)
+class AdaptiveRowBucketTest(parameterized.TestCase):
 
   @parameterized.parameters(
       (1, 128, (8, 8)),
@@ -79,36 +64,16 @@ class TilePolicyTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       pallas_matmul.adaptive_row_bucket(8, 0)
 
-  def test_dot_k_is_never_changed(self):
-    for tiles in pallas_matmul.CONTRACT_TILES:
-      for m in (128, 256, 384, 512):
-        for n in (256, 512, 640, 1024, 1280, 2560, 38144):
-          self.assertEqual(
-              pallas_matmul.tile_policy(m, 4096, n, tiles)[2], tiles[2]
-          )
-
-  def test_contract_tiles_get_the_policy_and_others_are_honored(self):
+  def test_caller_tiles_are_honored(self):
     rng = np.random.default_rng(0)
     x = test_utils.exact_bf16(rng, (256, 512))
     y = test_utils.exact_bf16(rng, (512, 1024))
     _, launches = _launches(lambda: pallas_matmul.matmul(x, y, interpret=True))
-    self.assertEqual(launches, [("canon_matmul_bm256_bn1024_bk256", (1, 1, 2))])
+    self.assertEqual(launches, [("canon_matmul_bm128_bn256_bk256", (2, 4, 2))])
     _, launches = _launches(
         lambda: pallas_matmul.matmul(
-            x, y, interpret=True, block_m=128, block_n=128, block_k=256
+            x, y, interpret=True, block_m=256, block_n=1024, block_k=512
         )
-    )
-    self.assertEqual(launches, [("canon_matmul_bm128_bn128_bk256", (2, 8, 2))])
-    _, launches = _launches(
-        lambda: pallas_matmul.matmul(
-            x[:8], y, interpret=True, block_m=8, block_n=256, block_k=512
-        )
-    )
-    self.assertEqual(
-        launches, [("canon_matmul_bm8_bn1024_bk256_ks2", (1, 1, 1))]
-    )
-    _, launches = _launches(
-        lambda: pallas_matmul.matmul(x, y, interpret=True, block_k=512)
     )
     self.assertEqual(
         launches, [("canon_matmul_bm256_bn1024_bk256_ks2", (1, 1, 1))]
@@ -145,7 +110,7 @@ class MatmulNumericsTest(parameterized.TestCase):
     )
 
   def test_rows_do_not_depend_on_batch_size_or_other_rows(self):
-    # Same tiles (bm=256) for M=256 and M=512: every row runs the identical
+    # Same default tiles for M=256 and M=512: every row runs the identical
     # per-element chain, whatever the other rows hold.
     rng = np.random.default_rng(2)
     x = test_utils.random_bf16(rng, (256, 512))
@@ -167,7 +132,7 @@ class MatmulNumericsTest(parameterized.TestCase):
       test_utils.assert_bitwise_equal(above[256:], alone)
 
   def test_rows_invariant_at_block_m_128(self):
-    # M=384 does not divide 256, so it keeps bm=128 like M=128.
+    # Default block_m=128 partitions M=384 into three independent 128-row tiles.
     rng = np.random.default_rng(3)
     x = test_utils.random_bf16(rng, (384, 256))
     y = test_utils.random_bf16(rng, (256, 512), scale=0.05)
@@ -238,8 +203,8 @@ class MatmulValidationTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ("rank", (2, 128, 256), (256, 256), {}),
       ("contracted_mismatch", (128, 256), (512, 256), {}),
-      ("m_not_tiled", (100, 256), (256, 256), {}),
-      ("n_not_tiled", (128, 256), (256, 200), {}),
+      ("zero_m", (0, 256), (256, 256), {}),
+      ("zero_n", (128, 256), (256, 0), {}),
       ("non_positive_tile", (128, 256), (256, 256), {"block_m": 0}),
       ("non_positive_block_k", (128, 256), (256, 256), {"block_k": 0}),
       ("non_positive_dot_k", (128, 256), (256, 256), {"dot_k": 0}),
@@ -274,7 +239,7 @@ class MatmulValidationTest(parameterized.TestCase):
       ("n744_bn256", 16, 744, {}, 256),
       ("n1542_bn256", 8, 1542, {}, 256),
       ("lm_head_tail", 8, 6 * 256 + 96, {}, 256),
-      ("tile_policy_bn1024", 128, 2000, {}, 1024),
+      ("explicit_bn1024", 128, 2000, {"block_n": 1024}, 1024),
       ("small_bm", 8, 744, {"block_m": 8}, 256),
   )
   def test_ragged_n_matches_zero_padded_bitwise(
@@ -289,9 +254,7 @@ class MatmulValidationTest(parameterized.TestCase):
     if m < pallas_matmul.BM:
       tiles.setdefault("block_m", m)
     ragged, launches = _launches(
-        lambda: pallas_matmul.matmul(
-            x, y, interpret=True, ragged_n=True, **tiles
-        )
+        lambda: pallas_matmul.matmul(x, y, interpret=True, **tiles)
     )
     padded = pallas_matmul.matmul(
         x, jnp.pad(y, ((0, 0), (0, n_pad - n))), interpret=True, **tiles
@@ -305,11 +268,48 @@ class MatmulValidationTest(parameterized.TestCase):
     self.assertGreater(grid[1], 1)
 
   @parameterized.named_parameters(
-      ("aligned", 128, 512, {}),
-      ("ragged_tail", 8, 6 * 256 + 96, {"ragged_n": True}),
-      ("ragged_bn1024", 128, 2000, {"ragged_n": True}),
+      ("m1_bm8_nn", 1, 512, 256, 8, 256, 256, 1, False),
+      ("m10_bm16_nt", 10, 512, 256, 16, 256, 256, 1, True),
+      ("m100_bm128_nn", 100, 512, 256, 128, 256, 256, 1, False),
+      ("m300_multi_block_nn", 300, 512, 256, 128, 256, 256, 1, False),
+      ("m10_ragged_n_unaligned_kg8_nt", 10, 1536, 300, 16, 512, 256, 8, True),
   )
-  def test_rhs_transposed_matches_nn_bitwise(self, m, n, kwargs):
+  def test_ragged_m_matches_zero_padded_bitwise(
+      self, m, k, n, block_m, block_k, dot_k, k_groups, transposed
+  ):
+    rng = np.random.default_rng(m + k + n + k_groups + int(transposed))
+    x = test_utils.random_bf16(rng, (m, k))
+    y_kn = test_utils.random_bf16(rng, (k, n), scale=0.05)
+    y = y_kn.T if transposed else y_kn
+    m_pad = -(-m // block_m) * block_m
+    common = dict(
+        interpret=True,
+        block_m=block_m,
+        block_n=256,
+        block_k=block_k,
+        dot_k=dot_k,
+        k_groups=k_groups,
+        rhs_transposed=transposed,
+    )
+    ragged, launches = _launches(lambda: pallas_matmul.matmul(x, y, **common))
+    padded = pallas_matmul.matmul(
+        jnp.pad(x, ((0, m_pad - m), (0, 0))), y, **common
+    )
+    self.assertEqual(ragged.shape, (m, n))
+    test_utils.assert_bitwise_equal(ragged, padded[:m])
+    ((name, grid),) = launches
+    bm = int(name.split("_bm")[1].split("_")[0])
+    self.assertEqual(bm, block_m)
+    self.assertEqual(grid[0], -(-m // bm))
+
+  @parameterized.named_parameters(
+      ("aligned", 128, 512, {}, 256, False),
+      ("ragged_tail", 8, 6 * 256 + 96, {}, 256, True),
+      ("ragged_bn1024", 128, 2000, {"block_n": 1024}, 1024, True),
+  )
+  def test_rhs_transposed_matches_nn_bitwise(
+      self, m, n, kwargs, expected_bn, expect_multi_n
+  ):
     rng = np.random.default_rng(m + n)
     # Exact bf16 operands: the CPU dot behind interpret mode may order a tile's
     # products differently for the NN and NT layouts (TPU fingerprints verify
@@ -318,7 +318,7 @@ class MatmulValidationTest(parameterized.TestCase):
     y = test_utils.exact_bf16(rng, (512, n))
     tiles = dict(kwargs)
     if m < pallas_matmul.BM:
-      tiles["block_m"] = m
+      tiles.setdefault("block_m", m)
     nn = pallas_matmul.matmul(x, y, interpret=True, **tiles)
     nt, launches = _launches(
         lambda: pallas_matmul.matmul(
@@ -328,17 +328,19 @@ class MatmulValidationTest(parameterized.TestCase):
     test_utils.assert_bitwise_equal(nt, nn)
     ((name, grid),) = launches
     self.assertTrue(name.startswith("canon_matmul_nt_bm"), name)
-    if kwargs.get("ragged_n"):
+    bn = int(name.split("_bn")[1].split("_")[0])
+    self.assertEqual(bn, expected_bn)
+    if expect_multi_n:
       self.assertGreater(grid[1], 1)
 
   @parameterized.named_parameters(
-      ("nn_bk512", 128, 1024, 2, False, False),
-      ("nn_bk1024_ragged", 8, 1100, 4, True, False),
-      ("nt_bk1024_ragged", 16, 1100, 4, True, True),
-      ("nt_bk2048", 256, 2048, 8, False, True),
+      ("nn_bk512", 128, 1024, 2, False),
+      ("nn_bk1024_ragged", 8, 1100, 4, False),
+      ("nt_bk1024_ragged", 16, 1100, 4, True),
+      ("nt_bk2048", 256, 2048, 8, True),
   )
   def test_wide_block_k_matches_one_dot_per_block_bitwise(
-      self, m, n, k_steps, ragged, transposed
+      self, m, n, k_steps, transposed
   ):
     rng = np.random.default_rng(m + n + k_steps)
     x = test_utils.random_bf16(rng, (m, 2048))
@@ -346,7 +348,6 @@ class MatmulValidationTest(parameterized.TestCase):
     rhs = y.T if transposed else y
     common = dict(
         interpret=True,
-        ragged_n=ragged,
         rhs_transposed=transposed,
         block_m=min(m, 128),
         block_n=1024,
@@ -430,7 +431,6 @@ class MatmulValidationTest(parameterized.TestCase):
             dot_k=dot_k,
             k_groups=k_groups,
             out_dtype=out_dtype,
-            ragged_n=ragged_n,
             rhs_transposed=transposed,
         )
     )
@@ -457,7 +457,6 @@ class MatmulValidationTest(parameterized.TestCase):
               dot_k=dot_k,
               k_groups=1,
               out_dtype=out_dtype,
-              ragged_n=ragged_n,
               rhs_transposed=transposed,
           )
       )
@@ -588,7 +587,7 @@ class MatmulValidationTest(parameterized.TestCase):
 
   def test_unaligned_multi_tile_ragged_n_and_dot_k_256(self):
     # Exercises per-(i, j) scratch reset (`q == 0`) across a 2x2 output grid
-    # with ragged_n=True and Gemma 4 E2B's canon_dot tiling (K=1536, kg=8,
+    # with ragged N and Gemma 4 E2B's canon_dot tiling (K=1536, kg=8,
     # dot_k=256, block_k=512).
     rng = np.random.default_rng(1536)
     m, k, n, k_groups = 16, 1536, 300, 8
@@ -604,7 +603,6 @@ class MatmulValidationTest(parameterized.TestCase):
             block_k=512,
             dot_k=256,
             k_groups=k_groups,
-            ragged_n=True,
         )
     )
     self.assertEqual(launches[0][1], (2, 2, 3))
@@ -622,7 +620,6 @@ class MatmulValidationTest(parameterized.TestCase):
             block_k=256,
             dot_k=256,
             k_groups=1,
-            ragged_n=True,
         )
     )
     leaves = [
@@ -720,12 +717,6 @@ class MatmulValidationTest(parameterized.TestCase):
           rhs_transposed=True,
       )
       test_utils.assert_bitwise_equal(got, ref)
-
-  def test_ragged_n_is_opt_in(self):
-    x = jnp.zeros((128, 256), jnp.bfloat16)
-    y = jnp.zeros((256, 200), jnp.bfloat16)
-    with self.assertRaises(ValueError):
-      pallas_matmul.matmul(x, y, interpret=True)
 
   def test_rejects_mismatched_or_unsupported_dtypes(self):
     with self.assertRaisesRegex(ValueError, "matching bf16 or f32"):

@@ -40,7 +40,7 @@ def _two_kernel_chain(x, gamma, y, **tiles):
 class NormMatmulTest(parameterized.TestCase):
 
   def test_fused_equals_two_kernel_chain_at_equal_tiles(self):
-    # M=128/N=256 keep the policy at the fused kernel's (128, 256, 256), so
+    # M=128/N=256 match the fused kernel's (128, 256, 256) tiles, so
     # both programs run identical per-tile dots on random gamma/y.  Exact
     # rows keep the sum of squares order-free (the fused kernel normalizes
     # 128 rows per block, the standalone kernel 8).
@@ -56,8 +56,8 @@ class NormMatmulTest(parameterized.TestCase):
   @parameterized.parameters((256, 512, 1024), (384, 256, 512))
   def test_fused_equals_two_kernel_chain_on_exact_operands(self, m, k, n):
     # With x in {0, +-1/8, +-1/4} and gamma = 1 every normalized value is
-    # +-bf16(inv) * 2^-j, so the projection sums are exact and the tile
-    # shapes (fused 128/256 vs policy 256/1024) cannot change a bit.
+    # +-bf16(inv) * 2^-j, so the projection sums are exact and differing tile
+    # shapes between fused and standalone matmul cannot change a bit.
     rng = np.random.default_rng(m + n)
     x = test_utils.exact_bf16(rng, (m, k))
     gamma = jnp.ones((k,), jnp.bfloat16)
@@ -88,7 +88,7 @@ class NormMatmulTest(parameterized.TestCase):
     )
     self.assertEqual(tuple(call.kwargs["grid_spec"].grid), (1, 2, 2))
     test_utils.assert_bitwise_equal(
-        fused, _two_kernel_chain(x, gamma, y, block_m=16)
+        fused, _two_kernel_chain(x, gamma, y, block_m=16, block_n=1024)
     )
 
   @parameterized.parameters(
