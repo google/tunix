@@ -45,6 +45,7 @@ import re
 from typing import Any, Sequence
 
 import jax
+from tunix.utils import hardware_specs
 
 _MULTI_HOST_BOUNDS = (2, 2, 1)
 # Edge families expose a 2D chip torus; fish families expose a 3D torus. The two
@@ -306,42 +307,6 @@ def _device_attr(device: Any, attr_name: str, default: Any = None) -> Any:
   return value() if callable(value) else value
 
 
-def _normalize_device_kind(device_kind: str) -> str | None:
-  """Maps a raw JAX ``device_kind`` string to a normalized family key.
-
-  Args:
-    device_kind: The runtime device kind, e.g. ``"TPU v5 lite"``, ``"TPU v7"``,
-      or ``"NVIDIA H100 80GB HBM3"``.
-
-  Returns:
-    The normalized TPU (``"v4"``, ``"v5e"``, ``"v5p"``, ``"v6e"``, ``"v7x"``)
-    or GPU (``"b200"``, ``"h200"``, ``"h100"``, ``"a100"``, ``"l4"``) family
-    key, or None when the kind does not name a supported accelerator family.
-  """
-  device_kind = device_kind.lower()
-  if "v7" in device_kind:
-    return "v7x"
-  if "v6 lite" in device_kind or "v6e" in device_kind or "v6" in device_kind:
-    return "v6e"
-  if "v5 lite" in device_kind or "v5e" in device_kind:
-    return "v5e"
-  if "v5" in device_kind:
-    return "v5p"
-  if "v4" in device_kind:
-    return "v4"
-  if "gb200" in device_kind or "b200" in device_kind:
-    return "b200"
-  if "h200" in device_kind:
-    return "h200"
-  if "h100" in device_kind:
-    return "h100"
-  if "a100" in device_kind:
-    return "a100"
-  if "l4" in device_kind:
-    return "l4"
-  return None
-
-
 def is_gpu_family(device_kind_or_family: str | None) -> bool:
   """Returns whether a raw device kind or family key names a supported GPU family."""
   if device_kind_or_family is None:
@@ -358,7 +323,7 @@ def _resolve_family(device_kind_or_family: str) -> str | None:
   Returns:
     The normalized family key, or None if the family is not recognized.
   """
-  family = _normalize_device_kind(device_kind_or_family)
+  family = hardware_specs.normalize_device_kind(device_kind_or_family)
   if family is not None:
     return family
   normalized = device_kind_or_family.lower()
@@ -578,8 +543,9 @@ def supported_topology_shapes_for_chip_count(
         canonical_edge_available_shape = _canonicalize_chip_shape_to_3d(
             parsed_available_shape
         )
-        if canonical_edge_available_shape is not None and not _shape_fits_within(
-            shape, canonical_edge_available_shape
+        if (
+            canonical_edge_available_shape is not None
+            and not _shape_fits_within(shape, canonical_edge_available_shape)
         ):
           return []
       supported_shapes = [shape]
@@ -611,7 +577,9 @@ def supported_topology_shapes_for_chip_count(
   if single_host_shapes:
     return single_host_shapes  # pyrefly: ignore[bad-return]
 
-  cube_shapes = _supported_fish_cube_shapes(required_chips, parsed_available_shape)
+  cube_shapes = _supported_fish_cube_shapes(
+      required_chips, parsed_available_shape
+  )
   if cube_shapes:
     return cube_shapes  # pyrefly: ignore[bad-return]
 
@@ -674,3 +642,51 @@ def best_topology_shapes_for_chip_count(
   if not supported_shapes:
     return []
   return [supported_shapes[0]]
+
+
+def _physical_chip_count(devices: Sequence[Any]) -> int:
+  """Deduplicates physical chips across logical JAX devices."""
+  coords_keys: set[tuple[int, tuple[int, ...]]] = set()
+  for dev in devices:
+    coords = _device_attr(dev, "coords")
+    if not coords:
+      return len(devices)
+    slice_idx = int(_device_attr(dev, "slice_index", 0) or 0)
+    coords_keys.add((slice_idx, tuple(int(c) for c in coords)))
+  return len(coords_keys)
+
+
+def total_peak_bf16_tflops(
+    devices: Sequence[Any],
+    *,
+    allocated_chips: int | None = None,
+) -> float | None:
+  """Returns aggregate dense bf16 peak TFLOP/s across allocated physical chips."""
+  if allocated_chips is not None:
+    if isinstance(allocated_chips, bool) or not isinstance(
+        allocated_chips, int
+    ):
+      raise TypeError(
+          "allocated_chips must be an int (not bool), got"
+          f" {type(allocated_chips).__name__} ({allocated_chips!r})."
+      )
+    if allocated_chips < 0:
+      raise ValueError(f"allocated_chips must be >= 0, got {allocated_chips}.")
+    if allocated_chips == 0:
+      return None
+  if not devices:
+    return None
+  device_kind = _device_attr(devices[0], "device_kind")
+  per_chip = (
+      hardware_specs.peak_bf16_tflops_per_chip(device_kind)
+      if isinstance(device_kind, str)
+      else None
+  )
+  if per_chip is None:
+    return None
+  num_chips = (
+      allocated_chips
+      if allocated_chips is not None
+      else _physical_chip_count(devices)
+  )
+  return float(num_chips) * per_chip

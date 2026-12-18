@@ -12,24 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
 import jax
+from tunix.utils import hardware_specs
 from tunix.utils import topology
 
 
 class TopologyTest(absltest.TestCase):
 
   def test_normalize_device_kind_recognizes_supported_families(self):
-    self.assertEqual(topology._normalize_device_kind("TPU v7"), "v7x")
-    self.assertEqual(topology._normalize_device_kind("TPU v6e"), "v6e")
-    self.assertEqual(topology._normalize_device_kind("TPU v6 lite"), "v6e")
-    self.assertEqual(topology._normalize_device_kind("TPU v5e"), "v5e")
-    self.assertEqual(topology._normalize_device_kind("TPU v5 lite"), "v5e")
-    self.assertEqual(topology._normalize_device_kind("TPU v5p"), "v5p")
-    self.assertEqual(topology._normalize_device_kind("TPU v4"), "v4")
-    self.assertIsNone(topology._normalize_device_kind("gpu"))
+    self.assertEqual(hardware_specs.normalize_device_kind("TPU v7"), "v7x")
+    self.assertEqual(hardware_specs.normalize_device_kind("TPU7x"), "v7x")
+    self.assertEqual(hardware_specs.normalize_device_kind("tpu7x:2x2x4"), "v7x")
+    self.assertEqual(hardware_specs.normalize_device_kind("TPU v6e"), "v6e")
+    self.assertEqual(hardware_specs.normalize_device_kind("TPU v6 lite"), "v6e")
+    self.assertEqual(hardware_specs.normalize_device_kind("TPU v5e"), "v5e")
+    self.assertEqual(hardware_specs.normalize_device_kind("TPU v5 lite"), "v5e")
+    self.assertEqual(hardware_specs.normalize_device_kind("TPU v5p"), "v5p")
+    self.assertEqual(hardware_specs.normalize_device_kind("TPU v4"), "v4")
+    self.assertEqual(
+        hardware_specs.normalize_device_kind("NVIDIA GH200 480GB"), "h200"
+    )
+    self.assertIsNone(hardware_specs.normalize_device_kind("gpu"))
 
   def test_best_topology_shapes_for_chip_count_returns_unique_edge_shape(self):
     self.assertEqual(
@@ -283,7 +290,7 @@ class TopologyTest(absltest.TestCase):
     )
     for device_kind, expected_family in expected_families:
       self.assertEqual(
-          topology._normalize_device_kind(device_kind), expected_family
+          hardware_specs.normalize_device_kind(device_kind), expected_family
       )
       self.assertTrue(topology.is_gpu_family(device_kind))
       self.assertTrue(topology.is_gpu_family(expected_family))
@@ -297,6 +304,63 @@ class TopologyTest(absltest.TestCase):
         )
     self.assertFalse(topology.is_gpu_family("TPU v6e"))
     self.assertFalse(topology.is_gpu_family(None))
+
+  def test_total_peak_bf16_tflops(self):
+    class _FakeDev:
+
+      def __init__(self, device_kind, coords=None, slice_index=0):
+        self.device_kind = device_kind
+        self.coords = coords
+        self.slice_index = slice_index
+
+    dual_core_v5p = [
+        _FakeDev("TPU v5", coords=(0, 0, 0)),
+        _FakeDev("TPU v5", coords=(0, 0, 0)),
+        _FakeDev("TPU v5", coords=(1, 0, 0)),
+        _FakeDev("TPU v5", coords=(1, 0, 0)),
+    ]
+    multi_slice_v5p = [
+        _FakeDev("TPU v5", coords=(0, 0, 0), slice_index=0),
+        _FakeDev("TPU v5", coords=(0, 0, 0), slice_index=0),
+        _FakeDev("TPU v5", coords=(0, 0, 0), slice_index=1),
+        _FakeDev("TPU v5", coords=(0, 0, 0), slice_index=1),
+    ]
+    with mock.patch.object(jax, "devices", autospec=True) as mock_devices:
+      self.assertEqual(topology.total_peak_bf16_tflops(dual_core_v5p), 918.0)
+      self.assertEqual(topology.total_peak_bf16_tflops(multi_slice_v5p), 918.0)
+      self.assertEqual(
+          topology.total_peak_bf16_tflops(
+              [_FakeDev("NVIDIA H100"), _FakeDev("NVIDIA H100")]
+          ),
+          2.0 * 989.0,
+      )
+      self.assertEqual(
+          topology.total_peak_bf16_tflops(
+              [_FakeDev("TPU v5", coords=()), _FakeDev("TPU v5", coords=())]
+          ),
+          2.0 * 459.0,
+      )
+      self.assertEqual(
+          topology.total_peak_bf16_tflops(dual_core_v5p, allocated_chips=8),
+          8.0 * 459.0,
+      )
+      self.assertIsNone(
+          topology.total_peak_bf16_tflops(dual_core_v5p, allocated_chips=0)
+      )
+      self.assertIsNone(topology.total_peak_bf16_tflops([]))
+      self.assertIsNone(topology.total_peak_bf16_tflops([_FakeDev("cpu")]))
+      self.assertIsNone(
+          topology.total_peak_bf16_tflops([_FakeDev("NVIDIA L40S")])
+      )
+      self.assertIsNone(topology.total_peak_bf16_tflops([_FakeDev("TPU99x")]))
+      mock_devices.assert_not_called()
+    with self.assertRaises(ValueError):
+      topology.total_peak_bf16_tflops(dual_core_v5p, allocated_chips=-1)
+    bad_chips: tuple[Any, ...] = (True, 1.5)
+    for bad in bad_chips:
+      with self.assertRaises(TypeError):
+        topology.total_peak_bf16_tflops(dual_core_v5p, allocated_chips=bad)
+
 
 if __name__ == "__main__":
   absltest.main()

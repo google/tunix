@@ -19,6 +19,7 @@ import dataclasses
 import functools
 import os
 import tempfile
+import types
 from typing import Any, Tuple
 from unittest import mock
 from absl.testing import absltest
@@ -35,10 +36,12 @@ from tunix.rl.common import datatypes
 from tunix.rl.common import rpc_utils
 from tunix.rl.train import peft_trainer_v2
 from tunix.sft import checkpoint_manager
+from tunix.sft import flops_spec
 from tunix.sft import hooks
 from tunix.sft import peft_trainer
 from tunix.sft import profiler
 from tunix.sft import profiler_jax
+from tunix.sft import system_metrics_calculator
 from tunix.sft import utils as sft_utils
 from tunix.tests import test_common as tc
 from tunix.utils import compat
@@ -2350,6 +2353,27 @@ class V1ParityTest(parameterized.TestCase):
 
     self.assertEqual(trainer._record_update(remote_nan, remote_skip), 0)
     self.assertEqual(trainer._consecutive_skipped_steps, 1)
+
+  def test_flops_spec_satisfies_protocol(self):
+    class _TinyModel(nnx.Module):
+
+      def __init__(self):
+        self.config = types.SimpleNamespace(
+            num_layers=2, num_heads=2, head_dim=8
+        )
+        self.w = nnx.Param(jnp.zeros((16,)))
+
+    model = _TinyModel()
+    config = peft_trainer_v2.TrainingConfig(eval_every_n_steps=1, max_steps=1)
+    trainer = peft_trainer_v2.PeftTrainer(
+        model, optax.sgd(TEST_LEARNING_RATE), config
+    )
+    self.assertIsInstance(trainer, flops_spec.SupportsFlopsSpec)
+    self.assertEqual(
+        trainer.flops_spec(),
+        system_metrics_calculator.estimate_model_flops(model),
+    )
+
 
 class GradientAccumulatorTest(parameterized.TestCase):
 

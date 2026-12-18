@@ -42,6 +42,7 @@ from tunix.rl.common import datatypes
 from tunix.rl.train import abstract_trainer
 from tunix.rl.train import jax_pytrees  # pylint: disable=unused-import
 from tunix.sft import checkpoint_manager
+from tunix.sft import flops_spec as flops_spec_lib
 from tunix.sft import hooks
 from tunix.sft import inflight_throttler
 from tunix.sft import metrics_logger as sft_metrics_logger
@@ -49,6 +50,7 @@ from tunix.sft import profiler
 from tunix.sft import profiler_jax
 from tunix.sft import progress_bar
 from tunix.sft import sharding_utils
+from tunix.sft import system_metrics_calculator
 from tunix.sft import utils
 from typing_extensions import override
 
@@ -1679,6 +1681,10 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     ret = self._written_metrics
     self._written_metrics = None
     return ret
+
+  def flops_spec(self) -> flops_spec_lib.ModelFlopsSpec:
+    """Returns the per-token FLOPs specification for `self.model`."""
+    return system_metrics_calculator.estimate_model_flops(self.model)
 
   def train(
       self,
