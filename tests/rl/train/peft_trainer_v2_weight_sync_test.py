@@ -158,6 +158,17 @@ class WeightSyncStagingTest(absltest.TestCase):
     self.assertEqual(worker.d2h_calls, 1)
     self.assertIsNotNone(worker.bound_state)
 
+  def test_default_weight_sync_worker_passes_jax_process_index(self):
+    with (
+        mock.patch.object(jax, "process_index", return_value=2),
+        mock.patch.object(
+            raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+        ),
+    ):
+      worker = peft_trainer_v2._default_weight_sync_worker()
+    self.assertEqual(worker.job_name, "trainer")
+    self.assertEqual(worker.kwargs["worker_index"], 2)
+
   def test_prepare_fs_binds_native_state_without_target_state(self):
     self.assertFalse(
         raiden_synchronizer.RaidenSynchronizer.stages_native_weights

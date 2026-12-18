@@ -303,6 +303,7 @@ class RaidenHandlerTest(parameterized.TestCase):
     self.handler.register_work_unit(make_metadata(SRC))
 
     self.controller.register_work_unit.assert_called_once()
+    self.controller.attach_host.assert_not_called()
     kwargs = self.controller.register_work_unit.call_args.kwargs
     self.assertEqual(kwargs["unit"], RAIDEN_SRC)
     self.assertEqual(kwargs["shards"], ["10.0.0.1:20000"])
@@ -312,6 +313,308 @@ class RaidenHandlerTest(parameterized.TestCase):
     self.assertEqual(kwargs["layout"], (1, 0))
     self.assertEqual(kwargs["itemsize"], 4)
     self.assertIn(SRC, self.handler.registered_units)
+
+  def test_register_multi_host_calls_public_attach_host_for_each_host(self):
+    multi_unit = WorkUnitId(
+        job_name="trainer",
+        job_replica_id="",
+        data_name="weights",
+        data_replica_idx=3,
+    )
+    host0 = weight_sync.HostDescriptor(
+        job_replica_id="0",
+        control_plane_rpc_address="10.0.0.1:9000",
+        shards=("10.0.0.1:8000", "10.0.0.1:8000"),
+    )
+    host1 = weight_sync.HostDescriptor(
+        job_replica_id="1",
+        control_plane_rpc_address="10.0.0.2:9000",
+        shards=("10.0.0.2:8000", "10.0.0.2:8000"),
+    )
+    tensor = weight_sync.TensorMetadata(
+        name="layer0",
+        shape=(16, 8),
+        mesh_shape=(2, 2),
+        layout=(1, 0),
+        item_size=4,
+        sharding_spec=("fsdp", "tp"),
+        global_shard_indices=(0, 1, 2, 3),
+    )
+    meta = weight_sync.WorkUnitMetadata(
+        unit=multi_unit,
+        shards=host0.shards + host1.shards,
+        control_plane_rpc_address="10.0.0.1:9000,10.0.0.2:9000",
+        mesh_shape=(2, 2),
+        mesh_axes=("fsdp", "tp"),
+        variables=(tensor,),
+        host_descriptors=(host0, host1),
+    )
+
+    self.handler.register_work_unit(meta)
+
+    self.controller.register_work_unit.assert_called_once()
+    reg_kwargs = self.controller.register_work_unit.call_args.kwargs
+    self.assertEqual(
+        reg_kwargs["unit"],
+        raiden_handler.raiden_controller.RaidenId("trainer", "", "weights", 3),
+    )
+    self.assertEqual(reg_kwargs["shards"], list(host0.shards + host1.shards))
+    self.assertEqual(
+        reg_kwargs["control_plane_rpc_address"],
+        "10.0.0.1:9000,10.0.0.2:9000",
+    )
+    self.assertEqual(
+        self.controller.attach_host.call_args_list,
+        [
+            mock.call(
+                unit=raiden_handler.raiden_controller.RaidenId(
+                    "trainer", "0", "weights", 3
+                ),
+                control_address="10.0.0.1:9000",
+                shards=["10.0.0.1:8000", "10.0.0.1:8000"],
+            ),
+            mock.call(
+                unit=raiden_handler.raiden_controller.RaidenId(
+                    "trainer", "1", "weights", 3
+                ),
+                control_address="10.0.0.2:9000",
+                shards=["10.0.0.2:8000", "10.0.0.2:8000"],
+            ),
+        ],
+    )
+    self.assertIn(multi_unit, self.handler.registered_units)
+
+    # Identical re-registration is deduplicated (no extra controller calls).
+    self.handler.register_work_unit(meta)
+    self.controller.register_work_unit.assert_called_once()
+    self.assertEqual(self.controller.attach_host.call_count, 2)
+
+    # Updated host port triggers fresh register_work_unit + attach_host calls.
+    updated_host1 = dataclasses.replace(
+        host1, control_plane_rpc_address="10.0.0.2:9001"
+    )
+    updated_meta = dataclasses.replace(
+        meta,
+        control_plane_rpc_address="10.0.0.1:9000,10.0.0.2:9001",
+        host_descriptors=(host0, updated_host1),
+    )
+    self.handler.register_work_unit(updated_meta)
+    self.assertEqual(self.controller.register_work_unit.call_count, 2)
+    self.assertEqual(self.controller.attach_host.call_count, 4)
+    self.assertEqual(
+        self.controller.attach_host.call_args_list[-1],
+        mock.call(
+            unit=raiden_handler.raiden_controller.RaidenId(
+                "trainer", "1", "weights", 3
+            ),
+            control_address="10.0.0.2:9001",
+            shards=["10.0.0.2:8000", "10.0.0.2:8000"],
+        ),
+    )
+
+  def test_register_multi_host_clears_entity_when_host_descriptors_change(self):
+    multi_unit = WorkUnitId(
+        job_name="trainer",
+        job_replica_id="",
+        data_name="weights",
+        data_replica_idx=3,
+    )
+    raiden_unit = raiden_handler.raiden_controller.RaidenId(
+        "trainer", "", "weights", 3
+    )
+    host0 = weight_sync.HostDescriptor(
+        job_replica_id="0",
+        control_plane_rpc_address="10.0.0.1:9000",
+        shards=("10.0.0.1:8000", "10.0.0.1:8001"),
+    )
+    host1 = weight_sync.HostDescriptor(
+        job_replica_id="1",
+        control_plane_rpc_address="10.0.0.2:9000",
+        shards=("10.0.0.2:8000", "10.0.0.2:8001"),
+    )
+    meta = make_metadata(
+        multi_unit,
+        shards=host0.shards + host1.shards,
+        control_plane_rpc_address="10.0.0.1:9000,10.0.0.2:9000",
+        host_descriptors=(host0, host1),
+    )
+
+    # Initial and identical registrations do not clear existing entity hosts.
+    self.handler.register_work_unit(meta)
+    self.handler.register_work_unit(meta)
+    self.controller.get_entity.assert_not_called()
+
+    # Changing host_descriptors clears prior host entries before re-registering.
+    entity = self.controller.get_entity.return_value
+    relabelled = dataclasses.replace(
+        meta,
+        host_descriptors=(
+            dataclasses.replace(host0, job_replica_id="2"),
+            dataclasses.replace(host1, job_replica_id="3"),
+        ),
+    )
+    self.handler.register_work_unit(relabelled)
+    self.controller.get_entity.assert_called_once_with(raiden_unit)
+    entity.unregister_host_endpoints.assert_called_once_with()
+
+    # If re-registration fails after clearing entity hosts, the stale cache
+    # entry is evicted so re-registering the prior metadata is not skipped.
+    self.controller.register_work_unit.side_effect = RuntimeError("boom")
+    with self.assertRaisesRegex(RuntimeError, "boom"):
+      self.handler.register_work_unit(meta)
+    self.controller.register_work_unit.side_effect = None
+    calls_before_retry = self.controller.register_work_unit.call_count
+    self.handler.register_work_unit(relabelled)
+    self.assertEqual(
+        self.controller.register_work_unit.call_count, calls_before_retry + 1
+    )
+
+  def test_register_multi_host_attach_failure_evicts_cached_metadata(self):
+    multi_unit = WorkUnitId(
+        job_name="trainer",
+        job_replica_id="",
+        data_name="weights",
+        data_replica_idx=3,
+    )
+    host0 = weight_sync.HostDescriptor(
+        job_replica_id="0",
+        control_plane_rpc_address="10.0.0.1:9000",
+        shards=("10.0.0.1:8000", "10.0.0.1:8001"),
+    )
+    host1 = weight_sync.HostDescriptor(
+        job_replica_id="1",
+        control_plane_rpc_address="10.0.0.2:9000",
+        shards=("10.0.0.2:8000", "10.0.0.2:8001"),
+    )
+    full_var = weight_sync.TensorMetadata(
+        name="layer0",
+        shape=(16, 8),
+        mesh_shape=(2, 2),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("fsdp", "tp"),
+        global_shard_indices=(0, 1, 2, 3),
+    )
+    delta_var = weight_sync.patch_tensor_metadata(
+        full_var, segment_words=40, layer_idx=1, patch_capacity=16
+    )
+    full_meta = weight_sync.WorkUnitMetadata(
+        unit=multi_unit,
+        shards=host0.shards + host1.shards,
+        control_plane_rpc_address="10.0.0.1:9000,10.0.0.2:9000",
+        mesh_shape=(2, 2),
+        mesh_axes=("fsdp", "tp"),
+        variables=(full_var,),
+        host_descriptors=(host0, host1),
+    )
+    delta_meta = dataclasses.replace(full_meta, variables=(delta_var,))
+
+    self.handler.register_work_unit(full_meta)
+    self.assertEqual(self.controller.register_work_unit.call_count, 1)
+    self.assertEqual(self.controller.attach_host.call_count, 2)
+
+    # Re-registration with unchanged host_descriptors (full -> delta) succeeds
+    # in controller.register_work_unit and host0 attach, then fails on host1.
+    self.controller.attach_host.side_effect = [None, RuntimeError("host1 down")]
+    with self.assertRaisesRegex(RuntimeError, "host1 down"):
+      self.handler.register_work_unit(delta_meta)
+
+    # Repeating full_meta must NOT hit the stale dedup cache entry.
+    self.controller.attach_host.side_effect = None
+    self.handler.register_work_unit(full_meta)
+    self.assertEqual(self.controller.register_work_unit.call_count, 3)
+    self.assertEqual(self.controller.attach_host.call_count, 6)
+
+  def test_register_multi_host_validates_host_descriptors(self):
+    logical_unit = WorkUnitId(job_name="trainer", job_replica_id="")
+    host0 = weight_sync.HostDescriptor("0", "10.0.0.1:9000", ("10.0.0.1:8000",))
+    host1 = weight_sync.HostDescriptor("1", "10.0.0.2:9000", ("10.0.0.2:8000",))
+
+    with self.assertRaisesRegex(ValueError, "empty job_replica_id"):
+      self.handler.register_work_unit(
+          make_metadata(
+              SRC,
+              shards=("10.0.0.1:8000", "10.0.0.2:8000"),
+              host_descriptors=(host0, host1),
+          )
+      )
+
+    with self.assertRaisesRegex(ValueError, "non-empty control_plane_rpc"):
+      self.handler.register_work_unit(
+          make_metadata(
+              logical_unit,
+              shards=("10.0.0.1:8000", "10.0.0.2:8000"),
+              host_descriptors=(
+                  host0,
+                  weight_sync.HostDescriptor("1", "  ", ("10.0.0.2:8000",)),
+              ),
+          )
+      )
+
+    with self.assertRaisesRegex(ValueError, "duplicate control_plane_rpc"):
+      self.handler.register_work_unit(
+          make_metadata(
+              logical_unit,
+              shards=("10.0.0.1:8000", "10.0.0.2:8000"),
+              host_descriptors=(
+                  host0,
+                  weight_sync.HostDescriptor(
+                      "1", "10.0.0.1:9000", ("10.0.0.2:8000",)
+                  ),
+              ),
+          )
+      )
+
+    with self.assertRaisesRegex(ValueError, "overlapping data-plane shards"):
+      self.handler.register_work_unit(
+          make_metadata(
+              logical_unit,
+              shards=("10.0.0.1:8000", "10.0.0.1:8000"),
+              host_descriptors=(
+                  host0,
+                  weight_sync.HostDescriptor(
+                      "1", "10.0.0.2:9000", ("10.0.0.1:8000",)
+                  ),
+              ),
+          )
+      )
+
+    with self.assertRaisesRegex(ValueError, "replica sort order"):
+      self.handler.register_work_unit(
+          make_metadata(
+              logical_unit,
+              shards=("10.0.0.2:8000", "10.0.0.1:8000"),
+              host_descriptors=(host1, host0),
+          )
+      )
+
+    # Numeric replica ordering puts "2" before "10" (not lexicographic).
+    host2 = weight_sync.HostDescriptor("2", "10.0.0.1:9000", ("10.0.0.1:8000",))
+    host10 = weight_sync.HostDescriptor(
+        "10", "10.0.0.2:9000", ("10.0.0.2:8000",)
+    )
+    with self.assertRaisesRegex(ValueError, "replica sort order"):
+      self.handler.register_work_unit(
+          make_metadata(
+              logical_unit,
+              shards=("10.0.0.2:8000", "10.0.0.1:8000"),
+              host_descriptors=(host10, host2),
+          )
+      )
+
+    self.controller.register_work_unit.assert_not_called()
+    self.controller.attach_host.assert_not_called()
+
+    self.handler.register_work_unit(
+        make_metadata(
+            logical_unit,
+            shards=("10.0.0.1:8000", "10.0.0.2:8000"),
+            host_descriptors=(host2, host10),
+        )
+    )
+    self.controller.register_work_unit.assert_called_once()
+    self.assertEqual(self.controller.attach_host.call_count, 2)
 
   def test_register_forwards_global_shard_indices(self):
     tensor = weight_sync.TensorMetadata(
@@ -1570,6 +1873,516 @@ class RealRaidenControllerDeltaPlanTest(absltest.TestCase):
         )
     )
     self.assertIs(sup_full_2, sup_full_1)
+
+  def test_multi_host_attach_host_dispatches_per_host_owned_shards(self):
+    handler = self._make_handler()
+    ctrl = handler._transport._controller
+    src_unit = WorkUnitId(job_name="trainer", job_replica_id="")
+    dst_unit = WorkUnitId(job_name="rollout_0", job_replica_id="0")
+    src_id = raiden_handler.raiden_controller.RaidenId(
+        job_name="trainer", job_replica_id=""
+    )
+
+    host0 = weight_sync.HostDescriptor(
+        job_replica_id="0",
+        control_plane_rpc_address="10.0.0.1:9000",
+        shards=("10.0.0.1:8000",) * 4,
+    )
+    host1 = weight_sync.HostDescriptor(
+        job_replica_id="1",
+        control_plane_rpc_address="10.0.0.2:9000",
+        shards=("10.0.0.2:8000",) * 4,
+    )
+    src_var = weight_sync.TensorMetadata(
+        name="layer0.weight",
+        shape=(16, 64),
+        mesh_shape=(4, 2),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("fsdp", "tp"),
+        global_shard_indices=tuple(range(8)),
+    )
+    dst_var = weight_sync.TensorMetadata(
+        name="layer0.weight",
+        shape=(16, 64),
+        mesh_shape=(1, 2),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("", "tp"),
+        global_shard_indices=(0, 1),
+    )
+    src_meta = weight_sync.WorkUnitMetadata(
+        unit=src_unit,
+        shards=host0.shards + host1.shards,
+        control_plane_rpc_address="10.0.0.1:9000,10.0.0.2:9000",
+        mesh_shape=(4, 2),
+        mesh_axes=("fsdp", "tp"),
+        variables=(src_var,),
+        host_descriptors=(host0, host1),
+    )
+    dst_meta = weight_sync.WorkUnitMetadata(
+        unit=dst_unit,
+        shards=("10.1.0.1:8100",) * 2,
+        control_plane_rpc_address="10.1.0.1:9100",
+        mesh_shape=(1, 2),
+        mesh_axes=("fsdp", "tp"),
+        variables=(dst_var,),
+    )
+
+    handler.register_work_unit(src_meta)
+    handler.register_work_unit(dst_meta)
+
+    src_entity = ctrl.get_entity(src_id)
+    self.assertIsNotNone(src_entity)
+    self.assertEqual(src_entity.num_hosts, 2)
+    self.assertEqual(src_entity.shards, list(host0.shards + host1.shards))
+
+    sent_requests: dict[str, list[Any]] = {}
+    ok_resp = raiden_handler.raiden_service_pb2.ControlResponse(
+        success=True
+    ).SerializeToString()
+
+    async def _fake_send_rpc(
+        self_entity: Any, addr: str, payload: bytes, timeout: float = 600.0
+    ) -> bytes:
+      del self_entity, timeout
+      req = raiden_handler.raiden_service_pb2.ControlRequest()
+      req.ParseFromString(payload)
+      sent_requests.setdefault(addr, []).append(req)
+      return ok_resp
+
+    with mock.patch.object(
+        raiden_handler.raiden_controller.JobEntity,
+        "_send_rpc",
+        autospec=True,
+        side_effect=_fake_send_rpc,
+    ):
+      result = handler.transfer(
+          src_units=[src_unit],
+          dst_units=[dst_unit],
+          req_id="multihost-r1",
+          generation=1,
+          skip_d2h=True,
+          skip_tiling={0: False},
+      )
+
+    self.assertTrue(result.success, result.message)
+    plan = ctrl.get_plan("multihost-r1")
+    self.assertIsNotNone(plan)
+    self.assertEqual(
+        plan.endpoint_to_shards[(src_id, "10.0.0.1:9000")], {0, 1, 2, 3}
+    )
+    self.assertEqual(
+        plan.endpoint_to_shards[(src_id, "10.0.0.2:9000")], {4, 5, 6, 7}
+    )
+
+    self.assertIn("10.0.0.1:9000", sent_requests)
+    self.assertIn("10.0.0.2:9000", sent_requests)
+    self.assertIn("10.1.0.1:9100", sent_requests)
+    host0_scheds = sent_requests["10.0.0.1:9000"][
+        0
+    ].start_transfer_request.shard_push_schedules
+    host1_scheds = sent_requests["10.0.0.2:9000"][
+        0
+    ].start_transfer_request.shard_push_schedules
+    self.assertEqual(set(host0_scheds.keys()), {0, 1, 2, 3})
+    self.assertEqual(set(host1_scheds.keys()), {4, 5, 6, 7})
+
+    # Re-registering with updated host ports cleanly replaces attached hosts.
+    updated_host0 = dataclasses.replace(
+        host0, control_plane_rpc_address="10.0.0.1:9010"
+    )
+    updated_host1 = dataclasses.replace(
+        host1, control_plane_rpc_address="10.0.0.2:9010"
+    )
+    handler.register_work_unit(
+        dataclasses.replace(
+            src_meta,
+            control_plane_rpc_address="10.0.0.1:9010,10.0.0.2:9010",
+            host_descriptors=(updated_host0, updated_host1),
+        )
+    )
+    sent_requests.clear()
+    with mock.patch.object(
+        raiden_handler.raiden_controller.JobEntity,
+        "_send_rpc",
+        autospec=True,
+        side_effect=_fake_send_rpc,
+    ):
+      result2 = handler.transfer(
+          src_units=[src_unit],
+          dst_units=[dst_unit],
+          req_id="multihost-r2",
+          generation=2,
+          skip_d2h=True,
+          skip_tiling={0: False},
+      )
+    self.assertTrue(result2.success, result2.message)
+    self.assertEqual(
+        set(sent_requests.keys()),
+        {"10.0.0.1:9010", "10.0.0.2:9010", "10.1.0.1:9100"},
+    )
+    self.assertEqual(
+        set(
+            sent_requests["10.0.0.1:9010"][
+                0
+            ].start_transfer_request.shard_push_schedules.keys()
+        ),
+        {0, 1, 2, 3},
+    )
+    self.assertEqual(
+        set(
+            sent_requests["10.0.0.2:9010"][
+                0
+            ].start_transfer_request.shard_push_schedules.keys()
+        ),
+        {4, 5, 6, 7},
+    )
+
+  def test_multi_host_interleaved_torus_dispatches_host_major_keys(self):
+    handler = self._make_handler()
+    src_unit = weight_sync.WorkUnitId("trainer", "")
+    dst_unit = weight_sync.WorkUnitId("sampler", "")
+    host0 = weight_sync.HostDescriptor(
+        job_replica_id="0",
+        control_plane_rpc_address="10.0.0.1:9000",
+        shards=("10.0.0.1:8000",) * 4,
+    )
+    host1 = weight_sync.HostDescriptor(
+        job_replica_id="1",
+        control_plane_rpc_address="10.0.0.2:9000",
+        shards=("10.0.0.2:8000",) * 4,
+    )
+    # 2x4 TPU torus: Host 0 owns slices (0, 1, 4, 5) -> TP cols {0, 1};
+    # Host 1 owns slices (2, 3, 6, 7) -> TP cols {2, 3}.
+    src_var = weight_sync.TensorMetadata(
+        name="layer0.weight",
+        shape=(16, 64),
+        mesh_shape=(2, 4),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("fsdp", "tp"),
+        global_shard_indices=(0, 1, 4, 5, 2, 3, 6, 7),
+    )
+    dst_var = weight_sync.TensorMetadata(
+        name="layer0.weight",
+        shape=(16, 64),
+        mesh_shape=(1, 4),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("", "tp"),
+        global_shard_indices=(0, 1, 2, 3),
+    )
+    src_meta = weight_sync.WorkUnitMetadata(
+        unit=src_unit,
+        shards=host0.shards + host1.shards,
+        control_plane_rpc_address="10.0.0.1:9000,10.0.0.2:9000",
+        mesh_shape=(2, 4),
+        mesh_axes=("fsdp", "tp"),
+        variables=(src_var,),
+        host_descriptors=(host0, host1),
+    )
+    dst_meta = weight_sync.WorkUnitMetadata(
+        unit=dst_unit,
+        shards=("10.1.0.1:8100",) * 4,
+        control_plane_rpc_address="10.1.0.1:9100",
+        mesh_shape=(1, 4),
+        mesh_axes=("fsdp", "tp"),
+        variables=(dst_var,),
+    )
+
+    handler.register_work_unit(src_meta)
+    handler.register_work_unit(dst_meta)
+
+    sent_requests: dict[str, list[Any]] = {}
+    ok_resp = raiden_handler.raiden_service_pb2.ControlResponse(
+        success=True
+    ).SerializeToString()
+
+    async def _fake_send_rpc(
+        self_entity: Any, addr: str, payload: bytes, timeout: float = 600.0
+    ) -> bytes:
+      del self_entity, timeout
+      req = raiden_handler.raiden_service_pb2.ControlRequest()
+      req.ParseFromString(payload)
+      sent_requests.setdefault(addr, []).append(req)
+      return ok_resp
+
+    with mock.patch.object(
+        raiden_handler.raiden_controller.JobEntity,
+        "_send_rpc",
+        autospec=True,
+        side_effect=_fake_send_rpc,
+    ):
+      result = handler.transfer(
+          src_units=[src_unit],
+          dst_units=[dst_unit],
+          req_id="torus-r1",
+          generation=1,
+          skip_d2h=True,
+          skip_tiling={0: False},
+      )
+
+    self.assertTrue(result.success, result.message)
+    host0_scheds = sent_requests["10.0.0.1:9000"][
+        0
+    ].start_transfer_request.shard_push_schedules
+    host1_scheds = sent_requests["10.0.0.2:9000"][
+        0
+    ].start_transfer_request.shard_push_schedules
+    self.assertEqual(set(host0_scheds.keys()), {0, 1, 2, 3})
+    self.assertEqual(set(host1_scheds.keys()), {4, 5, 6, 7})
+
+    def _dst_for_key(scheds, k):
+      return {e.dst_shard_idx for e in scheds[k].entries}
+
+    # Host 0 local slots 0..3 hold logical slices (0, 1, 4, 5) -> TP {0,1,0,1}.
+    self.assertEqual(_dst_for_key(host0_scheds, 0), {0})
+    self.assertEqual(_dst_for_key(host0_scheds, 1), {1})
+    self.assertEqual(_dst_for_key(host0_scheds, 2), {0})
+    self.assertEqual(_dst_for_key(host0_scheds, 3), {1})
+    # Host 1 local slots 4..7 hold logical slices (2, 3, 6, 7) -> TP {2,3,2,3}.
+    self.assertEqual(_dst_for_key(host1_scheds, 4), {2})
+    self.assertEqual(_dst_for_key(host1_scheds, 5), {3})
+    self.assertEqual(_dst_for_key(host1_scheds, 6), {2})
+    self.assertEqual(_dst_for_key(host1_scheds, 7), {3})
+
+  def test_reregister_changing_only_host_descriptors_clears_stale_replicas(
+      self,
+  ):
+    handler = self._make_handler()
+    ctrl = handler._transport._controller
+    src_unit = WorkUnitId(job_name="trainer", job_replica_id="")
+    dst_unit = WorkUnitId(job_name="rollout_0", job_replica_id="0")
+    src_id = raiden_handler.raiden_controller.RaidenId(
+        job_name="trainer", job_replica_id=""
+    )
+
+    flat_shards = (
+        "10.0.0.1:8000",
+        "10.0.0.1:8001",
+        "10.0.0.2:8000",
+        "10.0.0.2:8001",
+    )
+    flat_ctrl = "10.0.0.1:9000,10.0.0.2:9000"
+    src_var = weight_sync.TensorMetadata(
+        name="layer0.weight",
+        shape=(8, 16),
+        mesh_shape=(2, 2),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("fsdp", "tp"),
+        global_shard_indices=(0, 1, 2, 3),
+    )
+    dst_var = weight_sync.TensorMetadata(
+        name="layer0.weight",
+        shape=(8, 16),
+        mesh_shape=(1, 2),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("", "tp"),
+        global_shard_indices=(0, 1),
+    )
+    host0 = weight_sync.HostDescriptor(
+        job_replica_id="0",
+        control_plane_rpc_address="10.0.0.1:9000",
+        shards=flat_shards[:2],
+    )
+    host1 = weight_sync.HostDescriptor(
+        job_replica_id="1",
+        control_plane_rpc_address="10.0.0.2:9000",
+        shards=flat_shards[2:],
+    )
+    src_meta = weight_sync.WorkUnitMetadata(
+        unit=src_unit,
+        shards=flat_shards,
+        control_plane_rpc_address=flat_ctrl,
+        mesh_shape=(2, 2),
+        mesh_axes=("fsdp", "tp"),
+        variables=(src_var,),
+        host_descriptors=(host0, host1),
+    )
+    dst_meta = weight_sync.WorkUnitMetadata(
+        unit=dst_unit,
+        shards=("10.1.0.1:8100",) * 2,
+        control_plane_rpc_address="10.1.0.1:9100",
+        mesh_shape=(1, 2),
+        mesh_axes=("fsdp", "tp"),
+        variables=(dst_var,),
+    )
+    handler.register_work_unit(src_meta)
+    handler.register_work_unit(dst_meta)
+
+    # Change ONLY host_descriptors (new replica IDs and 1+3 shard split) while
+    # flat shards, control_plane_rpc_address, and variables stay unchanged.
+    host2 = weight_sync.HostDescriptor(
+        job_replica_id="2",
+        control_plane_rpc_address="10.0.0.1:9000",
+        shards=flat_shards[:1],
+    )
+    host3 = weight_sync.HostDescriptor(
+        job_replica_id="3",
+        control_plane_rpc_address="10.0.0.2:9000",
+        shards=flat_shards[1:],
+    )
+    handler.register_work_unit(
+        dataclasses.replace(src_meta, host_descriptors=(host2, host3))
+    )
+
+    src_entity = ctrl.get_entity(src_id)
+    self.assertIsNotNone(src_entity)
+    self.assertEqual(src_entity.num_hosts, 2)
+    self.assertEqual(
+        [h.job_replica_id for h in src_entity.hosts], ["2", "3"]
+    )
+    self.assertEqual(src_entity.shards, list(flat_shards))
+    self.assertEqual(
+        src_entity.host_endpoints, ["10.0.0.1:9000", "10.0.0.2:9000"]
+    )
+
+    sent_requests: dict[str, list[Any]] = {}
+    ok_resp = raiden_handler.raiden_service_pb2.ControlResponse(
+        success=True
+    ).SerializeToString()
+
+    async def _fake_send_rpc(
+        self_entity: Any, addr: str, payload: bytes, timeout: float = 600.0
+    ) -> bytes:
+      del self_entity, timeout
+      req = raiden_handler.raiden_service_pb2.ControlRequest()
+      req.ParseFromString(payload)
+      sent_requests.setdefault(addr, []).append(req)
+      return ok_resp
+
+    with mock.patch.object(
+        raiden_handler.raiden_controller.JobEntity,
+        "_send_rpc",
+        autospec=True,
+        side_effect=_fake_send_rpc,
+    ):
+      result = handler.transfer(
+          src_units=[src_unit],
+          dst_units=[dst_unit],
+          req_id="reattach-r1",
+          generation=1,
+          skip_d2h=True,
+          skip_tiling={0: False},
+      )
+    self.assertTrue(result.success, result.message)
+    self.assertEqual(
+        set(
+            sent_requests["10.0.0.1:9000"][
+                0
+            ].start_transfer_request.shard_push_schedules.keys()
+        ),
+        {0},
+    )
+    self.assertEqual(
+        set(
+            sent_requests["10.0.0.2:9000"][
+                0
+            ].start_transfer_request.shard_push_schedules.keys()
+        ),
+        {1, 2, 3},
+    )
+
+    # Clearing host_descriptors while flat fields stay identical removes prior
+    # replica entries and restores flat endpoint/shard mapping.
+    handler.register_work_unit(
+        dataclasses.replace(src_meta, host_descriptors=())
+    )
+    self.assertEqual(src_entity.shards, list(flat_shards))
+    self.assertEqual(
+        src_entity.host_endpoints, ["10.0.0.1:9000", "10.0.0.2:9000"]
+    )
+    self.assertEqual(
+        [h.job_replica_id for h in src_entity.hosts], ["0", "1"]
+    )
+    self.assertEqual([len(h.shards) for h in src_entity.hosts], [2, 2])
+
+  def test_partial_attach_failure_clears_stale_hosts_before_next_registration(
+      self,
+  ):
+    handler = self._make_handler()
+    ctrl = handler._transport._controller
+    src_unit = WorkUnitId(job_name="trainer", job_replica_id="")
+    src_id = raiden_handler.raiden_controller.RaidenId(
+        job_name="trainer", job_replica_id=""
+    )
+    flat_shards = (
+        "10.0.0.1:8000",
+        "10.0.0.1:8001",
+        "10.0.0.2:8000",
+        "10.0.0.2:8001",
+    )
+    flat_ctrl = "10.0.0.1:9000,10.0.0.2:9000"
+    src_var = weight_sync.TensorMetadata(
+        name="layer0.weight",
+        shape=(8, 16),
+        mesh_shape=(2, 2),
+        layout=(1, 0),
+        item_size=4,
+        layer_idx=0,
+        sharding_spec=("fsdp", "tp"),
+        global_shard_indices=(0, 1, 2, 3),
+    )
+    host2 = weight_sync.HostDescriptor(
+        job_replica_id="2",
+        control_plane_rpc_address="10.0.0.1:9000",
+        shards=flat_shards[:1],
+    )
+    host3 = weight_sync.HostDescriptor(
+        job_replica_id="3",
+        control_plane_rpc_address="10.0.0.2:9000",
+        shards=flat_shards[1:],
+    )
+    src_meta = weight_sync.WorkUnitMetadata(
+        unit=src_unit,
+        shards=flat_shards,
+        control_plane_rpc_address=flat_ctrl,
+        mesh_shape=(2, 2),
+        mesh_axes=("fsdp", "tp"),
+        variables=(src_var,),
+        host_descriptors=(host2, host3),
+    )
+
+    real_attach = ctrl.attach_host
+    attach_calls = 0
+
+    def _fail_second_attach(*args, **kwargs):
+      nonlocal attach_calls
+      attach_calls += 1
+      if attach_calls == 2:
+        raise RuntimeError("host3 down")
+      return real_attach(*args, **kwargs)
+
+    with mock.patch.object(
+        ctrl, "attach_host", side_effect=_fail_second_attach
+    ):
+      with self.assertRaisesRegex(RuntimeError, "host3 down"):
+        handler.register_work_unit(src_meta)
+
+    # Retrying with identical flat fields but empty host_descriptors must not
+    # leave partially attached host "2" (1-shard split) on the entity.
+    handler.register_work_unit(
+        dataclasses.replace(src_meta, host_descriptors=())
+    )
+    src_entity = ctrl.get_entity(src_id)
+    self.assertIsNotNone(src_entity)
+    self.assertEqual(src_entity.shards, list(flat_shards))
+    self.assertEqual(
+        src_entity.host_endpoints, ["10.0.0.1:9000", "10.0.0.2:9000"]
+    )
+    self.assertEqual(
+        [h.job_replica_id for h in src_entity.hosts], ["0", "1"]
+    )
+    self.assertEqual([len(h.shards) for h in src_entity.hosts], [2, 2])
 
 
 class RealRaidenControllerFailureTest(absltest.TestCase):

@@ -541,6 +541,148 @@ class NeutralContractTest(absltest.TestCase):
               {"unit": {"job_name": "trainer"}, "variables": [fake_var]}
           )
 
+  def test_host_descriptor_roundtrip_and_validation(self):
+    default_meta = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId("trainer"),
+        shards=("10.0.0.1:8000",),
+    )
+    self.assertEqual(default_meta.host_descriptors, ())
+    self.assertIsInstance(hash(default_meta), int)
+
+    hosts = (
+        weight_sync.HostDescriptor(
+            job_replica_id="0",
+            control_plane_rpc_address="10.0.0.1:9000",
+            shards=("10.0.0.1:8000", "10.0.0.1:8000"),
+        ),
+        weight_sync.HostDescriptor(
+            job_replica_id="1",
+            control_plane_rpc_address="10.0.0.2:9000",
+            shards=("10.0.0.2:8000", "10.0.0.2:8000"),
+        ),
+    )
+    meta = weight_sync.WorkUnitMetadata(
+        unit=weight_sync.WorkUnitId("trainer"),
+        shards=(
+            "10.0.0.1:8000",
+            "10.0.0.1:8000",
+            "10.0.0.2:8000",
+            "10.0.0.2:8000",
+        ),
+        control_plane_rpc_address="10.0.0.1:9000,10.0.0.2:9000",
+        host_descriptors=hosts,
+    )
+    self.assertEqual(meta.host_descriptors, hosts)
+    self.assertIsInstance(hash(meta), int)
+    roundtripped = weight_sync.WorkUnitMetadata.from_dict(
+        dataclasses.asdict(meta)
+    )
+    self.assertEqual(roundtripped, meta)
+    self.assertEqual(hash(roundtripped), hash(meta))
+    raw_with_instances = dataclasses.asdict(meta)
+    raw_with_instances["host_descriptors"] = list(hosts)
+    self.assertEqual(
+        weight_sync.WorkUnitMetadata.from_dict(raw_with_instances), meta
+    )
+    self.assertNotEqual(meta, dataclasses.replace(meta, host_descriptors=()))
+
+    for bad_replica in ("", "  "):
+      with self.subTest(bad_replica=bad_replica):
+        with self.assertRaisesRegex(ValueError, "job_replica_id"):
+          weight_sync.HostDescriptor(
+              job_replica_id=bad_replica,
+              control_plane_rpc_address="10.0.0.1:9000",
+              shards=("10.0.0.1:8000",),
+          )
+    with self.assertRaisesRegex(TypeError, "job_replica_id"):
+      weight_sync.HostDescriptor(
+          job_replica_id=0,  # type: ignore[arg-type]
+          control_plane_rpc_address="10.0.0.1:9000",
+          shards=("10.0.0.1:8000",),
+      )
+    with self.assertRaisesRegex(TypeError, "control_plane_rpc_address"):
+      weight_sync.HostDescriptor(
+          job_replica_id="0",
+          control_plane_rpc_address=None,
+          shards=("10.0.0.1:8000",),
+      )
+    for bad_shards in (["10.0.0.1:8000"], (123,)):
+      with self.subTest(bad_shards_type=bad_shards):
+        with self.assertRaisesRegex(TypeError, "shards"):
+          weight_sync.HostDescriptor(
+              job_replica_id="0",
+              control_plane_rpc_address="10.0.0.1:9000",
+              shards=bad_shards,
+          )
+    for bad_shards in ((), ("",), ("  ",)):
+      with self.subTest(bad_shards=bad_shards):
+        with self.assertRaisesRegex(ValueError, "shards"):
+          weight_sync.HostDescriptor(
+              job_replica_id="0",
+              control_plane_rpc_address="10.0.0.1:9000",
+              shards=bad_shards,
+          )
+
+    with self.assertRaisesRegex(ValueError, "unique job_replica_id"):
+      weight_sync.WorkUnitMetadata(
+          unit=weight_sync.WorkUnitId("trainer"),
+          shards=("10.0.0.1:8000", "10.0.0.2:8000"),
+          host_descriptors=(
+              weight_sync.HostDescriptor(
+                  "0", "10.0.0.1:9000", ("10.0.0.1:8000",)
+              ),
+              weight_sync.HostDescriptor(
+                  "0", "10.0.0.2:9000", ("10.0.0.2:8000",)
+              ),
+          ),
+      )
+
+    with self.assertRaisesRegex(ValueError, "must match"):
+      weight_sync.WorkUnitMetadata(
+          unit=weight_sync.WorkUnitId("trainer"),
+          shards=("10.0.0.1:8000", "10.0.0.2:8000"),
+          host_descriptors=(
+              weight_sync.HostDescriptor(
+                  "0", "10.0.0.2:9000", ("10.0.0.2:8000",)
+              ),
+              weight_sync.HostDescriptor(
+                  "1", "10.0.0.1:9000", ("10.0.0.1:8000",)
+              ),
+          ),
+      )
+
+    for bad_direct in (list(hosts), "hosts", ("not-a-host",)):
+      with self.subTest(bad_direct=bad_direct):
+        with self.assertRaisesRegex(TypeError, "host_descriptors"):
+          weight_sync.WorkUnitMetadata(
+              unit=weight_sync.WorkUnitId("trainer"),
+              shards=("10.0.0.1:8000",),
+              host_descriptors=bad_direct,
+          )
+
+    with self.assertRaisesRegex(TypeError, "shards"):
+      weight_sync.dict_to_metadata({
+          "unit": {"job_name": "trainer"},
+          "shards": ["10.0.0.1:8000"],
+          "host_descriptors": [{
+              "job_replica_id": "0",
+              "control_plane_rpc_address": "10.0.0.1:9000",
+              "shards": "10.0.0.1:8000",
+          }],
+      })
+    with self.assertRaisesRegex(TypeError, "host_descriptors"):
+      weight_sync.dict_to_metadata({
+          "unit": {"job_name": "trainer"},
+          "shards": ["10.0.0.1:8000"],
+          "host_descriptors": "bad",
+      })
+    with self.assertRaisesRegex(TypeError, "host_descriptors"):
+      weight_sync.dict_to_metadata({
+          "unit": {"job_name": "trainer"},
+          "shards": ["10.0.0.1:8000"],
+          "host_descriptors": [123],
+      })
+
 
 class MockVllmSampler(base_sampler.BaseSampler):
   """Mock vLLM sampler exposing VllmToyTransformer state and update_params."""

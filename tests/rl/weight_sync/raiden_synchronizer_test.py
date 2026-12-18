@@ -1770,6 +1770,147 @@ class RaidenSynchronizerTest(absltest.TestCase):
         ),
     )
 
+  def test_multi_host_interleaved_torus_uses_host_major_cpp_indices(self):
+    # 2x4 TPU torus layout where Host 0 owns flat mesh positions [0, 1, 4, 5]
+    # and Host 1 owns [2, 3, 6, 7]. Native WeightSynchronizer must receive
+    # host-major global_shard_indices ([0, 1, 2, 3] and [4, 5, 6, 7]) to match
+    # controller-dispatched schedule keys, while TensorMetadata preserves the
+    # logical interleaved slice indices for ReshardPlanner.
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:8]).reshape(2, 4), ("fsdp", "tp")
+    )
+    sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec("fsdp", "tp")
+    )
+    full_arr = jax.device_put(jnp.ones((16, 16), jnp.float32), sharding)
+    all_shards = list(full_arr.addressable_shards)
+
+    class _LocalHostArray:
+
+      def __init__(self, owned_positions):
+        self.addressable_shards = [all_shards[i] for i in owned_positions]
+        self.sharding = full_arr.sharding
+        self.shape = full_arr.shape
+        self.dtype = full_arr.dtype
+        self.ndim = full_arr.ndim
+
+      def devices(self):
+        return full_arr.devices()
+
+      def block_until_ready(self):
+        return self
+
+    host_cases = (
+        (0, (0, 1, 4, 5), [0, 1, 2, 3], ""),
+        (1, (2, 3, 6, 7), [4, 5, 6, 7], "1"),
+    )
+    for proc_idx, owned, expected_cpp_indices, expected_rep_id in host_cases:
+      with (
+          self.subTest(process_index=proc_idx),
+          mock.patch.object(jax, "process_count", return_value=2),
+          mock.patch.object(jax, "process_index", return_value=proc_idx),
+      ):
+        host_arr = _LocalHostArray(owned)
+        sync = raiden_synchronizer.RaidenSynchronizer(
+            "trainer", {"w": host_arr}, worker_index=proc_idx
+        )
+        ws = self.ws_lib.instances[-1]
+        self.assertEqual(
+            ws.kwargs["global_shard_indices"], expected_cpp_indices
+        )
+        ws.num_shards = 4
+        ws.get_local_endpoints = lambda idx=expected_cpp_indices: [
+            {"endpoint": "10.0.1.1:40001", "shards": idx[:2]},
+            {"endpoint": "10.0.1.2:40002", "shards": idx[2:]},
+        ]
+        md = sync.work_unit_metadata()
+        self.assertEqual(md.unit.job_replica_id, expected_rep_id)
+        self.assertEqual(md.variables[0].global_shard_indices, owned)
+        self.assertEqual(
+            md.shards,
+            (
+                "10.0.1.1:40001",
+                "10.0.1.1:40001",
+                "10.0.1.2:40002",
+                "10.0.1.2:40002",
+            ),
+        )
+
+    # Single-host replicated rollout worker with worker_index > 0 keeps local
+    # zero-based indices.
+    single_mesh = jax.sharding.Mesh(np.array(jax.devices()[:2]), ("tp",))
+    single_arr = jax.device_put(
+        jnp.ones((4, 4), jnp.float32),
+        jax.sharding.NamedSharding(
+            single_mesh, jax.sharding.PartitionSpec("tp")
+        ),
+    )
+    single_sync = raiden_synchronizer.RaidenSynchronizer(
+        "rollout", {"w": single_arr}, worker_index=3
+    )
+    self.assertEqual(
+        self.ws_lib.instances[-1].kwargs["global_shard_indices"], [0, 1]
+    )
+    self.assertEqual(single_sync.work_unit_metadata().unit.job_replica_id, "3")
+
+    # Host-local mesh under jax.process_count() > 1 keeps local mesh indices
+    # rather than shifting by jax.process_index() * len(shards).
+    with (
+        mock.patch.object(jax, "process_count", return_value=2),
+        mock.patch.object(jax, "process_index", return_value=1),
+    ):
+      raiden_synchronizer.RaidenSynchronizer(
+          "trainer", {"w": single_arr}, worker_index=1
+      )
+    self.assertEqual(
+        self.ws_lib.instances[-1].kwargs["global_shard_indices"], [0, 1]
+    )
+
+    # Destination synchronizers are not stitched, so even on a multi-host mesh
+    # they keep mesh-position indices instead of host-major indices.
+    with (
+        mock.patch.object(jax, "process_count", return_value=2),
+        mock.patch.object(jax, "process_index", return_value=1),
+    ):
+      dst_arr = _LocalHostArray((2, 3, 6, 7))
+      raiden_synchronizer.RaidenSynchronizer(
+          "rollout",
+          {"w": dst_arr},
+          worker_index=1,
+          is_destination=True,
+      )
+    self.assertEqual(
+        self.ws_lib.instances[-1].kwargs["global_shard_indices"],
+        [2, 3, 6, 7],
+    )
+
+  def test_empty_addressable_shards_passes_empty_global_shard_indices(self):
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:2]), ("tp",))
+    sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec("tp")
+    )
+    full_arr = jax.device_put(jnp.ones((4, 4), jnp.float32), sharding)
+
+    class _EmptyHostArray:
+
+      def __init__(self):
+        self.addressable_shards = []
+        self.sharding = full_arr.sharding
+        self.shape = full_arr.shape
+        self.dtype = full_arr.dtype
+        self.ndim = full_arr.ndim
+
+      def devices(self):
+        return full_arr.devices()
+
+      def block_until_ready(self):
+        return self
+
+    raiden_synchronizer.RaidenSynchronizer("trainer", {"w": _EmptyHostArray()})
+    self.assertEqual(
+        self.ws_lib.instances[-1].kwargs["global_shard_indices"], []
+    )
+
   def test_routable_address_replaces_wildcard_and_loopback_hosts(self):
     for endpoint, expected in (
         (":40001", "10.0.0.9:40001"),
