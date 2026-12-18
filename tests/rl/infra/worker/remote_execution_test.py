@@ -4849,6 +4849,27 @@ class RemoteExecutionTest(parameterized.TestCase):
       self.assertTrue(
           remote_lib.is_transport_error(remote_lib.ClosedActorError("closed"))
       )
+      self.assertTrue(remote_lib.is_timeout_error(TimeoutError("deadline")))
+      self.assertFalse(remote_lib.is_timeout_error(ConnectionResetError("rst")))
+      if (
+          remote_lib._grpc_lib is not None
+          and remote_lib._grpc_aio_lib is not None
+      ):
+        deadline_err = remote_lib._grpc_aio_lib.AioRpcError(
+            remote_lib._grpc_lib.StatusCode.DEADLINE_EXCEEDED,
+            initial_metadata=remote_lib._grpc_aio_lib.Metadata(),
+            trailing_metadata=remote_lib._grpc_aio_lib.Metadata(),
+            details="deadline",
+        )
+        unavail_err = remote_lib._grpc_aio_lib.AioRpcError(
+            remote_lib._grpc_lib.StatusCode.UNAVAILABLE,
+            initial_metadata=remote_lib._grpc_aio_lib.Metadata(),
+            trailing_metadata=remote_lib._grpc_aio_lib.Metadata(),
+            details="unavailable",
+        )
+        self.assertTrue(remote_lib.is_timeout_error(deadline_err))
+        self.assertTrue(remote_lib.is_transport_error(deadline_err))
+        self.assertFalse(remote_lib.is_timeout_error(unavail_err))
 
       handle = remote_lib.RemoteActorHandle("grpc://127.0.0.1:9999")
       self.assertFalse(handle.is_closed)
