@@ -14,6 +14,7 @@
 
 """Safety utilities for RL agents."""
 
+import functools
 import re
 from typing import Iterable
 
@@ -32,6 +33,20 @@ _CONTROL_TOKENS = [
 ]
 
 _CONTROL_TOKENS_RE = re.compile('|'.join(map(re.escape, _CONTROL_TOKENS)))
+
+
+@functools.lru_cache(maxsize=128)
+def _compile_control_tokens_regex(
+    extra_tokens: frozenset[str],
+    include_default: bool,
+) -> re.Pattern[str] | None:
+  """Compiles and caches a regex matching the requested control tokens."""
+  all_tokens = set(extra_tokens)
+  if include_default:
+    all_tokens.update(_CONTROL_TOKENS)
+  if not all_tokens:
+    return None
+  return re.compile('|'.join(map(re.escape, sorted(all_tokens))))
 
 
 def sanitize_control_tokens(
@@ -68,16 +83,14 @@ def sanitize_control_tokens(
   if include_default and not extra_tokens:
     regex = _CONTROL_TOKENS_RE
   else:
-    all_tokens = set()
-    if include_default:
-      all_tokens.update(_CONTROL_TOKENS)
-    if extra_tokens:
-      all_tokens.update(t for t in extra_tokens if t)
-
-    if not all_tokens:
+    extra_key = (
+        frozenset(t for t in extra_tokens if t)
+        if extra_tokens
+        else frozenset()
+    )
+    regex = _compile_control_tokens_regex(extra_key, include_default)
+    if regex is None:
       return content
-
-    regex = re.compile('|'.join(map(re.escape, sorted(all_tokens))))
 
   # Strip known model control tokens to prevent prompt injection.
   # We use a loop to handle cases where tokens are nested to bypass sanitization.
