@@ -198,6 +198,42 @@ class OtelRegistryTest(absltest.TestCase):
         mem_spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_MEAN"),)
     )
 
+    for spec, name, unit, y_label in (
+        (
+            otel_registry.ROLLOUT_VLLM_TTFT_SUM_SEC_SPEC,
+            "tunix.worker.vllm.ttft.sum_sec",
+            "s",
+            "s/s",
+        ),
+        (
+            otel_registry.ROLLOUT_VLLM_TTFT_COUNT_SPEC,
+            "tunix.worker.vllm.ttft.count",
+            "{request}",
+            "requests/s",
+        ),
+        (
+            otel_registry.ROLLOUT_VLLM_ITL_SUM_SEC_SPEC,
+            "tunix.worker.vllm.itl.sum_sec",
+            "s",
+            "s/s",
+        ),
+        (
+            otel_registry.ROLLOUT_VLLM_ITL_COUNT_SPEC,
+            "tunix.worker.vllm.itl.count",
+            "{step}",
+            "steps/s",
+        ),
+    ):
+      with self.subTest(name=name):
+        self.assertEqual(spec.name, name)
+        self.assertEqual(spec.role, "rollout")
+        self.assertEqual(spec.kind, "counter")
+        self.assertEqual(spec.unit, unit)
+        self.assertEqual(spec.y_label, y_label)
+        self.assertEqual(
+            spec.effective_aggregations, (("ALIGN_RATE", "REDUCE_SUM"),)
+        )
+
   def test_fault_tolerance_specs_contracts(self):
     workers = otel_registry.FT_FLEET_WORKERS_SPEC
     self.assertEqual(workers.name, "tunix.ft.fleet.workers")
