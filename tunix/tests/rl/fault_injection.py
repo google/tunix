@@ -255,6 +255,27 @@ class FaultInjectingServer(remote_execution.GrpcRemoteExecutionServer):
     finally:
       _CURRENT_GRPC_CONTEXT.reset(token)
 
+  async def _handle_poll_responses(
+      self, request_bytes: bytes, context: Any
+  ) -> AsyncIterator[bytes]:
+    if self._injector is not None:
+      req = remote_execution.ExecutionRequest(method_name="poll_responses")
+      action = self._injector.match(self._worker_id, req)
+      if isinstance(action, Raise):
+        if context is not None:
+          await context.abort(grpc.StatusCode.UNAVAILABLE, str(action.exc))
+        raise action.exc
+      if isinstance(action, Block):
+        if action.after_super:
+          raise ValueError(
+              "Block(after_super=True) is not supported for poll_responses."
+          )
+        await action.gate.wait_async(shield=action.shield)
+      elif action is not None:
+        raise TypeError(f"Unsupported poll_responses fault action: {action!r}")
+    async for chunk in super()._handle_poll_responses(request_bytes, context):
+      yield chunk
+
   async def execute_request(
       self, request: remote_execution.ExecutionRequest
   ) -> remote_execution.ExecutionResponse:
@@ -364,18 +385,30 @@ class RunningWorkerServer:
       raise self._startup_error
     return self._bound_port
 
-  def stop(self, grace: float = 0.0) -> None:
+  def stop(
+      self,
+      grace: float = 0.0,
+      *,
+      on_after_stop_serving: Callable[[], None] | None = None,
+  ) -> None:
     """Idempotently stops the server and terminates its thread."""
     thread = self._thread
     if thread is None:
       return
     loop = self._loop
+    callback_error: list[BaseException] = []
     if loop is not None and loop.is_running():
+      async def _stop_sequence() -> None:
+        await self.server.stop_serving(grace=grace)
+        if on_after_stop_serving is not None:
+          try:
+            on_after_stop_serving()
+          except BaseException as exc:  # pylint: disable=broad-exception-caught
+            callback_error.append(exc)
+
       try:
-        fut = asyncio.run_coroutine_threadsafe(
-            self.server.stop_serving(grace=grace), loop
-        )
-        fut.result(timeout=5.0)
+        fut = asyncio.run_coroutine_threadsafe(_stop_sequence(), loop)
+        fut.result(timeout=max(5.0, grace + 5.0))
       except Exception:  # pylint: disable=broad-exception-caught
         pass
       loop.call_soon_threadsafe(loop.stop)
@@ -383,6 +416,8 @@ class RunningWorkerServer:
       thread.join(timeout=10.0)
     self._thread = None
     self._loop = None
+    if callback_error:
+      raise callback_error[0]
 
   def __enter__(self) -> "RunningWorkerServer":
     self.start()
