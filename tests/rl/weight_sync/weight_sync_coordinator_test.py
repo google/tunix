@@ -2748,7 +2748,7 @@ class CoordinatorOtelMetricsTest(CoordinatorTestBase):
   ):
     dst = FakeDestination("sampler", [])
     self.make(dst, meter_provider=self.provider)
-    otel_emitter = self.coordinator._otel  # pylint: disable=protected-access
+    otel_emitter = self.coordinator._telemetry._metrics  # pylint: disable=protected-access
     orig_record = otel_emitter._phase_sec.record  # pylint: disable=protected-access
 
     def _fail_on_h2d(amount, attributes=None, context=None):
@@ -2790,7 +2790,7 @@ class CoordinatorOtelMetricsTest(CoordinatorTestBase):
   def test_register_phase_closes_before_pre_phase(self):
     dst = FakeDestination("sampler", [])
     self.make(dst, meter_provider=self.provider)
-    otel_emitter = self.coordinator._otel  # pylint: disable=protected-access
+    otel_emitter = self.coordinator._telemetry._metrics  # pylint: disable=protected-access
     orig_record = otel_emitter._phase_sec.record  # pylint: disable=protected-access
 
     def _log_phase(amount, attributes=None, context=None):
@@ -3060,13 +3060,16 @@ class OtelEventLogsTest(CoordinatorTestBase):
 
   def test_no_provider_configured_emits_no_events(self):
     self.make(FakeDestination("s1", []))
-    self.assertFalse(self.coordinator._events.enabled)  # pylint: disable=protected-access
-    with mock.patch.object(
-        self.coordinator._events, "span"  # pylint: disable=protected-access
-    ) as mock_span:
+    events = self.coordinator._telemetry._events  # pylint: disable=protected-access
+    self.assertFalse(events.enabled)
+    with (
+        mock.patch.object(events, "span") as mock_span,
+        mock.patch.object(events, "emit") as mock_emit,
+    ):
       result = self.sync(policy_version=1)
     self.assertIs(result.state, RoundState.COMMITTED)
     mock_span.assert_not_called()
+    mock_emit.assert_not_called()
 
 
 class _AlignableSource(FakeSource):
