@@ -805,6 +805,40 @@ class RLLearnerTest(parameterized.TestCase):
 
     mock_engine.close.assert_called_once()
 
+  @parameterized.named_parameters(
+      ('colocated', True, 'colocated'),
+      ('disaggregated', False, 'disaggregated'),
+  )
+  def test_global_step_emits_xprof_rl_step_annotation(
+      self, colocated, rl_placement
+  ):
+    actor_mesh = _mesh(2)
+    mock_engine = _mock_engine(
+        actor_mesh, actor_mesh if colocated else _mesh(2)
+    )
+    mock_engine.actor_trainer.restored_global_step.return_value = 5
+    learner = _learner(mock_engine)
+    train_ds = [{'prompts': [''] * 8}]
+
+    with mock.patch.object(
+        rl_learner.jax.profiler, 'TraceAnnotation'
+    ) as mock_trace_annotation, mock.patch.object(
+        learner, '_run_global_step'
+    ) as mock_global_step:
+
+      def run_global_step(*args):
+        del args
+        mock_trace_annotation.return_value.__enter__.assert_called_once()
+
+      mock_global_step.side_effect = run_global_step
+      mock_engine.actor_trainer.train_steps = 1
+      learner.train(train_ds)
+
+    mock_global_step.assert_called_once()
+    mock_trace_annotation.assert_called_once_with(
+        'rl_step', rl_step=5, rl_placement=rl_placement
+    )
+
   @parameterized.parameters(([],), (None,))
   def test_empty_or_none_reward_fns_fails_fast_for_sequence_level(
       self, empty_fns
