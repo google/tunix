@@ -15,6 +15,7 @@
 """Unit tests for RaidenDestinationWeightSyncMixin."""
 
 import asyncio
+import json
 import unittest
 from unittest import mock
 
@@ -235,6 +236,34 @@ class RaidenDestinationWeightSyncMixinTest(unittest.IsolatedAsyncioTestCase):
     sync_req = mock.MagicMock(weights={"w": 2})
     self.assertIsNone(await adapter.weight_sync(sync_request=sync_req))
     adapter.update_params.assert_called_once_with({"w": 2})
+
+  def test_get_weight_mapping_manifest_fits_the_builder_to_live_shapes(self):
+    adapter = _MockAdapter(enable_raiden=False)
+    self.assertIsNone(adapter.get_weight_mapping_manifest())
+    self.assertIsNone(adapter.get_target_param_order())
+
+    adapter._transformer_state = nnx.State({
+        "model": {
+            "layers": {
+                10: {"weight": nnx.Param(jnp.ones((4, 3), dtype=jnp.bfloat16))},
+                2: {"weight": nnx.Param(jnp.ones((4, 3), dtype=jnp.bfloat16))},
+            },
+            "rotary_emb": {"cos_sin_cache": nnx.Param(jnp.ones((8,)))},
+        }
+    })
+    adapter.weight_mapping_manifest_builder = lambda shapes: {
+        "rules": [],
+        "dropped_keys": list(shapes),
+    }
+    parsed = json.loads(adapter.get_weight_mapping_manifest())
+    self.assertEqual(parsed["default_float_dtype"], "bfloat16")
+    self.assertEqual(
+        parsed["dropped_keys"], ["layers.2.weight", "layers.10.weight"]
+    )
+    self.assertEqual(
+        adapter.get_target_param_order(),
+        ("layers.2.weight", "layers.10.weight"),
+    )
 
   def test_get_target_state_maps_nnx_variables_to_weight_sync_param_specs(
       self,

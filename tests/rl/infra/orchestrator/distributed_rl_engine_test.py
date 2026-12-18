@@ -16,6 +16,7 @@
 
 import asyncio
 import collections
+import socket
 import types
 from unittest import mock
 
@@ -35,6 +36,10 @@ from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.weight_sync import weight_sync_coordinator as weight_sync_coordinator_lib
 from tunix.tests.rl import worker_registry_testing
+
+_TARGET_STATE = {
+    "params": datatypes.WeightSyncParamSpec(shape=(1,), dtype="float32")
+}
 
 
 class MockActorHandle(mock.MagicMock):
@@ -90,8 +95,11 @@ class MockActorHandle(mock.MagicMock):
     self.save_checkpoint = mock.AsyncMock()
     self.restore_checkpoint = mock.AsyncMock()
     self.get_metrics = mock.AsyncMock(return_value={})
-    self.get_target_state = mock.AsyncMock(return_value={"params": 1})
+    self.get_target_state = mock.AsyncMock(return_value=_TARGET_STATE)
+    self.set_target_metadata = mock.AsyncMock()
     self.set_target_state = mock.AsyncMock()
+    self.get_weight_mapping_manifest = mock.AsyncMock(return_value=None)
+    self.get_target_param_order = mock.AsyncMock(return_value=None)
     self.fetch_staged = mock.AsyncMock(return_value={})
     self.release_staged = mock.AsyncMock(return_value=0)
     self.clear_staged = mock.AsyncMock(return_value=0)
@@ -750,9 +758,10 @@ class DistributedRLEngineTest(absltest.TestCase):
 
       self.assertEqual(version, 0)
       self.mock_rollout_1.get_target_state.assert_called_once_with()
-      self.mock_actor.set_target_state.assert_called_once_with(
-          target_state={"params": 1}
+      self.mock_actor.set_target_metadata.assert_called_once_with(
+          metadata=datatypes.WeightSyncTargetMetadata(state=_TARGET_STATE)
       )
+      self.mock_actor.set_target_state.assert_not_called()
       self.assertEqual(coordinator.calls, [0])
 
     asyncio.run(_run())
@@ -769,6 +778,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           datatypes.Role.ACTOR
       )
       self.mock_actor.set_target_state.assert_not_called()
+      self.mock_actor.set_target_metadata.assert_not_called()
 
       # Role with no registered trainer
       await self.engine._maybe_configure_trainer_target_state(
@@ -796,9 +806,352 @@ class DistributedRLEngineTest(absltest.TestCase):
       await engine._maybe_configure_trainer_target_state(datatypes.Role.ACTOR)
 
       self.mock_rollout_1.get_target_state.assert_called_once_with()
-      self.mock_actor.set_target_state.assert_called_once_with(
-          target_state={"params": 1}
+      self.mock_actor.set_target_metadata.assert_called_once_with(
+          metadata=datatypes.WeightSyncTargetMetadata(state=_TARGET_STATE)
       )
+      self.mock_actor.set_target_state.assert_not_called()
+
+    asyncio.run(_run())
+
+  def test_maybe_configure_trainer_target_state_compat_fallback_warns_once(
+      self,
+  ):
+    async def _run():
+      # Older-release trainer worker without the set_target_metadata RPC.
+      self.mock_actor.set_target_metadata.side_effect = (
+          remote_execution.RemoteCallError(
+              "RemoteExecutionError [AttributeError]: Method"
+              " 'set_target_metadata' not found on bound instance."
+          )
+      )
+      with self.assertLogs(level="WARNING") as logs:
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+      self.assertLen(logs.output, 1)
+      self.assertIn("deprecated set_target_state", logs.output[0])
+      self.assertEqual(
+          self.mock_actor.set_target_state.await_args_list,
+          [
+              mock.call(target_state=_TARGET_STATE),
+              mock.call(target_state=_TARGET_STATE),
+          ],
+      )
+
+      self.mock_rollout_1.get_target_state.return_value = None
+      with self.assertNoLogs(level="WARNING"):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+      self.mock_actor.set_target_state.assert_called_with(target_state=None)
+
+    asyncio.run(_run())
+
+  def test_maybe_configure_trainer_target_state_falls_back_over_in_process_rpc(
+      self,
+  ):
+    class _LegacyTrainerWorker:
+      """Trainer worker from a release predating `set_target_metadata`."""
+
+      def __init__(self):
+        self.target_states = []
+
+      def set_target_state(self, target_state):
+        self.target_states.append(target_state)
+
+    class _BrokenTrainerWorker:
+
+      def set_target_metadata(self, metadata):
+        return metadata.state.missing_attribute
+
+    def _engine_with_trainer(worker):
+      return _make_engine(
+          rollout_workers=[self.mock_rollout_1],
+          trainer_workers={
+              datatypes.Role.ACTOR: remote_execution.InProcessActorHandle(
+                  remote_execution.InProcessRemoteExecutionServer(worker)
+              )
+          },
+      )
+
+    async def _run():
+      legacy = _LegacyTrainerWorker()
+      with self.assertLogs(level="WARNING") as logs:
+        await _engine_with_trainer(
+            legacy
+        )._maybe_configure_trainer_target_state(datatypes.Role.ACTOR)
+      self.assertIn("deprecated set_target_state", logs.output[0])
+      self.assertEqual(legacy.target_states, [_TARGET_STATE])
+
+      # An `AttributeError` raised inside an existing RPC is not a missing
+      # method, so it propagates instead of triggering the fallback.
+      with self.assertRaisesRegex(
+          remote_execution.RemoteCallError, "missing_attribute"
+      ):
+        await _engine_with_trainer(
+            _BrokenTrainerWorker()
+        )._maybe_configure_trainer_target_state(datatypes.Role.ACTOR)
+
+    asyncio.run(_run())
+
+  def test_maybe_configure_trainer_target_state_falls_back_over_grpc(self):
+    metadata_cls = datatypes.WeightSyncTargetMetadata
+    original_deserialize = (
+        remote_execution.ExecutionRequest.deserialize_async_chunks
+    )
+
+    async def _deserialize_without_metadata_type(chunks, **kwargs):
+      # An older-release server lacks `WeightSyncTargetMetadata`, so unpickling
+      # the request fails before the method is resolved.
+      delattr(datatypes, metadata_cls.__name__)
+      try:
+        return await original_deserialize(chunks, **kwargs)
+      finally:
+        setattr(datatypes, metadata_cls.__name__, metadata_cls)
+
+    async def _deserialize_without_metadata_module(chunks, **kwargs):
+      del chunks, kwargs
+      raise ModuleNotFoundError("No module named 'tunix.rl.common'")
+
+    class _LegacyTrainerWorker:
+      """Trainer worker from a release predating `set_target_metadata`."""
+
+      def __init__(self):
+        self.target_states = []
+
+      def set_target_state(self, target_state):
+        self.target_states.append(target_state)
+
+    class _BrokenTrainerWorker:
+
+      def __init__(self, error):
+        self._error = error
+
+      def set_target_metadata(self, metadata):
+        del metadata
+        raise self._error
+
+    def _first_request_fails(deserialize):
+      # Only the first request (`set_target_metadata`) fails to unpickle; the
+      # fallback `set_target_state` request deserializes normally.
+      num_calls = 0
+
+      async def _deserialize(chunks, **kwargs):
+        nonlocal num_calls
+        num_calls += 1
+        if num_calls == 1:
+          return await deserialize(chunks, **kwargs)
+        return await original_deserialize(chunks, **kwargs)
+
+      return _deserialize
+
+    def _pick_port():
+      with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+        sock.bind(("::", 0))
+        return sock.getsockname()[1]
+
+    async def _configure_over_grpc(worker):
+      port = _pick_port()
+      server = remote_execution.GrpcRemoteExecutionServer(worker)
+      await server.start_serving_async(port=port)
+      handle = remote_execution.GrpcRemoteActorHandle(
+          target_address=f"grpc://localhost:{port}"
+      )
+      try:
+        await _make_engine(
+            rollout_workers=[self.mock_rollout_1],
+            trainer_workers={datatypes.Role.ACTOR: handle},
+        )._maybe_configure_trainer_target_state(datatypes.Role.ACTOR)
+      finally:
+        await handle.close()
+        await server.stop_serving()
+
+    for name, deserialize in (
+        ("missing_type", _deserialize_without_metadata_type),
+        ("missing_module", _deserialize_without_metadata_module),
+    ):
+      with self.subTest(name):
+        legacy = _LegacyTrainerWorker()
+        with mock.patch.object(
+            remote_execution.ExecutionRequest,
+            "deserialize_async_chunks",
+            _first_request_fails(deserialize),
+        ):
+          with self.assertLogs(level="WARNING") as logs:
+            asyncio.run(_configure_over_grpc(legacy))
+        self.assertIn("deprecated set_target_state", logs.output[0])
+        self.assertEqual(legacy.target_states, [_TARGET_STATE])
+
+    # Unrelated `AttributeError`/`ModuleNotFoundError`s raised inside an
+    # existing RPC propagate instead of triggering the fallback.
+    for error in (
+        AttributeError("'NoneType' object has no attribute 'shape'"),
+        ModuleNotFoundError("No module named 'vllm'"),
+    ):
+      with self.subTest(type(error).__name__):
+        with self.assertRaises(remote_execution.RemoteCallError) as raised:
+          asyncio.run(_configure_over_grpc(_BrokenTrainerWorker(error)))
+        self.assertIn(str(error), str(raised.exception))
+
+  def test_maybe_configure_trainer_target_state_propagates_set_target_metadata_error(
+      self,
+  ):
+    async def _run():
+      self.mock_actor.set_target_metadata.side_effect = RuntimeError(
+          "Trainer connection timed out"
+      )
+      with self.assertRaisesRegex(RuntimeError, "Trainer connection timed out"):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+      self.mock_actor.set_target_state.assert_not_called()
+
+    asyncio.run(_run())
+
+  def test_maybe_configure_trainer_target_state_propagates_internal_remote_error(
+      self,
+  ):
+    messages = {
+        "internal_attribute_error": (
+            "RemoteExecutionError [AttributeError]: 'NoneType' object has no"
+            " attribute 'shape'\nRemote traceback:\nAttributeError: 'NoneType'"
+            " object has no attribute 'shape'"
+        ),
+        "trainer_lacks_set_target_metadata": (
+            "RemoteExecutionError [AttributeError]: '_LegacyTrainer' object"
+            " has no attribute 'set_target_metadata'"
+        ),
+        "not_implemented_error": (
+            "RemoteExecutionError [NotImplementedError]: _LegacyTrainer does"
+            " not implement set_target_metadata."
+        ),
+        "traceback_mentions_missing_method": (
+            "RemoteExecutionError [ValueError]: Bad target state.\nRemote"
+            " traceback:\nAttributeError: Method 'set_target_metadata' not"
+            " found on bound instance."
+        ),
+    }
+
+    async def _run(message: str):
+      self.mock_actor.set_target_metadata.side_effect = (
+          remote_execution.RemoteCallError(message)
+      )
+      with self.assertRaises(remote_execution.RemoteCallError):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+      self.mock_actor.set_target_state.assert_not_called()
+
+    for name, message in messages.items():
+      with self.subTest(name):
+        asyncio.run(_run(message))
+
+  def test_maybe_configure_trainer_target_state_propagates_fallback_error(
+      self,
+  ):
+    async def _run():
+      self.mock_actor.set_target_metadata.side_effect = (
+          remote_execution.RemoteCallError(
+              "RemoteExecutionError [AttributeError]: Method"
+              " 'set_target_metadata' not found on bound instance."
+          )
+      )
+      self.mock_actor.set_target_state.side_effect = (
+          remote_execution.RemoteCallError(
+              "RemoteExecutionError [AttributeError]: 'NoneType' object has no"
+              " attribute 'shape'"
+          )
+      )
+      with self.assertRaisesRegex(
+          remote_execution.RemoteCallError, "no attribute 'shape'"
+      ):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+
+      # A worker without either RPC is tolerated, matching pre-change behavior.
+      self.mock_actor.set_target_state.side_effect = (
+          remote_execution.RemoteCallError(
+              "RemoteExecutionError [AttributeError]: Method"
+              " 'set_target_state' not found on bound instance."
+          )
+      )
+      await self.engine._maybe_configure_trainer_target_state(
+          datatypes.Role.ACTOR
+      )
+
+    asyncio.run(_run())
+
+  def test_maybe_configure_trainer_target_state_relays_the_manifest(self):
+    async def _run():
+      await self.engine._maybe_configure_trainer_target_state(
+          datatypes.Role.ACTOR
+      )
+      self.mock_rollout_1.get_weight_mapping_manifest.assert_called_once_with()
+      self.mock_rollout_1.get_target_param_order.assert_not_called()
+      self.mock_rollout_1.get_target_state.assert_called_once_with()
+      self.mock_actor.set_target_metadata.assert_called_once_with(
+          metadata=datatypes.WeightSyncTargetMetadata(state=_TARGET_STATE)
+      )
+
+      # With use_hf_mapping enabled, manifest + param_order ride in
+      # WeightSyncTargetMetadata and get_target_state is skipped completely.
+      self.mock_rollout_1.get_target_state.reset_mock()
+      self.mock_actor.set_target_metadata.reset_mock()
+      self.mock_rollout_1.get_weight_mapping_manifest.return_value = (
+          '{"rules": []}'
+      )
+      self.mock_rollout_1.get_target_param_order.return_value = (
+          "layers.2.w",
+          "layers.10.w",
+      )
+      await self.engine._maybe_configure_trainer_target_state(
+          datatypes.Role.ACTOR
+      )
+      self.mock_rollout_1.get_target_param_order.assert_called_once_with()
+      self.mock_rollout_1.get_target_state.assert_not_called()
+      self.mock_actor.set_target_metadata.assert_called_once_with(
+          metadata=datatypes.WeightSyncTargetMetadata(
+              state=None,
+              hf_manifest='{"rules": []}',
+              param_order=("layers.2.w", "layers.10.w"),
+          )
+      )
+      self.mock_actor.set_target_state.assert_not_called()
+
+      # Fail fast if use_hf_mapping=true hits a worker without the
+      # set_target_metadata RPC (no fallback to deprecated set_target_state).
+      self.mock_actor.set_target_metadata.side_effect = (
+          remote_execution.RemoteCallError(
+              "RemoteExecutionError [AttributeError]: Method"
+              " 'set_target_metadata' not found on bound instance."
+          )
+      )
+      with self.assertRaises(remote_execution.RemoteCallError):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+      self.mock_actor.set_target_state.assert_not_called()
+
+      # Fail fast if manifest is published without param_order.
+      self.mock_actor.set_target_metadata.side_effect = None
+      self.mock_rollout_1.get_target_param_order.return_value = None
+      with self.assertRaisesRegex(ValueError, "without param_order"):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+
+      # No fallback: a failing manifest fetch propagates.
+      self.mock_rollout_1.get_weight_mapping_manifest.side_effect = (
+          AttributeError("no get_weight_mapping_manifest")
+      )
+      with self.assertRaises(AttributeError):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
 
     asyncio.run(_run())
 
@@ -812,6 +1165,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           datatypes.Role.ACTOR
       )
       self.mock_actor.set_target_state.assert_not_called()
+      self.mock_actor.set_target_metadata.assert_not_called()
 
       # Remote RuntimeError wrapping an AttributeError
       self.mock_rollout_1.get_target_state.side_effect = RuntimeError(
@@ -822,6 +1176,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           datatypes.Role.ACTOR
       )
       self.mock_actor.set_target_state.assert_not_called()
+      self.mock_actor.set_target_metadata.assert_not_called()
 
     asyncio.run(_run())
 
@@ -2066,7 +2421,10 @@ class DistributedRLEngineTest(absltest.TestCase):
 
     asyncio.run(engine.prepare_rollout_policy(sync_weights=False))
     mock_rollout.get_target_state.assert_called_once()
-    actor_active.set_target_state.assert_called_once()
+    actor_active.set_target_metadata.assert_called_once_with(
+        metadata=datatypes.WeightSyncTargetMetadata(state=_TARGET_STATE)
+    )
+    actor_active.set_target_state.assert_not_called()
 
   def test_poll_rollouts_does_not_block_on_slow_or_idle_worker(self):
     async def _run():

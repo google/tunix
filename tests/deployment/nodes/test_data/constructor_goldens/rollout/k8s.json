@@ -199,7 +199,8 @@
           "mesh": "<tunix.deployment.nodes.node_utils.Mesh()>",
           "raiden_sync_delegate": null,
           "server_id": "golden-rollout-1",
-          "tokenizer": "<tokenizer>"
+          "tokenizer": "<tokenizer>",
+          "weight_mapping_manifest_builder": null
         }
       }
     },

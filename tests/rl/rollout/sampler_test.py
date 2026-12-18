@@ -577,6 +577,8 @@ class SamplerTest(parameterized.TestCase):
     self.assertIsInstance(sampler, base_sampler_lib.Sampler)
     self.assertIs(sampler.supports_stop_strings, False)
     self.assertIs(sampler.supports_sampling_overrides, False)
+    self.assertIsNone(sampler.get_weight_mapping_manifest())
+    self.assertIsNone(sampler.get_target_param_order())
     self.assertIs(sampler.routed_experts_excludes_last_token, False)
     self.assertIsNone(asyncio.run(sampler.get_weight_mesh_shapes()))
 

@@ -193,6 +193,7 @@
         "kwargs": {
           "rollout_tp_size": 2,
           "sampler_type": "inprocess_vllm",
+          "to_hf_manifest": null,
           "weight_sync_worker_factory": null
         }
       }

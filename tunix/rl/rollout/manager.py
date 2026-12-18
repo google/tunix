@@ -629,6 +629,14 @@ class RolloutManager:
     """Returns the sampler target-state skeleton used for trainer conversion."""
     return self.sampler.get_target_state()
 
+  def get_weight_mapping_manifest(self) -> str | None:
+    """Returns the sampler's serialized `HF -> sampler` manifest, if any."""
+    return self.sampler.get_weight_mapping_manifest()
+
+  def get_target_param_order(self) -> tuple[str, ...] | None:
+    """Returns bind-ordered canonical destination parameter keys, if any."""
+    return self.sampler.get_target_param_order()
+
   async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
     """Returns rollout per-weight mesh shapes for trainer ICI alignment."""
     return await self.sampler.get_weight_mesh_shapes()

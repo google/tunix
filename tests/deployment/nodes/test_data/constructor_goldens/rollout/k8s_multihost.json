@@ -169,7 +169,8 @@
           "mesh": null,
           "raiden_sync_delegate": null,
           "server_id": "golden-rollout-1",
-          "tokenizer": "<tokenizer>"
+          "tokenizer": "<tokenizer>",
+          "weight_mapping_manifest_builder": null
         }
       }
     },

@@ -30,6 +30,7 @@ import jaxtyping
 import numpy as np
 import transformers
 from tunix.common import configs
+from tunix.rl.rollout import raiden_weight_sync_mixin
 from tunix.rl.rollout import sampler as base_sampler_lib
 from tunix.rl.rollout.raiden_weight_sync_mixin import (
     DestinationWeightSyncMixin,
@@ -107,6 +108,9 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
       raiden_sync_delegate: (
           raiden_weight_sync_delegate.RaidenWeightSyncDelegate | None
       ) = None,
+      weight_mapping_manifest_builder: (
+          raiden_weight_sync_mixin.WeightMappingManifestBuilder | None
+      ) = None,
   ):
     """Initializes the sampler.
 
@@ -121,8 +125,12 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
         engine.
       raiden_sync_delegate: Destination delegate to use instead of building a
         Raiden one; required when `config.weight_sync_mode` is FS.
+      weight_mapping_manifest_builder: Builds the `HF -> vllm_jax` manifest
+        this sampler publishes through `get_weight_mapping_manifest()`, from
+        its live parameter shapes; None publishes none.
     """
     self.server_id = server_id
+    self.weight_mapping_manifest_builder = weight_mapping_manifest_builder
     self.tokenizer = tok_adapter.TokenizerAdapter(tokenizer)
     self.config: configs.RolloutConfig = config
     self._mesh = mesh

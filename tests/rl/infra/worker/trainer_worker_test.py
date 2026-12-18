@@ -85,6 +85,7 @@ class FakeTrainer(abstract_trainer.AbstractTrainer):
     self.policy_version = 3
     self.step_count = 10
     self.target_state = None
+    self.target_metadata = None
     self.gen_model_input_fn = None
 
   def compile(self, dummy_data=None):
@@ -131,6 +132,12 @@ class FakeTrainer(abstract_trainer.AbstractTrainer):
 
   def prepare_weight_sync(self, *, sync_request=None):
     pass
+
+  def set_target_metadata(
+      self, metadata: datatypes.WeightSyncTargetMetadata
+  ) -> None:
+    self.target_metadata = metadata
+    self.target_state = metadata.state
 
   def set_target_state(self, target_state: Any) -> None:
     self.target_state = target_state
@@ -686,6 +693,7 @@ class TrainerWorkerTest(absltest.TestCase):
         "stop",
         "with_loss_fn",
         "with_gen_model_input_fn",
+        "set_target_metadata",
         "set_target_state",
         "set_rollout_mesh_shapes",
         "fwd_bwd",
@@ -852,6 +860,26 @@ class TrainerWorkerTest(absltest.TestCase):
         metrics,
         datatypes.MetricsBuffer(id=11, scalar_metrics={"loss": 0.25}),
     )
+
+  def test_set_target_metadata_configures_trainer(self):
+    metadata = datatypes.WeightSyncTargetMetadata(
+        state={"params": datatypes.WeightSyncParamSpec((4, 4), "bfloat16")},
+        hf_manifest='{"rules": []}',
+        param_order=("layers.2.w", "layers.10.w"),
+    )
+    resp = self.worker.set_target_metadata(metadata=metadata)
+
+    self.assertIsInstance(resp, datatypes.Response)
+    self.assertTrue(resp.metadata["target_metadata_configured"])
+    self.assertEqual(self.fake_trainer.target_metadata, metadata)
+    self.assertEqual(self.fake_trainer.target_state, metadata.state)
+
+  def test_set_target_metadata_rejects_invalid_type(self):
+    with self.assertRaisesRegex(
+        TypeError, "Expected metadata to be a WeightSyncTargetMetadata"
+    ):
+      self.worker.set_target_metadata(metadata={"params": 1})  # pyrefly: ignore[bad-argument-type]
+    self.assertIsNone(self.fake_trainer.target_metadata)
 
   def test_set_target_state_configures_trainer(self):
     target_state = {"params": np.zeros((4, 4))}

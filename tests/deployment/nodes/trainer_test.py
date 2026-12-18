@@ -525,6 +525,7 @@ class TrainerFactoryTest(absltest.TestCase):
     self.assertIsNone(
         mock_peft_trainer.call_args.kwargs["weight_sync_worker_factory"]
     )
+    self.assertIsNone(mock_peft_trainer.call_args.kwargs["to_hf_manifest"])
     self.assertIsInstance(training_config, peft_trainer_v2.TrainingConfig)
     self.assertEqual(training_config.eval_every_n_steps, 1)
     self.assertEqual(training_config.gradient_accumulation_steps, 4)

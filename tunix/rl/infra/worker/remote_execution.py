@@ -41,6 +41,7 @@ import contextvars
 import functools
 import inspect
 import pickle
+import re
 import signal
 import threading
 import time
@@ -117,6 +118,65 @@ class ClosedActorError(RuntimeError):
 
 class RemoteCallError(RuntimeError):
   """Raised when a remote worker method raises an application exception."""
+
+
+def _method_not_found_message(method_name: str) -> str:
+  return f"Method '{method_name}' not found on bound instance."
+
+
+def is_missing_method_error(exc: BaseException, method_name: str) -> bool:
+  """Returns whether `exc` reports that the bound instance lacks `method_name`.
+
+  Missing-method responses never carry a remote traceback, whereas errors
+  raised inside an existing method always append `Remote traceback:`, so the
+  whole message is matched exactly.
+
+  Args:
+    exc: Exception raised by `ActorHandle.submit` or `ActorHandle.asubmit`.
+    method_name: Worker RPC name that was invoked.
+  """
+  return isinstance(exc, RemoteCallError) and str(exc) == (
+      "RemoteExecutionError [AttributeError]:"
+      f" {_method_not_found_message(method_name)}"
+  )
+
+
+def is_missing_type_deserialization_error(
+    exc: BaseException, cls: type[Any]
+) -> bool:
+  """Returns whether `exc` reports that the server cannot unpickle `cls`.
+
+  A server from an older release fails to deserialize a request referencing a
+  newer type before dispatching to the bound instance. Only the
+  `RemoteExecutionError [...]` header line is matched, and only when it names
+  `cls` (or its module, or a parent package of it) exactly, so unrelated
+  application errors are not misclassified.
+
+  Args:
+    exc: Exception raised by `ActorHandle.submit` or `ActorHandle.asubmit`.
+    cls: Type pickled by reference in the request arguments.
+  """
+  if not isinstance(exc, RemoteCallError):
+    return False
+  header = str(exc).partition("\n")[0]
+  module = re.escape(cls.__module__)
+  name = re.escape(cls.__qualname__)
+  # Module-level `AttributeError` raised by `pickle` (Python <= 3.13 and
+  # Python >= 3.14 formats, respectively).
+  if re.fullmatch(
+      "RemoteExecutionError \\[AttributeError\\]: (?:Can't get attribute"
+      f" '{name}' on <module '{module}'[^>]*>|module '{module}' has no"
+      f" attribute '{name}')",
+      header,
+  ):
+    return True
+  parts = cls.__module__.split(".")
+  missing_modules = {".".join(parts[:i]) for i in range(1, len(parts) + 1)}
+  match = re.fullmatch(
+      "RemoteExecutionError \\[ModuleNotFoundError\\]: No module named '(.+)'",
+      header,
+  )
+  return match is not None and match.group(1) in missing_modules
 
 
 def is_transport_error(
@@ -590,7 +650,7 @@ class RemoteExecutionServer(abc.ABC):
     method = getattr(self._instance, target_name, None)
     if method is None or not callable(method):
       return ExecutionResponse(
-          error_message=f"Method '{target_name}' not found on bound instance.",
+          error_message=_method_not_found_message(target_name),
           error_type="AttributeError",
           request_id=request.request_id,
       )
@@ -652,7 +712,7 @@ class RemoteExecutionServer(abc.ABC):
     method = getattr(self._instance, target_name, None)
     if method is None or not callable(method):
       return ExecutionResponse(
-          error_message=f"Method '{target_name}' not found on bound instance.",
+          error_message=_method_not_found_message(target_name),
           error_type="AttributeError",
           request_id=request.request_id,
       )

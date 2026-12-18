@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import collections
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import functools
 import math
 import re
@@ -57,6 +57,90 @@ class SyncedSamplerTarget(Protocol):
   @property
   def transformer_state(self) -> Any:
     ...
+
+
+@jax.tree_util.register_pytree_with_keys_class
+class OrderedWeights:
+  """Weight mapping container preserving an explicit bind order in JAX pytrees.
+
+  Plain Python `dict`s flatten in sorted key order under
+  `jax.tree_util.tree_leaves_with_path`, which places `layers.10` before
+  `layers.2`. Registering `tree_flatten_with_keys` keeps array leaves in the
+  caller-supplied order so positional transports (`Raiden`) match the
+  destination bind order.
+  """
+
+  def __init__(self, items: Iterable[tuple[str, Any]]):
+    self._items: dict[str, Any] = dict(items)
+
+  def tree_flatten_with_keys(
+      self,
+  ) -> tuple[list[tuple[Any, Any]], tuple[str, ...]]:
+    children = [
+        (jax.tree_util.DictKey(key), value)
+        for key, value in self._items.items()
+    ]
+    return children, tuple(self._items.keys())
+
+  @classmethod
+  def tree_unflatten(
+      cls, aux_data: tuple[str, ...], children: Iterable[Any]
+  ) -> OrderedWeights:
+    return cls(zip(aux_data, children, strict=True))
+
+  def __getitem__(self, key: str) -> Any:
+    return self._items[key]
+
+  def __contains__(self, key: object) -> bool:
+    return key in self._items
+
+  def __len__(self) -> int:
+    return len(self._items)
+
+  def __iter__(self):
+    return iter(self._items)
+
+  def keys(self):
+    return self._items.keys()
+
+  def items(self):
+    return self._items.items()
+
+
+def bindable_param_specs(
+    state: Any,
+) -> tuple[dict[str, tuple[int, ...]], str | None]:
+  """Returns bind-ordered `(shapes, float_dtype)` for bindable leaves.
+
+  Args:
+    state: Destination transformer state tree.
+
+  Returns:
+    Tuple of `(shapes, float_dtype)` where `shapes` maps each canonical
+    `param_key` (in exact `RaidenSynchronizer.bind` order) to its shape tuple,
+    and `float_dtype` is the uniform floating-point dtype name (or `None` when
+    no floating-point leaves exist).
+
+  Raises:
+    ValueError: If two bindable leaves share one canonical key, or if bindable
+      floating-point leaves use mixed dtypes.
+  """
+  names, arrays = filter_bindable(*flatten_weights(state), allow_proxy=True)
+  shapes: dict[str, tuple[int, ...]] = {}
+  float_dtypes: set[str] = set()
+  for name, arr in zip(names, arrays, strict=True):
+    key = param_key(name)
+    if key in shapes:
+      raise ValueError(f"Duplicate canonical bindable key: {key!r}.")
+    shapes[key] = tuple(int(d) for d in arr.shape)
+    if jnp.issubdtype(arr.dtype, jnp.floating):
+      float_dtypes.add(jnp.dtype(arr.dtype).name)
+  if len(float_dtypes) > 1:
+    raise ValueError(
+        "HF-mapping weight sync requires a uniform floating dtype across"
+        f" bindable rollout weights, got {sorted(float_dtypes)!r}."
+    )
+  return shapes, next(iter(float_dtypes), None)
 
 
 def flatten_weights(state: Any) -> tuple[list[str], list[Any]]:

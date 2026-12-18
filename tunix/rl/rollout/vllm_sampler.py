@@ -1229,6 +1229,14 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       raise
     return _merge_worker_mesh_shapes(self.server_id, results)
 
+  def get_weight_mapping_manifest(self) -> str | None:
+    """Returns None: the engine's out-of-process state has no manifest yet."""
+    return None
+
+  def get_target_param_order(self) -> tuple[str, ...] | None:
+    """Returns None: the engine's out-of-process state has no manifest yet."""
+    return None
+
   async def get_load_info(self, **kwargs: Any) -> base_sampler_lib.LoadInfo:
     """Returns current load info (num_requests_waiting, num_requests_running, kv_cache_usage_perc)."""
     del kwargs
