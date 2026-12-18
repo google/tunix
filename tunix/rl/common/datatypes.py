@@ -24,7 +24,7 @@ import dataclasses
 import enum
 import math
 import time
-from typing import Any, Dict, Protocol, TypeAlias, TypeVar, runtime_checkable
+from typing import Any, Final, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 import uuid
 import numpy as np
 from tunix.common import configs as common_configs
@@ -278,6 +278,58 @@ class WorkerInfo:
 _FT_OFF_DEFAULT_POLL_RETRY_BUDGET_S = 300.0
 _FT_ON_DEFAULT_POLL_RETRY_BUDGET_S = 60.0
 
+# Decimal-packed int64 attempt ID bounds:
+# `attempt = orch_epoch * ATTEMPT_EPOCH_STRIDE + rollout_attempt`.
+# Max value `8_999_999_999_999_999 < 2**53` (JS-safe and fits in SQL BIGINT).
+ATTEMPT_EPOCH_STRIDE: int = 1_000_000
+ORCH_EPOCH_LIMIT: int = 9_000_000_000
+
+
+def _validate_int_range(
+    value: object, name: str, low: int, high_exclusive: int
+) -> None:
+  """Validates that `value` is a non-bool integer in `[low, high_exclusive)`."""
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+  if not low <= value < high_exclusive:
+    raise ValueError(
+        f"{name} must be in [{low}, {high_exclusive}), got {value}"
+    )
+
+
+def encode_attempt(orch_epoch: int, rollout_attempt: int) -> int:
+  """Encodes `(orch_epoch, rollout_attempt)` into a decimal-packed int64 ID.
+
+  Args:
+    orch_epoch: Non-negative orchestrator incarnation epoch (`0 <= orch_epoch <
+      ORCH_EPOCH_LIMIT`).
+    rollout_attempt: 1-based per-trajectory dispatch attempt within `orch_epoch`
+      (`1 <= rollout_attempt < ATTEMPT_EPOCH_STRIDE`).
+
+  Returns:
+    Decimal-packed integer `orch_epoch * ATTEMPT_EPOCH_STRIDE +
+    rollout_attempt`.
+  """
+  _validate_int_range(orch_epoch, "orch_epoch", 0, ORCH_EPOCH_LIMIT)
+  _validate_int_range(
+      rollout_attempt, "rollout_attempt", 1, ATTEMPT_EPOCH_STRIDE
+  )
+  return orch_epoch * ATTEMPT_EPOCH_STRIDE + rollout_attempt
+
+
+def decode_attempt(attempt: int) -> tuple[int, int]:
+  """Decodes a decimal-packed attempt ID into `(orch_epoch, rollout_attempt)`."""
+  _validate_int_range(
+      attempt, "attempt", 1, ORCH_EPOCH_LIMIT * ATTEMPT_EPOCH_STRIDE
+  )
+  orch_epoch, rollout_attempt = divmod(attempt, ATTEMPT_EPOCH_STRIDE)
+  if rollout_attempt < 1:
+    raise ValueError(
+        f"attempt decodes to invalid rollout_attempt=0 (attempt={attempt});"
+        " rollout_attempt must be >= 1"
+    )
+  return orch_epoch, rollout_attempt
+
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class FaultToleranceConfig:
@@ -443,6 +495,12 @@ class RolloutRequest(Request):
     stage_routed_experts: When True, stages encoded `routed_experts` in the
       worker's `RolloutStagingBuffer` and returns a `RoutedExpertsRef` on
       `TrajectoryItem.routed_experts_ref` instead of inline bytes.
+    attempt: Decimal-packed int64 attempt ID (`orch_epoch * ATTEMPT_EPOCH_STRIDE
+      + rollout_attempt`, defaulting to `1`).
+    resume: Whether the rollout worker should check `TrajectoryStore` for a
+      recoverable prior attempt before starting fresh.
+    min_policy_version: Optional inclusive lower bound on the oldest policy
+      version allowed when rehydrating or resuming a prior attempt.
   """
 
   prompt: Any = ""
@@ -452,6 +510,9 @@ class RolloutRequest(Request):
   max_response_length: int | None = None
   target_policy_version: int = 0
   stage_routed_experts: bool = False
+  attempt: int = 1
+  resume: bool = False
+  min_policy_version: int | None = None
 
   def __post_init__(self) -> None:
     if self.max_turns is not None:
@@ -470,6 +531,20 @@ class RolloutRequest(Request):
       raise TypeError(
           "RolloutRequest.stage_routed_experts must be a bool, got"
           f" {type(self.stage_routed_experts).__name__}."
+      )
+    decode_attempt(self.attempt)
+    if not isinstance(self.resume, bool):
+      raise TypeError(
+          "RolloutRequest.resume must be a bool, got"
+          f" {type(self.resume).__name__}."
+      )
+    if self.min_policy_version is not None and (
+        isinstance(self.min_policy_version, bool)
+        or not isinstance(self.min_policy_version, int)
+    ):
+      raise TypeError(
+          "RolloutRequest.min_policy_version must be an int or None, got"
+          f" {self.min_policy_version!r}."
       )
 
   @property
@@ -531,6 +606,27 @@ class TokenSegment:
         )
 
 
+class RolloutOutcome(str, enum.Enum):
+  """Control-plane execution outcome for a `RolloutRequest`.
+
+  Attributes:
+    OK: Rollout completed (or rehydrated) and returned a usable payload.
+    SUPERSEDED: Worker observed a strictly higher attempt in the store or
+      sandbox lease and aborted without writing.
+    ATTEMPT_COLLISION: Worker observed an equal attempt already present in the
+      store; orchestrator should bump `rollout_attempt` and re-dispatch.
+    FAILED: Rollout terminated with an unrecoverable failure.
+  """
+
+  OK = "OK"
+  SUPERSEDED = "SUPERSEDED"
+  ATTEMPT_COLLISION = "ATTEMPT_COLLISION"
+  FAILED = "FAILED"
+
+
+_OUTCOME_UNSET: Final[object] = object()
+
+
 @dataclasses.dataclass(kw_only=True)
 class RolloutResponse(Response):
   """Serializable result of a rollout generation request carrying a TrajectoryItem payload.
@@ -538,12 +634,31 @@ class RolloutResponse(Response):
   Attributes:
     status: Terminal status name (e.g. "COMPLETED", "ERROR", "TIMEOUT",
       "CANCELLED").
+    outcome: Typed control-plane outcome (`RolloutOutcome`). Defaults to
+      `FAILED` when `error` is set, otherwise `OK`.
     payload: TrajectoryItem carrying episode trajectory, token arrays, masks,
       and metadata.
   """
 
   status: str = "COMPLETED"
+  outcome: RolloutOutcome = cast(RolloutOutcome, _OUTCOME_UNSET)
   payload: TrajectoryItem | None = None
+
+  def __post_init__(self) -> None:
+    if self.outcome is _OUTCOME_UNSET:
+      self.outcome = (
+          RolloutOutcome.FAILED if self.error is not None else RolloutOutcome.OK
+      )
+    if not isinstance(self.outcome, RolloutOutcome):
+      raise TypeError(
+          "RolloutResponse.outcome must be a RolloutOutcome, got"
+          f" {type(self.outcome).__name__} ({self.outcome!r})."
+      )
+    if self.error is not None and self.outcome is RolloutOutcome.OK:
+      raise ValueError(
+          "RolloutResponse cannot have outcome=RolloutOutcome.OK when"
+          " error is set; pass outcome=RolloutOutcome.FAILED."
+      )
 
 
 ##### Weight Sync DTOs #####
@@ -894,8 +1009,8 @@ class MetricsBuffer:
       `"eval"`).
     microbatch_data_waits: Device idle time in seconds before each micro-batch
       of the update, in execution order, measured on the trainer's monotonic
-      clock and set by `TrainerWorker.update()`. Empty when the trainer does
-      not return a `DeviceReadinessToken` from `fwd_bwd`.
+      clock and set by `TrainerWorker.update()`. Empty when the trainer does not
+      return a `DeviceReadinessToken` from `fwd_bwd`.
   """
 
   id: int | str
