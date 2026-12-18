@@ -49,6 +49,7 @@ RUN_START_EVENT_NAME = "tunix.run.start"
 RUN_END_EVENT_NAME = "tunix.run.end"
 FILTER_REASON_VERSION_WINDOW = "version_window"
 FILTER_REASON_TIED_REWARDS = "tied_rewards"
+FILTER_REASON_INVALID_GROUP = "invalid_group"
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

@@ -32,6 +32,7 @@ from opentelemetry.sdk import _logs as sdk_logs
 from opentelemetry.sdk import metrics as sdk_metrics
 from opentelemetry.sdk._logs import export as sdk_logs_export
 from opentelemetry.sdk.metrics import export as sdk_metrics_export
+from tunix.rl import rl_program
 from tunix.rl.algo import algo_core
 from tunix.rl.algo import algorithm_config
 from tunix.rl.algo import function_registry
@@ -51,12 +52,11 @@ from tunix.rl.infra.orchestrator import step_telemetry
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import inference_worker as exp_inference_worker
 from tunix.rl.infra.worker import remote_execution
-from tunix.rl import rl_program
 from tunix.sft import metrics_logger as metrics_logger_lib
 from tunix.sft import utils as sft_utils
+from tunix.tests import test_common
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing
-from tunix.tests import test_common
 from tunix.trajectory import in_memory_store
 
 
@@ -1796,13 +1796,13 @@ class RLProgramTest(parameterized.TestCase):
 
       program._log_metric = _record_metric
       dropped_groups = []
-      drop_tied_group = program._drop_tied_group
+      drop_filtered_group = program._drop_filtered_group
 
-      def _record_drop(group):
-        dropped_groups.append(group)
-        drop_tied_group(group)
+      def _record_drop(group, *, reason):
+        dropped_groups.append((group, reason))
+        drop_filtered_group(group, reason=reason)
 
-      program._drop_tied_group = _record_drop
+      program._drop_filtered_group = _record_drop
 
       await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
 
@@ -1810,12 +1810,13 @@ class RLProgramTest(parameterized.TestCase):
       # it, and only scalar counters were tracked across the step.
       self.assertLen(dropped_groups, 1)
       self.assertEqual(
-          [item.prompt_id for item in dropped_groups[0]],
+          [item.prompt_id for item in dropped_groups[0][0]],
           ["prompt_0", "prompt_0"],
       )
+      self.assertEqual(dropped_groups[0][1], "tied_rewards")
       self.mock_create_trainer_payloads.assert_called_once()
-      self.assertEqual(program._tied_dropped_groups_count, 0)
-      self.assertEqual(program._tied_dropped_trajectories_count, 0)
+      self.assertEmpty(program._filtered_drops.groups_by_reason)
+      self.assertEqual(program._filtered_drops.trajectories, 0)
       # It freed its dispatch slot for `prompt_1`, which is the only group
       # trained.
       self.assertEqual(dispatched, ["prompt_0", "prompt_1"])
@@ -2117,6 +2118,335 @@ class RLProgramTest(parameterized.TestCase):
       self.assertEqual(
           logged[("rollout/tied_rewards_dropped_groups_count", 0)], 0.0
       )
+
+    asyncio.run(_run())
+
+  def _mark_infra_failed(
+      self,
+      group,
+      statuses=(
+          datatypes.TrajectoryStatus.FAILED,
+          "ENV_TIMEOUT",
+      ),
+  ):
+    for i, item in enumerate(group):
+      item.traj["status"] = statuses[i % len(statuses)]
+      item.is_valid = False
+
+  def test_all_invalid_group_is_dropped_and_replaced(self):
+    async def _run():
+      def _fail_first_prompt(prompt_id, group):
+        if prompt_id == "prompt_0":
+          self._mark_infra_failed(group)
+
+      program, dispatched = self._zero_variance_program(
+          [[0.0, 1.0]],
+          dataset=["prompt_0", "prompt_1"],
+          max_steps=1,
+          item_mutator=_fail_first_prompt,
+      )
+      logged = {}
+      log_metric = program._log_metric
+
+      def _record_metric(name, value, step, **kwargs):
+        logged[(name, step)] = value
+        log_metric(name, value, step, **kwargs)
+
+      program._log_metric = _record_metric
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+
+      # All-infra-failed `prompt_0` was dropped before critique and replaced by
+      # `prompt_1` so the step trains on a full valid group.
+      self.assertEqual(dispatched, ["prompt_0", "prompt_1"])
+      self.assertEqual(program.step, 1)
+      self.mock_engine.train_step.assert_called_once()
+      self.assertEqual(program.last_step_result.reward_mean, 0.5)
+      self.assertEqual(logged[("rollout/invalid_dropped_groups_count", 0)], 1.0)
+      self.assertEqual(logged[("rollout/filtered_groups_count", 0)], 1.0)
+      self.assertEqual(logged[("rollout/filtered_trajectories_count", 0)], 2.0)
+
+    asyncio.run(_run())
+
+  @parameterized.named_parameters(
+      ("overlong_max_steps", datatypes.TrajectoryStatus.MAX_STEPS_REACHED),
+      ("episode_timeout", datatypes.TrajectoryStatus.TIMEOUT),
+  )
+  def test_overlong_and_timeout_groups_are_not_dropped(self, status):
+    async def _run():
+      def _mark_non_infra_invalid(prompt_id, group):
+        if prompt_id == "prompt_0":
+          for item in group:
+            item.traj["status"] = status
+            item.traj["conversation_masks"] = np.zeros(2, dtype=np.float32)
+            item.is_valid = False
+
+      program, _ = self._zero_variance_program(
+          [],
+          dataset=["prompt_0"],
+          max_steps=1,
+          item_mutator=_mark_non_infra_invalid,
+      )
+      logged = {}
+      log_metric = program._log_metric
+      program._log_metric = lambda name, val, step, **kw: (
+          logged.__setitem__((name, step), val),
+          log_metric(name, val, step, **kw),
+      )
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+
+      # Non-infra invalid groups (`overlong_filter=True` and `TIMEOUT`) are kept
+      # instead of silently dropped as infra failures.
+      self.assertEqual(program.step, 1)
+      self.mock_create_trainer_payloads.assert_called_once()
+      critiqued_group = self.mock_create_trainer_payloads.call_args.args[0]
+      self.assertEqual(
+          [item.prompt_id for item in critiqued_group],
+          ["prompt_0", "prompt_0"],
+      )
+      self.assertEqual(logged[("rollout/invalid_dropped_groups_count", 0)], 0.0)
+
+    asyncio.run(_run())
+
+  def test_consecutive_all_invalid_groups_raises_circuit_breaker(self):
+    async def _run():
+      program, _ = self._zero_variance_program(
+          [],
+          dataset=["prompt_0", "prompt_1", "prompt_2"],
+          max_steps=1,
+          max_consecutive_filtered_groups=2,
+          item_mutator=lambda _, g: self._mark_infra_failed(g),
+      )
+      with self.assertRaisesRegex(
+          RuntimeError, "Dropped 2 all-invalid groups in a row"
+      ):
+        await asyncio.wait_for(
+            program.run_async(self.mock_engine), timeout=10.0
+        )
+
+    asyncio.run(_run())
+
+  def test_all_invalid_group_not_dropped_and_metric_omitted_in_prompt_arrival(
+      self,
+  ):
+    async def _run():
+      dispatched_batches = self._serve_dispatched_rollouts()
+      orig_poll = self.mock_engine.poll_rollouts.side_effect
+
+      async def _poll_with_invalid(timeout_s=0.1):
+        items = await orig_poll(timeout_s=timeout_s)
+        failed = [item for item in items if item.prompt_id == "prompt_0"]
+        self._mark_infra_failed(failed)
+        return items
+
+      self.mock_engine.poll_rollouts.side_effect = _poll_with_invalid
+      program = rl_program.StandardRLProgram(
+          algo_config=self.algo_config,
+          dataset=["prompt_0", "prompt_1"],
+          max_steps=2,
+          batch_size=1,
+          max_staleness=0,
+          group_order=rl_program.GroupOrder.PROMPT_ARRIVAL,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          batch_config=self.batch_config,
+          reward_fns=[lambda prompts, completions, **_: [0.0, 1.0]],
+          assembler=self.assembler,
+      )
+      self.addCleanup(program.close)
+      logged = set()
+      log_metric = program._log_metric
+      program._log_metric = lambda name, val, step, **kw: (
+          logged.add(name),
+          log_metric(name, val, step, **kw),
+      )
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+
+      self.assertEqual(dispatched_batches, [0, 1])
+      self.assertEqual(program.step, 2)
+      self.assertEqual(self.mock_engine.train_step.call_count, 2)
+      self.assertNotIn("rollout/invalid_dropped_groups_count", logged)
+
+    asyncio.run(_run())
+
+  def test_all_invalid_group_not_dropped_and_metric_omitted_in_eval(self):
+    async def _run():
+      self._serve_dispatched_rollouts()
+      orig_poll = self.mock_engine.poll_rollouts.side_effect
+
+      async def _poll_with_invalid(timeout_s=0.1):
+        items = await orig_poll(timeout_s=timeout_s)
+        self._mark_infra_failed(items)
+        return items
+
+      self.mock_engine.poll_rollouts.side_effect = _poll_with_invalid
+      program = rl_program.StandardRLProgram(
+          algo_config=self.algo_config,
+          dataset=["prompt_0"],
+          max_steps=1,
+          batch_size=1,
+          max_staleness=0,
+          mode=rl_program.Mode.EVAL,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          batch_config=self.batch_config,
+          reward_fns=[lambda prompts, completions, **_: [0.5, 0.5]],
+          assembler=self.assembler,
+      )
+      self.addCleanup(program.close)
+      logged = set()
+      log_metric = program._log_metric
+      program._log_metric = lambda name, val, step, **kw: (
+          logged.add(name),
+          log_metric(name, val, step, **kw),
+      )
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+      self.mock_create_trainer_payloads.assert_called_once()
+      self.assertNotIn("rollout/invalid_dropped_groups_count", logged)
+
+    asyncio.run(_run())
+
+  @parameterized.named_parameters(
+      ("tied_then_invalid", "prompt_1"),
+      ("invalid_then_tied", "prompt_0"),
+  )
+  def test_alternating_tied_and_all_invalid_groups_trip_circuit_breaker(
+      self, invalid_prompt
+  ):
+    async def _run():
+      def _fail_one(prompt_id, group):
+        if prompt_id == invalid_prompt:
+          self._mark_infra_failed(group)
+
+      program, dispatched = self._zero_variance_program(
+          [[1.0, 1.0], [0.0, 1.0]],
+          dataset=["prompt_0", "prompt_1"],
+          max_steps=1,
+          max_consecutive_filtered_groups=2,
+          item_mutator=_fail_one,
+      )
+      with self.assertRaisesRegex(
+          RuntimeError,
+          r"Dropped 2 filtered groups in a row \(1 zero-variance, 1"
+          r" all-invalid\)",
+      ):
+        await asyncio.wait_for(
+            program.run_async(self.mock_engine), timeout=10.0
+        )
+      self.assertEqual(dispatched, ["prompt_0", "prompt_1"])
+
+    asyncio.run(_run())
+
+  def test_invalid_streak_resets_on_admission_across_steps(self):
+    async def _run():
+      def _fail_even(prompt_id, group):
+        if prompt_id in ("prompt_0", "prompt_2"):
+          self._mark_infra_failed(group)
+
+      program, dispatched = self._zero_variance_program(
+          [[0.0, 1.0], [0.0, 1.0]],
+          dataset=["prompt_0", "prompt_1", "prompt_2", "prompt_3"],
+          max_steps=2,
+          max_consecutive_filtered_groups=2,
+          item_mutator=_fail_even,
+      )
+      await asyncio.wait_for(program.run_async(self.mock_engine), timeout=10.0)
+      self.assertEqual(
+          dispatched, ["prompt_0", "prompt_1", "prompt_2", "prompt_3"]
+      )
+      self.assertEqual(program.step, 2)
+
+    asyncio.run(_run())
+
+  def test_consecutive_all_invalid_groups_raises_default_circuit_breaker(self):
+    async def _run():
+      n_default = rl_program._DEFAULT_MAX_CONSECUTIVE_INVALID_GROUPS
+      program, _ = self._zero_variance_program(
+          [],
+          dataset=[f"prompt_{i}" for i in range(n_default + 2)],
+          max_steps=1,
+          max_consecutive_filtered_groups=None,
+          item_mutator=lambda _, g: self._mark_infra_failed(g),
+      )
+      with self.assertRaisesRegex(
+          RuntimeError, f"Dropped {n_default} all-invalid groups in a row"
+      ):
+        await asyncio.wait_for(
+            program.run_async(self.mock_engine), timeout=10.0
+        )
+
+    asyncio.run(_run())
+
+  def test_interleaved_tied_and_invalid_with_no_limit_caps_invalid_only(self):
+    async def _run():
+      n_default = rl_program._DEFAULT_MAX_CONSECUTIVE_INVALID_GROUPS
+      tied_indices = {0, 2, 5}
+      n_tied = len(tied_indices)
+
+      def _fail_non_tied(prompt_id, group):
+        if int(prompt_id.removeprefix("prompt_")) not in tied_indices:
+          self._mark_infra_failed(group)
+
+      program, dispatched = self._zero_variance_program(
+          [[1.0, 1.0]] * n_tied,
+          dataset=[f"prompt_{i}" for i in range(n_default + n_tied)],
+          max_steps=1,
+          max_consecutive_filtered_groups=None,
+          item_mutator=_fail_non_tied,
+      )
+      with self.assertRaisesRegex(
+          RuntimeError,
+          rf"Dropped {n_default} all-invalid groups since last admitted group"
+          rf" \({n_tied} zero-variance also dropped",
+      ):
+        await asyncio.wait_for(
+            program.run_async(self.mock_engine), timeout=10.0
+        )
+      self.assertLen(dispatched, n_default + n_tied)
+
+    asyncio.run(_run())
+
+  def test_dataset_exhausted_with_filtered_drops_logs_error(self):
+    async def _run():
+      program, _ = self._zero_variance_program(
+          [],
+          dataset=["prompt_0"],
+          max_steps=1,
+          max_consecutive_filtered_groups=5,
+          item_mutator=lambda _, g: self._mark_infra_failed(
+              g, statuses=(datatypes.TrajectoryStatus.CANCELLED,)
+          ),
+      )
+      with self.assertLogs(level="ERROR") as logs:
+        await asyncio.wait_for(
+            program.run_async(self.mock_engine), timeout=10.0
+        )
+      self.assertTrue(
+          any("0 committed groups" in msg for msg in logs.output),
+          msg=f"Expected dataset exhaustion error log, got: {logs.output}",
+      )
+
+    asyncio.run(_run())
+
+  def test_run_async_finally_resets_invalid_group_counters_on_error(self):
+    async def _run():
+      program, _ = self._zero_variance_program(
+          [],
+          dataset=["prompt_0", "prompt_1"],
+          max_steps=1,
+          max_consecutive_filtered_groups=2,
+          item_mutator=lambda _, g: self._mark_infra_failed(g),
+      )
+      with self.assertRaisesRegex(
+          RuntimeError, "Dropped 2 all-invalid groups in a row"
+      ):
+        await asyncio.wait_for(
+            program.run_async(self.mock_engine), timeout=10.0
+        )
+
+      self.assertEmpty(program._filtered_drops.groups_by_reason)
+      self.assertEqual(program._filtered_drops.trajectories, 0)
+      self.assertEmpty(program._filtered_drops.trajectory_ids)
+      self.assertEmpty(program._filtered_drops.consecutive_by_reason)
 
     asyncio.run(_run())
 
@@ -5454,9 +5784,7 @@ class RLProgramTest(parameterized.TestCase):
 
   def test_distributed_engine_train_step_and_get_metrics(self):
     async def _run():
-      metrics_buf = datatypes.MetricsBuffer(
-          id=1, scalar_metrics={"loss": 0.1}
-      )
+      metrics_buf = datatypes.MetricsBuffer(id=1, scalar_metrics={"loss": 0.1})
       mock_worker = mock.MagicMock(spec=remote_execution.ActorHandle)
       mock_worker.asubmit.side_effect = lambda method, *args, **kwargs: {
           "fwd_bwd": "fwd_bwd_done",
@@ -9752,7 +10080,9 @@ class RLProgramTest(parameterized.TestCase):
             if r.log_record.event_name == otel_events.STEP_COMMIT_EVENT_NAME
         ]
         self.assertLen(commits, 1)
-        self.assertEqual(commits[0].attributes["tunix.consumed_policy_version"], 2)
+        self.assertEqual(
+            commits[0].attributes["tunix.consumed_policy_version"], 2
+        )
         self.assertEqual(commits[0].attributes["tunix.policy_version"], 3)
         self.assertEqual(
             commits[0].body["metrics"]["orchestrator/policy_version"], 3.0
@@ -10947,9 +11277,7 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
 
       self.mock_engine.train_step.side_effect = _train_step
 
-      with mock.patch.object(
-          rl_program.time, "monotonic", return_value=12.25
-      ):
+      with mock.patch.object(rl_program.time, "monotonic", return_value=12.25):
         await program.train_stage()
 
       logged = {

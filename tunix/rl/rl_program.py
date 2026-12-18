@@ -88,6 +88,64 @@ _STEP_TIMES_PHASE_ATTRS: Mapping[_StepTimesPhase, str] = {
 }
 
 MetricsLogger = metrics_logger_lib.MetricsLogger
+
+# Default consecutive all-infra-failure group drop limit when
+# `algo_config.max_consecutive_filtered_groups` is `None`, so a sustained
+# rollout/sandbox outage fails loudly instead of silently draining the dataset.
+_DEFAULT_MAX_CONSECUTIVE_INVALID_GROUPS = 32
+
+# Matches `eval_program._FAILED_STATUSES`: system/infra errors rather than
+# model outcomes such as `TIMEOUT` or `overlong_filter=True` completions.
+_INFRA_FAILURE_STATUSES: frozenset[datatypes.TrajectoryStatus] = frozenset({
+    datatypes.TrajectoryStatus.FAILED,
+    datatypes.TrajectoryStatus.ENV_TIMEOUT,
+    datatypes.TrajectoryStatus.CANCELLED,
+})
+
+
+def _is_infra_failure(item: datatypes.TrajectoryItem) -> bool:
+  """Returns whether `item` ended in a system/infrastructure failure."""
+  if item.is_valid or not isinstance(item.traj, Mapping):
+    return False
+  status = item.traj.get("status")
+  if isinstance(status, str):
+    status = datatypes.TrajectoryStatus.__members__.get(status.upper(), status)
+  return status in _INFRA_FAILURE_STATUSES
+
+
+@dataclasses.dataclass
+class _FilteredDropAccumulator:
+  """Per-step and streak counters for pre-admission filtered prompt groups.
+
+  Tracked as scalars/IDs so dropped `TrajectoryItem`s are never retained in
+  host RAM across the step.
+  """
+
+  groups_by_reason: dict[str, int] = dataclasses.field(
+      default_factory=lambda: collections.defaultdict(int)
+  )
+  trajectories: int = 0
+  trajectory_ids: list[str] = dataclasses.field(default_factory=list)
+  consecutive_by_reason: dict[str, int] = dataclasses.field(
+      default_factory=lambda: collections.defaultdict(int)
+  )
+
+  def reset_step(self) -> tuple[dict[str, int], int, list[str]]:
+    """Returns `(groups_by_reason, trajectories, trajectory_ids)` and clears."""
+    snapshot = (
+        dict(self.groups_by_reason),
+        self.trajectories,
+        list(self.trajectory_ids),
+    )
+    self.groups_by_reason.clear()
+    self.trajectories = 0
+    self.trajectory_ids.clear()
+    return snapshot
+
+  def reset_streaks(self) -> None:
+    self.consecutive_by_reason.clear()
+
+
 MetricsLoggerOptions = metrics_logger_lib.MetricsLoggerOptions
 Mode = metrics_logger_lib.Mode
 _extract_scalar = metrics_logger_lib.extract_scalar
@@ -543,7 +601,6 @@ def score_group(
   return rewards, log_metrics
 
 
-
 class RLProgram(abc.ABC):
   """Base class for multi-stage DAG workflows."""
 
@@ -680,10 +737,7 @@ class StandardRLProgram(RLProgram):
       )
     self.algo_config.temperature = rollout_temperature
     self._relay: relay_coordinator.RelayCoordinator | None = None
-    if (
-        rollout_returns_routed_experts
-        and use_routed_experts_relay is not False
-    ):
+    if rollout_returns_routed_experts and use_routed_experts_relay is not False:
       try:
         datatypes.resolve_routed_experts_wire_encoding(
             self.algo_config.routed_experts_encode_mode,
@@ -767,10 +821,7 @@ class StandardRLProgram(RLProgram):
         and self.algo_config.num_iterations == 1
         and self.mini_batch_size >= self.full_batch_size
     )
-    if (
-        self.algo_config.score_centering
-        and not self.can_fuse_agreement_in_loss
-    ):
+    if self.algo_config.score_centering and not self.can_fuse_agreement_in_loss:
       raise ValueError(
           "score_centering needs one on-policy update per batch:"
           " policy_loss_fn='grpo', num_iterations=1, and"
@@ -806,14 +857,11 @@ class StandardRLProgram(RLProgram):
           num_generations=self.num_generations,
           batch_config=self.batch_config,
       )
-    # Per-step tied-reward drop counts for
-    # `algo_config.drop_zero_variance_groups`, plus the current run of
-    # consecutive drops. Tracked as scalars so dropped `TrajectoryItem`s are
-    # never retained in host RAM across the step.
-    self._tied_dropped_groups_count = 0
-    self._tied_dropped_trajectories_count = 0
-    self._tied_dropped_trajectory_ids: list[str] = []
-    self._consecutive_tied_groups = 0
+    # Per-step drop counts and consecutive streaks (since the last admitted
+    # group) for pre-admission filtered prompt groups (zero-variance and
+    # all-infra-failure). Kept separate by reason so
+    # `max_consecutive_filtered_groups=None` caps only all-infra-failure drops.
+    self._filtered_drops = _FilteredDropAccumulator()
     self.max_staleness = max_staleness
     self.max_version_span = max_version_span
     self.sync_weights = sync_weights
@@ -994,9 +1042,7 @@ class StandardRLProgram(RLProgram):
 
   def trainer_setup(self) -> rl_engine_interface.TrainerSetup:
     dummy = (
-        self._build_trainer_dummy_payload()
-        if self.precompile_trainer
-        else None
+        self._build_trainer_dummy_payload() if self.precompile_trainer else None
     )
     return self._actor_setup(compile_dummy=dummy)
 
@@ -1400,36 +1446,92 @@ class StandardRLProgram(RLProgram):
     yield
     self._record_phase_time(step_times, phase, time.monotonic() - start)
 
-  def _drop_tied_group(self, group: list[datatypes.TrajectoryItem]) -> None:
-    """Drops a tied-reward group so a replacement prompt can be dispatched.
+  def _can_drop_invalid_groups(self) -> bool:
+    """Returns whether all-infra-failure groups can be dropped in this mode."""
+    return (self.group_order, self.mode) == (
+        GroupOrder.TRAJECTORY_COMPLETION,
+        Mode.TRAIN,
+    )
+
+  def _drop_filtered_group(
+      self,
+      group: list[datatypes.TrajectoryItem],
+      *,
+      reason: str,
+  ) -> None:
+    """Drops a filtered group so a replacement prompt can be dispatched.
 
     Frees the group's dispatch slot and staged MoE routing refs via
-    `_on_raw_group_filtered`, and counts the group and its trajectories for
-    step-end telemetry without holding the raw `TrajectoryItem`s in RAM.
+    `_on_raw_group_filtered`, records per-step counts without retaining
+    `TrajectoryItem`s in RAM, and enforces the consecutive-drop circuit breaker.
 
     Args:
       group: Raw trajectory items of the dropped prompt group.
+      reason: One of `otel_events.FILTER_REASON_TIED_REWARDS` or
+        `otel_events.FILTER_REASON_INVALID_GROUP`.
 
     Raises:
-      RuntimeError: If `algo_config.max_consecutive_filtered_groups` groups in
-        a row were dropped.
+      RuntimeError: If `algo_config.max_consecutive_filtered_groups` (or
+        `_DEFAULT_MAX_CONSECUTIVE_INVALID_GROUPS` for all-invalid drops when
+        `None`) is reached.
     """
-    logging.info(
-        "[pipeline] DROP reason=tied_rewards prompt_id=%s", group[0].prompt_id
-    )
-    self._on_raw_group_filtered(
-        group, filter_reason=otel_events.FILTER_REASON_TIED_REWARDS
-    )
-    self._tied_dropped_groups_count += 1
-    self._tied_dropped_trajectories_count += len(group)
+    is_invalid = reason == otel_events.FILTER_REASON_INVALID_GROUP
+    if is_invalid:
+      logging.warning(
+          "[pipeline] DROP reason=%s prompt_id=%s valid=0/%d",
+          reason,
+          group[0].prompt_id,
+          len(group),
+      )
+    else:
+      logging.info(
+          "[pipeline] DROP reason=%s prompt_id=%s", reason, group[0].prompt_id
+      )
+    self._on_raw_group_filtered(group, filter_reason=reason)
+    drops = self._filtered_drops
+    drops.groups_by_reason[reason] += 1
+    drops.trajectories += len(group)
     if self._otel_event_logs.enabled:
-      self._tied_dropped_trajectory_ids.extend(
+      drops.trajectory_ids.extend(
           item.traj_id for item in group if item.traj_id
       )
-    self._consecutive_tied_groups += 1
+    drops.consecutive_by_reason[reason] += 1
+    tied = drops.consecutive_by_reason[otel_events.FILTER_REASON_TIED_REWARDS]
+    invalid = drops.consecutive_by_reason[
+        otel_events.FILTER_REASON_INVALID_GROUP
+    ]
     limit = self.algo_config.max_consecutive_filtered_groups
-    if limit is not None and self._consecutive_tied_groups >= limit:
+    if limit is not None and tied + invalid >= limit:
+      if tied > 0 and invalid > 0:
+        raise RuntimeError(
+            f"Dropped {tied + invalid} filtered groups in a row"
+            f" ({tied} zero-variance, {invalid} all-invalid)."
+        )
+      if invalid > 0:
+        raise RuntimeError(
+            f"Dropped {limit} all-invalid groups in a row (0 valid"
+            " trajectories per group; set"
+            " algo_config.max_consecutive_filtered_groups to override)."
+        )
       raise RuntimeError(f"Dropped {limit} zero-variance groups in a row.")
+    if (
+        limit is None
+        and is_invalid
+        and invalid >= _DEFAULT_MAX_CONSECUTIVE_INVALID_GROUPS
+    ):
+      if tied > 0:
+        raise RuntimeError(
+            f"Dropped {_DEFAULT_MAX_CONSECUTIVE_INVALID_GROUPS} all-invalid"
+            " groups since last admitted group"
+            f" ({tied} zero-variance also dropped; 0 valid trajectories per"
+            " invalid group; set algo_config.max_consecutive_filtered_groups"
+            " to override)."
+        )
+      raise RuntimeError(
+          f"Dropped {_DEFAULT_MAX_CONSECUTIVE_INVALID_GROUPS} all-invalid"
+          " groups in a row (0 valid trajectories per group; set"
+          " algo_config.max_consecutive_filtered_groups to override)."
+      )
 
   async def _apply_opd(self, scored_group: ScoredGroup) -> ScoredGroup:
     """Scores a group's unassembled trajectories and fixes its advantages."""
@@ -1489,14 +1591,24 @@ class StandardRLProgram(RLProgram):
             f" num_generations={self.num_generations}."
         )
 
+      if self._can_drop_invalid_groups() and all(
+          _is_infra_failure(item) for item in group
+      ):
+        self._drop_filtered_group(
+            group, reason=otel_events.FILTER_REASON_INVALID_GROUP
+        )
+        continue
+
       scored_group = await asyncio.to_thread(
           self._critique_group, group, rollout_ready_mono
       )
       if scored_group is None:
-        self._drop_tied_group(group)
+        self._drop_filtered_group(
+            group, reason=otel_events.FILTER_REASON_TIED_REWARDS
+        )
         continue
       self._notify_group_prompt_finished(group)
-      self._consecutive_tied_groups = 0
+      self._filtered_drops.reset_streaks()
       if self._relay is not None:
         self._relay.release_unreferenced_critique_refs(
             group, scored_group.payloads
@@ -1622,8 +1734,8 @@ class StandardRLProgram(RLProgram):
       log_step: int,
       sampler_agreement: dict[str, tuple[Any, list[Any]]] | None = None,
       filtered_groups: Sequence[Sequence[datatypes.TrajectoryItem]] = (),
-      tied_dropped_groups_count: int = 0,
-      tied_dropped_trajectories_count: int = 0,
+      extra_filtered_groups_count: int = 0,
+      extra_filtered_trajectories_count: int = 0,
       step_times: step_telemetry.StepTimes | None = None,
       reward_log_metrics: Sequence[RewardLogMetrics] = (),
       trainer_data_waits: Sequence[tuple[float, float | None]] = (),
@@ -1752,9 +1864,9 @@ class StandardRLProgram(RLProgram):
           tag = "rollout/" + tag.removeprefix("generation/")
         log_metric(tag, val, log_step)
 
-    filtered_groups_count = len(filtered_groups) + tied_dropped_groups_count
+    filtered_groups_count = len(filtered_groups) + extra_filtered_groups_count
     filtered_trajectories_count = (
-        sum(len(g) for g in filtered_groups) + tied_dropped_trajectories_count
+        sum(len(g) for g in filtered_groups) + extra_filtered_trajectories_count
     )
     log_metric(
         "rollout/filtered_groups_count",
@@ -1795,7 +1907,10 @@ class StandardRLProgram(RLProgram):
       log_metric(name, val, log_step)
     # A step whose groups all lack valid trajectories has no reward summary.
     reward_mean, reward_std = (
-        (step_reward_metrics["rewards/mean"], step_reward_metrics["rewards/std"])
+        (
+            step_reward_metrics["rewards/mean"],
+            step_reward_metrics["rewards/std"],
+        )
         if "rewards/mean" in step_reward_metrics
         else (0.0, 0.0)
     )
@@ -2539,12 +2654,25 @@ class StandardRLProgram(RLProgram):
           await _maybe_save_checkpoint()
 
         if not all_step_items:
-          self._tied_dropped_groups_count = 0
-          self._tied_dropped_trajectories_count = 0
-          self._tied_dropped_trajectory_ids.clear()
-          logging.info(
-              "Dataset exhausted at step %d before max_steps.", current_step
+          dropped_by_reason, _, _ = self._filtered_drops.reset_step()
+          dropped_invalid = dropped_by_reason.get(
+              otel_events.FILTER_REASON_INVALID_GROUP, 0
           )
+          dropped_tied = dropped_by_reason.get(
+              otel_events.FILTER_REASON_TIED_REWARDS, 0
+          )
+          if dropped_invalid or dropped_tied:
+            logging.error(
+                "Dataset exhausted at step %d before max_steps with 0 committed"
+                " groups (dropped %d all-invalid and %d zero-variance groups).",
+                current_step,
+                dropped_invalid,
+                dropped_tied,
+            )
+          else:
+            logging.info(
+                "Dataset exhausted at step %d before max_steps.", current_step
+            )
           break
 
         if self._relay is not None:
@@ -2585,12 +2713,17 @@ class StandardRLProgram(RLProgram):
         step_end_unix_s = time.time()
         self._otel_metrics.record_step_duration(step_time_sec)
 
-        tied_dropped_groups_count = self._tied_dropped_groups_count
-        tied_dropped_trajectories_count = self._tied_dropped_trajectories_count
-        tied_dropped_trajectory_ids = list(self._tied_dropped_trajectory_ids)
-        self._tied_dropped_groups_count = 0
-        self._tied_dropped_trajectories_count = 0
-        self._tied_dropped_trajectory_ids.clear()
+        (
+            dropped_by_reason,
+            dropped_trajectories_count,
+            dropped_trajectory_ids,
+        ) = self._filtered_drops.reset_step()
+        tied_dropped_groups_count = dropped_by_reason.get(
+            otel_events.FILTER_REASON_TIED_REWARDS, 0
+        )
+        invalid_dropped_groups_count = dropped_by_reason.get(
+            otel_events.FILTER_REASON_INVALID_GROUP, 0
+        )
         step_scalars: dict[str, float] | None = (
             {} if self._otel_event_logs.enabled else None
         )
@@ -2603,6 +2736,12 @@ class StandardRLProgram(RLProgram):
           step_log_metric(
               "rollout/tied_rewards_dropped_groups_count",
               float(tied_dropped_groups_count),
+              current_step,
+          )
+        if self._can_drop_invalid_groups():
+          step_log_metric(
+              "rollout/invalid_dropped_groups_count",
+              float(invalid_dropped_groups_count),
               current_step,
           )
         filtered_groups = await self._drain_filtered_groups()
@@ -2627,8 +2766,8 @@ class StandardRLProgram(RLProgram):
             log_step=current_step,
             sampler_agreement=step_sampler_agreement,
             filtered_groups=filtered_groups,
-            tied_dropped_groups_count=tied_dropped_groups_count,
-            tied_dropped_trajectories_count=tied_dropped_trajectories_count,
+            extra_filtered_groups_count=sum(dropped_by_reason.values()),
+            extra_filtered_trajectories_count=dropped_trajectories_count,
             step_times=step_times,
             reward_log_metrics=step_reward_log_metrics,
             trainer_data_waits=trainer_data_waits,
@@ -2639,7 +2778,7 @@ class StandardRLProgram(RLProgram):
               item.traj_id
               for item in itertools.chain.from_iterable(filtered_groups)
               if item.traj_id
-          ] + tied_dropped_trajectory_ids
+          ] + dropped_trajectory_ids
           await self._record_step_completion_events(
               stats=otel_events.StepCommitStats(
                   step=current_step,
@@ -2802,10 +2941,8 @@ class StandardRLProgram(RLProgram):
         await asyncio.gather(*tasks, return_exceptions=True)
       with self._assembler_lock:
         self.assembler.reset()
-      self._tied_dropped_groups_count = 0
-      self._tied_dropped_trajectories_count = 0
-      self._tied_dropped_trajectory_ids.clear()
-      self._consecutive_tied_groups = 0
+      self._filtered_drops.reset_step()
+      self._filtered_drops.reset_streaks()
       if self._relay is not None:
         await self._relay.teardown(suppress_errors=not completed_cleanly)
 

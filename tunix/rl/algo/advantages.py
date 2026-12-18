@@ -251,9 +251,12 @@ def tied_rewards(rewards: npt.ArrayLike, valid_mask: npt.ArrayLike) -> bool:
   group-relative advantage, so `AlgorithmConfig.drop_zero_variance_groups`
   drops it and samples a replacement prompt (DAPO's dynamic sampling,
   https://arxiv.org/abs/2503.14476). A group with fewer than
-  `MIN_VALID_TRAJECTORIES_FOR_ADVANTAGE` valid finite rewards (e.g. a worker
-  or sandbox outage) has no variance to judge and is kept, so the failure
-  reaches step telemetry instead of being resampled silently.
+  `MIN_VALID_TRAJECTORIES_FOR_ADVANTAGE` valid finite rewards (e.g. a partial
+  worker or sandbox outage with 1 valid trajectory) has no variance to judge and
+  returns `False` so the failure reaches step telemetry, whereas
+  `StandardRLProgram` drops all-infra-failure groups (`FAILED`, `ENV_TIMEOUT`,
+  `CANCELLED`) before critique under `GroupOrder.TRAJECTORY_COMPLETION` and
+  `Mode.TRAIN`.
 
   Args:
     rewards: Per-trajectory rewards for one prompt group.

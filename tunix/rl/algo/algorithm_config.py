@@ -126,8 +126,10 @@ class AlgorithmConfig:
       (https://arxiv.org/abs/2503.14476). Enforced only by the distributed
       `StandardRLProgram`.
     max_consecutive_filtered_groups: Raises `RuntimeError` after this many
-      consecutive groups are dropped by `drop_zero_variance_groups` in the
-      distributed `StandardRLProgram`. `None` disables the guard.
+      consecutive groups are filtered (dropped by `drop_zero_variance_groups`
+      or as all-infra-failure trajectory groups) in the distributed
+      `StandardRLProgram`. `None` disables the zero-variance guard;
+      all-infra-failure group drops still fall back to a default cap of 32.
   """
 
   algo_variant: str = "grpo"
@@ -199,9 +201,9 @@ class AlgorithmConfig:
   # prompts can fill the step (DAPO's dynamic sampling). Enforced only by the
   # distributed `StandardRLProgram`.
   drop_zero_variance_groups: bool = False
-  # Raise `RuntimeError` after this many consecutive groups are dropped by
-  # `drop_zero_variance_groups` in `StandardRLProgram`. `None` disables the
-  # guard.
+  # Raise `RuntimeError` after this many consecutive groups are filtered
+  # (zero-variance or all-infra-failure) in `StandardRLProgram`. `None` disables
+  # the zero-variance guard; all-infra-failure group drops still default to 32.
   max_consecutive_filtered_groups: int | None = None
 
   def __post_init__(self):
@@ -617,8 +619,9 @@ class DAPOConfig(GRPOConfig):
      DAPO. Applied by the distributed `StandardRLProgram`; `DAPOLearner` does
      not apply it yet.
    max_consecutive_filtered_groups: Raise `RuntimeError` after this many
-     consecutive groups are dropped by `drop_zero_variance_groups`. `None`
-     disables the guard.
+     consecutive groups are filtered (zero-variance or all-infra-failure) in
+     `StandardRLProgram`. `None` disables the zero-variance guard;
+     all-infra-failure group drops still default to 32.
    overlong_buffer: The overlong buffer to use for overlong reward shaping.
    References: - DAPO:
      https://arxiv.org/pdf/2503.14476
