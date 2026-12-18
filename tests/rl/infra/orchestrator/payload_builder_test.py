@@ -255,6 +255,73 @@ class CreateTrainerPayloadsTest(absltest.TestCase):
     np.testing.assert_allclose(payloads[0].advantages, [2.0])
     np.testing.assert_allclose(payloads[0].returns, [2.0])
 
+  def test_create_trainer_payloads_uses_len_group_and_selected_indices(self):
+    # Trained config G=2, but sampled pool has 4 items (1 positive, 3 negative).
+    cfg = algorithm_config.GRPOConfig(
+        num_generations=2,
+        advantage_estimator="grpo",
+        use_rollout_logps=True,
+    )
+    items = []
+    for i in range(4):
+      traj = {
+          "prompt_tokens": np.array([1], dtype=np.int32),
+          "conversation_tokens": np.array([10 + i], dtype=np.int32),
+          "conversation_masks": np.array([1.0], dtype=np.float32),
+      }
+      # Only selected indices carry old_logprobs; unselected items are skipped.
+      if i in (0, 2):
+        traj["old_logprobs"] = np.array([-0.1 * (i + 1)], dtype=np.float32)
+      items.append(
+          datatypes.TrajectoryItem(group_index=i, prompt_id="g1", traj=traj)
+      )
+    rewards = [0.0, 0.0, 1.0, 0.0]
+    expected_full_advs = rl_advantages.compute_advantages(
+        rewards, num_generations=4
+    )
+
+    payloads = payload_builder.create_trainer_payloads(
+        items, rewards=rewards, algo_config=cfg, selected_indices=[0, 2]
+    )
+    self.assertLen(payloads, 2)
+    np.testing.assert_array_equal(payloads[0].completion_ids, [10])
+    np.testing.assert_array_equal(payloads[1].completion_ids, [12])
+    np.testing.assert_allclose(payloads[0].advantages, [expected_full_advs[0]])
+    np.testing.assert_allclose(payloads[1].advantages, [expected_full_advs[2]])
+
+    # Without selected_indices, all 4 payloads are materialized using len=4.
+    for i in (1, 3):
+      items[i].traj["old_logprobs"] = np.array([-0.5], dtype=np.float32)
+    all_payloads = payload_builder.create_trainer_payloads(
+        items, rewards=rewards, algo_config=cfg
+    )
+    self.assertLen(all_payloads, 4)
+    np.testing.assert_allclose(
+        [p.advantages[0] for p in all_payloads], expected_full_advs
+    )
+
+    # Empty group returns empty list.
+    self.assertEqual(
+        payload_builder.create_trainer_payloads(
+            [], rewards=[], algo_config=cfg, selected_indices=[]
+        ),
+        [],
+    )
+
+    # Validation of selected_indices.
+    with self.assertRaisesRegex(ValueError, "out of range"):
+      payload_builder.create_trainer_payloads(
+          items, rewards=rewards, algo_config=cfg, selected_indices=[4]
+      )
+    with self.assertRaisesRegex(ValueError, "duplicate"):
+      payload_builder.create_trainer_payloads(
+          items, rewards=rewards, algo_config=cfg, selected_indices=[1, 1]
+      )
+    with self.assertRaisesRegex(TypeError, "entries must be ints"):
+      payload_builder.create_trainer_payloads(
+          items, rewards=rewards, algo_config=cfg, selected_indices=[True]
+      )
+
   def test_create_trainer_payloads_rejects_rewards_length_mismatch(self):
     cfg = algorithm_config.GRPOConfig(num_generations=2)
     items = [

@@ -637,10 +637,22 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       prompts: Sequence[Any],
       *,
       num_generations: int = 1,
+      group_index_offset: int = 0,
       policy_version: int = 0,
       route_metadata: Mapping[str, Any] | None = None,
   ) -> list[datatypes.RolloutRequest]:
     """Validates prompts and constructs typed RolloutRequests with lineage attached."""
+    if isinstance(group_index_offset, bool) or not isinstance(
+        group_index_offset, int
+    ):
+      raise TypeError(
+          "group_index_offset must be an int, got"
+          f" {type(group_index_offset).__name__}."
+      )
+    if group_index_offset < 0:
+      raise ValueError(
+          f"group_index_offset must be >= 0, got {group_index_offset}."
+      )
     base_metadata = dict(route_metadata or {})
     version = policy_version
 
@@ -705,7 +717,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       if isinstance(p, Mapping):
         max_response_length = p.get("max_response_length", max_response_length)
 
-      for group_index in range(num_generations):
+      for group_index in range(
+          group_index_offset, group_index_offset + num_generations
+      ):
         request_metadata = dict(base_metadata)
         request_metadata.update(item_metadata)
         request_metadata["group_index"] = group_index
@@ -775,6 +789,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       prompts: Sequence[Any],
       *,
       num_generations: int = 1,
+      group_index_offset: int = 0,
       policy_version: int = 0,
       route_metadata: Mapping[str, Any] | None = None,
       stage_routed_experts: bool = False,
@@ -790,6 +805,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     rollout_reqs = self._build_rollout_requests(
         prompts,
         num_generations=num_generations,
+        group_index_offset=group_index_offset,
         policy_version=policy_version,
         route_metadata=route_metadata,
     )
