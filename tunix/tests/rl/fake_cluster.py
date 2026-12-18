@@ -14,13 +14,15 @@
 
 """Test-only single-machine real-gRPC cluster harness for Tunix Orchestrator."""
 
-from collections.abc import Callable, Sequence
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
 import concurrent.futures
 import contextlib
 import dataclasses
 import pickle
 import threading
-from typing import Any
+from typing import Any, Self, TYPE_CHECKING
 
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
@@ -34,6 +36,9 @@ from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.tests.rl import fault_injection
 from tunix.tests.rl import test_utils
+
+if TYPE_CHECKING:
+  from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
 
 
 class RecordingFaultHandler(weight_sync.WeightSyncHandler):
@@ -112,6 +117,9 @@ class _DaemonFuture(concurrent.futures.Future[Any]):
       self.set_exception(e)
 
 
+_VALID_CHIP_SERVICE_TYPES = frozenset({"trainer", "rollout"})
+
+
 class FakeClusterHarness:
   """Single-machine distributed cluster testbed with real gRPC servers."""
 
@@ -137,6 +145,8 @@ class FakeClusterHarness:
       routed_experts_num_experts: int | None = None,
       rollout_max_prompt_length: int = 32,
       response_tokens_per_turn: int | None = None,
+      otel_meter_provider: otel_api_types.MeterProvider | None = None,
+      allocated_chips_by_role: Mapping[str, int] | None = None,
   ) -> None:
     self.num_rollout_workers = num_rollout_workers
     self.weight_sync_mode = weight_sync_mode
@@ -176,6 +186,18 @@ class FakeClusterHarness:
     self.routed_experts_num_experts = routed_experts_num_experts
     self.rollout_max_prompt_length = rollout_max_prompt_length
     self.response_tokens_per_turn = response_tokens_per_turn
+    self._otel_meter_provider = otel_meter_provider
+    chips_map = dict(allocated_chips_by_role or {})
+    unknown_roles = chips_map.keys() - _VALID_CHIP_SERVICE_TYPES
+    if unknown_roles:
+      raise ValueError(
+          "allocated_chips_by_role keys must be in"
+          f" {sorted(_VALID_CHIP_SERVICE_TYPES)}, got {sorted(unknown_roles)}."
+      )
+    self.allocated_chips_by_role: dict[str, int] = {
+        role: datatypes.validate_allocated_chips(chips)
+        for role, chips in chips_map.items()
+    }
 
     self.injector = fault_injection.FaultInjector()
     self.orchestrator = orchestrator.ClusterOrchestrator(
@@ -183,6 +205,7 @@ class FakeClusterHarness:
         weight_sync_handler=self.weight_sync_handler,
         weight_sync_timeouts=self.weight_sync_timeouts,
         fault_tolerance_config=self.fault_tolerance_config,
+        otel_meter_provider=self._otel_meter_provider,
     )
 
     self.servers: dict[str, fault_injection.RunningWorkerServer] = {}
@@ -201,6 +224,62 @@ class FakeClusterHarness:
       self.close()
       raise
 
+  def _fake_trainer_kwargs(self) -> dict[str, Any]:
+    """Returns optional keyword arguments for `FakeTrainer`."""
+    return {}
+
+  def _trainer_worker_kwargs(self) -> dict[str, Any]:
+    """Returns optional keyword arguments for `TrainerWorker`."""
+    return {}
+
+  def _build_rollout_worker(
+      self,
+      wid: str,
+      sampler: test_utils.MockBaseSamplerImpl,
+      config: rollout_worker_lib.RolloutConfig,
+  ) -> rollout_worker_lib.RolloutWorker:
+    """Constructs a `RolloutWorker` for `wid`."""
+    return rollout_worker_lib.RolloutWorker(
+        worker_id=wid,
+        sampler=sampler,
+        env_name="mock_env",
+        agent_name="mock_agent",
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        config=config,
+        max_concurrency=self.max_concurrency,
+    )
+
+  def _start_and_register_worker_server(
+      self,
+      wid: str,
+      worker: Any,
+      service_type: str,
+      port: int,
+      *,
+      override: bool,
+      re_register: bool,
+  ) -> int:
+    """Starts the fault-injecting gRPC server for `worker` and registers it."""
+    server = fault_injection.FaultInjectingServer(
+        worker,
+        worker_id=wid,
+        injector=self.injector,
+        enable_bulk_transport=self.enable_bulk_transport,
+    )
+    running_server = fault_injection.RunningWorkerServer(server, port=port)
+    bound_port = running_server.start()
+    self.servers[wid] = running_server
+    if re_register:
+      self.register_worker_from_discovery(
+          wid,
+          worker.instance_id,
+          service_type,
+          bound_port,
+          override=override,
+      )
+    return bound_port
+
   def _create_and_register_trainer_worker(
       self,
       wid: str = "trainer_0",
@@ -218,29 +297,21 @@ class FakeClusterHarness:
         ),
         routed_experts_shape_spec=self.routed_experts_shape_spec,
         num_experts=self.routed_experts_num_experts or 64,
+        **self._fake_trainer_kwargs(),
     )
     self.trainer_worker = trainer_worker_lib.TrainerWorker(
         lambda: self.fake_trainer,
         worker_id=wid,
+        **self._trainer_worker_kwargs(),
     )
-    server = fault_injection.FaultInjectingServer(
+    return self._start_and_register_worker_server(
+        wid,
         self.trainer_worker,
-        worker_id=wid,
-        injector=self.injector,
-        enable_bulk_transport=self.enable_bulk_transport,
+        "trainer",
+        port,
+        override=override,
+        re_register=re_register,
     )
-    running_server = fault_injection.RunningWorkerServer(server, port=port)
-    bound_port = running_server.start()
-    self.servers[wid] = running_server
-    if re_register:
-      self.register_worker_from_discovery(
-          wid,
-          self.trainer_worker.instance_id,
-          "trainer",
-          bound_port,
-          override=override,
-      )
-    return bound_port
 
   def _create_and_register_rollout_worker(
       self,
@@ -275,35 +346,16 @@ class FakeClusterHarness:
         config=config,
     )
     self.samplers[wid] = sampler
-    worker = rollout_worker_lib.RolloutWorker(
-        worker_id=wid,
-        sampler=sampler,
-        env_name="mock_env",
-        agent_name="mock_agent",
-        tokenizer=test_utils.MockTokenizer(),
-        chat_parser=test_utils.MockChatParser(),
-        config=config,
-        max_concurrency=self.max_concurrency,
-    )
+    worker = self._build_rollout_worker(wid, sampler, config)
     self.rollout_workers[wid] = worker
-    server = fault_injection.FaultInjectingServer(
+    return self._start_and_register_worker_server(
+        wid,
         worker,
-        worker_id=wid,
-        injector=self.injector,
-        enable_bulk_transport=self.enable_bulk_transport,
+        "rollout",
+        port,
+        override=override,
+        re_register=re_register,
     )
-    running_server = fault_injection.RunningWorkerServer(server, port=port)
-    bound_port = running_server.start()
-    self.servers[wid] = running_server
-    if re_register:
-      self.register_worker_from_discovery(
-          wid,
-          worker.instance_id,
-          "rollout",
-          bound_port,
-          override=override,
-      )
-    return bound_port
 
   def register_worker_from_discovery(
       self,
@@ -314,18 +366,25 @@ class FakeClusterHarness:
       override: bool = False,
   ) -> datatypes.WorkerInfo:
     """Encodes discovery metadata and registers worker with WorkerRegistry."""
-    metadata = pickle.dumps({
+    allocated_chips = self.allocated_chips_by_role.get(service_type)
+    payload: dict[str, Any] = {
         "service_type": service_type,
         "service_port": port,
         "worker_id": worker_id,
         "instance_id": instance_id,
-    })
+    }
+    if allocated_chips is not None:
+      payload[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = allocated_chips
+    metadata = pickle.dumps(payload)
     if override:
       role = (
           datatypes.Role.ACTOR
           if service_type == "trainer"
           else datatypes.Role.ROLLOUT
       )
+      resources: dict[str, Any] = {"address": f"localhost:{port}"}
+      if allocated_chips is not None:
+        resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = allocated_chips
       return self.orchestrator.registry.register_handle(
           worker_id=worker_id,
           roles=[role],
@@ -334,7 +393,7 @@ class FakeClusterHarness:
               rpc_timeout_s=self.rpc_timeout_s,
           ),
           instance_id=instance_id,
-          resources={"address": f"localhost:{port}"},
+          resources=resources,
           override=True,
       )
     return self.orchestrator.registry.register_from_hostname(
@@ -475,6 +534,7 @@ class FakeClusterHarness:
         group_order=group_order,
         on_step_begin=on_step_begin,
         on_step_end=on_step_end,
+        otel_meter_provider=self._otel_meter_provider,
     )
 
   def start_program(
@@ -504,7 +564,7 @@ class FakeClusterHarness:
       with contextlib.suppress(Exception):
         server.stop(grace=0.1)
 
-  def __enter__(self) -> "FakeClusterHarness":
+  def __enter__(self) -> Self:
     return self
 
   def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:

@@ -1844,6 +1844,91 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
         order, ["cluster_otel", "ft_otel", "monitor", "lifecycle", "registry"]
     )
 
+  def test_cluster_orchestrator_forwards_explicit_otel_meter_provider(self):
+    registry = worker_registry.WorkerRegistry()
+
+    def _make_handle(worker_id: str) -> mock.MagicMock:
+      handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+      handle.submit.return_value = datatypes.Response()
+
+      async def _asubmit(method: str, *args, **kwargs):
+        del args, kwargs
+        if method in ("prepare_weight_sync", "get_weight_sync_metadata"):
+          return [
+              weight_sync_coordinator.weight_sync.WorkUnitMetadata(
+                  unit=weight_sync_coordinator.weight_sync.WorkUnitId(
+                      job_name=worker_id
+                  )
+              )
+          ]
+        return datatypes.Response()
+
+      handle.asubmit.side_effect = _asubmit
+      return handle
+
+    actor_handle = _make_handle("actor-0")
+    rollout_handle = _make_handle("rollout-0")
+    registry.register_handle("actor-0", [datatypes.Role.ACTOR], actor_handle)
+    registry.register_handle(
+        "rollout-0",
+        [datatypes.Role.ROLLOUT],
+        rollout_handle,
+        resources={datatypes.ALLOCATED_CHIPS_METADATA_KEY: 4},
+    )
+    worker_registry_testing.set_status(
+        registry, "actor-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+
+    isolated_reader = sdk_export.InMemoryMetricReader()
+    isolated_provider = sdk_metrics.MeterProvider(
+        metric_readers=[isolated_reader]
+    )
+    self.addCleanup(isolated_provider.shutdown)
+
+    # Patch the global provider to `self.provider` so this test verifies that
+    # explicit `otel_meter_provider` routes FT, cluster, and weight-sync
+    # telemetry strictly to `isolated_provider` without leaking to the global
+    # provider.
+    with mock.patch.object(
+        otel_api, "get_meter_provider", return_value=self.provider
+    ):
+      cluster = orchestrator.ClusterOrchestrator(
+          registry=registry,
+          weight_sync_handler=weight_sync_coordinator.NullHandler(),
+          otel_meter_provider=isolated_provider,
+      )
+      self.addCleanup(cluster.shutdown)
+      engine = cluster._create_engine()  # pylint: disable=protected-access
+      self.addCleanup(lambda: asyncio.run(engine.close()))
+      asyncio.run(engine.sync_weights(policy_version=1))
+
+    _, isolated_points = otel_testing.collect_metric_kinds_and_points(
+        isolated_reader
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            isolated_points, otel_registry.FT_FLEET_WORKERS_SPEC, "status"
+        ),
+        {"registered": 0.0, "pending_weight_sync": 0.0, "active": 1.0},
+    )
+    by_pair = {
+        (a["role"], a["status"]): v
+        for a, v in isolated_points[
+            otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC.name
+        ]
+    }
+    self.assertEqual(by_pair[("rollout", "active")], 4.0)
+    collected = otel_testing.collect_metrics(isolated_reader)
+    phase_points = collected[otel_registry.WEIGHT_SYNC_PHASE_SEC_SPEC.name]
+    self.assertEqual(
+        {attrs["phase"] for _, _, attrs in phase_points},
+        set(otel_registry.WEIGHT_SYNC_PHASES),
+    )
+    self.assertEmpty(otel_testing.collect_metrics(self.reader))
+
 
 if __name__ == "__main__":
   absltest.main()
