@@ -3474,6 +3474,11 @@ class PreTransferDestinationEvictionTest(
         self.registry,
         config=datatypes.FaultToleranceConfig(enabled=ft_enabled),
     )
+    self.enterContext(
+        mock.patch.object(
+            weight_sync_coordinator, "_PRE_TRANSFER_RETRY_BACKOFF_S", 0.0
+        )
+    )
     self.coordinator = weight_sync_coordinator.WeightSyncCoordinator(
         registry=self.registry,
         handler=self.handler,
@@ -4234,6 +4239,448 @@ class PreTransferDestinationEvictionTest(
         any(r.startswith("manifest_preflight:") for r in eviction_reasons),
         eviction_reasons,
     )
+
+  def _count_and_fail_asubmit(
+      self,
+      worker_id: str,
+      method_name: str,
+      exc: BaseException,
+      *,
+      fail_times: int | None = None,
+  ) -> list[int]:
+    """Counts `method_name` calls on `worker_id`, failing the first `fail_times`."""
+    handle = self.registry.handle(worker_id)
+    orig_asubmit = handle.asubmit
+    count = [0]
+
+    async def _wrapped(name, *args, **kwargs):
+      if name == method_name:
+        count[0] += 1
+        if fail_times is None or count[0] <= fail_times:
+          raise exc
+      return await orig_asubmit(name, *args, **kwargs)
+
+    handle.asubmit = _wrapped
+    return count
+
+  @parameterized.named_parameters(
+      ("mesh_shapes", "get_weight_mesh_shapes", False, True),
+      ("cached_status", "get_weight_sync_status", True, False),
+      ("bind", "bind_weight_sync", False, False),
+      ("metadata", "get_weight_sync_metadata", False, False),
+      ("pre_auto_h2d", "pre_weight_sync", False, False),
+  )
+  def test_transient_blip_recovers_without_eviction_on_pre_transfer_rpcs(
+      self, method_name: str, warm_cache: bool, align_sharding: bool
+  ):
+    good = FakeDestination("s-good", [])
+    flaky = FakeDestination("s-flaky", [])
+    if warm_cache:
+      good._info = datatypes.WorkerInfo(  # pylint: disable=protected-access
+          worker_id="s-good",
+          instance_id="s-good-1",
+          roles=frozenset({datatypes.Role.ROLLOUT.value}),
+      )
+      flaky._info = datatypes.WorkerInfo(  # pylint: disable=protected-access
+          worker_id="s-flaky",
+          instance_id="s-flaky-1",
+          roles=frozenset({datatypes.Role.ROLLOUT.value}),
+      )
+    if align_sharding:
+
+      async def _shapes():
+        return {"w": [1, 1]}
+
+      good.get_weight_mesh_shapes = _shapes
+      flaky.get_weight_mesh_shapes = _shapes
+    self._make_evicting(
+        good,
+        flaky,
+        ft_enabled=True,
+        auto_h2d=True,
+        align_trainer_sharding_to_rollout=align_sharding,
+    )
+    if warm_cache:
+      self.assertTrue(self.sync(policy_version=1).success)
+
+    flaky_calls = self._count_and_fail_asubmit(
+        "s-flaky",
+        method_name,
+        remote_execution.TransientTransportError("UNAVAILABLE blip"),
+        fail_times=2,
+    )
+    good_calls = self._count_and_fail_asubmit(
+        "s-good", method_name, RuntimeError("unused"), fail_times=0
+    )
+
+    result = self.sync(policy_version=2)
+
+    self.assertTrue(result.success)
+    self.assertEqual(flaky_calls[0], 3)
+    self.assertEqual(good_calls[0], 1)
+    self.assertEqual(good.serving, expected_pattern(2))
+    self.assertEqual(flaky.serving, expected_pattern(2))
+    self.assertIn("s-flaky", self.registry.worker_ids())
+    self.assertEqual(self.sources[0].prepare_calls, 2 if warm_cache else 1)
+
+  @parameterized.named_parameters(
+      ("bind", "bind_weight_sync"),
+      ("pre", "pre_weight_sync"),
+  )
+  def test_default_retry_backoff_is_exponential_and_evicts_after_exhaustion(
+      self, method_name: str
+  ):
+    good = FakeDestination("s-good", [])
+    dead = FakeDestination("s-dead", [])
+    self.make(good, dead)
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        self.registry, config=datatypes.FaultToleranceConfig(enabled=True)
+    )
+    self.coordinator = weight_sync_coordinator.WeightSyncCoordinator(
+        registry=self.registry,
+        handler=self.handler,
+        controller_id="test-controller",
+        first_uuid=1,
+        timeouts=FAST_TIMEOUTS,
+        on_destination_failed=ftm.on_weight_sync_destination_failed,
+    )
+    dead_calls = self._count_and_fail_asubmit(
+        "s-dead",
+        method_name,
+        ConnectionResetError("persistent UNAVAILABLE"),
+    )
+    sleep_delays: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+      sleep_delays.append(delay)
+
+    with mock.patch.object(
+        weight_sync_coordinator.asyncio, "sleep", side_effect=_fake_sleep
+    ):
+      result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertEqual(dead_calls[0], 3)
+    self.assertEqual(sleep_delays, [0.5, 1.0])
+    self.assertNotIn("s-dead", self.registry.worker_ids())
+    self.assertEqual([w.worker_id for w in result.workers], ["s-good"])
+
+  @parameterized.named_parameters(
+      (
+          "remote_call_error",
+          "bind_weight_sync",
+          remote_execution.RemoteCallError("app bug"),
+          False,
+          True,
+          False,
+      ),
+      (
+          "timeout_error",
+          "pre_weight_sync",
+          TimeoutError("phase deadline"),
+          False,
+          False,
+          True,
+      ),
+      (
+          "grpc_deadline_exceeded",
+          "pre_weight_sync",
+          None,
+          False,
+          False,
+          True,
+      ),
+      (
+          "closed_actor_error",
+          "bind_weight_sync",
+          remote_execution.ClosedActorError("closed"),
+          False,
+          False,
+          True,
+      ),
+      (
+          "closed_handle",
+          "bind_weight_sync",
+          ConnectionResetError("reset"),
+          True,
+          False,
+          True,
+      ),
+      (
+          "missing_rpc",
+          "get_weight_mesh_shapes",
+          AttributeError("has no attribute 'get_weight_mesh_shapes'"),
+          False,
+          False,
+          False,
+      ),
+  )
+  def test_non_retryable_pre_transfer_errors_are_not_retried(
+      self,
+      method_name: str,
+      exc: BaseException | None,
+      close_handle: bool,
+      expect_error: bool,
+      expect_evicted: bool,
+  ):
+    if exc is None:
+      grpc_lib = remote_execution._grpc_lib  # pylint: disable=protected-access
+      grpc_aio = remote_execution._grpc_aio_lib  # pylint: disable=protected-access
+      if grpc_lib is None or grpc_aio is None:
+        self.skipTest("grpc is not available")
+      exc = grpc_aio.AioRpcError(
+          grpc_lib.StatusCode.DEADLINE_EXCEEDED,
+          initial_metadata=grpc_aio.Metadata(),
+          trailing_metadata=grpc_aio.Metadata(),
+          details="deadline exceeded",
+      )
+    good = FakeDestination("s-good", [])
+    bad = FakeDestination("s-bad", [])
+    align = method_name == "get_weight_mesh_shapes"
+    self._make_evicting(
+        good,
+        bad,
+        ft_enabled=True,
+        align_trainer_sharding_to_rollout=align,
+    )
+    bad_handle = self.registry.handle("s-bad")
+    bad_calls = self._count_and_fail_asubmit(
+        "s-bad", method_name, exc, fail_times=1
+    )
+    if align:
+      self._count_and_fail_asubmit("s-good", method_name, exc, fail_times=1)
+    if close_handle:
+      bad_handle.sync_close()
+    sleep_mock = mock.AsyncMock()
+    with mock.patch.object(
+        weight_sync_coordinator.asyncio, "sleep", sleep_mock
+    ):
+      if expect_error:
+        with self.assertRaises(WeightSyncError):
+          self.sync(policy_version=1)
+      else:
+        self.assertTrue(self.sync(policy_version=1).success)
+
+    self.assertEqual(bad_calls[0], 1)
+    sleep_mock.assert_not_called()
+    if expect_evicted:
+      self.assertNotIn("s-bad", self.registry.worker_ids())
+    else:
+      self.assertIn("s-bad", self.registry.worker_ids())
+
+  @parameterized.named_parameters(
+      ("pre_weight_sync", "pre_weight_sync"),
+      ("weight_sync_h2d", "weight_sync"),
+  )
+  def test_post_transfer_rpc_is_not_retried(self, method_name: str):
+    good = FakeDestination("s-good", [], auto_h2d=False)
+    bad = FakeDestination(
+        "s-bad", [], auto_h2d=False, status_unreachable=True
+    )
+    self._make_evicting(good, bad, ft_enabled=True, auto_h2d=False)
+    bad_calls = self._count_and_fail_asubmit(
+        "s-bad",
+        method_name,
+        ConnectionResetError("post-transfer blip"),
+        fail_times=1,
+    )
+    sleep_mock = mock.AsyncMock()
+    with mock.patch.object(
+        weight_sync_coordinator.asyncio, "sleep", sleep_mock
+    ):
+      with self.assertRaises(WeightSyncError):
+        self.sync(policy_version=1)
+
+    self.assertEqual(bad_calls[0], 1)
+    sleep_mock.assert_not_called()
+    self.assertIn("s-bad", self.registry.worker_ids())
+
+  def test_caller_cancel_during_retry_backoff_aborts_without_eviction(self):
+    good = FakeDestination("s-good", [])
+    flaky = FakeDestination("s-flaky", [])
+    self._make_evicting(good, flaky, ft_enabled=True, auto_h2d=True)
+    self._count_and_fail_asubmit(
+        "s-flaky", "pre_weight_sync", ConnectionResetError("blip")
+    )
+    sleeping = asyncio.Event()
+
+    async def _blocking_sleep(delay: float) -> None:
+      del delay
+      sleeping.set()
+      await asyncio.Event().wait()
+
+    async def _run() -> None:
+      with mock.patch.object(
+          weight_sync_coordinator.asyncio, "sleep", side_effect=_blocking_sleep
+      ):
+        task = asyncio.create_task(self.coordinator.sync(policy_version=1))
+        await sleeping.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+          await task
+
+    asyncio.run(_run())
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertIn("s-good:abort", self.log)
+    self.assertIn("s-flaky", self.registry.worker_ids())
+
+  def test_pre_weight_sync_lost_reply_reconciles_without_retry(self):
+    good = FakeDestination("s-good", [])
+    flaky = FakeDestination("s-flaky", [])
+    self._make_evicting(good, flaky, ft_enabled=True, auto_h2d=True)
+    handle = self.registry.handle("s-flaky")
+    orig_asubmit = handle.asubmit
+    calls = 0
+
+    async def _lose_first_reply(name, *args, **kwargs):
+      nonlocal calls
+      if name == "pre_weight_sync":
+        calls += 1
+        await orig_asubmit(name, *args, **kwargs)
+        raise ConnectionResetError("reply lost after prepared")
+      return await orig_asubmit(name, *args, **kwargs)
+
+    handle.asubmit = _lose_first_reply
+    sleep_mock = mock.AsyncMock()
+    with mock.patch.object(
+        weight_sync_coordinator.asyncio, "sleep", sleep_mock
+    ):
+      result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertEqual(calls, 1)
+    sleep_mock.assert_not_called()
+
+  def test_standalone_coordinator_retries_transient_blip_without_callback(self):
+    dest = FakeDestination("s-only", [])
+    self.make(dest)
+    self.enterContext(
+        mock.patch.object(
+            weight_sync_coordinator, "_PRE_TRANSFER_RETRY_BACKOFF_S", 0.0
+        )
+    )
+    calls = self._count_and_fail_asubmit(
+        "s-only", "bind_weight_sync", ConnectionResetError("blip"), fail_times=1
+    )
+    result = self.sync(policy_version=1)
+    self.assertTrue(result.success)
+    self.assertEqual(calls[0], 2)
+
+  @parameterized.named_parameters(
+      ("bind", "bind_weight_sync"),
+      ("pre", "pre_weight_sync"),
+  )
+  def test_slow_transport_failure_exceeding_budget_evicts_without_retry(
+      self, method_name: str
+  ):
+    good = FakeDestination("s-good", [])
+    slow = FakeDestination("s-slow", [])
+    self._make_evicting(good, slow, ft_enabled=True, auto_h2d=True)
+    self.enterContext(
+        mock.patch.object(
+            weight_sync_coordinator, "_PRE_TRANSFER_RETRY_BACKOFF_S", 0.02
+        )
+    )
+    self.enterContext(
+        mock.patch.object(
+            weight_sync_coordinator, "_PRE_TRANSFER_RETRY_BUDGET_S", 0.07
+        )
+    )
+    handle = self.registry.handle("s-slow")
+    orig_asubmit = handle.asubmit
+    now = [0.0]
+    calls = 0
+    sleep_delays: list[float] = []
+
+    async def _slow_fail(name, *args, **kwargs):
+      nonlocal calls
+      if name == method_name:
+        calls += 1
+        # Attempt 0: 0.02 + 0.02 <= 0.07 (retries).
+        # Attempt 1: elapsed 0.06 + next backoff 0.04 > 0.07 (stops).
+        # Catches both resetting started_s per attempt (0.02 + 0.04 <= 0.07)
+        # and omitting + delay_s (0.06 <= 0.07).
+        now[0] += 0.02
+        raise remote_execution.TransientTransportError("keepalive timeout")
+      return await orig_asubmit(name, *args, **kwargs)
+
+    async def _fake_sleep(delay: float) -> None:
+      sleep_delays.append(delay)
+      now[0] += delay
+
+    handle.asubmit = _slow_fail
+
+    async def _run():
+      loop = asyncio.get_running_loop()
+      with (
+          mock.patch.object(loop, "time", side_effect=lambda: now[0]),
+          mock.patch.object(
+              weight_sync_coordinator.asyncio, "sleep", side_effect=_fake_sleep
+          ),
+      ):
+        return await self.coordinator.sync(policy_version=1)
+
+    result = asyncio.run(_run())
+
+    self.assertTrue(result.success)
+    self.assertEqual(calls, 2)
+    self.assertEqual(sleep_delays, [0.02])
+    self.assertNotIn("s-slow", self.registry.worker_ids())
+
+  def test_handle_closed_during_retry_backoff_stops_without_retrying(self):
+    good = FakeDestination("s-good", [])
+    bad = FakeDestination("s-bad", [])
+    self._make_evicting(good, bad, ft_enabled=True)
+    bad_handle = self.registry.handle("s-bad")
+    bad_calls = self._count_and_fail_asubmit(
+        "s-bad", "bind_weight_sync", ConnectionResetError("blip")
+    )
+
+    async def _close_during_sleep(delay: float) -> None:
+      del delay
+      bad_handle.sync_close()
+
+    sleep_mock = mock.AsyncMock(side_effect=_close_during_sleep)
+    with mock.patch.object(
+        weight_sync_coordinator.asyncio, "sleep", sleep_mock
+    ):
+      result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertEqual(bad_calls[0], 1)
+    sleep_mock.assert_called_once()
+    self.assertNotIn("s-bad", self.registry.worker_ids())
+
+  def test_pre_weight_sync_does_not_retry_when_worker_already_opened_round(
+      self,
+  ):
+    good = FakeDestination("s-good", [])
+    draining = FakeDestination("s-draining", [])
+    self._make_evicting(good, draining, ft_enabled=True, auto_h2d=True)
+    handle = self.registry.handle("s-draining")
+    orig_asubmit = handle.asubmit
+    calls = 0
+
+    async def _admit_then_drop(name, *args, **kwargs):
+      nonlocal calls
+      if name == "pre_weight_sync":
+        calls += 1
+        # Simulate worker accepting the round (phase "idle") before dropping.
+        draining.tracker.admit(args[0], "prepared")
+        raise ConnectionResetError("stream dropped mid-drain")
+      return await orig_asubmit(name, *args, **kwargs)
+
+    handle.asubmit = _admit_then_drop
+    sleep_mock = mock.AsyncMock()
+    with mock.patch.object(
+        weight_sync_coordinator.asyncio, "sleep", sleep_mock
+    ):
+      result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    self.assertEqual(calls, 1)
+    sleep_mock.assert_not_called()
+    self.assertNotIn("s-draining", self.registry.worker_ids())
 
 
 if __name__ == "__main__":
