@@ -188,6 +188,7 @@ class RolloutStagingBuffer:
     self._zombie_evictions_total: int = 0
     self._clear_epoch: int = 0
     self._is_clearing: bool = False
+    self._reservations_closed: bool = False
     self._closed: bool = False
     self._progress_seq: int = 0
     self._entries: dict[int, _StagedEntry] = {}
@@ -248,11 +249,9 @@ class RolloutStagingBuffer:
       )
 
   @staticmethod
-  def _deliver_clear_error(waiter: _Waiter) -> None:
+  def _deliver_error(waiter: _Waiter, message: str) -> None:
     if not waiter.future.done():
-      waiter.future.set_exception(
-          RuntimeError("RolloutStagingBuffer is clearing staged entries.")
-      )
+      waiter.future.set_exception(RuntimeError(message))
 
   def _wake_waiters(self, waiters: Sequence[_Waiter]) -> None:
     for waiter in waiters:
@@ -367,6 +366,10 @@ class RolloutStagingBuffer:
           )
       return waiter.future.result()
     except BaseException:
+      if not waiter.future.done():
+        waiter.future.cancel()
+      elif not waiter.future.cancelled():
+        waiter.future.exception()
       self._abort_waiter(waiter)
       raise
 
@@ -388,6 +391,10 @@ class RolloutStagingBuffer:
       if self._closed or self._is_clearing:
         raise RuntimeError(
             f"RolloutStagingBuffer [{self._worker_id}] is clearing or closed."
+        )
+      if self._reservations_closed:
+        raise RuntimeError(
+            f"RolloutStagingBuffer [{self._worker_id}] reservation closed."
         )
       epoch = self._clear_epoch
       if (
@@ -624,6 +631,27 @@ class RolloutStagingBuffer:
     self._wake_waiters(to_wake)
     return len(evicted)
 
+  def close_reservations(self) -> int:
+    """Permanently stops new `reserve()` calls and fails queued waiters.
+
+    Committed staged entries and already-granted reservations remain intact so
+    in-flight draining work can commit and be fetched/released.
+
+    Returns:
+      Number of queued waiters that were cancelled.
+    """
+    cancelled_waiters: list[_Waiter] = []
+    with self._lock:
+      self._reservations_closed = True
+      while self._waiters:
+        waiter = self._waiters.popleft()
+        waiter.slot.state = "cancelled"
+        cancelled_waiters.append(waiter)
+    message = f"RolloutStagingBuffer [{self._worker_id}] reservation closed."
+    for waiter in cancelled_waiters:
+      waiter.loop.call_soon_threadsafe(self._deliver_error, waiter, message)
+    return len(cancelled_waiters)
+
   def begin_clear(self) -> None:
     """Closes reservation gate, cancels waiters, and revokes pre-task grants."""
     cancelled_waiters: list[_Waiter] = []
@@ -642,7 +670,11 @@ class RolloutStagingBuffer:
           slot.state = "revoked"
       self._progress_seq += 1
     for waiter in cancelled_waiters:
-      waiter.loop.call_soon_threadsafe(self._deliver_clear_error, waiter)
+      waiter.loop.call_soon_threadsafe(
+          self._deliver_error,
+          waiter,
+          "RolloutStagingBuffer is clearing staged entries.",
+      )
 
   def abort_clear(self) -> None:
     """Reopens the reservation gate if `clear_staged()` is cancelled mid-drain."""

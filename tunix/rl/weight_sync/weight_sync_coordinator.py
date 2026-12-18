@@ -2969,6 +2969,8 @@ class WeightSyncCoordinator:
       if not self._auto_h2d:
         # Destinations confirmed auto_h2d=False above, so H2H transfer landed in
         # host staging DRAM while rollouts kept serving; downtime starts here.
+        # TODO(b/598619401): Allow dropping confirmed DRAINING destinations here
+        # instead of aborting the round when a worker starts draining mid-H2H.
         await self._run_pre_phase(ctx, prepared_request, allow_eviction=False)
 
       destinations = ctx.destinations

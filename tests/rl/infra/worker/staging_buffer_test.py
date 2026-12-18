@@ -379,6 +379,48 @@ class RolloutStagingBufferTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_close_reservations_fails_waiters_and_preserves_staged_and_grants(
+      self,
+  ):
+    buf = sb_lib.RolloutStagingBuffer(
+        "rollout-0", "inst-0", max_bytes=128, stall_timeout_s=30.0
+    )
+
+    async def _run():
+      loop_errors: list[dict[str, object]] = []
+      asyncio.get_running_loop().set_exception_handler(
+          lambda _loop, ctx: loop_errors.append(ctx)
+      )
+      r_done = await buf.reserve(32)
+      ref = buf.commit(r_done, np.ones(16, dtype=np.uint8), traj_id="done")
+      r_attached = await buf.reserve(112)
+      self.assertTrue(r_attached.attach_to_task())
+
+      waiter = asyncio.create_task(buf.reserve(16))
+      waiter_cancelled = asyncio.create_task(buf.reserve(16))
+      await asyncio.sleep(0)
+      self.assertEqual(buf.close_reservations(), 2)
+      # Cancelling a second waiter immediately after close_reservations() must
+      # not leave an unretrieved exception on its future.
+      waiter_cancelled.cancel()
+      with self.assertRaisesRegex(RuntimeError, "closed"):
+        await asyncio.wait_for(waiter, timeout=1.0)
+      with self.assertRaises(asyncio.CancelledError):
+        await waiter_cancelled
+      await asyncio.sleep(0)
+      # Subsequent reserve() calls fail immediately even after freeing capacity.
+      self.assertFalse(buf.is_clearing)
+      self.assertFalse(r_attached.is_revoked)
+      self.assertEqual(buf.reserved_bytes, 112)
+      self.assertIn(ref.ref_id, buf.fetch_staged([ref.ref_id]))
+      r_attached.cancel()
+      self.assertEqual(buf.reserved_bytes, 0)
+      with self.assertRaisesRegex(RuntimeError, "closed"):
+        await buf.reserve(16)
+      self.assertEmpty(loop_errors)
+
+    asyncio.run(_run())
+
 
 if __name__ == "__main__":
   absltest.main()

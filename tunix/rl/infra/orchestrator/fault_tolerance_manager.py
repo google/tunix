@@ -86,6 +86,10 @@ class FaultToleranceManager:
     )
     self._lifecycle_driver = lifecycle_driver
     self._lock = threading.Lock()
+    # Serializes `_update_rollout_capacity_state()` so concurrent cross-thread
+    # refreshes (e.g. discovery drain vs. event-loop poll) cannot overwrite a
+    # newly armed grace timer with a stale `targets` snapshot.
+    self._capacity_lock = threading.Lock()
     self._task_session_evictions_total = 0
     self._weight_sync_evictions_total = 0
     self._promoted_total = 0
@@ -298,7 +302,6 @@ class FaultToleranceManager:
 
   def _update_rollout_capacity_state(self) -> Exception | None:
     """Updates rollout capacity watermarks/timers and returns any floor error."""
-    # Invoked exclusively on the orchestrator's single event-loop thread.
     grace_s = self._config.min_active_rollout_grace_s
     now: float | None = None
 
@@ -308,43 +311,44 @@ class FaultToleranceManager:
         now = _monotonic()
       return now
 
-    targets = self._registry.targets(
-        datatypes.Role.ROLLOUT,
-        statuses=(worker_registry.AdmissionStatus.ACTIVE,),
-    )
-    with self._lock:
-      slots_fn = self._staging_slots_fn
-      required_slots = self._required_staging_slots
-
-    total_slots = 0
-    slots_exc: Exception | None = None
-    if slots_fn is not None and required_slots > 0:
-      try:
-        total_slots = slots_fn(targets)
-      except (ValueError, RuntimeError) as exc:
-        slots_exc = exc
-
-    active = len(targets)
-    slots_event: _GraceTransition | None = None
-    slots_err: Exception | None = None
-    with self._lock:
-      if active > self._peak_active_rollout_workers:
-        self._peak_active_rollout_workers = active
-      peak = self._peak_active_rollout_workers
-      # Evaluate both floors before combining so each grace timer advances.
-      min_workers_event, min_workers_err = (
-          self._evaluate_min_workers_floor_locked(active, peak, _now)
+    with self._capacity_lock:
+      targets = self._registry.targets(
+          datatypes.Role.ROLLOUT,
+          statuses=(worker_registry.AdmissionStatus.ACTIVE,),
       )
-      if (
-          slots_fn is not None
-          and required_slots > 0
-          and self._staging_slots_fn is slots_fn
-          and self._required_staging_slots == required_slots
-      ):
-        slots_event, slots_err = self._evaluate_staging_floor_locked(
-            active, total_slots, required_slots, slots_exc, _now
+      with self._lock:
+        slots_fn = self._staging_slots_fn
+        required_slots = self._required_staging_slots
+
+      total_slots = 0
+      slots_exc: Exception | None = None
+      if slots_fn is not None and required_slots > 0:
+        try:
+          total_slots = slots_fn(targets)
+        except (ValueError, RuntimeError) as exc:
+          slots_exc = exc
+
+      active = len(targets)
+      slots_event: _GraceTransition | None = None
+      slots_err: Exception | None = None
+      with self._lock:
+        if active > self._peak_active_rollout_workers:
+          self._peak_active_rollout_workers = active
+        peak = self._peak_active_rollout_workers
+        # Evaluate both floors before combining so each grace timer advances.
+        min_workers_event, min_workers_err = (
+            self._evaluate_min_workers_floor_locked(active, peak, _now)
         )
-      error: Exception | None = min_workers_err or slots_err
+        if (
+            slots_fn is not None
+            and required_slots > 0
+            and self._staging_slots_fn is slots_fn
+            and self._required_staging_slots == required_slots
+        ):
+          slots_event, slots_err = self._evaluate_staging_floor_locked(
+              active, total_slots, required_slots, slots_exc, _now
+          )
+        error: Exception | None = min_workers_err or slots_err
 
     if min_workers_event == "recovered":
       logging.info(
@@ -402,6 +406,15 @@ class FaultToleranceManager:
     if error is not None:
       raise error
 
+  def on_worker_draining(self) -> None:
+    """Refreshes rollout capacity timers after a worker enters `DRAINING`.
+
+    Unlike `on_worker_unreachable`, does not evict the worker, increment
+    eviction counters, or raise immediately; any floor breach surfaces on the
+    next `check_rollout_capacity()` call once the grace window elapses.
+    """
+    self._update_rollout_capacity_state()
+
   def task_session_fault_tolerance_config(
       self,
   ) -> task_session.TaskSessionFaultToleranceConfig:
@@ -457,13 +470,16 @@ class FaultToleranceManager:
         application errors and local preflight/validation/registration errors).
 
     Returns:
-      True if the handle was evicted or was already absent from the registry,
-      False if the handle is still registered with a disallowed status.
+      True if the handle was evicted, was already absent from the registry, or
+      is a still-registered `DRAINING` rollout worker rejected with a benign
+      `DRAINING`/`STOPPED` -> `SYNCING` transition error; False if the handle is
+      still registered with a disallowed status or failed with another error.
     """
     if self._config.enabled and allow_active:
       allowed = (
           worker_registry.AdmissionStatus.ACTIVE,
           worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+          worker_registry.AdmissionStatus.DRAINING,
       )
     else:
       allowed = (worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,)
@@ -473,12 +489,26 @@ class FaultToleranceManager:
         allowed_roles=(datatypes.Role.ROLLOUT,),
     )
     if worker_id is None:
-      return all(
-          registered_handle is not handle
-          for registered_handle in self._registry.handles(
-              role=None, statuses=None
+      for info, registered_handle, status in self._registry.targets_with_status(
+          role=None, statuses=None
+      ):
+        if registered_handle is handle:
+          # Drop a still-registered DRAINING rollout worker without eviction
+          # only on benign DRAINING/STOPPED -> SYNCING rejections so other
+          # errors still roll back and abort_weight_sync (avoiding stranding a
+          # paused worker in SYNCING).
+          is_benign_drain_rejection = (
+              "Invalid transition from DRAINING to SYNCING" in reason
+              or "Invalid transition from STOPPED to SYNCING" in reason
+              or "Cannot transition to SYNCING from DRAINING" in reason
+              or "Cannot transition to SYNCING from STOPPED" in reason
           )
-      )
+          return (
+              status is worker_registry.AdmissionStatus.DRAINING
+              and datatypes.Role.ROLLOUT in info.roles
+              and is_benign_drain_rejection
+          )
+      return True
     logging.warning(
         "Evicted failed rollout destination %r from WorkerRegistry"
         " (weight_sync): %s",

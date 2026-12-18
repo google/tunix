@@ -235,6 +235,24 @@ class ClusterOrchestrator:
     """Convenience alias for self.monitor."""
     return self.monitor
 
+  def mark_worker_draining(self, worker_id: str, instance_id: str) -> bool:
+    """Marks a rollout worker instance `DRAINING` and refreshes capacity timers.
+
+    Does not evict the worker or cancel its in-flight tasks.
+
+    Args:
+      worker_id: Logical rollout worker identifier.
+      instance_id: Expected non-empty per-process incarnation identifier.
+
+    Returns:
+      Whether `(worker_id, instance_id)` is now `DRAINING` (including
+      idempotent repeat calls).
+    """
+    if not self.registry.mark_draining(worker_id, instance_id):
+      return False
+    self.fault_tolerance_manager.on_worker_draining()
+    return True
+
   def __enter__(self) -> "ClusterOrchestrator":
     """Interactive context manager bring-up.
 

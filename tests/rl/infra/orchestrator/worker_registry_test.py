@@ -1167,6 +1167,99 @@ class WorkerRegistryTest(absltest.TestCase):
         datatypes.ALLOCATED_CHIPS_METADATA_KEY, info_default.resources
     )
 
+  def test_mark_draining_transitions_aba_safety_and_rejections(self):
+    registry = worker_registry.WorkerRegistry()
+    h_active = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_pending = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_reg = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_no_inst = mock.MagicMock(spec=remote_execution.ActorHandle)
+
+    registry.register_handle(
+        "r-active", [datatypes.Role.ROLLOUT], h_active, instance_id="inst-a"
+    )
+    registry.register_handle(
+        "r-pending", [datatypes.Role.ROLLOUT], h_pending, instance_id="inst-p"
+    )
+    registry.register_handle(
+        "r-reg", [datatypes.Role.ROLLOUT], h_reg, instance_id="inst-r"
+    )
+    registry.register_handle(
+        "t0", [datatypes.Role.ACTOR], h_actor, instance_id="inst-t"
+    )
+    registry.register_handle("r-no-inst", [datatypes.Role.ROLLOUT], h_no_inst)
+
+    worker_registry_testing.set_status(
+        registry, "r-active", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry,
+        "r-pending",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    worker_registry_testing.set_status(
+        registry, "t0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry, "r-no-inst", worker_registry.AdmissionStatus.ACTIVE
+    )
+
+    # ACTIVE -> DRAINING and idempotent repeat; excluded from default handles().
+    self.assertTrue(registry.mark_draining("r-active", "inst-a"))
+    self.assertEqual(
+        registry.status("r-active"), worker_registry.AdmissionStatus.DRAINING
+    )
+    self.assertTrue(registry.mark_draining("r-active", "inst-a"))
+    self.assertNotIn(h_active, registry.handles(datatypes.Role.ROLLOUT))
+    self.assertEqual(
+        registry.handles(
+            datatypes.Role.ROLLOUT,
+            statuses=(worker_registry.AdmissionStatus.DRAINING,),
+        ),
+        [h_active],
+    )
+
+    # PENDING_WEIGHT_SYNC -> DRAINING.
+    self.assertTrue(registry.mark_draining("r-pending", "inst-p"))
+    self.assertEqual(
+        registry.status("r-pending"), worker_registry.AdmissionStatus.DRAINING
+    )
+
+    # Rejects REGISTERED, non-rollout, unknown, empty, or mismatched instance.
+    self.assertFalse(registry.mark_draining("r-reg", "inst-r"))
+    self.assertEqual(
+        registry.status("r-reg"), worker_registry.AdmissionStatus.REGISTERED
+    )
+    self.assertFalse(registry.mark_draining("t0", "inst-t"))
+    self.assertEqual(
+        registry.status("t0"), worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertFalse(registry.mark_draining("missing", "inst-x"))
+    self.assertFalse(registry.mark_draining("r-no-inst", ""))
+    self.assertFalse(registry.mark_draining("r-active", ""))
+
+    # ABA safety: re-registering the same worker_id with a new instance_id and
+    # handle blocks a stale mark_draining("r-active", "inst-a") call.
+    h_rejoined = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "r-active",
+        [datatypes.Role.ROLLOUT],
+        h_rejoined,
+        instance_id="inst-a-new",
+        override=True,
+    )
+    worker_registry_testing.set_status(
+        registry, "r-active", worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertFalse(registry.mark_draining("r-active", "inst-a"))
+    self.assertEqual(
+        registry.status("r-active"), worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertTrue(registry.mark_draining("r-active", "inst-a-new"))
+    self.assertEqual(
+        registry.status("r-active"), worker_registry.AdmissionStatus.DRAINING
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

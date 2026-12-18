@@ -2923,6 +2923,7 @@ class DistributedRLEngineTest(absltest.TestCase):
               "ft/rollout/evicted_release_skips_total": 0.0,
               "ft/rejoin/promoted_total": 4.0,
               "ft/fleet/rollout_active": 5.0,
+              "ft/fleet/rollout_draining": 0.0,
               "ft/fleet/rollout_active_ratio": 1.0,
               "ft/fleet/degraded_sec/min_workers": 0.0,
               "ft/fleet/degraded_sec/staging_slots": 0.0,
@@ -2942,6 +2943,7 @@ class DistributedRLEngineTest(absltest.TestCase):
               "ft/fleet/rollout_registered": 0.0,
               "ft/fleet/rollout_pending_weight_sync": 0.0,
               "ft/fleet/rollout_active": 0.0,
+              "ft/fleet/rollout_draining": 0.0,
               "ft/fleet/rollout_active_ratio": 1.0,
               "ft/fleet/degraded_sec/min_workers": 0.0,
               "ft/fleet/degraded_sec/staging_slots": 0.0,
@@ -4272,6 +4274,137 @@ class DistributedRLEngineTest(absltest.TestCase):
         await no_ft_engine.get_metrics(role=datatypes.Role.ROLLOUT)
       await no_ft_engine.close()
       await engine.close()
+
+    asyncio.run(_run())
+
+  def test_draining_rollout_skips_new_dispatch_and_sync_but_finishes_inflight(
+      self,
+  ):
+    async def _run():
+      registry = worker_registry.WorkerRegistry()
+      w0 = MockActorHandle()
+      w1 = MockActorHandle()
+      w0_dispatched: list[str] = []
+      w1_dispatched: list[str] = []
+      w0_polls: asyncio.Queue[object] = asyncio.Queue()
+
+      async def _w0_dispatch(req_id, method_name, *args, **kwargs):
+        del method_name, args, kwargs
+        w0_dispatched.append(req_id)
+        return req_id
+
+      async def _w1_dispatch(req_id, method_name, *args, **kwargs):
+        del method_name, args, kwargs
+        w1_dispatched.append(req_id)
+        return req_id
+
+      async def _w0_poll(timeout_s=50.0):
+        del timeout_s
+        return await w0_polls.get()
+
+      w0.dispatch_task = _w0_dispatch
+      w1.dispatch_task = _w1_dispatch
+      w0.poll_responses = mock.AsyncMock(side_effect=_w0_poll)
+
+      registry.register_handle(
+          "rollout-0", [datatypes.Role.ROLLOUT], w0, instance_id="inst-0"
+      )
+      worker_registry_testing.set_status(
+          registry, "rollout-0", worker_registry.AdmissionStatus.ACTIVE
+      )
+      coordinator = _FakeWeightSyncCoordinator(workers=())
+      ftm = fault_tolerance_manager_lib.FaultToleranceManager(
+          registry,
+          config=datatypes.FaultToleranceConfig(
+              enabled=True, max_task_retries=1
+          ),
+      )
+      engine = distributed_rl_engine.DistributedRLEngine(
+          registry=registry,
+          weight_sync_coordinator=coordinator,
+          fault_tolerance_manager=ftm,
+      )
+      try:
+        req0 = datatypes.RolloutRequest(
+            request_id="req-0", prompt="p0", prompt_id="p0"
+        )
+        await engine.dispatch_rollout_requests([req0])
+        self.assertEqual(w0_dispatched, ["req-0"])
+
+        # Add active rollout-1 and transition rollout-0 to DRAINING.
+        registry.register_handle(
+            "rollout-1", [datatypes.Role.ROLLOUT], w1, instance_id="inst-1"
+        )
+        worker_registry_testing.set_status(
+            registry, "rollout-1", worker_registry.AdmissionStatus.ACTIVE
+        )
+        self.assertTrue(registry.mark_draining("rollout-0", "inst-0"))
+        self.assertEqual(engine._rollout_handles(), [w1])
+        self.assertEqual(engine._retained_rollout_handles(), [w0, w1])
+
+        # sync_weights excludes DRAINING.
+        await engine.sync_weights(policy_version=2)
+        self.assertEqual(
+            coordinator.kwargs_history[-1].get("destination_statuses"),
+            (
+                worker_registry.AdmissionStatus.ACTIVE,
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        )
+
+        # New dispatches skip rollout-0 and land on rollout-1.
+        req1 = datatypes.RolloutRequest(
+            request_id="req-1", prompt="p1", prompt_id="p1"
+        )
+        await engine.dispatch_rollout_requests([req1])
+        self.assertEqual(w0_dispatched, ["req-0"])
+        self.assertEqual(w1_dispatched, ["req-1"])
+
+        # An empty long-poll followed by completion delivers req-0 cleanly.
+        await w0_polls.put(None)
+        await w0_polls.put(
+            remote_execution.ExecutionResponse(
+                request_id="req-0",
+                result=[
+                    datatypes.RolloutResponse(
+                        request_id="req-0",
+                        status="COMPLETED",
+                        payload=datatypes.TrajectoryItem(
+                            prompt_id="p0", group_index=0, traj={"tokens": [1]}
+                        ),
+                    )
+                ],
+            )
+        )
+
+        async def _wait_for_items():
+          polled = []
+          while not polled:
+            polled = await engine.poll_rollouts(timeout_s=0.1)
+          return polled
+
+        items = await asyncio.wait_for(_wait_for_items(), timeout=5.0)
+        self.assertLen(items, 1)
+        self.assertEqual(items[0].prompt_id, "p0")
+        self.assertIn("rollout-0", registry)
+        self.assertEqual(ftm.metrics()["ft/evictions_total/task_session"], 0.0)
+
+        # Staged routed_experts remain fetchable, releasable, and clearable on a
+        # live DRAINING worker.
+        w0.fetch_staged.return_value = {7: np.array([1, 2], dtype=np.int16)}
+        ref = datatypes.RoutedExpertsRef(
+            worker_id="rollout-0", instance_id="inst-0", ref_id=7
+        )
+        fetch_res = await engine.fetch_routed_experts([ref])
+        self.assertEmpty(fetch_res.failed_refs)
+        self.assertIn(ref, fetch_res.fetched)
+        engine._unreleased_staged_refs[("rollout-0", "inst-0")] = 1  # pylint: disable=protected-access
+        await engine.release_routed_experts([ref])
+        w0.release_staged.assert_called_once()
+        await engine.clear_all_staged_routed_experts()
+        w0.clear_staged.assert_called_once()
+      finally:
+        await engine.close()
 
     asyncio.run(_run())
 

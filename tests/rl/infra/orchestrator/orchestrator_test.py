@@ -1582,7 +1582,12 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
           otel_testing.points_by_attr(
               points, otel_registry.FT_FLEET_WORKERS_SPEC, "status"
           ),
-          {"registered": 1.0, "pending_weight_sync": 1.0, "active": 2.0},
+          {
+              "registered": 1.0,
+              "pending_weight_sync": 1.0,
+              "active": 2.0,
+              "draining": 0.0,
+          },
       )
       self.assertEqual(
           points[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name], [({}, 1.0)]
@@ -1656,7 +1661,12 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
         otel_testing.points_by_attr(
             pre_points, otel_registry.FT_FLEET_WORKERS_SPEC, "status"
         ),
-        {"registered": 1.0, "pending_weight_sync": 0.0, "active": 0.0},
+        {
+            "registered": 1.0,
+            "pending_weight_sync": 0.0,
+            "active": 0.0,
+            "draining": 0.0,
+        },
     )
     self.assertEqual(
         pre_points[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name], [({}, 1.0)]
@@ -1756,6 +1766,7 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
     }
     self.assertEqual(by_pair[("rollout", "active")], 4.0)
     self.assertEqual(by_pair[("rollout", "pending_weight_sync")], 0.0)
+    self.assertEqual(by_pair[("rollout", "draining")], 0.0)
     self.assertEqual(by_pair[("all", "active")], 4.0)
 
     self.assertEqual(orch.registry.unregister_handle(handle), "rollout-0")
@@ -1843,6 +1854,48 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
     self.assertEqual(
         order, ["cluster_otel", "ft_otel", "monitor", "lifecycle", "registry"]
     )
+
+  def test_mark_worker_draining_transitions_and_updates_capacity_only(self):
+    registry = worker_registry.WorkerRegistry()
+    h0 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "r0", [datatypes.Role.ROLLOUT], h0, instance_id="inst-0"
+    )
+    worker_registry_testing.set_status(
+        registry, "r0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    now = [50.0]
+    orch = orchestrator.ClusterOrchestrator(
+        registry=registry,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_workers=1,
+            min_active_rollout_grace_s=5.0,
+        ),
+    )
+    self.addCleanup(orch.shutdown)
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      orch.fault_tolerance_manager.check_rollout_capacity()
+      self.assertFalse(orch.mark_worker_draining("r0", "stale-inst"))
+      self.assertEqual(
+          registry.status("r0"), worker_registry.AdmissionStatus.ACTIVE
+      )
+      self.assertTrue(orch.mark_worker_draining("r0", "inst-0"))
+      self.assertTrue(orch.mark_worker_draining("r0", "inst-0"))
+      self.assertEqual(
+          registry.status("r0"), worker_registry.AdmissionStatus.DRAINING
+      )
+      h0.sync_close.assert_not_called()
+      metrics = orch.fault_tolerance_manager.metrics()
+      self.assertEqual(metrics["ft/evictions_total/task_session"], 0.0)
+      self.assertEqual(
+          orch.fault_tolerance_manager.weight_sync_evictions_total, 0
+      )
+      now[0] = 55.0
+      with self.assertRaises(fault_tolerance_manager.RolloutCapacityError):
+        orch.fault_tolerance_manager.check_rollout_capacity()
 
 
 if __name__ == "__main__":

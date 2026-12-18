@@ -50,6 +50,12 @@ class RolloutWeightSyncResult(TypedDict):
   weight_sync_metrics: Mapping[str, float]
 
 
+_CLOSED_ADMISSION_STATES: frozenset[datatypes.WorkerState] = frozenset({
+    datatypes.WorkerState.STOPPED,
+    datatypes.WorkerState.DRAINING,
+})
+
+
 class RolloutManager:
   """Internal trajectory and concurrency control core of RolloutWorker.
 
@@ -252,10 +258,20 @@ class RolloutManager:
     worst_case_bytes = (
         self.config.max_prompt_length + max_resp
     ) * self._staging_bytes_per_token
-    return await self._staging_buffer.reserve(
-        worst_case_bytes,
-        is_paused_fn=lambda: not self._traffic.is_admission_open(),
-    )
+    try:
+      return await self._staging_buffer.reserve(
+          worst_case_bytes,
+          is_paused_fn=(
+              lambda: self._traffic.state == datatypes.WorkerState.SYNCING
+          ),
+      )
+    except RuntimeError as exc:
+      state = self._traffic.state
+      if state in _CLOSED_ADMISSION_STATES:
+        raise traffic_controller_lib.AdmissionClosedError(
+            f"rollout worker is {state.value.lower()}"
+        ) from exc
+      raise
 
   def _stamp_target_policy_version(
       self, request: datatypes.RolloutRequest
@@ -307,16 +323,18 @@ class RolloutManager:
       on_complete: Optional[Callable[[TrajectoryOrError], None]] = None,
   ) -> TrajectoryOrError:
     """Spawns an async task running the multi-turn episode loop concurrently."""
-    if self._traffic.state == datatypes.WorkerState.STOPPED:
+    state = self._traffic.state
+    if state in _CLOSED_ADMISSION_STATES:
       raise traffic_controller_lib.AdmissionClosedError(
-          "rollout worker is stopped"
+          f"rollout worker is {state.value.lower()}"
       )
     reservation = await self._reserve_for_request(request)
     try:
       await self._traffic.wait_for_admission()
-      if self._traffic.state == datatypes.WorkerState.STOPPED:
+      state = self._traffic.state
+      if state in _CLOSED_ADMISSION_STATES:
         raise traffic_controller_lib.AdmissionClosedError(
-            "rollout worker is stopped"
+            f"rollout worker is {state.value.lower()}"
         )
       if reservation is not None and not reservation.attach_to_task():
         raise traffic_controller_lib.AdmissionClosedError(
@@ -513,6 +531,22 @@ class RolloutManager:
       collector.cancel()
     for task in self._active_tasks.values():
       task.cancel()
+
+  async def drain(self, timeout_s: float | None = None) -> int:
+    """Closes admission and waits up to `timeout_s` for in-flight tasks.
+
+    Args:
+      timeout_s: Maximum seconds to wait for tracked tasks, or `None` to wait
+        until all of them finish.
+
+    Returns:
+      Number of active tasks still remaining (`0` if fully drained).
+    """
+    self._traffic.transition_to_draining()
+    if self._staging_buffer is not None:
+      self._staging_buffer.close_reservations()
+    await self._traffic.drain(timeout_s)
+    return len(self._active_tasks)
 
   async def pre_weight_sync(
       self,

@@ -58,6 +58,11 @@ _WEIGHT_SYNC_DESTINATION_STATUSES = (
     worker_registry.AdmissionStatus.ACTIVE,
     worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
 )
+# Rollout handles retained by TaskSession while in-flight tasks finish.
+_RETAINED_ROLLOUT_STATUSES = (
+    worker_registry.AdmissionStatus.ACTIVE,
+    worker_registry.AdmissionStatus.DRAINING,
+)
 _TRAINER_CONFIGURE_KWARGS: frozenset[str] = frozenset(
     {"loss_fn", "pad_id", "eos_id"}
 )
@@ -198,7 +203,7 @@ def _resolve_active_staging_handle(
     ref_instance_id: str,
     targets_by_wid: Mapping[str, _RolloutTargetEntry],
 ) -> tuple[remote_execution.ActorHandle | None, str]:
-  """Resolves an `ACTIVE` rollout handle matching `ref_instance_id`.
+  """Resolves an `ACTIVE` or `DRAINING` rollout handle for `ref_instance_id`.
 
   Args:
     wid: Logical rollout worker identifier.
@@ -206,9 +211,9 @@ def _resolve_active_staging_handle(
     targets_by_wid: Registry snapshot keyed by `worker_id`.
 
   Returns:
-    `(handle, "")` when `wid` is currently `ACTIVE` with `instance_id ==
-    ref_instance_id`, or `(None, reason)` explaining why `wid` cannot serve
-    staged references from `ref_instance_id`.
+    `(handle, "")` when `wid` is currently `ACTIVE` or `DRAINING` with
+    `instance_id == ref_instance_id`, or `(None, reason)` explaining why `wid`
+    cannot serve staged references from `ref_instance_id`.
   """
   entry = targets_by_wid.get(wid)
   if entry is None:
@@ -220,13 +225,13 @@ def _resolve_active_staging_handle(
         ),
     )
   info, handle, status = entry
-  if status is not worker_registry.AdmissionStatus.ACTIVE:
+  if status not in _RETAINED_ROLLOUT_STATUSES:
     return (
         None,
         (
             f"Rollout worker {wid!r} is in status {status.value!r} (not"
-            " ACTIVE); staged routed_experts from its prior instance are"
-            " unavailable."
+            " ACTIVE or DRAINING); staged routed_experts from its prior"
+            " instance are unavailable."
         ),
     )
   if info.instance_id != ref_instance_id:
@@ -446,6 +451,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         fault_tolerance_config=(
             self._fault_tolerance_manager.task_session_fault_tolerance_config()
         ),
+        retained_actors=self._retained_rollout_handles,
     )
     self._policy_version = 0
     self._last_routed_actor: remote_execution.ActorHandle | None = None
@@ -482,6 +488,11 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
 
   def _rollout_handles(self) -> list[remote_execution.ActorHandle]:
     return self._registry.handles(datatypes.Role.ROLLOUT)
+
+  def _retained_rollout_handles(self) -> list[remote_execution.ActorHandle]:
+    return self._registry.handles(
+        datatypes.Role.ROLLOUT, statuses=_RETAINED_ROLLOUT_STATUSES
+    )
 
   def _rollout_targets_by_wid(self) -> dict[str, _RolloutTargetEntry]:
     return {
@@ -1445,7 +1456,11 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     self._staging_overcommit_factor = 1.0
     self._fault_tolerance_manager.set_staging_slot_floor(None, 0)
     targets = self._registry.targets(
-        datatypes.Role.ROLLOUT, statuses=_WEIGHT_SYNC_DESTINATION_STATUSES
+        datatypes.Role.ROLLOUT,
+        statuses=(
+            *_WEIGHT_SYNC_DESTINATION_STATUSES,
+            worker_registry.AdmissionStatus.DRAINING,
+        ),
     )
     if targets:
       await asyncio.gather(*(

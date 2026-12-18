@@ -190,11 +190,14 @@ class AdmissionStatus(enum.Enum):
     PENDING_WEIGHT_SYNC: Brought up and awaiting its first committed weight
       sync; a weight sync destination but not routable.
     ACTIVE: Routable by the data plane.
+    DRAINING: Gracefully scaling in; excluded from new task dispatch and weight
+      sync rounds while already-dispatched in-flight tasks may finish.
   """
 
   REGISTERED = "registered"
   PENDING_WEIGHT_SYNC = "pending_weight_sync"
   ACTIVE = "active"
+  DRAINING = "draining"
 
 
 class GroupOrder(enum.Enum):
