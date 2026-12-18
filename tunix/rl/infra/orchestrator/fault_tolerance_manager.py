@@ -179,6 +179,7 @@ class FaultToleranceManager:
     active = statuses[worker_registry.AdmissionStatus.ACTIVE]
     with self._lock:
       task_session_evictions = self._task_session_evictions_total
+      weight_sync_evictions = self._weight_sync_evictions_total
       promoted = self._promoted_total
       peak_active = max(self._peak_active_rollout_workers, active)
       below_min_workers_since = self._below_min_workers_since
@@ -209,6 +210,7 @@ class FaultToleranceManager:
             else now - below_staging_slots_since
         ),
         "ft/evictions_total/task_session": float(task_session_evictions),
+        "ft/evictions_total/weight_sync": float(weight_sync_evictions),
         "ft/rollout/task_retries_total": (
             float(rollout_session.task_retries_total)
             if rollout_session is not None
