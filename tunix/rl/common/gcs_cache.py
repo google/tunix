@@ -718,10 +718,9 @@ def ensure_jax_cache_env(
   os.environ["JAX_COMPILATION_CACHE_DIR"] = path_str
   os.environ["VLLM_XLA_CACHE_PATH"] = path_str
   os.environ["VLLM_LOCAL_JAX_CACHE_DIR"] = path_str
-  if "jax" in sys.modules:
-    import jax  # pylint: disable=g-import-not-at-top
-
-    jax.config.update("jax_compilation_cache_dir", path_str)
+  jax_module = sys.modules.get("jax")
+  if jax_module is not None:
+    jax_module.config.update("jax_compilation_cache_dir", path_str)
   return path
 
 

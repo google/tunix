@@ -32,7 +32,7 @@ import logging
 import os
 import sys
 import types
-from typing import Any, cast
+from typing import Any, TYPE_CHECKING, cast
 
 from tunix.common import configs as common_configs
 from tunix.common import datatypes as common_datatypes
@@ -40,7 +40,6 @@ from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
 from tunix.deployment.runtime import context as context_lib
 from tunix.generate import vllm_model_config
-from tunix.models import automodel
 from tunix.models import naming
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_lib
 from tunix.rl.common import execution_target
@@ -48,11 +47,14 @@ from tunix.rl.common import gcs_cache
 from tunix.rl.common import timeouts
 from tunix.rl.infra.worker import rollout_worker
 from tunix.rl.rollout import sampler as sampler_lib
-from tunix.rl.rollout import vllm_from_hf_manifest
-from tunix.rl.weight_sync import fs_synchronizer
-from tunix.rl.weight_sync import raiden_weight_sync_delegate
 from tunix.rl.weight_sync import weight_sync as weight_sync_lib
 from tunix.utils import maxtext_utils
+
+if TYPE_CHECKING:
+  # pylint: disable=g-import-not-at-top
+  from tunix.rl.rollout import vllm_from_hf_manifest
+  from tunix.rl.weight_sync import raiden_weight_sync_delegate
+  # pylint: enable=g-import-not-at-top
 
 LOCAL_WORKER_ID = "rollout-0"
 
@@ -284,13 +286,13 @@ def _is_torch_tpu_vllm_rollout(hp: resolve_config.DistHyperParameters) -> bool:
 
 def _validate_vllm_model_config(hp: resolve_config.DistHyperParameters) -> None:
   """Validates model-family vLLM rollout constraints for `hp`."""
-  if (
-      _is_torch_tpu_vllm_rollout(hp)
-      and hp.config_mapping("actor_model_config")["model_source"] == "maxtext"
+  if _is_torch_tpu_vllm_rollout(hp) and (
+      hp.config_mapping("actor_model_config")["model_source"] == "maxtext"
+      or hp.cluster_targets.trainer == execution_target.TORCH_TPU
   ):
-    # MaxText actor -> `vllm-torchtpu` rollout converts weights on the trainer
-    # side (enforced by `resolve_config._validate_maxtext_pairing`), bypassing
-    # Tunix-trainer `MappingConfig` weight sync.
+    # Both MaxText -> `vllm-torchtpu` and TorchTitan (`torch:tpu`) ->
+    # `vllm-torchtpu` convert/sync weights on the trainer side, bypassing
+    # Tunix-JAX `MappingConfig` validation.
     return
   vllm_model_config.validate_vllm_rollout_config(
       _rollout_model_family_name(hp),
@@ -691,9 +693,11 @@ def _create_vanilla_sampler(
     config: rollout_worker.RolloutConfig,
 ) -> sampler_lib.Sampler:
   """Creates the vanilla (native JAX) sampler on the rollout mesh."""
-  from tunix.rl.rollout import (  # pylint: disable=g-import-not-at-top
-      vanilla_sampler,
-  )
+  # pylint: disable=g-import-not-at-top
+  from tunix.models import automodel
+  from tunix.rl.rollout import vanilla_sampler
+  from tunix.utils import mesh as mesh_lib
+  # pylint: enable=g-import-not-at-top
 
   rollout_model = hp.config_mapping(_ROLLOUT_KEY)
   # `model_download_path` is always set by `DistHyperParameters`; make sure it
@@ -704,7 +708,11 @@ def _create_vanilla_sampler(
       model_key=_ROLLOUT_KEY,
   )
   logging.info("Creating native sampler on the rollout mesh...")
-  mesh = node_utils.create_mesh(hp, _ROLLOUT_KEY, "Rollout")
+  mesh = mesh_lib.create_mesh(
+      node_utils.mesh_shape_2d(hp, _ROLLOUT_KEY, "Rollout"),
+      node_utils.MESH_AXIS_NAMES,
+      allow_split_physical_axes=True,
+  )
   logging.info("Rollout mesh: %s", mesh)
   with mesh:
     model, _ = automodel.AutoModel.from_pretrained(
@@ -737,11 +745,16 @@ def _create_inprocess_vllm_sampler(
   )
 
   multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
-  rollout_mesh = (
-      None
-      if multihost_backend
-      else node_utils.create_mesh(hp, _ROLLOUT_KEY, "Rollout")
-  )
+  if multihost_backend:
+    rollout_mesh = None
+  else:
+    from tunix.utils import mesh as mesh_lib  # pylint: disable=g-import-not-at-top
+
+    rollout_mesh = mesh_lib.create_mesh(
+        node_utils.mesh_shape_2d(hp, _ROLLOUT_KEY, "Rollout"),
+        node_utils.MESH_AXIS_NAMES,
+        allow_split_physical_axes=True,
+    )
   max_concurrency = int(
       hp.config_mapping("agentic_grpo_config")["max_concurrency"]
   )
@@ -759,6 +772,10 @@ def _resolve_vllm_jax_hf_manifest_builder(
     model_name: str, *, mode: str
 ) -> vllm_from_hf_manifest.VllmJaxManifestBuilder:
   """Returns the `HF -> vllm_jax` manifest builder for `model_name`."""
+  from tunix.rl.rollout import (  # pylint: disable=g-import-not-at-top
+      vllm_from_hf_manifest,
+  )
+
   model_family = naming.ModelNaming(model_name=model_name).model_config_category
   if not model_family:
     raise ValueError(
@@ -814,6 +831,12 @@ def _fs_sync_delegate(
         " vllm_config.tpu_backend_type='jax', got"
         f" {config.rollout_vllm_tpu_backend_type!r}."
     )
+  # pylint: disable=g-import-not-at-top
+  from tunix.models import automodel
+  from tunix.rl.weight_sync import fs_synchronizer
+  from tunix.rl.weight_sync import raiden_weight_sync_delegate
+  # pylint: enable=g-import-not-at-top
+
   model_name = str(hp.config_mapping(_ROLLOUT_KEY)["model_name"])
   manifest_builder = _resolve_vllm_jax_hf_manifest_builder(
       model_name, mode=mode
@@ -901,6 +924,39 @@ def _create_rollout_worker(
   )
 
 
+def _configure_torch_tpu_rollout_env() -> None:
+  """Normalizes TPU chip masks for single-host `vllm-torchtpu` rollouts."""
+  if os.environ.get("TPU_MULTIHOST_BACKEND", "").strip().lower() == "ray":
+    return
+  # Override `jobset.tpu.yaml` and module-level defaults so single-host
+  # `vllm-torchtpu` uses vLLM's `mp` executor in V1 multiprocessing mode.
+  os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "1"
+  if os.environ.get("VLLM_TPU_DEVICE_ORDER"):
+    return
+  raw_chips = (
+      os.environ.get("TPU_VISIBLE_CHIPS")
+      or os.environ.get("TPU_VISIBLE_DEVICES")
+      or ""
+  )
+  chips = [c.strip() for c in raw_chips.split(",") if c.strip()]
+  if len(chips) <= 1:
+    return
+  os.environ["VLLM_TPU_DEVICE_ORDER"] = ",".join(chips)
+  os.environ.setdefault("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
+  if (
+      not os.environ.get("TORCH_TPU_TOPOLOGY")
+      and os.environ.get("TPU_CHIPS_PER_HOST_BOUNDS")
+  ):
+    os.environ["TORCH_TPU_TOPOLOGY"] = os.environ["TPU_CHIPS_PER_HOST_BOUNDS"]
+  for var in (
+      "TPU_VISIBLE_DEVICES",
+      "TPU_VISIBLE_CHIPS",
+      "TPU_CHIPS_PER_HOST_BOUNDS",
+      "TPU_HOST_BOUNDS",
+  ):
+    os.environ.pop(var, None)
+
+
 @node_utils.flush_otel_on_exit
 def main(
     argv: list[str], context: context_lib.ProcessContext | None = None
@@ -943,9 +999,11 @@ def main(
     gcs_cache.restore_jax_cache(params=resolve_config.rollout_cache_params(hp))
 
   os.environ.setdefault("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
-  if rollout_target.accelerator == execution_target.Accelerator.TPU:
+  if rollout_target == execution_target.JAX_TPU:
     os.environ.setdefault("VLLM_TPU_RPA_VERSION", "2")
     os.environ.setdefault("DISABLE_MOSAIC_ATTN", "1")
+  elif rollout_target == execution_target.TORCH_TPU:
+    _configure_torch_tpu_rollout_env()
   os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
   # `AsyncLLMEngine` (`rollout_engine: vllm`) still launches an `EngineCore`
   # child process; default to `spawn` (`vllm.envs` reads this lazily) rather
