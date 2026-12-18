@@ -125,19 +125,23 @@ class LLMEngine:
         transformer.num_embed,  # pyrefly: ignore[missing-attribute]
     )
     self._model_runner = model_runner_lib.ModelRunner(
-        transformer, self._model_runner_config
+        transformer,
+        self._model_runner_config,
+        cache_config,
+        cache_geometries,
     )
     eos_token_ids = frozenset(rollout_config.eos_tokens or ())
+    dp_size = utils.dp_size(mesh)
     self._dp_coordinators = tuple(
         dp_coordinator_lib.DPCoordinator(
             cache_config=cache_config,
             scheduler_config=self._scheduler_config,
             cache_geometries=cache_geometries,
-            mesh=rank_mesh,
             max_model_len=max_model_len,
             eos_token_ids=eos_token_ids,
+            model_runner=self._model_runner,
         )
-        for rank_mesh in utils.dp_ranks(mesh)
+        for _ in range(dp_size)
     )
 
     # The most rows an engine step holds, across every rank.
@@ -192,6 +196,7 @@ class LLMEngine:
     pools were deleted, they are reallocated.
     """
     self._in_flight_step = None
+    self._model_runner.reallocate_kv_caches()
     for coordinator in self._dp_coordinators:
       coordinator.reset_kv_caches()
 
@@ -205,7 +210,8 @@ class LLMEngine:
       outputs = self._consume_in_flight_step(in_flight)
 
     for coordinator in self._dp_coordinators:
-      coordinator.delete_kv_caches()
+      coordinator.reset_kv_caches()
+    self._model_runner.delete_kv_caches()
 
     return outputs
 
@@ -335,25 +341,11 @@ class LLMEngine:
       tokens = utils.jit_scatter_last_column(
           tokens, prev_generated_tokens, target_idxs
       )
-    rank_pages = [
-        coordinator.get_physical_pages()
-        for coordinator in self._dp_coordinators
-    ]
-    output, pages = self._model_runner.execute_step(
-        cache=utils.stitch_physical_pages(self.mesh, rank_pages),
+    output = self._model_runner.execute_step(
         tokens=tokens,
         metadata=metadata,
         sampling_params=tuple(req.sampling_params for req in batch.requests),
     )
-
-    # JAX functions cannot have side effects, so the model runner returns the
-    # updated pages rather than writing them in place. Write each rank's
-    # updated device shards back to its DP coordinator.
-    for coordinator, updated_rank_pages in zip(
-        self._dp_coordinators,
-        utils.split_physical_pages(pages, rank_pages),
-    ):
-      coordinator.update_device_pool(updated_rank_pages)
 
     for array in jax.tree.leaves(output):
       array.copy_to_host_async()

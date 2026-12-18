@@ -29,8 +29,8 @@ import jax.sharding as shd
 import numpy as np
 from tunix.common import datatypes
 from tunix.experimental.generate import configs as generate_configs
-from tunix.experimental.generate import kv_cache_manager
 from tunix.experimental.generate import testing_utils
+from tunix.experimental.generate import utils as generate_utils
 from tunix.models import paged_attention
 from tunix.models.qwen3 import model as qwen3_model
 
@@ -282,7 +282,7 @@ class Qwen3PagedAttentionTest(parameterized.TestCase):
 
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("tp",))
     with jax.set_mesh(mesh):
-      manager = kv_cache_manager.KVCacheManager(
+      cache, _ = generate_utils.allocate_kv_caches(
           generate_configs.CacheConfig(
               max_device_size_gib=(1 << 20) / (1 << 30),
               page_size=4,
@@ -290,7 +290,6 @@ class Qwen3PagedAttentionTest(parameterized.TestCase):
           ),
           geometries,
       )
-    cache = manager.get_physical_pages()
     pages_0 = np.array([[0, 1], [2, -1], [-1, -1]], dtype=np.int32)
     pages_1 = np.array([[3, 0], [1, -1], [-1, -1]], dtype=np.int32)
     metadata = paged_attention.PagedAttnMetadata(
@@ -371,14 +370,14 @@ class Qwen3PagedAttentionTest(parameterized.TestCase):
     model = _make_randomized_qwen3(num_layers=1)
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("tp",))
     with jax.set_mesh(mesh):
-      cache = kv_cache_manager.KVCacheManager(
+      cache, _ = generate_utils.allocate_kv_caches(
           generate_configs.CacheConfig(
               max_device_size_gib=(1 << 20) / (1 << 30),
               page_size=4,
               dtype=jnp.float32,
           ),
           model.cache_geometries(),
-      ).get_physical_pages()
+      )
     metadata = paged_attention.PagedAttnMetadata(
         page_indices={"layer_0": np.array([[0]], dtype=np.int32)},
         kv_lens=np.array([2], dtype=np.int32),
@@ -493,14 +492,14 @@ class Qwen3PagedAttentionTest(parameterized.TestCase):
         ),
     )
     with jax.set_mesh(dp_tp_mesh):
-      cache = kv_cache_manager.KVCacheManager(
+      cache, _ = generate_utils.allocate_kv_caches(
           generate_configs.CacheConfig(
               max_device_size_gib=(1 << 20) / (1 << 30),
               page_size=4,
               dtype=jnp.float32,
           ),
           model.cache_geometries(),
-      ).get_physical_pages()
+      )
     metadata = paged_attention.PagedAttnMetadata(
         page_indices={"layer_0": np.array([[0], [1]], dtype=np.int32)},
         kv_lens=np.array([2, 2], dtype=np.int32),

@@ -25,6 +25,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.common import datatypes
 from tunix.experimental.generate import configs
 from tunix.experimental.generate import model_runner as model_runner_lib
 from tunix.experimental.generate import request as request_lib
@@ -51,14 +52,43 @@ def _mesh() -> jax.sharding.Mesh:
   return jax.sharding.Mesh(np.array(jax.devices()[:1]), ('x',))
 
 
+def _default_cache_config(
+    mesh: jax.sharding.Mesh,
+) -> tuple[configs.CacheConfig, dict[str, datatypes.CacheGeometry]]:
+  geometries = {
+      'cache_0': datatypes.CacheGeometry(num_kv_heads=2, head_dim=8),
+  }
+  dp_size = math.prod(
+      mesh.shape[a] for a in mesh.axis_names if a in ('dp', 'fsdp', 'data')
+  )
+  page_bytes = 4 * 4 * 8 * 4
+  cache_config = configs.CacheConfig(
+      max_device_size_gib=(max(2, dp_size) * 4 * page_bytes) / (1 << 30),
+      max_host_size_gib=0.0,
+      page_size=4,
+      dtype=jnp.float32,
+  )
+  return cache_config, geometries
+
+
 def _runner(
-    transformer: nnx.Module, **config_kwargs
+    transformer: nnx.Module,
+    *,
+    cache_config: configs.CacheConfig | None = None,
+    cache_geometries: dict[str, datatypes.CacheGeometry] | None = None,
+    **config_kwargs,
 ) -> model_runner_lib.ModelRunner:
   config_kwargs.setdefault('max_top_k', 8)
   config_kwargs.setdefault('mesh', _mesh())
+  if cache_config is None or cache_geometries is None:
+    default_cfg, default_geoms = _default_cache_config(config_kwargs['mesh'])
+    cache_config = cache_config or default_cfg
+    cache_geometries = cache_geometries or default_geoms
   return model_runner_lib.ModelRunner(
       transformer,
       configs.ModelRunnerConfig(**config_kwargs),
+      cache_config,
+      cache_geometries,
   )
 
 
@@ -872,12 +902,13 @@ class ExecuteStepTest(absltest.TestCase):
     self.greedy = (_params(temperature=0.0), _params(temperature=0.0))
 
   def _execute(self, runner, sampling_params=None):
-    return runner.execute_step(
-        cache=_positions_cache(4),
+    runner._kv_caches = _positions_cache(4)  # pylint: disable=protected-access
+    output = runner.execute_step(
         tokens=self.tokens,
         metadata=self.metadata,
         sampling_params=sampling_params or self.greedy,
     )
+    return output, runner.kv_caches
 
   def test_get_token_positions(self):
     runner = _runner(_NextTokenTransformer())
@@ -1014,7 +1045,6 @@ class ExecuteStepTest(absltest.TestCase):
       try:
         before_mesh = jax.sharding.get_abstract_mesh()
         runner.execute_step(
-            cache={},
             tokens=jnp.zeros((1, 2), dtype=jnp.int32),
             metadata=metadata,
             sampling_params=sampling_params,
@@ -1050,8 +1080,7 @@ class ExecuteStepSeedTest(absltest.TestCase):
         query_lens=[1] * num_rows,
         distribution=[num_rows] * 3,
     )
-    output, _ = runner.execute_step(
-        cache={},
+    output = runner.execute_step(
         tokens=jnp.zeros((1, num_rows), dtype=jnp.int32),
         metadata=metadata,
         sampling_params=sampling_params or (_params(),) * num_rows,
@@ -1141,8 +1170,8 @@ class SplitRowsTest(absltest.TestCase):
     runner = _runner(_NextTokenTransformer(), mesh=mesh, num_scheduler_steps=2)
 
     # Four decodes, one row per DP group.
-    output, _ = runner.execute_step(
-        cache=_positions_cache(4),
+    runner._kv_caches = _positions_cache(4)  # pylint: disable=protected-access
+    output = runner.execute_step(
         tokens=jnp.array([[4], [7], [1], [2]], dtype=jnp.int32),
         metadata=paged_attention.PagedAttnMetadata(
             page_indices={
@@ -1175,8 +1204,8 @@ class SplitRowsTest(absltest.TestCase):
 
     # Group 0: [decode (4), chunked prefill (1, 2), full prefill (7, 8), pad].
     # Group 1: [decode (2), full prefill (10, 11), pad, pad].
-    output, cache = runner.execute_step(
-        cache=_positions_cache(12),
+    runner._kv_caches = _positions_cache(12)  # pylint: disable=protected-access
+    output = runner.execute_step(
         tokens=jnp.array(
             [[4, 1, 2, 7, 8, 0], [2, 10, 11, 0, 0, 0]], dtype=jnp.int32
         ),
@@ -1196,6 +1225,7 @@ class SplitRowsTest(absltest.TestCase):
             _params(temperature=10.0, top_k=1),
         ),
     )
+    cache = runner.kv_caches
     tokens, logp = output.sampled_tokens, output.logprobs
 
     # Surviving rows (0, 2 in group 0; 4, 5 in group 1) return to their
@@ -1237,12 +1267,13 @@ class MultiStepExecuteTest(absltest.TestCase):
     self.greedy = (_params(temperature=0.0),) * 3
 
   def _execute(self, runner):
-    return runner.execute_step(
-        cache=_positions_cache(8),
+    runner._kv_caches = _positions_cache(8)  # pylint: disable=protected-access
+    output = runner.execute_step(
         tokens=self.tokens,
         metadata=self.metadata,
         sampling_params=self.greedy,
     )
+    return output, runner.kv_caches
 
   def test_surviving_rows_keep_decoding(self):
     runner = _runner(_NextTokenTransformer(), num_scheduler_steps=3)
@@ -1255,8 +1286,8 @@ class MultiStepExecuteTest(absltest.TestCase):
 
     output, cache = self._execute(runner)
     tokens = output.sampled_tokens
+    runner._kv_caches = _positions_cache(8)  # pylint: disable=protected-access
     runner.execute_step(
-        cache=_positions_cache(8),
         tokens=self.tokens,
         metadata=dataclasses.replace(self.metadata, decode_only=True),
         sampling_params=self.greedy,
@@ -1405,8 +1436,8 @@ class MultiStepExecuteTest(absltest.TestCase):
     runner._compiled_model_step_fn = mock_step
 
     with jax.disable_jit():
+      runner._kv_caches = _positions_cache(8)  # pylint: disable=protected-access
       runner.execute_step(
-          cache=_positions_cache(8),
           tokens=self.tokens,
           metadata=self.metadata,
           sampling_params=(
@@ -1443,8 +1474,8 @@ class MultiStepExecuteTest(absltest.TestCase):
     ):
       mock_step.reset_mock()
       with jax.disable_jit():
+        runner._kv_caches = _positions_cache(8)  # pylint: disable=protected-access
         runner.execute_step(
-            cache=_positions_cache(8),
             tokens=self.tokens,
             metadata=self.metadata,
             sampling_params=sampling_params,
@@ -1460,8 +1491,8 @@ class MultiStepExecuteTest(absltest.TestCase):
     runner = _runner(_NextTokenTransformer(), num_scheduler_steps=4)
     runner._compiled_decode_loop_fn = mock.Mock()
 
-    output, _ = runner.execute_step(
-        cache=_positions_cache(8),
+    runner._kv_caches = _positions_cache(8)  # pylint: disable=protected-access
+    output = runner.execute_step(
         tokens=self.tokens,
         metadata=_rpa_metadata(
             kv_lens=[4, 4, 0], query_lens=[4, 4, 0], distribution=[0, 2, 2]
@@ -1852,8 +1883,7 @@ class TwoStageTopKTest(parameterized.TestCase):
         distribution=np.array([[2, 2, 2], [2, 2, 2]], dtype=np.int32),
     )
     sampling_params = (_params(temperature=0.0),) * rows
-    output, _ = runner.execute_step(
-        cache={},
+    output = runner.execute_step(
         tokens=jnp.zeros((2, 2), dtype=jnp.int32),
         metadata=metadata,
         sampling_params=sampling_params,
@@ -1880,8 +1910,7 @@ class TwoStageTopKTest(parameterized.TestCase):
         max_top_k=8,
         return_logits=True,
     )
-    ragged_output, _ = ragged_runner.execute_step(
-        cache={},
+    ragged_output = ragged_runner.execute_step(
         tokens=jnp.zeros((2, 2), dtype=jnp.int32),
         metadata=metadata,
         sampling_params=sampling_params,
@@ -1959,6 +1988,185 @@ class TwoStageTopKTest(parameterized.TestCase):
             2,
         )
     )
+
+  @parameterized.parameters(
+      ([1], 8, [1]),
+      ([1, 2], 8, [1, 2]),
+      ([1, 2, 3], 8, [1, 2, 3, 1]),
+      ([0, 1, 2, 3, 4], 6, [0, 1, 2, 3, 4, 0]),
+  )
+  def test_pad_page_indices(self, idxs, max_length, expected):
+    self.assertEqual(
+        model_runner_lib._pad_page_indices(idxs, max_length), expected  # pylint: disable=protected-access
+    )
+
+  @parameterized.parameters(1, 2)
+  def test_kv_cache_lifecycle_and_host_offload(self, tp_size):
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:tp_size]), ('tp',))
+    geometries = {
+        'layer_0': datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=8, window_size=None
+        ),
+        'layer_1': datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=8, window_size=None
+        ),
+    }
+    page_bytes = 4 * 4 * 8 * 4  # page_size=4, 2*kv_heads=4, head_dim=8, f32
+    cache_config = configs.CacheConfig(
+        max_device_size_gib=(2 * 6 * page_bytes) / (1 << 30),
+        max_host_size_gib=(2 * 6 * page_bytes) / (1 << 30),
+        page_size=4,
+        dtype=jnp.float32,
+    )
+    runner = _runner(
+        _transformer(),
+        mesh=mesh,
+        cache_config=cache_config,
+        cache_geometries=geometries,
+    )
+    expected_sharding = runner.kv_caches['layer_0'].sharding
+    replicated_sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec()
+    )
+
+    # Write distinct data to device pages 0..2, offload to host pages 1..3,
+    # overwrite device pages, and reload into device pages 3..5 (3 pages tests
+    # power-of-2 padding to 4).
+    expected_vals = {}
+    for idx, layer in enumerate(('layer_0', 'layer_1')):
+      arr = np.zeros(runner.kv_caches[layer].shape, dtype=np.float32)
+      for p in range(3):
+        arr[p] = float(idx * 10 + p + 1)
+      expected_vals[layer] = arr[:3].copy()
+      runner._kv_caches[layer] = jax.device_put(arr, expected_sharding)  # pylint: disable=protected-access
+
+    with mock.patch.object(
+        model_runner_lib,
+        '_get_device_slices',
+        wraps=model_runner_lib._get_device_slices,  # pylint: disable=protected-access
+    ) as get_slices:
+      runner.offload_kv_pages(
+          ('layer_0', 'layer_1'), device_idxs=[0, 1, 2], host_idxs=[1, 2, 3]
+      )
+    self.assertEqual(get_slices.call_args.args[1].shape, (4,))
+    self.assertEqual(get_slices.call_args.args[1].sharding, replicated_sharding)
+
+    for layer in ('layer_0', 'layer_1'):
+      runner._kv_caches[layer] = jax.device_put(  # pylint: disable=protected-access
+          np.zeros(runner.kv_caches[layer].shape, dtype=np.float32),
+          expected_sharding,
+      )
+
+    with mock.patch.object(
+        model_runner_lib,
+        '_scatter_device_pages',
+        wraps=model_runner_lib._scatter_device_pages,  # pylint: disable=protected-access
+    ) as scatter:
+      runner.load_kv_pages(
+          ('layer_0', 'layer_1'), host_idxs=[1, 2, 3], device_idxs=[3, 4, 5]
+      )
+    self.assertEqual(scatter.call_args.args[1].shape, (4,))
+    self.assertEqual(scatter.call_args.args[1].sharding, replicated_sharding)
+
+    for layer in ('layer_0', 'layer_1'):
+      self.assertEqual(runner.kv_caches[layer].sharding, expected_sharding)
+      np.testing.assert_array_equal(
+          runner.kv_caches[layer][3:6], expected_vals[layer]
+      )
+
+    # reallocate_kv_caches is a no-op while device buffers are live.
+    before_arrays = dict(runner.kv_caches)
+    runner.reallocate_kv_caches()
+    for layer in ('layer_0', 'layer_1'):
+      self.assertIs(runner.kv_caches[layer], before_arrays[layer])
+
+    runner.delete_kv_caches()
+    for layer in ('layer_0', 'layer_1'):
+      self.assertTrue(runner.kv_caches[layer].is_deleted())
+
+    runner.reallocate_kv_caches()
+    for layer in ('layer_0', 'layer_1'):
+      self.assertFalse(runner.kv_caches[layer].is_deleted())
+      self.assertEqual(runner.kv_caches[layer].sharding, expected_sharding)
+      np.testing.assert_array_equal(
+          runner.kv_caches[layer],
+          np.zeros_like(runner.kv_caches[layer]),
+      )
+
+    # Host buffers survive device reallocation and can be reloaded.
+    runner.load_kv_pages(('layer_0',), host_idxs=[1], device_idxs=[0])
+    np.testing.assert_array_equal(
+        runner.kv_caches['layer_0'][0], expected_vals['layer_0'][0]
+    )
+
+  def test_kv_cache_transfer_validations(self):
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ('tp',))
+    geometries = {
+        'layer_0': datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=8, window_size=None
+        ),
+    }
+    page_bytes = 4 * 4 * 8 * 4
+    no_host_runner = _runner(
+        _transformer(),
+        mesh=mesh,
+        cache_config=configs.CacheConfig(
+            max_device_size_gib=(4 * page_bytes) / (1 << 30),
+            max_host_size_gib=0.0,
+            page_size=4,
+            dtype=jnp.float32,
+        ),
+        cache_geometries=geometries,
+    )
+    # Empty index lists are a no-op even without host buffers.
+    no_host_runner.load_kv_pages(('layer_0',), host_idxs=[], device_idxs=[])
+    no_host_runner.offload_kv_pages(('layer_0',), device_idxs=[], host_idxs=[])
+
+    with self.assertRaisesRegex(ValueError, 'Mismatched index lengths'):
+      no_host_runner.load_kv_pages(('layer_0',), host_idxs=[0], device_idxs=[])
+    with self.assertRaisesRegex(ValueError, 'Mismatched index lengths'):
+      no_host_runner.offload_kv_pages(
+          ('layer_0',), device_idxs=[0], host_idxs=[]
+      )
+    with self.assertRaisesRegex(ValueError, 'Host KV cache not allocated'):
+      no_host_runner.load_kv_pages(('layer_0',), host_idxs=[0], device_idxs=[0])
+    with self.assertRaisesRegex(ValueError, 'Host KV cache not allocated'):
+      no_host_runner.offload_kv_pages(
+          ('layer_0',), device_idxs=[0], host_idxs=[0]
+      )
+
+  def test_init_kv_caches_rejects_host_offload_with_dp_or_multihost(self):
+    geometries = {
+        'layer_0': datatypes.CacheGeometry(
+            num_kv_heads=2, head_dim=8, window_size=None
+        ),
+    }
+    page_bytes = 4 * 4 * 8 * 4
+    host_cfg = configs.CacheConfig(
+        max_device_size_gib=(4 * page_bytes) / (1 << 30),
+        max_host_size_gib=(4 * page_bytes) / (1 << 30),
+        page_size=4,
+        dtype=jnp.float32,
+    )
+    dp_mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:2]).reshape(2, 1), ('dp', 'tp')
+    )
+    with self.assertRaisesRegex(ValueError, 'Host KV cache offloading'):
+      _runner(
+          _transformer(),
+          mesh=dp_mesh,
+          cache_config=host_cfg,
+          cache_geometries=geometries,
+      )
+    single_mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ('tp',))
+    with mock.patch.object(jax, 'process_count', return_value=2):
+      with self.assertRaisesRegex(ValueError, 'Host KV cache offloading'):
+        _runner(
+            _transformer(),
+            mesh=single_mesh,
+            cache_config=host_cfg,
+            cache_geometries=geometries,
+        )
 
 
 if __name__ == '__main__':
