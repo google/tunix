@@ -180,7 +180,7 @@ Code | Meaning
 `1`  | A trajectory passed to `show` does not exist.
 `2`  | Invalid flags or conditions.
 
-Errors go to stderr.
+Errors and warnings go to stderr.
 
 ## Using the statistics in Python
 

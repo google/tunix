@@ -118,8 +118,8 @@ class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
       strict: If False, retains the longest contiguous valid prefix [1..k] for
         any trajectory with a corrupt step, step-ID gap, or step-count mismatch
         instead of raising ValidationError, and resets completion fields
-        (`status = None`, `total_reward = None`) on the returned Trajectory
-        while preserving lineage metadata.
+        (`status = None`, `total_reward = None`) and sets `is_incomplete` on the
+        returned Trajectory while preserving lineage metadata.
 
     Returns:
       A dictionary mapping trajectory IDs to full Trajectory objects for the
