@@ -361,6 +361,20 @@ class OtelDashboardTest(absltest.TestCase):
             "REDUCE_SUM",
             None,
         ),
+        (
+            "tunix.worker.vllm.flops_per_chip.total",
+            "LINE",
+            "ALIGN_RATE",
+            "REDUCE_MEAN",
+            None,
+        ),
+        (
+            "tunix.worker.vllm.memory_bytes_per_chip.total",
+            "STACKED_AREA",
+            "ALIGN_RATE",
+            "REDUCE_MEAN",
+            ["metric.label.direction"],
+        ),
     ):
       with self.subTest(title=title):
         widget = by_title[title]
