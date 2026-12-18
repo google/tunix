@@ -102,6 +102,14 @@ OrchestratorPhase = Literal[
     "weight_sync",
 ]
 OrchestratorQueue = Literal["raw_partial", "raw_ready", "scored"]
+TokenFate = Literal[
+    "effective",
+    "zero_advantage",
+    "loss_masked",
+    "invalid",
+    "filtered",
+]
+RolloutDurationSegment = Literal["group_e2e", "group_straggler"]
 TrajStoreBackend = Literal["file", "sql"]
 TrajStoreCallerOp = Literal["enqueue", "flush", "read", "close"]
 TrajStoreLostReason = Literal["queue_full", "write_error", "close_timeout"]
@@ -129,6 +137,10 @@ WEIGHT_SYNC_BREAKDOWN_STAGES: tuple[WeightSyncBreakdownStage, ...] = get_args(
 ORCHESTRATOR_MODES: tuple[OrchestratorMode, ...] = get_args(OrchestratorMode)
 ORCHESTRATOR_PHASES: tuple[OrchestratorPhase, ...] = get_args(OrchestratorPhase)
 ORCHESTRATOR_QUEUES: tuple[OrchestratorQueue, ...] = get_args(OrchestratorQueue)
+TOKEN_FATES: tuple[TokenFate, ...] = get_args(TokenFate)
+ROLLOUT_DURATION_SEGMENTS: tuple[RolloutDurationSegment, ...] = get_args(
+    RolloutDurationSegment
+)
 TRAJ_STORE_BACKENDS: tuple[TrajStoreBackend, ...] = get_args(TrajStoreBackend)
 TRAJ_STORE_CALLER_OPS: tuple[TrajStoreCallerOp, ...] = get_args(
     TrajStoreCallerOp
@@ -801,6 +813,43 @@ ORCHESTRATOR_STEP_DURATION_SPEC = register(
         ),
     )
 )
+ORCHESTRATOR_TOKEN_FATE_SPEC = register(
+    InstrumentSpec(
+        name="tunix.goodput.tokens.total",
+        kind="counter",
+        role="orchestrator",
+        unit="{token}",
+        description=(
+            "Sampled completion tokens by goodput ledger fate (effective,"
+            " zero_advantage, loss_masked, invalid, filtered; stale"
+            " version_window drops count under filtered, invalid counts"
+            " trajectories with invalid status such as FAILED, TIMEOUT,"
+            " ENV_TIMEOUT, or CANCELLED, and valid-status trajectories with"
+            " zeroed masks such as overlong_filter=True count under"
+            " loss_masked)."
+        ),
+        y_label="tokens/s",
+        group_by=("fate",),
+        plot_type="STACKED_AREA",
+    )
+)
+ORCHESTRATOR_TRAJECTORY_FATE_SPEC = register(
+    InstrumentSpec(
+        name="tunix.goodput.trajectories.total",
+        kind="counter",
+        role="orchestrator",
+        unit="{trajectory}",
+        description=(
+            "Completed or dropped trajectories by primary goodput fate"
+            " (priority: filtered > invalid > loss_masked > zero_advantage >"
+            " effective; loss_masked means zero trainable completion tokens and"
+            " zero_advantage means zero effective tokens)."
+        ),
+        y_label="trajectories/s",
+        group_by=("fate",),
+        plot_type="STACKED_AREA",
+    )
+)
 ORCHESTRATOR_QUEUE_GROUPS_SPEC = register(
     InstrumentSpec(
         name="tunix.orchestrator.queue.groups",
@@ -815,6 +864,25 @@ ORCHESTRATOR_QUEUE_GROUPS_SPEC = register(
         group_by=("queue",),
         plot_type="STACKED_AREA",
         aggregations=(("ALIGN_MEAN", "REDUCE_MEAN"),),
+    )
+)
+ORCHESTRATOR_ROLLOUT_DURATION_SPEC = register(
+    InstrumentSpec(
+        name="tunix.orchestrator.rollout.duration",
+        kind="histogram",
+        role="orchestrator",
+        unit="s",
+        description=(
+            "Completed prompt-group rollout turnaround (`group_e2e`) and"
+            " within-group completion spread (`group_straggler`) across both"
+            " scored and filtered groups."
+        ),
+        y_label="seconds",
+        group_by=("segment",),
+        aggregations=(
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_50"),
+            ("ALIGN_DELTA", "REDUCE_PERCENTILE_99"),
+        ),
     )
 )
 ORCHESTRATOR_STEP_SPEC = register(

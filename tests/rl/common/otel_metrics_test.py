@@ -661,6 +661,7 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
     self.assertTrue(emitter.enabled)
     emitter.record_phase_time("packing", 0.1)
     emitter.record_step_duration(12.5)
+    emitter.record_rollout_duration("group_e2e", 1.5)
 
     orchestrator_specs = otel_registry.specs_by_role()["orchestrator"]
     kinds, _ = otel_testing.collect_metric_kinds_and_points(self.reader)
@@ -678,6 +679,40 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
             for spec in orchestrator_specs
         },
     )
+
+  def _make_emitter(self) -> otel_metrics.OrchestratorOtelMetrics:
+    emitter = otel_metrics.OrchestratorOtelMetrics(
+        mode="train",
+        step_fn=lambda: 0,
+        queue_depths_fn=_queue_depths,
+        meter_provider=self.provider,
+    )
+    self.addCleanup(emitter.close)
+    return emitter
+
+  def test_startup_initializes_zero_baselines_for_goodput_fates(self):
+    emitter = self._make_emitter()
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    expected = [
+        (
+            {otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train", "fate": fate},
+            0.0,
+        )
+        for fate in otel_registry.TOKEN_FATES
+    ]
+    for spec in (
+        otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC,
+        otel_registry.ORCHESTRATOR_TRAJECTORY_FATE_SPEC,
+    ):
+      self.assertCountEqual(points[spec.name], expected)
+    # Zero counts are valid no-ops that must neither raise nor add series.
+    emitter.record_goodput({"effective": 0}, {"effective": 0})
+    _, after_zero = otel_testing.collect_metric_kinds_and_points(self.reader)
+    for spec in (
+        otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC,
+        otel_registry.ORCHESTRATOR_TRAJECTORY_FATE_SPEC,
+    ):
+      self.assertCountEqual(after_zero[spec.name], expected)
 
   def test_observable_instruments_report_live_state_until_closed(self):
     step_box = [0]
@@ -794,7 +829,7 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
         {"train": 2.0, "eval": 5.0},
     )
 
-  def test_streaming_phase_times_and_step_duration(self):
+  def test_streaming_counters_and_histograms(self):
     emitter = otel_metrics.OrchestratorOtelMetrics(
         mode="train",
         step_fn=lambda: 0,
@@ -803,6 +838,11 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
     )
     self.addCleanup(emitter.close)
 
+    emitter.record_rollout_duration("group_e2e", 8.5)
+    emitter.record_rollout_duration("group_e2e", -0.1)  # Clamped to 0.0.
+    emitter.record_rollout_duration("group_straggler", 3.5)
+    emitter.record_rollout_duration("group_e2e", float("nan"))  # Ignored.
+    emitter.record_rollout_duration("group_e2e", float("inf"))  # Ignored.
     emitter.record_phase_time("packing", 0.05)
     emitter.record_phase_time("packing", 0.15)
     emitter.record_phase_time("critique", 0.4)
@@ -816,12 +856,52 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
     emitter.record_phase_time("checkpoint", float("nan"))
     emitter.record_step_duration(18.25)
     emitter.record_step_duration(float("nan"))  # Ignored.
+    emitter.record_goodput(
+        {
+            "filtered": 5,
+            "effective": 2,
+            "zero_advantage": 7,
+            "loss_masked": 1,
+            "invalid": 5,
+        },
+        {
+            "filtered": 1,
+            "effective": 2,
+            "zero_advantage": 3,
+            "loss_masked": 1,
+            "invalid": 1,
+        },
+    )
 
     hists = otel_testing.collect_metrics(self.reader)
+    self.assertCountEqual(
+        hists[otel_registry.ORCHESTRATOR_ROLLOUT_DURATION_SPEC.name],
+        [
+            (
+                8.5,
+                2,
+                {
+                    otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train",
+                    "segment": "group_e2e",
+                },
+            ),
+            (
+                3.5,
+                1,
+                {
+                    otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train",
+                    "segment": "group_straggler",
+                },
+            ),
+        ],
+    )
+    with self.assertRaisesRegex(ValueError, "Unknown rollout duration segment"):
+      emitter.record_rollout_duration(cast(Any, "bogus_segment"), 1.0)
     self.assertEqual(
         hists[otel_registry.ORCHESTRATOR_STEP_DURATION_SPEC.name],
         [(18.25, 1, {otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train"})],
     )
+
     _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
     phase_times = otel_testing.points_by_attr(
         points, otel_registry.ORCHESTRATOR_PHASE_TIME_SPEC, "phase"
@@ -830,6 +910,44 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
     self.assertAlmostEqual(phase_times["critique"], 0.4)
     self.assertAlmostEqual(phase_times["policy_training"], 1.2)
     self.assertNotIn("checkpoint", phase_times)
+    self.assertCountEqual(
+        points[otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC.name],
+        [
+            (
+                {
+                    otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train",
+                    "fate": fate,
+                },
+                value,
+            )
+            for fate, value in (
+                ("filtered", 5.0),
+                ("effective", 2.0),
+                ("zero_advantage", 7.0),
+                ("loss_masked", 1.0),
+                ("invalid", 5.0),
+            )
+        ],
+    )
+    self.assertCountEqual(
+        points[otel_registry.ORCHESTRATOR_TRAJECTORY_FATE_SPEC.name],
+        [
+            (
+                {
+                    otel_metrics.ORCHESTRATOR_MODE_ATTRIBUTE: "train",
+                    "fate": fate,
+                },
+                value,
+            )
+            for fate, value in (
+                ("filtered", 1.0),
+                ("effective", 2.0),
+                ("zero_advantage", 3.0),
+                ("loss_masked", 1.0),
+                ("invalid", 1.0),
+            )
+        ],
+    )
 
   def test_enabled_tracks_noop_proxy_and_sdk_meter_providers(self):
     noop_emitter = otel_metrics.OrchestratorOtelMetrics(
@@ -911,9 +1029,112 @@ class OrchestratorOtelMetricsTest(absltest.TestCase):
       self.assertFalse(noop.enabled)
       noop.record_phase_time("packing", 0.1)
       noop.record_step_duration(1.0)
+      noop.record_rollout_duration("group_e2e", 1.0)
+      noop.record_goodput({"effective": 1}, {"effective": 1})
       noop.close()
       with self.assertRaisesRegex(ValueError, "Unknown orchestrator phase"):
         noop.record_phase_time(cast(Any, "bogus_phase"), 0.1)
+      with self.assertRaisesRegex(ValueError, "Unknown token fate"):
+        noop.record_goodput({cast(Any, "bogus"): 1}, {})
+      with self.assertRaisesRegex(ValueError, "must be >= 0"):
+        noop.record_goodput({"effective": -2}, {})
+      with self.assertRaisesRegex(ValueError, "Unknown trajectory fate"):
+        noop.record_goodput({"effective": 1}, {cast(Any, "bogus"): 1})
+      with self.assertRaisesRegex(
+          ValueError, "Unknown rollout duration segment"
+      ):
+        noop.record_rollout_duration(cast(Any, "bogus_segment"), 1.0)
+
+  def test_record_goodput_commits_no_partial_metrics_on_invalid_entry(self):
+    emitter = self._make_emitter()
+    bad_cases: list[
+        tuple[dict[Any, Any], dict[Any, Any], type[Exception], str]
+    ] = [
+        ({"effective": 5, "bogus": 1}, {}, ValueError, "Unknown token fate"),
+        ({"effective": 5, "invalid": -1}, {}, ValueError, "must be >= 0"),
+        (
+            {"effective": 5},
+            {"effective": 1, "bogus": 1},
+            ValueError,
+            "Unknown trajectory fate",
+        ),
+        (
+            {"effective": 5},
+            {"effective": 1, "invalid": -1},
+            ValueError,
+            "must be >= 0",
+        ),
+    ]
+    for bad in (True, float("inf"), float("nan"), 1.5):
+      bad_cases.append((
+          {"effective": 5, "invalid": bad},
+          {"effective": 1},
+          TypeError,
+          "must be a non-negative int",
+      ))
+      bad_cases.append((
+          {"effective": 5},
+          {"effective": 1, "invalid": bad},
+          TypeError,
+          "must be a non-negative int",
+      ))
+    for bad_tokens, bad_trajs, exc_type, pattern in bad_cases:
+      with self.assertRaisesRegex(exc_type, pattern):
+        emitter.record_goodput(cast(Any, bad_tokens), cast(Any, bad_trajs))
+
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    zeros = {fate: 0.0 for fate in otel_registry.TOKEN_FATES}
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            points, otel_registry.ORCHESTRATOR_TOKEN_FATE_SPEC, "fate"
+        ),
+        zeros,
+    )
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            points, otel_registry.ORCHESTRATOR_TRAJECTORY_FATE_SPEC, "fate"
+        ),
+        zeros,
+    )
+
+  def test_record_goodput_swallows_counter_errors(self):
+    emitter = self._make_emitter()
+    with (
+        mock.patch.object(
+            emitter._token_fate_counter,
+            "add",
+            autospec=True,
+            side_effect=RuntimeError("exporter down"),
+        ),
+        self.assertLogs(level="WARNING") as logs,
+    ):
+      emitter.record_goodput({"effective": 3}, {"effective": 1})
+    self.assertTrue(
+        any("Failed to record token fate" in msg for msg in logs.output)
+    )
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        otel_testing.points_by_attr(
+            points, otel_registry.ORCHESTRATOR_TRAJECTORY_FATE_SPEC, "fate"
+        )["effective"],
+        1.0,
+    )
+    with (
+        mock.patch.object(
+            emitter._trajectory_fate_counter,
+            "add",
+            autospec=True,
+            side_effect=RuntimeError("exporter down"),
+        ),
+        self.assertLogs(level="WARNING") as traj_logs,
+    ):
+      emitter.record_goodput({"effective": 2}, {"effective": 1})
+    self.assertTrue(
+        any(
+            "Failed to record trajectory fate" in msg
+            for msg in traj_logs.output
+        )
+    )
 
 
 class TrajectoryStoreOtelMetricsTest(absltest.TestCase):
