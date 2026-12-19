@@ -346,6 +346,39 @@ class ShowTest(absltest.TestCase):
     self.assertEqual(data["stats"]["tool_call_names"], ["search"])
     self.assertEqual(data["stats"]["tokens"]["total"], 150)
 
+  def test_json_output_has_null_for_non_finite_floats(self) -> None:
+    # A NaN total reward, a -inf logprob after a finite one, and an infinite
+    # reward on the last step.
+    first_step, agent_step, last_step = _SUCCEEDED_TRAJECTORY.steps
+    trajectory = _SUCCEEDED_TRAJECTORY.model_copy(
+        update={
+            "total_reward": float("nan"),
+            "steps": [
+                first_step,
+                agent_step.model_copy(
+                    update={
+                        "metrics": trajectory_lib.Metrics(
+                            logprobs=[-0.1, float("-inf")]
+                        )
+                    }
+                ),
+                last_step.model_copy(update={"reward": float("inf")}),
+            ],
+        }
+    )
+    mem_store = testing.create_store(trajectories=[trajectory])
+    cmd = show.ShowCommand(trajectory_id=[_trajectory_id(trajectory)])
+
+    exit_code, out = testing.execute_command(cmd, mem_store, output_json=True)
+
+    self.assertEqual(exit_code, 0)
+    data = testing.parse_standard_json(out)
+    steps = data["trajectory"]["steps"]
+    self.assertIsNone(data["trajectory"]["total_reward"])
+    self.assertEqual(steps[1]["metrics"]["logprobs"], [-0.1, None])
+    self.assertIsNone(steps[2]["reward"])
+    self.assertIsNone(data["stats"]["total_reward"])
+
   def test_multiple_trajectories_human_output_separated_by_delimiter(
       self,
   ) -> None:

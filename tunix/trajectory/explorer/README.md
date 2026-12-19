@@ -168,9 +168,11 @@ Command   | JSON output
 `show`    | `trajectory`, `stats` (and `group` with `--show_group`), or a list for several.
 `find`    | `num_matched`, `num_total_trajectories`, and the matching `trajectories` records.
 
-Missing values are `null` in `stats`, `run` and the records. The fields specific
-to Tunix rollouts start with `tunix__` in the records, and are under
-`schema_stats.tunix` in `stats` and `run`.
+Missing values are `null` in `stats`, `run` and the records. `trajectory` leaves
+out the fields that the store does not hold, and has `null` for a number that is
+not finite, such as a `NaN` reward. The fields specific to Tunix rollouts start
+with `tunix__` in the records, and are under `schema_stats.tunix` in `stats` and
+`run`.
 
 ## Exit codes
 

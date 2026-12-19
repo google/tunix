@@ -337,6 +337,31 @@ class SummaryTest(absltest.TestCase):
     self.assertEqual(data["trajectories"][0]["total_reward"], 1 / 3)
     self.assertEqual(data["run"]["mean_reward"], 1 / 3)
 
+  def test_json_output_has_null_for_a_non_finite_reward(self) -> None:
+    # NaN is also how pandas marks a missing value; inf is not.
+    for reward in (float("nan"), float("inf")):
+      with self.subTest(reward=reward):
+        # The last rollout of a prompt group of 3, so that the group
+        # statistics are computed too.
+        mem_store = testing.create_store(
+            trajectories=trajectory_testing.make_prompt_group(
+                [1.0, 0.0, reward]
+            )
+        )
+        exit_code, out = testing.execute_command(
+            self.cmd,
+            mem_store,
+            output_json=True,
+            diagnostics=_TUNIX_DIAGNOSTICS,
+        )
+        self.assertEqual(exit_code, 0)
+        data = testing.parse_standard_json(out)
+        self.assertIsNone(data["trajectories"][2]["total_reward"])
+        self.assertEqual(data["run"]["mean_reward"], 0.5)
+        self.assertIsNotNone(
+            data["run"]["schema_stats"]["tunix"]["prompt_groups"]["regimes"]
+        )
+
   def test_json_output_with_schema_diagnostics(self) -> None:
     mem_store = testing.create_store(
         trajectories=[_SUCCEEDED_TRAJECTORY, _ROLLOUT_TRAJECTORY]

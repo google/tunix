@@ -17,6 +17,7 @@
 from collections.abc import Mapping, Sequence
 import contextlib
 import io
+import json
 from typing import Any
 
 from tunix.trajectory import in_memory_store
@@ -159,3 +160,22 @@ def execute_command(
         reader, output_json=output_json, diagnostics=diagnostics
     )
   return exit_code, buffer.getvalue()
+
+
+def parse_standard_json(text: str) -> Any:
+  """Parses `text` as standard JSON, which has no `NaN` and no `Infinity`.
+
+  Args:
+    text: The JSON document to parse, such as a `--json` output.
+
+  Returns:
+    The parsed value.
+
+  Raises:
+    ValueError: If `text` is not standard JSON.
+  """
+
+  def reject(constant: str) -> None:
+    raise ValueError(f"{constant} is not standard JSON")
+
+  return json.loads(text, parse_constant=reject)

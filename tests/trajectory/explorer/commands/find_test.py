@@ -167,6 +167,21 @@ class FindTest(parameterized.TestCase):
         [("t1", 1.0, "p_1"), ("t2", 0.0, "p_1")],
     )
 
+  # NaN is also how pandas marks a missing value; inf is not.
+  @parameterized.named_parameters(
+      ("nan", float("nan")),
+      ("inf", float("inf")),
+  )
+  def test_json_has_null_for_a_non_finite_reward(self, reward: float) -> None:
+    self.reader = testing.TrackingReader(
+        testing.create_store(trajectories=[_rollout("t1", total_reward=reward)])
+    )
+
+    data = testing.parse_standard_json(self._find(output_json=True))
+
+    self.assertEqual(data["num_matched"], 1)
+    self.assertIsNone(data["trajectories"][0]["total_reward"])
+
   @parameterized.parameters(
       ([],),
       (["prompt_id=p_1"],),

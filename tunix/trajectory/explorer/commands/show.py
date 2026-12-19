@@ -21,6 +21,7 @@ trajectory (see `SchemaDiagnostics.compute_group_summary`).
 from collections.abc import Mapping, Sequence
 import dataclasses
 import json
+import math
 import sys
 
 import simple_parsing
@@ -138,7 +139,11 @@ class ShowCommand(base.BaseCommand):
           _json_payload(trajectory, trajectory_stats, group)
           for trajectory, trajectory_stats, group in entries
       ]
-      print(json.dumps(payloads[0] if len(payloads) == 1 else payloads))
+      print(
+          json.dumps(
+              payloads[0] if len(payloads) == 1 else payloads, allow_nan=False
+          )
+      )
       return 0
     print(
         _TRAJECTORY_DELIMITER.join(
@@ -253,7 +258,7 @@ def _json_payload(
     group_summaries: The summaries of its group, or None without `--show_group`.
   """
   payload: dict[str, object] = {
-      "trajectory": trajectory.to_json_dict(),
+      "trajectory": _finite(trajectory.to_json_dict()),
       "stats": trajectory_stats.to_json_dict(),
   }
   if group_summaries is not None:
@@ -262,6 +267,26 @@ def _json_payload(
         for namespace, group_summary in group_summaries.items()
     }
   return payload
+
+
+def _finite(
+    value: schema_diagnostics.JsonValue,
+) -> schema_diagnostics.JsonValue:
+  """Returns `value` with None in place of each non-finite float (NaN, inf).
+
+  JSON has no such numbers: `json.dumps` would write them as `NaN` and
+  `Infinity`, which standard parsers reject.
+
+  Args:
+    value: A JSON value, such as `Trajectory.to_json_dict()` returns.
+  """
+  if isinstance(value, float):
+    return value if math.isfinite(value) else None
+  if isinstance(value, list):
+    return [_finite(item) for item in value]
+  if isinstance(value, dict):
+    return {key: _finite(item) for key, item in value.items()}
+  return value
 
 
 def _render_trajectory(

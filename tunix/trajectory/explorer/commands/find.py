@@ -125,9 +125,12 @@ def _print_json(
 ) -> None:
   """Prints the matching records and their counts as one JSON object."""
   print(
-      json.dumps({
-          "num_matched": len(records),
-          "num_total_trajectories": num_total_trajectories,
-          "trajectories": list(records),
-      })
+      json.dumps(
+          {
+              "num_matched": len(records),
+              "num_total_trajectories": num_total_trajectories,
+              "trajectories": list(records),
+          },
+          allow_nan=False,
+      )
   )
