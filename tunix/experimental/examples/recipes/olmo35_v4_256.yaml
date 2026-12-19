@@ -59,7 +59,7 @@ vllm_config:
   engine_kwargs:
     enable_expert_parallel: true
     kv_cache_dtype: "bfloat16"
-    block_size: 16
+    block_size: 128
     enable_chunked_prefill: false
     language_model_only: true
     additional_config:
