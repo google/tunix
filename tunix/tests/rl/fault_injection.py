@@ -144,12 +144,18 @@ class FaultInjector:
     return rule
 
   def match(
-      self, worker_id: str, request: remote_execution.ExecutionRequest
+      self,
+      worker_id: str,
+      request: remote_execution.ExecutionRequest,
+      *,
+      allow_wildcard_method: bool = True,
   ) -> FaultAction | None:
     target_method = request.method_name or "__call__"
     with self._lock:
       for rule in self._rules:
         if rule.worker_id != ANY and rule.worker_id != worker_id:
+          continue
+        if not allow_wildcard_method and rule.method_name == ANY:
           continue
         if (
             rule.method_name != ANY
@@ -254,6 +260,29 @@ class FaultInjectingServer(remote_execution.GrpcRemoteExecutionServer):
         yield chunk
     finally:
       _CURRENT_GRPC_CONTEXT.reset(token)
+
+  async def _handle_poll_responses(
+      self, request_bytes: bytes, context: Any
+  ) -> AsyncIterator[bytes]:
+    if self._injector is not None:
+      req = remote_execution.ExecutionRequest(method_name="poll_responses")
+      action = self._injector.match(
+          self._worker_id, req, allow_wildcard_method=False
+      )
+      if isinstance(action, Raise):
+        if context is not None:
+          await context.abort(grpc.StatusCode.UNAVAILABLE, str(action.exc))
+        raise action.exc
+      if isinstance(action, Block):
+        if action.after_super:
+          raise ValueError(
+              "Block(after_super=True) is not supported for poll_responses."
+          )
+        await action.gate.wait_async(shield=action.shield)
+      elif action is not None:
+        raise TypeError(f"Unsupported poll_responses fault action: {action!r}")
+    async for chunk in super()._handle_poll_responses(request_bytes, context):
+      yield chunk
 
   async def execute_request(
       self, request: remote_execution.ExecutionRequest
@@ -364,25 +393,64 @@ class RunningWorkerServer:
       raise self._startup_error
     return self._bound_port
 
-  def stop(self, grace: float = 0.0) -> None:
-    """Idempotently stops the server and terminates its thread."""
+  def stop(
+      self,
+      grace: float = 0.0,
+      *,
+      on_after_stop_serving: Callable[[], None] | None = None,
+  ) -> None:
+    """Idempotently stops the server and terminates its thread.
+
+    Args:
+      grace: Graceful RPC drain duration in seconds.
+      on_after_stop_serving: Optional callback invoked on the server loop
+        immediately after `stop_serving(grace=grace)` completes (even if
+        `stop_serving` raises). Supplying this switches `stop()` from
+        best-effort suppression to re-raising any `stop_serving` or callback
+        error (chaining `from` callback error if both fail). Skipped when the
+        server loop is not running.
+    """
     thread = self._thread
     if thread is None:
       return
     loop = self._loop
-    if loop is not None and loop.is_running():
-      try:
-        fut = asyncio.run_coroutine_threadsafe(
-            self.server.stop_serving(grace=grace), loop
-        )
-        fut.result(timeout=5.0)
-      except Exception:  # pylint: disable=broad-exception-caught
-        pass
-      loop.call_soon_threadsafe(loop.stop)
-    if thread.is_alive():
-      thread.join(timeout=10.0)
-    self._thread = None
-    self._loop = None
+    stop_error: BaseException | None = None
+    callback_error: list[BaseException] = []
+    try:
+      if loop is not None and loop.is_running():
+
+        async def _stop_sequence() -> None:
+          try:
+            await self.server.stop_serving(grace=grace)
+          finally:
+            if on_after_stop_serving is not None:
+              try:
+                on_after_stop_serving()
+              except BaseException as exc:  # pylint: disable=broad-exception-caught
+                callback_error.append(exc)
+
+        try:
+          fut = asyncio.run_coroutine_threadsafe(_stop_sequence(), loop)
+          fut.result(timeout=max(15.0, grace + 10.0))
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          stop_error = exc
+        finally:
+          try:
+            loop.call_soon_threadsafe(loop.stop)
+          except RuntimeError:
+            pass
+    finally:
+      if thread.is_alive():
+        thread.join(timeout=10.0)
+      if not thread.is_alive():
+        self._thread = None
+        self._loop = None
+    if stop_error is not None and on_after_stop_serving is not None:
+      if callback_error:
+        raise stop_error from callback_error[0]
+      raise stop_error
+    if callback_error:
+      raise callback_error[0]
 
   def __enter__(self) -> "RunningWorkerServer":
     self.start()
