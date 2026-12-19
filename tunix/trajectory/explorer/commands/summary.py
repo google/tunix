@@ -57,6 +57,9 @@ class SummaryCommand(base.BaseCommand):
   ) -> int:
     """Summarizes all trajectories with metadata that the reader can see.
 
+    A trajectory that the store holds only in part is summarized up to its last
+    readable step, with a warning on stderr (see `loading.load_trajectories`).
+
     Args:
       reader: The trajectory store reader backend.
       output_json: Whether to format output as machine-readable JSON.
