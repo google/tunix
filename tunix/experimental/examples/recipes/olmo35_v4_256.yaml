@@ -261,8 +261,8 @@ cluster_config:
       jobset_yaml: "jobset.mcjax.ray.yaml"
       tpu_slice: "tpuv4:2x2x2"
   pathways:
-    server_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:latest"
-    proxy_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/proxy_server:latest"
+    server_image: "us-docker.pkg.dev/cloud-tpu-multipod-dev/pathways-dev/niting/sanitized_server@sha256:782aa9a2ed73a5b4d0ed52109eda71f048ddab0d41df311b857a0d09c0873a6a"
+    proxy_image: "us-docker.pkg.dev/cloud-tpu-multipod-dev/pathways-dev/niting/sanitized_proxy_server@sha256:e2e3b9704123edf714056737e48ca881fee359da467a1fa3f6551aba5177daa0"
     gcs_scratch_location: "gs://niting-maxtext-storage/pathways-staging/niting-olmo35-v4"
     proxy_memory:
       request: "8G"
