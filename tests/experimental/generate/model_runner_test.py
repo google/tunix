@@ -1193,6 +1193,59 @@ class SplitRowsTest(absltest.TestCase):
         )
     )
 
+  def test_multi_process_mesh_replicates_all_output_leaves(self):
+    mesh = self._mesh_2x2()
+    replicated_sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec()
+    )
+    for num_scheduler_steps, expected_tokens in (
+        (1, [[5], [8], [2], [3]]),
+        (2, [[5, 6], [8, 9], [2, 3], [3, 4]]),
+    ):
+      with self.subTest(num_scheduler_steps=num_scheduler_steps):
+        with mock.patch.object(
+            jax.sharding.Mesh,
+            'is_multi_process',
+            new_callable=mock.PropertyMock,
+            return_value=True,
+        ):
+          runner = _runner(
+              _NextTokenTransformer(),
+              mesh=mesh,
+              num_scheduler_steps=num_scheduler_steps,
+              return_logits=True,
+          )
+        runner._kv_caches = _positions_cache(4)  # pylint: disable=protected-access
+        output = runner.execute_step(
+            tokens=jnp.array([[4, 7], [1, 2]], dtype=jnp.int32),
+            metadata=paged_attention.PagedAttnMetadata(
+                page_indices={
+                    'layer_0': np.arange(8, dtype=np.int32).reshape(4, 2)
+                },
+                kv_lens=np.array([6, 3, 5, 2], dtype=np.int32),
+                query_lens=np.array([1, 1, 1, 1], dtype=np.int32),
+                distribution=np.array([[2, 2, 2], [2, 2, 2]], dtype=np.int32),
+            ),
+            sampling_params=(_params(temperature=0.0),) * 4,
+        )
+
+        self.assertTrue(
+            output.sampled_tokens.sharding.is_equivalent_to(
+                replicated_sharding, output.sampled_tokens.ndim
+            )
+        )
+        self.assertIsNotNone(output.logits)
+        assert output.logits is not None
+        self.assertTrue(
+            output.logits.sharding.is_equivalent_to(
+                replicated_sharding, output.logits.ndim
+            )
+        )
+        self.assertIsNone(output.logprobs)
+        self.assertIsNone(output.top_token_ids)
+        self.assertIsNone(output.top_logprobs)
+        np.testing.assert_array_equal(output.sampled_tokens, expected_tokens)
+
   def test_multi_group_mixed_rows_pack_and_compact_within_each_group(self):
     mesh = self._mesh_2x2()
     runner = _runner(

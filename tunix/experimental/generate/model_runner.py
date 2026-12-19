@@ -414,7 +414,6 @@ class ModelRunnerOutput:
   top_logprobs: jax.Array | None
 
 
-@functools.partial(jax.jit, static_argnames=['num_steps'])
 def _stack_steps(
     first_step: ModelRunnerOutput,
     decode_steps: ModelRunnerOutput | None,
@@ -518,6 +517,20 @@ class ModelRunner:
         self._decode_loop_fn,
         donate_argnames=['cache'],
         static_argnames=['num_steps'],
+    )
+    stack_steps_kwargs: dict[str, Any] = (
+        {
+            'out_shardings': jax.sharding.NamedSharding(
+                config.mesh, jax.sharding.PartitionSpec()
+            )
+        }
+        if config.mesh.is_multi_process
+        else {}
+    )
+    self._compiled_stack_steps_fn = jax.jit(
+        _stack_steps,
+        static_argnames=['num_steps'],
+        **stack_steps_kwargs,
     )
 
   @property
@@ -1212,4 +1225,6 @@ class ModelRunner:
             )
         )
 
-    return _stack_steps(output, decode_output, num_steps=num_steps)
+    return self._compiled_stack_steps_fn(
+        output, decode_output, num_steps=num_steps
+    )
