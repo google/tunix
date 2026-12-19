@@ -64,6 +64,8 @@ _WORKER_NONZERO_EXIT_GUARD = """\
                     EXIT_CODE=1
                   fi"""
 
+_FAIL_FAST_BACKOFF_LIMIT_PER_INDEX = 3
+
 _ORCHESTRATOR_TEMPLATES = frozenset({
     "jobset.cpu.yaml",
     "jobset.tpu.orchestrator.yaml",
@@ -439,21 +441,38 @@ def render_teardown_on_exit(
 
 
 def render_fail_fast_fields(
-    fail_fast: bool, startup_retries: int
+    fail_fast: bool, startup_retries: int, user_container: str = "main"
 ) -> dict[str, str]:
   """Renders JobSet/Job fail-fast and startup retry fields."""
   if startup_retries < 0:
     raise ValueError(f"--startup_retries must be >= 0, got {startup_retries}")
+  if not user_container:
+    raise ValueError("--worker_container_name must be non-empty.")
   if not fail_fast:
     return {
         "STARTUP_RETRIES": str(startup_retries),
-        "BACKOFF_LIMIT": "2048000",
+        "JOB_BACKOFF_SPEC": "backoffLimit: 2048000",
         "RESTART_POLICY": "OnFailure",
         "WORKER_NONZERO_EXIT_GUARD": "",
     }
+  # Retry pre-start admission rejections (e.g. UnexpectedAdmissionError, which
+  # carries no container exit code) per pod index without recreating the whole
+  # JobSet, while failing the Job immediately on any container exit.
+  job_backoff_spec = (
+      f"backoffLimitPerIndex: {_FAIL_FAST_BACKOFF_LIMIT_PER_INDEX}\n"
+      "maxFailedIndexes: 0\n"
+      "podFailurePolicy:\n"
+      "  rules:\n"
+      "  - action: FailJob\n"
+      "    onExitCodes:\n"
+      f"      containerName: {user_container}\n"
+      "      operator: NotIn\n"
+      "      values:\n"
+      "      - 0"
+  )
   return {
       "STARTUP_RETRIES": str(startup_retries),
-      "BACKOFF_LIMIT": "0",
+      "JOB_BACKOFF_SPEC": job_backoff_spec,
       "RESTART_POLICY": "Never",
       "WORKER_NONZERO_EXIT_GUARD": _WORKER_NONZERO_EXIT_GUARD,
   }
@@ -646,8 +665,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
       action="store_true",
       default=None,
       help=(
-          "Disable in-place pod restarts (backoffLimit=0, restartPolicy=Never)"
-          " and map unexpected zero worker exits to 1 (or set FAIL_FAST=1)."
+          "Disable in-place container restarts (restartPolicy=Never,"
+          " podFailurePolicy FailJob on non-zero exit codes, and"
+          f" backoffLimitPerIndex={_FAIL_FAST_BACKOFF_LIMIT_PER_INDEX} /"
+          " maxFailedIndexes=0 for pre-start pod rejections) and map unexpected"
+          " zero worker exits to 1 (or set FAIL_FAST=1)."
       ),
   )
   parser.add_argument(
@@ -1365,7 +1387,9 @@ def build_substitutions(
           args.namespace,
           jobset_name,
       ),
-      **render_fail_fast_fields(fail_fast, args.startup_retries),
+      **render_fail_fast_fields(
+          fail_fast, args.startup_retries, args.worker_container_name
+      ),
       "SERVER_IMAGE": args.pathways_server_image,
       "PROXY_IMAGE": args.pathways_proxy_server_image,
       "GCS_SCRATCH_LOCATION": args.pathways_gcs_scratch_location,

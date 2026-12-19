@@ -776,10 +776,12 @@ cluster_config:
     # trainer, or rollout must run on; empty sets none. A
     # `leaderworkerset.*.yaml` rollout does not take it.
     tpu_reservation: ""
-    # Fail-fast restarts for the trainer and rollout JobSets: a failed pod fails
-    # its Job instead of restarting in place, and JobSet recreates the whole
-    # JobSet up to `startup_retries` times. Needs `jobset.*.yaml` worker
-    # templates; `leaderworkerset.*.yaml` has no fail-fast mode.
+    # Fail-fast restarts for the trainer and rollout JobSets: any container exit
+    # fails the Job immediately via `podFailurePolicy` (`restartPolicy: Never`)
+    # and JobSet recreates the whole JobSet up to `startup_retries` times, while
+    # pre-start pod rejections (no exit code) retry per index up to
+    # `backoffLimitPerIndex: 3` (`maxFailedIndexes: 0`). Needs `jobset.*.yaml`
+    # worker templates; `leaderworkerset.*.yaml` has no fail-fast mode.
     fail_fast: false
     # JobSet `failurePolicy.maxRestarts` for the trainer and rollout JobSets,
     # counted over each JobSet's lifetime. A recreated trainer can re-register

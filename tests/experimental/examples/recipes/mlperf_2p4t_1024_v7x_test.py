@@ -299,6 +299,22 @@ class Mlperf2p4tRecipeTest(launcher_testing.LauncherTestCase):
     ]["spec"]
     self.assertEqual(roll0_job["completions"], 8)
     self.assertEqual(roll0_job["parallelism"], 8)
+    self.assertNotIn("backoffLimit", roll0_job)
+    self.assertEqual(roll0_job["backoffLimitPerIndex"], 3)
+    self.assertEqual(roll0_job["maxFailedIndexes"], 0)
+    self.assertEqual(
+        roll0_job["podFailurePolicy"],
+        {
+            "rules": [{
+                "action": "FailJob",
+                "onExitCodes": {
+                    "containerName": "main",
+                    "operator": "NotIn",
+                    "values": [0],
+                },
+            }]
+        },
+    )
     roll0_ann = roll0_job["template"]["metadata"]["annotations"]
     self.assertEqual(
         roll0_ann["cloud.google.com/gke-tpu-slice-topology"], "2x4x4"

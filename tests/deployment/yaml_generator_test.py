@@ -821,11 +821,27 @@ class YamlGeneratorTest(parameterized.TestCase):
           2048000,
           "OnFailure",
       ),
-      ("tpu_fail_fast_default", "jobset.tpu.yaml", True, 3, 3, 0, "Never"),
-      ("tpu_fail_fast_custom", "jobset.tpu.yaml", True, 5, 5, 0, "Never"),
+      ("tpu_fail_fast_default", "jobset.tpu.yaml", True, 3, 3, None, "Never"),
+      ("tpu_fail_fast_custom", "jobset.tpu.yaml", True, 5, 5, None, "Never"),
       ("mcjax_default", "jobset.mcjax.yaml", False, 3, 3, 2048000, "OnFailure"),
-      ("mcjax_fail_fast_default", "jobset.mcjax.yaml", True, 3, 3, 0, "Never"),
-      ("mcjax_fail_fast_custom", "jobset.mcjax.yaml", True, 5, 5, 0, "Never"),
+      (
+          "mcjax_fail_fast_default",
+          "jobset.mcjax.yaml",
+          True,
+          3,
+          3,
+          None,
+          "Never",
+      ),
+      (
+          "mcjax_fail_fast_custom",
+          "jobset.mcjax.yaml",
+          True,
+          5,
+          5,
+          None,
+          "Never",
+      ),
       (
           "mcjax_ray_default",
           "jobset.mcjax.ray.yaml",
@@ -841,7 +857,7 @@ class YamlGeneratorTest(parameterized.TestCase):
           True,
           3,
           3,
-          0,
+          None,
           "Never",
       ),
       (
@@ -850,7 +866,7 @@ class YamlGeneratorTest(parameterized.TestCase):
           True,
           5,
           5,
-          0,
+          None,
           "Never",
       ),
   )
@@ -884,10 +900,30 @@ class YamlGeneratorTest(parameterized.TestCase):
             int(doc["spec"]["failurePolicy"]["maxRestarts"]), expected_restarts
         )
         proc_job = doc["spec"]["replicatedJobs"][0]
-        self.assertEqual(
-            int(proc_job["template"]["spec"]["backoffLimit"]), expected_backoff
-        )
-        proc_spec = proc_job["template"]["spec"]["template"]["spec"]
+        job_spec = proc_job["template"]["spec"]
+        if expected_backoff is None:
+          self.assertNotIn("backoffLimit", job_spec)
+          self.assertEqual(job_spec["backoffLimitPerIndex"], 3)
+          self.assertEqual(job_spec["maxFailedIndexes"], 0)
+          self.assertEqual(
+              job_spec["podFailurePolicy"],
+              {
+                  "rules": [{
+                      "action": "FailJob",
+                      "onExitCodes": {
+                          "containerName": "worker",
+                          "operator": "NotIn",
+                          "values": [0],
+                      },
+                  }]
+              },
+          )
+        else:
+          self.assertEqual(int(job_spec["backoffLimit"]), expected_backoff)
+          self.assertNotIn("backoffLimitPerIndex", job_spec)
+          self.assertNotIn("maxFailedIndexes", job_spec)
+          self.assertNotIn("podFailurePolicy", job_spec)
+        proc_spec = job_spec["template"]["spec"]
         self.assertEqual(proc_spec["restartPolicy"], expected_restart_policy)
         if template_name == "jobset.pathways.yaml":
           # pw-node keeps in-place restarts regardless of --fail_fast.
@@ -933,6 +969,21 @@ class YamlGeneratorTest(parameterized.TestCase):
     ]
     with mock.patch.object(sys, "argv", argv):
       with self.assertRaisesRegex(ValueError, "--startup_retries must be >= 0"):
+        yaml_generator.main()
+
+  def test_empty_worker_container_name_raises(self):
+    template_file = _get_template_path("jobset.mcjax.ray.yaml")
+    argv = [
+        "yaml_generator.py",
+        template_file,
+        "--tpu_slice=tpuv5e:4x4",
+        "--fail_fast",
+        "--worker_container_name=",
+    ]
+    with mock.patch.object(sys, "argv", argv):
+      with self.assertRaisesRegex(
+          ValueError, "--worker_container_name must be non-empty"
+      ):
         yaml_generator.main()
 
   def test_gang_id_valid_and_invalid(self):
@@ -2016,7 +2067,22 @@ class YamlGeneratorTest(parameterized.TestCase):
         doc = yaml.safe_load(rendered)
         self.assertEqual(doc["spec"]["failurePolicy"]["maxRestarts"], 5)
         job_spec = doc["spec"]["replicatedJobs"][0]["template"]["spec"]
-        self.assertEqual(job_spec["backoffLimit"], 0)
+        self.assertNotIn("backoffLimit", job_spec)
+        self.assertEqual(job_spec["backoffLimitPerIndex"], 3)
+        self.assertEqual(job_spec["maxFailedIndexes"], 0)
+        self.assertEqual(
+            job_spec["podFailurePolicy"],
+            {
+                "rules": [{
+                    "action": "FailJob",
+                    "onExitCodes": {
+                        "containerName": "main",
+                        "operator": "NotIn",
+                        "values": [0],
+                    },
+                }]
+            },
+        )
         pod_spec = job_spec["template"]["spec"]
         self.assertEqual(pod_spec["restartPolicy"], "Never")
         self.assertTrue(any(v["name"] == "dshm" for v in pod_spec["volumes"]))

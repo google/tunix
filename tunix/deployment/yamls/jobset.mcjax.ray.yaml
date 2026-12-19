@@ -29,7 +29,7 @@ spec:
   - name: proc
     template:
       spec:
-        backoffLimit: ${BACKOFF_LIMIT}
+        ${JOB_BACKOFF_SPEC}
         completionMode: Indexed
         completions: ${COMPLETIONS}
         parallelism: ${PARALLELISM}
