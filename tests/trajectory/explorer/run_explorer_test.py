@@ -448,6 +448,45 @@ class DamagedRunTest(parameterized.TestCase):
         " read only in part: traj_p1_g2\n",
     )
 
+  @parameterized.named_parameters(
+      ("summary", ["summary"]),
+      ("find", ["find"]),
+      ("show", ["show", "--trajectory_id", "traj_p1_g2"]),
+      (
+          "show_group",
+          ["show", "--trajectory_id", "traj_p1_g0", "--show_group"],
+      ),
+  )
+  def test_truncated_metadata_exits_1_with_a_one_line_error(
+      self, args: list[str]
+  ) -> None:
+    self.metadata_path.write_text('{"trajectory_id":"traj_p1_g2","age')
+
+    exit_code, stdout, stderr = self._run_cli(*args)
+
+    self.assertEqual(exit_code, 1)
+    self.assertEmpty(stdout)
+    self.assertRegex(
+        stderr,
+        r"\Atrajectory-explore: error: unreadable TrajectoryMetadata in the"
+        r" store: Invalid JSON: .*\n\Z",
+    )
+
+  def test_the_error_names_the_field_that_cannot_be_read(self) -> None:
+    metadata = json.loads(self.metadata_path.read_text())
+    metadata["agent"]["name"] = 5
+    self.metadata_path.write_text(json.dumps(metadata))
+
+    exit_code, stdout, stderr = self._run_cli("summary")
+
+    self.assertEqual(exit_code, 1)
+    self.assertEmpty(stdout)
+    self.assertEqual(
+        stderr,
+        "trajectory-explore: error: unreadable TrajectoryMetadata in the store:"
+        " agent.name: Input should be a valid string\n",
+    )
+
 
 class MainTest(absltest.TestCase):
 

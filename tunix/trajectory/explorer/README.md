@@ -177,7 +177,7 @@ to Tunix rollouts start with `tunix__` in the records, and are under
 Code | Meaning
 ---- | -------
 `0`  | Success.
-`1`  | A trajectory passed to `show` does not exist.
+`1`  | A trajectory passed to `show` does not exist, or the store holds data that cannot be read.
 `2`  | Invalid flags or conditions.
 
 Errors and warnings go to stderr.
