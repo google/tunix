@@ -15,8 +15,10 @@
 """Tests for GCS JAX compilation cache utilities."""
 
 import asyncio
+import errno
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -562,6 +564,401 @@ class GcsCacheTest(absltest.TestCase):
                 "gs://derived-bucket/jax_cache/v5e/qwen3-0.6b/rollout_2x2_"
             )
         )
+
+  def test_derive_rollout_cache_uri_supports_posix_paths(self) -> None:
+    params = gcs_cache.RolloutCacheKeyParams(
+        model_name="qwen3-1.7b",
+        sampler="vllm",
+        max_prompt_length=512,
+        max_response_length=1024,
+        tpu_slice="tpuv5e:2x4",
+        mesh_tp=2,
+        mesh_fsdp=1,
+        mesh_expert=1,
+    )
+    derived = gcs_cache.derive_rollout_cache_uri(
+        params=params,
+        env={"JAX_CACHE_GCS_DIR": "/mnt/shared/cache/"},
+    )
+    self.assertIsNotNone(derived)
+    self.assertStartsWith(
+        derived or "", "/mnt/shared/cache/v5e/qwen3-1.7b/rollout_2x4_"
+    )
+    explicit = gcs_cache.derive_rollout_cache_uri(
+        params=params,
+        env={"ROLLOUT_JAX_CACHE_GCS_DIR": "/mnt/shared/rollout_cache/"},
+    )
+    self.assertEqual(explicit, "/mnt/shared/rollout_cache")
+    from_bucket = gcs_cache.derive_rollout_cache_uri(
+        bucket="/mnt/shared", params=params, env={}
+    )
+    self.assertIsNotNone(from_bucket)
+    self.assertStartsWith(
+        from_bucket or "",
+        "/mnt/shared/jax_cache/v5e/qwen3-1.7b/rollout_2x4_",
+    )
+
+  def test_posix_cache_upload_and_download_round_trip(self) -> None:
+    root = pathlib.Path(self.create_tempdir().full_path)
+    remote = root / "mounted_cache"
+    local_writer = root / "local_writer"
+    local_reader = root / "local_reader"
+    (local_writer / "nested").mkdir(parents=True)
+    (local_writer / "entry1").write_bytes(b"payload-1")
+    (local_writer / "nested" / "entry2").write_bytes(b"payload-2")
+
+    # Cold start on missing POSIX directory returns True without failing.
+    self.assertTrue(gcs_cache.download_cache(local_reader, str(remote)))
+    self.assertFalse(local_reader.exists())
+
+    # Upload writes atomically, skipping temp files and existing remote files.
+    (local_writer / f"{gcs_cache._POSIX_TMP_PREFIX}local_orphan").write_bytes(
+        b"partial"
+    )
+    self.assertTrue(gcs_cache.upload_cache(local_writer, str(remote)))
+    self.assertEqual((remote / "entry1").read_bytes(), b"payload-1")
+    self.assertEqual((remote / "nested" / "entry2").read_bytes(), b"payload-2")
+    self.assertFalse(
+        (remote / f"{gcs_cache._POSIX_TMP_PREFIX}local_orphan").exists()
+    )
+    (local_writer / "entry1").write_bytes(b"modified-local")
+    self.assertTrue(gcs_cache.upload_cache(local_writer, str(remote)))
+    self.assertEqual((remote / "entry1").read_bytes(), b"payload-1")
+
+    # Download ignores leftover in-progress temp files and copies real files.
+    (remote / f"{gcs_cache._POSIX_TMP_PREFIX}orphan").write_bytes(b"partial")
+    self.assertTrue(gcs_cache.download_cache(local_reader, str(remote)))
+    self.assertEqual((local_reader / "entry1").read_bytes(), b"payload-1")
+    self.assertEqual(
+        (local_reader / "nested" / "entry2").read_bytes(), b"payload-2"
+    )
+    self.assertFalse(
+        (local_reader / f"{gcs_cache._POSIX_TMP_PREFIX}orphan").exists()
+    )
+
+    # Same local and remote directory is a no-op success.
+    self.assertTrue(gcs_cache.download_cache(remote, str(remote)))
+    self.assertTrue(gcs_cache.upload_cache(remote, str(remote)))
+
+  def test_posix_cache_rejects_relative_root_and_invalid_schemes(self) -> None:
+    local_dir = pathlib.Path(self.create_tempdir().full_path) / "local"
+    local_dir.mkdir()
+    (local_dir / "obj").write_text("data")
+    for bad_uri in (
+        "/",
+        "//",
+        "///",
+        " / ",
+        "/.",
+        "//.",
+        "/..",
+        "//..",
+        "/a/..",
+        "//a/..",
+        "/mnt/a://b",
+        "relative/cache/dir",
+        "https://example.com/cache",
+    ):
+      with self.subTest(bad_uri=bad_uri):
+        self.assertFalse(gcs_cache.is_posix_path(bad_uri))
+        if bad_uri.strip().startswith("/"):
+          self.assertIsNone(gcs_cache._normalize_cache_uri(bad_uri))
+        self.assertFalse(gcs_cache.download_cache(local_dir, bad_uri))
+        self.assertFalse(gcs_cache.upload_cache(local_dir, bad_uri))
+
+  def test_normalize_cache_uri_strips_whitespace_around_posix_path(
+      self,
+  ) -> None:
+    self.assertEqual(
+        gcs_cache._normalize_cache_uri("  /mnt/cache/  "), "/mnt/cache"
+    )
+    self.assertEqual(
+        gcs_cache._normalize_cache_uri("  /mnt/cache/  ", suffix="/jax_cache"),
+        "/mnt/cache/jax_cache",
+    )
+
+  def test_posix_cache_same_path_short_circuits_without_touching_files(
+      self,
+  ) -> None:
+    root = pathlib.Path(self.create_tempdir().full_path)
+    cache_dir = root / "cache"
+    cache_dir.mkdir()
+    (cache_dir / "entry1").write_bytes(b"payload")
+
+    with mock.patch.object(
+        gcs_cache, "_copy_posix_file_atomic", autospec=True
+    ) as mock_copy:
+      self.assertTrue(gcs_cache.download_cache(cache_dir, str(cache_dir)))
+      mock_copy.assert_not_called()
+
+    with (
+        mock.patch.object(
+            pathlib.Path,
+            "exists",
+            autospec=True,
+            side_effect=AssertionError("should not stat remote on same path"),
+        ),
+        mock.patch.object(
+            gcs_cache, "_copy_posix_file_atomic", autospec=True
+        ) as mock_copy,
+    ):
+      self.assertTrue(gcs_cache.upload_cache(cache_dir, str(cache_dir)))
+      mock_copy.assert_not_called()
+
+  def test_posix_cache_rejects_nested_paths(self) -> None:
+    root = pathlib.Path(self.create_tempdir().full_path)
+    outer = root / "outer"
+    inner = outer / "v5e" / "model"
+    inner.mkdir(parents=True)
+    (outer / "outer_obj").write_bytes(b"outer")
+    (inner / "inner_obj").write_bytes(b"inner")
+
+    # Remote nested inside local (e.g., derived subdir under local_dir).
+    self.assertFalse(gcs_cache.upload_cache(outer, str(inner)))
+    self.assertFalse(gcs_cache.download_cache(outer, str(inner)))
+    self.assertFalse((inner / "outer_obj").exists())
+    self.assertFalse((outer / "inner_obj").exists())
+
+    # Local nested inside remote.
+    self.assertFalse(gcs_cache.upload_cache(inner, str(outer)))
+    self.assertFalse(gcs_cache.download_cache(inner, str(outer)))
+    self.assertFalse((outer / "inner_obj").exists())
+    self.assertFalse((inner / "outer_obj").exists())
+
+  def test_posix_cache_returns_false_on_unreadable_mount(self) -> None:
+    root = pathlib.Path(self.create_tempdir().full_path)
+    local_dir = root / "local"
+    local_dir.mkdir()
+    (local_dir / "obj").write_text("data")
+    remote_dir = root / "remote"
+    remote_dir.mkdir()
+    (remote_dir / "ok").write_text("data")
+
+    if os.geteuid() != 0:
+      locked_remote = root / "locked_remote"
+      locked_remote.mkdir()
+      (locked_remote / "hidden").write_text("secret")
+      locked_remote.chmod(0o000)
+      try:
+        self.assertFalse(
+            gcs_cache.download_cache(local_dir, str(locked_remote))
+        )
+      finally:
+        locked_remote.chmod(0o700)
+
+      locked_sub = remote_dir / "locked_sub"
+      locked_sub.mkdir()
+      (locked_sub / "hidden").write_text("secret")
+      locked_sub.chmod(0o000)
+      try:
+        self.assertFalse(gcs_cache.download_cache(local_dir, str(remote_dir)))
+      finally:
+        locked_sub.chmod(0o700)
+
+      locked_local_sub = local_dir / "locked_sub"
+      locked_local_sub.mkdir()
+      (locked_local_sub / "hidden").write_text("secret")
+      locked_local_sub.chmod(0o000)
+      try:
+        self.assertFalse(gcs_cache.upload_cache(local_dir, str(remote_dir)))
+      finally:
+        locked_local_sub.chmod(0o700)
+
+    with mock.patch.object(
+        pathlib.Path,
+        "resolve",
+        autospec=True,
+        side_effect=OSError("stale mount"),
+    ):
+      self.assertFalse(gcs_cache.download_cache(local_dir, str(remote_dir)))
+      self.assertFalse(gcs_cache.upload_cache(local_dir, str(remote_dir)))
+
+  def test_copy_posix_file_atomic_handles_long_names_and_cleans_temp_on_error(
+      self,
+  ) -> None:
+    root = pathlib.Path(self.create_tempdir().full_path)
+    src = root / "src.bin"
+    src.write_bytes(b"hello")
+    # 240-char filename would exceed NAME_MAX (255) if prefixed naively.
+    long_dst = root / "dst" / ("a" * 240)
+    gcs_cache._copy_posix_file_atomic(src, long_dst)
+    self.assertEqual(long_dst.read_bytes(), b"hello")
+    leftovers = [
+        p
+        for p in long_dst.parent.iterdir()
+        if p.name.startswith(gcs_cache._POSIX_TMP_PREFIX)
+    ]
+    self.assertEmpty(leftovers)
+
+    err_dst = root / "dst" / "fail.bin"
+    with mock.patch.object(os, "replace", side_effect=OSError("disk full")):
+      with self.assertRaises(OSError):
+        gcs_cache._copy_posix_file_atomic(src, err_dst)
+    self.assertFalse(err_dst.exists())
+    leftovers = [
+        p
+        for p in err_dst.parent.iterdir()
+        if p.name.startswith(gcs_cache._POSIX_TMP_PREFIX)
+    ]
+    self.assertEmpty(leftovers)
+
+  def test_download_posix_cache_cleans_temp_on_copy_error(self) -> None:
+    root = pathlib.Path(self.create_tempdir().full_path)
+    remote_dir = root / "remote"
+    remote_dir.mkdir()
+    (remote_dir / "entry1").write_bytes(b"full-payload")
+    local_dir = root / "local"
+
+    def _interrupted_copy(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        follow_symlinks: bool = True,
+    ) -> str:
+      del src, follow_symlinks
+      pathlib.Path(dst).write_bytes(b"partial")
+      raise OSError(errno.EIO, "interrupted copy")
+
+    with mock.patch.object(
+        shutil, "copy2", autospec=True, side_effect=_interrupted_copy
+    ):
+      self.assertFalse(gcs_cache.download_cache(local_dir, str(remote_dir)))
+    self.assertFalse((local_dir / "entry1").exists())
+    leftovers = [
+        p
+        for p in local_dir.iterdir()
+        if p.name.startswith(gcs_cache._POSIX_TMP_PREFIX)
+    ]
+    self.assertEmpty(leftovers)
+
+  def test_upload_posix_cache_returns_false_when_exists_raises_os_error(
+      self,
+  ) -> None:
+    root = pathlib.Path(self.create_tempdir().full_path)
+    local_dir = root / "local"
+    local_dir.mkdir()
+    (local_dir / "obj").write_text("data")
+    remote_dir = root / "remote"
+    remote_dir.mkdir()
+    for err in (
+        PermissionError("permission denied"),
+        OSError(errno.EIO, "input/output error"),
+    ):
+      with self.subTest(err=type(err).__name__):
+        with mock.patch.object(
+            pathlib.Path, "exists", autospec=True, side_effect=err
+        ):
+          self.assertFalse(gcs_cache.upload_cache(local_dir, str(remote_dir)))
+        self.assertFalse((remote_dir / "obj").exists())
+
+  def test_upload_posix_cache_cleans_temp_on_copy_error(self) -> None:
+    root = pathlib.Path(self.create_tempdir().full_path)
+    local_dir = root / "local"
+    local_dir.mkdir()
+    (local_dir / "entry1").write_bytes(b"full-payload")
+    remote_dir = root / "remote"
+
+    def _interrupted_copy(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        follow_symlinks: bool = True,
+    ) -> str:
+      del src, follow_symlinks
+      pathlib.Path(dst).write_bytes(b"partial")
+      raise OSError(errno.EIO, "interrupted copy")
+
+    with mock.patch.object(
+        shutil, "copy2", autospec=True, side_effect=_interrupted_copy
+    ):
+      self.assertFalse(gcs_cache.upload_cache(local_dir, str(remote_dir)))
+    self.assertFalse((remote_dir / "entry1").exists())
+    leftovers = [
+        p
+        for p in remote_dir.iterdir()
+        if p.name.startswith(gcs_cache._POSIX_TMP_PREFIX)
+    ]
+    self.assertEmpty(leftovers)
+
+  def test_posix_cache_bounds_hung_operations_with_timeout(self) -> None:
+    root = pathlib.Path(self.create_tempdir().full_path)
+    remote_dir = root / "remote"
+    remote_dir.mkdir()
+    (remote_dir / "entry1").write_bytes(b"payload")
+    local_dir = root / "local"
+    local_dir.mkdir()
+    (local_dir / "entry2").write_bytes(b"payload")
+
+    release = threading.Event()
+    active = 0
+    active_cv = threading.Condition()
+
+    def _hung_copy(
+        src: str | os.PathLike[str],
+        dst: str | os.PathLike[str],
+        *,
+        follow_symlinks: bool = True,
+    ) -> str:
+      del src, dst, follow_symlinks
+      nonlocal active
+      with active_cv:
+        active += 1
+      try:
+        release.wait(timeout=5.0)
+        raise OSError(errno.ETIMEDOUT, "aborted after timeout")
+      finally:
+        with active_cv:
+          active -= 1
+          active_cv.notify_all()
+
+    with mock.patch.object(
+        shutil, "copy2", autospec=True, side_effect=_hung_copy
+    ):
+      try:
+        start = time.monotonic()
+        self.assertFalse(
+            gcs_cache.download_cache(
+                local_dir, str(remote_dir), max_workers=2, timeout_s=0.1
+            )
+        )
+        self.assertLess(time.monotonic() - start, 2.0)
+
+        start = time.monotonic()
+        self.assertFalse(
+            gcs_cache.upload_cache(
+                local_dir, str(remote_dir), max_workers=2, timeout_s=0.1
+            )
+        )
+        self.assertLess(time.monotonic() - start, 2.0)
+      finally:
+        release.set()
+        with active_cv:
+          active_cv.wait_for(lambda: active == 0, timeout=5.0)
+
+  def test_upload_posix_cache_cleans_stale_temp_files_only(self) -> None:
+    root = pathlib.Path(self.create_tempdir().full_path)
+    local_dir = root / "local"
+    local_dir.mkdir()
+    (local_dir / "entry1").write_bytes(b"payload")
+    remote_dir = root / "remote"
+    (remote_dir / "nested").mkdir(parents=True)
+
+    stale_root = remote_dir / f"{gcs_cache._POSIX_TMP_PREFIX}stale_root"
+    stale_nested = (
+        remote_dir / "nested" / f"{gcs_cache._POSIX_TMP_PREFIX}stale_nested"
+    )
+    fresh_tmp = remote_dir / f"{gcs_cache._POSIX_TMP_PREFIX}fresh"
+    for p in (stale_root, stale_nested, fresh_tmp):
+      p.write_bytes(b"partial")
+    old_ts = time.time() - (gcs_cache._STALE_POSIX_TMP_AGE_S + 60.0)
+    os.utime(stale_root, (old_ts, old_ts))
+    os.utime(stale_nested, (old_ts, old_ts))
+
+    self.assertTrue(gcs_cache.upload_cache(local_dir, str(remote_dir)))
+    self.assertEqual((remote_dir / "entry1").read_bytes(), b"payload")
+    self.assertFalse(stale_root.exists())
+    self.assertFalse(stale_nested.exists())
+    self.assertTrue(fresh_tmp.exists())
 
 
 if __name__ == "__main__":
