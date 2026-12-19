@@ -23,11 +23,10 @@ AbstractRLEngine.
 import asyncio
 import bisect
 import collections
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import concurrent.futures
 import copy
 import dataclasses
-import functools
 import inspect
 import itertools
 import math
@@ -120,30 +119,43 @@ def configure_trainer_handle(
     role: datatypes.Role = datatypes.Role.ACTOR,
 ) -> None:
   """Configures one trainer handle via `configure` using `setup`."""
+  configure_trainer_handles([worker], setup, role=role)
+
+
+def configure_trainer_handles(
+    workers: Sequence[remote_execution.ActorHandle],
+    setup: rl_engine_interface.TrainerSetup,
+    *,
+    role: datatypes.Role = datatypes.Role.ACTOR,
+) -> None:
+  """Configures one or more trainer handles, concurrently for multi-host."""
+  if not workers:
+    return
   resolved_loss_fn = _resolve_trainer_loss_spec(
       role, setup.algo_config, setup.loss_fn
   )
-  worker.submit(
-      "configure",
-      setup.algo_config,
-      loss_fn=resolved_loss_fn,
-      role=role,
-      pad_id=int(setup.pad_id),
-      eos_id=int(setup.eos_id),
-  )
 
+  def _submit_configure(worker: remote_execution.ActorHandle) -> None:
+    worker.submit(
+        "configure",
+        setup.algo_config,
+        loss_fn=resolved_loss_fn,
+        role=role,
+        pad_id=int(setup.pad_id),
+        eos_id=int(setup.eos_id),
+    )
 
-def _run_sync_rpc(fn: Callable[[], None]) -> None:
-  """Runs a blocking RPC callable safely even inside a running asyncio loop."""
   try:
     loop = asyncio.get_running_loop()
   except RuntimeError:
     loop = None
-  if loop is not None and loop.is_running():
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-      pool.submit(fn).result()
-  else:
-    fn()
+  if len(workers) == 1 and not (loop is not None and loop.is_running()):
+    _submit_configure(workers[0])
+    return
+  with concurrent.futures.ThreadPoolExecutor(max_workers=len(workers)) as pool:
+    futs = [pool.submit(_submit_configure, worker) for worker in workers]
+    for fut in futs:
+      fut.result()
 
 
 def _response_to_trajectory_item(resp: Any) -> datatypes.TrajectoryItem:
@@ -454,6 +466,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     self._inflight_fwd_bwd: dict[
         datatypes.Role | str, set[asyncio.Future[None]]
     ] = collections.defaultdict(set)
+    # Per-role lock serializing multi-host SPMD RPC fan-out so overlapping
+    # streams execute collectives in identical FIFO order on every host.
+    self._multihost_role_locks: dict[datatypes.Role | str, asyncio.Lock] = {}
     self._unreleased_staged_refs: collections.Counter[tuple[str, str]] = (
         collections.Counter()
     )
@@ -491,10 +506,15 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         )
     }
 
+  def _role_handles(
+      self, role: datatypes.Role | str
+  ) -> list[remote_execution.ActorHandle]:
+    return self._registry.handles(role)
+
   def _role_handle(
       self, role: datatypes.Role | str
   ) -> remote_execution.ActorHandle | None:
-    handles = self._registry.handles(role)
+    handles = self._role_handles(role)
     return handles[0] if handles else None
 
   @property
@@ -512,20 +532,20 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       role: datatypes.Role,
   ) -> None:
     """Seeds trainer-side weight sync with the rollout target-state skeleton."""
-    trainer = self._role_handle(role)
+    trainers = self._role_handles(role)
     # Match the weight sync destinations: a rejoined rollout worker still in
     # PENDING_WEIGHT_SYNC can seed the trainer before its first sync.
     rollout_handles = self._registry.handles(
         datatypes.Role.ROLLOUT, statuses=_WEIGHT_SYNC_DESTINATION_STATUSES
     )
-    if trainer is None or not rollout_handles:
+    if not trainers or not rollout_handles:
       return
 
     rollout = rollout_handles[0]
     try:
       target_state = await self._invoke_worker(rollout, "get_target_state")
-      await self._invoke_worker(
-          trainer, "set_target_state", target_state=target_state
+      await self._invoke_role_workers(
+          role, trainers, "set_target_state", target_state=target_state
       )
     except (AttributeError, RuntimeError) as exc:
       if isinstance(exc, RuntimeError) and "AttributeError" not in str(exc):
@@ -542,6 +562,49 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     if inspect.isawaitable(res):
       return await res
     return res
+
+  async def _invoke_role_workers(
+      self,
+      role: datatypes.Role | str,
+      workers: Sequence[remote_execution.ActorHandle],
+      method_name: str,
+      **kwargs: Any,
+  ) -> Any:
+    """Invokes `method_name` on all SPMD workers for a role, returning host 0.
+
+    For multi-host roles (`len(workers) > 1`), serializes fan-out per role so
+    concurrent RPCs (such as overlapping `fwd_bwd` calls) execute SPMD
+    collectives in identical FIFO order on every host. Single-host roles
+    (`len(workers) == 1`) bypass locking to preserve pipelined overlap.
+
+    Args:
+      role: Role key used to scope multi-host FIFO serialization.
+      workers: Ordered SPMD worker handles (`workers[0]` is host 0).
+      method_name: Remote method name to invoke on every worker.
+      **kwargs: Keyword arguments forwarded to `method_name`.
+
+    Returns:
+      The result returned by host 0 (`workers[0]`).
+    """
+    if len(workers) == 1:
+      return await self._invoke_worker(workers[0], method_name, **kwargs)
+    lock = self._multihost_role_locks.setdefault(role, asyncio.Lock())
+    async with lock:
+      tasks = [
+          asyncio.create_task(
+              self._invoke_worker(worker, method_name, **kwargs)
+          )
+          for worker in workers
+      ]
+      try:
+        results = await asyncio.gather(*tasks)
+      except BaseException:
+        for task in tasks:
+          if not task.done():
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return results[0]
 
   async def dispatch_rollout_requests(
       self,
@@ -906,18 +969,19 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       **kwargs: Any,
   ) -> Any:
     """Evaluates reference model or actor logprobs on a padded batch/request."""
-    worker = self._role_handle(role)
-    if worker is None:
+    workers = self._role_handles(role)
+    if not workers:
       raise ValueError(
           f"No worker registered for per_token_logps with role {role}"
       )
     role_name = role.value if isinstance(role, datatypes.Role) else str(role)
     logging.info(
-        "Evaluating per-token log probabilities on %s worker...",
+        "Evaluating per-token log probabilities on %d %s worker(s)...",
+        len(workers),
         role_name,
     )
-    return await self._invoke_worker(
-        worker, "per_token_logps", items=items, **kwargs
+    return await self._invoke_role_workers(
+        role, workers, "per_token_logps", items=items, **kwargs
     )
 
   async def train_step(
@@ -927,14 +991,15 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       accumulate_gradients: bool = False,
       apply_optimizer: bool = True,
   ) -> Any:
-    """Executes atomic gradient accumulation / update on TrainerWorker."""
-    worker = self._role_handle(role)
-    if worker is None:
+    """Executes atomic gradient accumulation / update on TrainerWorker(s)."""
+    workers = self._role_handles(role)
+    if not workers:
       raise ValueError(f"No trainer worker registered for role {role}")
     role_name = role.value if isinstance(role, datatypes.Role) else str(role)
     logging.info(
-        "Executing train_step on %s worker (accumulate_gradients=%s,"
+        "Executing train_step on %d %s worker(s) (accumulate_gradients=%s,"
         " apply_optimizer=%s)...",
+        len(workers),
         role_name,
         accumulate_gradients,
         apply_optimizer,
@@ -952,8 +1017,8 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     )
     inflight_set.add(fwd_bwd_done)
     try:
-      fwd_bwd_result = await self._invoke_worker(
-          worker, "fwd_bwd", request=request
+      fwd_bwd_result = await self._invoke_role_workers(
+          role, workers, "fwd_bwd", request=request
       )
     except BaseException as exc:
       if not fwd_bwd_done.done():
@@ -981,7 +1046,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         await asyncio.shield(prior)
     finally:
       inflight_set.difference_update(prior_fwd_bwd)
-    train_step, metrics = await self._invoke_worker(worker, "update")
+    train_step, metrics = await self._invoke_role_workers(
+        role, workers, "update"
+    )
     return {
         "fwd_bwd": fwd_bwd_result,
         "updated": True,
@@ -1013,8 +1080,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       **kwargs: Additional keyword arguments forwarded to worker `get_metrics`.
 
     Returns:
-      Aggregated list of per-worker metric payloads for `Role.ROLLOUT`, or the
-      single worker's metric payload for singleton roles.
+      Aggregated list of per-worker metric payloads for `Role.ROLLOUT`, or host
+      0's metric payload after fanning out to all registered workers for
+      non-rollout roles.
     """
     if role == datatypes.Role.ROLLOUT:
       rollout_handles = self._rollout_handles()
@@ -1036,10 +1104,12 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       ))
       return [r for ok, r in results if ok and r is not None]
     else:
-      worker = self._role_handle(role)
-      if worker is None:
+      workers = self._role_handles(role)
+      if not workers:
         raise ValueError(f"No worker registered for role {role}")
-      return await self._invoke_worker(worker, "get_metrics", **kwargs)
+      return await self._invoke_role_workers(
+          role, workers, "get_metrics", **kwargs
+      )
 
   def _configure_trainer(
       self,
@@ -1048,7 +1118,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       assembler: batch_assembly.BatchAssembler[Any],
       kwargs: Mapping[str, Any],
   ) -> None:
-    """Configures a trainer worker unless its applied setup already matches."""
+    """Configures trainer worker(s) unless their applied setup already matches."""
     unexpected = set(kwargs) - _TRAINER_CONFIGURE_KWARGS
     if unexpected:
       raise TypeError(
@@ -1056,8 +1126,8 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
           f" {role.value}: {sorted(unexpected)}. Trainer precompilation now"
           " runs in ClusterOrchestrator.bring_up_workers(trainer_setup=...)."
       )
-    worker = self._role_handle(role)
-    if worker is None:
+    workers = self._role_handles(role)
+    if not workers:
       raise ValueError(f"No trainer worker registered for role {role.value}")
 
     pad_id = kwargs.get("pad_id", assembler.pad_id)
@@ -1068,19 +1138,25 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         eos_id=int(kwargs.get("eos_id", pad_id)),
     )
     snapshot = _TrainerConfigSnapshot.from_setup(setup, role=role)
-    if self._configured_trainers.get(worker) == snapshot:
+    pending = [
+        w for w in workers if self._configured_trainers.get(w) != snapshot
+    ]
+    if not pending:
       logging.info(
-          "Skipping redundant trainer configuration on %s worker"
+          "Skipping redundant trainer configuration on %s worker(s)"
           " (setup unchanged).",
           role.value,
       )
       return
 
-    logging.info("Configuring trainer loss on %s worker...", role.value)
-    _run_sync_rpc(
-        functools.partial(configure_trainer_handle, worker, setup, role=role)
+    logging.info(
+        "Configuring trainer loss on %d %s worker(s)...",
+        len(pending),
+        role.value,
     )
-    self._configured_trainers[worker] = snapshot
+    configure_trainer_handles(pending, setup, role=role)
+    for worker in pending:
+      self._configured_trainers[worker] = snapshot
 
   def configure_worker(
       self,
@@ -1140,8 +1216,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
   ) -> int | None:
     """Bootstraps the rollout-visible policy state before step 0."""
     del kwargs
-    trainer = self._role_handle(role)
-    if trainer is None:
+    if not self._role_handles(role):
       raise ValueError(f"No trainer worker registered for role {role}")
 
     await self._maybe_configure_trainer_target_state(role)
@@ -1533,17 +1608,23 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       step: int | None = None,
       force: bool = False,
   ) -> Any:
-    """Requests the trainer worker for `role` to save a checkpoint."""
-    worker = self._role_handle(role)
-    if worker is None:
+    """Requests the trainer worker(s) for `role` to save a checkpoint."""
+    workers = self._role_handles(role)
+    if not workers:
       raise ValueError(f"No trainer worker registered for role {role}")
     role_name = role.value if isinstance(role, datatypes.Role) else str(role)
     logging.info(
-        "Saving checkpoint on %s worker...",
+        "Saving checkpoint on %d %s worker(s)...",
+        len(workers),
         role_name,
     )
-    return await self._invoke_worker(
-        worker, "save_checkpoint", metadata=metadata, step=step, force=force
+    return await self._invoke_role_workers(
+        role,
+        workers,
+        "save_checkpoint",
+        metadata=metadata,
+        step=step,
+        force=force,
     )
 
   async def _restore_checkpoint(
@@ -1552,10 +1633,12 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       step: int | None = None,
   ) -> Any:
     role_name = role.name
-    worker = self._role_handle(role)
-    if worker is None:
+    workers = self._role_handles(role)
+    if not workers:
       raise ValueError(f"No trainer worker registered for role {role_name}")
-    return await self._invoke_worker(worker, "restore_checkpoint", step=step)
+    return await self._invoke_role_workers(
+        role, workers, "restore_checkpoint", step=step
+    )
 
   async def resume_from_checkpoint(
       self,
