@@ -421,6 +421,17 @@ class DamagedRunTest(parameterized.TestCase):
           ["find", "--where", "status=SUCCEEDED"],
           "Matched: 2 of 3 trajectories\n",
       ),
+      (
+          "show",
+          ["show", "--trajectory_id", "traj_p1_g2"],
+          "Status: -\nReward: -\n",
+      ),
+      # The damaged rollout is not valid without its status and reward.
+      (
+          "show_group",
+          ["show", "--trajectory_id", "traj_p1_g0", "--show_group"],
+          ", valid 2/3)\n",
+      ),
   )
   def test_a_truncated_step_file_is_read_around(
       self, args: list[str], expected: str

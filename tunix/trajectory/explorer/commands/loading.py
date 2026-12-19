@@ -56,11 +56,18 @@ def load_trajectories(
     partial.extend(tid for tid, traj in loaded.items() if traj.is_incomplete)
     yield from loaded.values()
     del loaded  # Frees this chunk before the next one loads.
-  _warn_partial(partial)
+  warn_incomplete(partial)
 
 
-def _warn_partial(trajectory_ids: Sequence[str]) -> None:
-  """Prints a warning that names the trajectories read only in part, if any."""
+def warn_incomplete(trajectory_ids: Sequence[str]) -> None:
+  """Prints a warning on stderr that names trajectories read only in part.
+
+  Prints nothing if `trajectory_ids` is empty.
+
+  Args:
+    trajectory_ids: The IDs of the trajectories with `is_incomplete` set, in the
+      order to name them.
+  """
   if not trajectory_ids:
     return
   count = len(trajectory_ids)
