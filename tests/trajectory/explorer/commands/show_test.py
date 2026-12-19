@@ -52,6 +52,27 @@ class ShowTest(absltest.TestCase):
         trajectories=[_NO_OUTCOME_TRAJECTORY, _TOOL_CALLING_TRAJECTORY]
     )
 
+  def _show_step(self, max_chars: int = 200, **update: Any) -> str:
+    """Returns what `show` prints for a trajectory of one step.
+
+    Args:
+      max_chars: The `--max_chars` value.
+      **update: The fields to set on the step, an agent step that says "Hello
+        world".
+    """
+    step = trajectory_testing.STEP_1_1.model_copy(update=update)
+    trajectory = trajectory_testing.TRAJECTORY_1.model_copy(
+        update={"steps": [step]}
+    )
+    cmd = show.ShowCommand(
+        trajectory_id=[_trajectory_id(trajectory)], max_chars=max_chars
+    )
+    exit_code, out = testing.execute_command(
+        cmd, testing.create_store(trajectories=[trajectory])
+    )
+    self.assertEqual(exit_code, 0)
+    return out
+
   def test_unknown_trajectory_exits_1_with_message_on_stderr(self) -> None:
     cmd = show.ShowCommand(trajectory_id=["nope"])
     stderr = io.StringIO()
@@ -105,7 +126,7 @@ class ShowTest(absltest.TestCase):
     self.assertIn("reasoning: Reasoning trace", out)
     self.assertIn('tool call[call_1]: search({"query": "tunix"})', out)
     self.assertIn("observation[call_1]: search result", out)
-    self.assertIn("subagent: sub_traj_ref_1", out)
+    self.assertIn("\n  subagent: sub_traj_ref_1\n", out)
     self.assertIn("Tool sequence: search", out)
     # A rollout reports only completion tokens, so no prompt count is shown.
     rollout_store = testing.create_store(trajectories=[_ROLLOUT_TRAJECTORY])
@@ -140,6 +161,113 @@ class ShowTest(absltest.TestCase):
     self.assertIn(
         'tool call[call_1]: search({"cursor": "abc", "limit": 3, "query": "tunix"})',
         out,
+    )
+
+  def test_tool_call_arguments_keep_the_whitespace_of_their_values(
+      self,
+  ) -> None:
+    out = self._show_step(
+        tool_calls=[
+            trajectory_lib.ToolCall(
+                tool_call_id="call_1",
+                function_name="run",
+                arguments={"code": "def f(x):\n    if x:\n        return 1"},
+            )
+        ]
+    )
+    self.assertIn(
+        r'tool call[call_1]: run({"code": "def f(x):\n    if x:\n        return'
+        r' 1"})',
+        out,
+    )
+
+  def test_tool_call_arguments_show_non_ascii_text_as_it_is(self) -> None:
+    out = self._show_step(
+        tool_calls=[
+            trajectory_lib.ToolCall(
+                tool_call_id="call_1",
+                function_name="search",
+                arguments={"query": "中文搜索 café"},
+            )
+        ]
+    )
+    self.assertIn('tool call[call_1]: search({"query": "中文搜索 café"})', out)
+
+  def test_max_chars_cuts_tool_call_arguments(self) -> None:
+    out = self._show_step(
+        max_chars=12,
+        tool_calls=[
+            trajectory_lib.ToolCall(
+                tool_call_id="call_1",
+                function_name="search",
+                arguments={"query": "tunix"},
+            )
+        ],
+    )
+    self.assertIn('tool call[call_1]: search({"query": "…)', out)
+
+  def test_texts_are_collapsed_onto_one_line_by_default(self) -> None:
+    out = self._show_step(message="a\n  b\t c")
+    self.assertIn("\n  message: a b c\n", out)
+
+  def test_max_chars_zero_or_negative_shows_texts_in_full(self) -> None:
+    for max_chars in (0, -1):
+      with self.subTest(max_chars=max_chars):
+        out = self._show_step(
+            max_chars=max_chars,
+            message="def f(x):\n    return 1\n",
+            reasoning_content="One line  with two spaces\n\n",
+            observation=trajectory_lib.Observation(
+                results=[
+                    trajectory_lib.ObservationResult(
+                        content="a.py\n  b.py",
+                        subagent_trajectory_ref=[
+                            trajectory_lib.SubagentTrajectoryRef(
+                                trajectory_id="sub_1"
+                            )
+                        ],
+                    )
+                ]
+            ),
+        )
+        # A text of several lines starts below its label, and keeps its
+        # layout; a text of one line stays on the line of its label, even
+        # with trailing line breaks.
+        self.assertEndsWith(
+            out,
+            textwrap.dedent("""\
+                [1] agent
+                  message:
+                    def f(x):
+                        return 1
+                  reasoning: One line  with two spaces
+                  observation:
+                    a.py
+                      b.py
+                  subagent: sub_1
+            """),
+        )
+
+  def test_texts_in_full_break_lines_at_carriage_returns(self) -> None:
+    out = self._show_step(
+        max_chars=0,
+        message="ok\r\n",
+        observation=trajectory_lib.Observation(
+            results=[
+                trajectory_lib.ObservationResult(content="10%\r50%\r\n100%\r\n")
+            ]
+        ),
+    )
+    self.assertEndsWith(
+        out,
+        textwrap.dedent("""\
+            [1] agent
+              message: ok
+              observation:
+                10%
+                50%
+                100%
+        """),
     )
 
   def test_observations_are_labeled_with_their_source_call_id(self) -> None:
@@ -213,7 +341,7 @@ class ShowTest(absltest.TestCase):
     cmd = show.ShowCommand(trajectory_id=[_trajectory_id(trajectory)])
     exit_code, out = testing.execute_command(cmd, mem_store)
     self.assertEqual(exit_code, 0)
-    self.assertIn("subagent (external): gs://bucket/sub.json", out)
+    self.assertIn("\n  subagent (external): gs://bucket/sub.json\n", out)
     self.assertNotIn("None", out)
 
   def test_status_and_reward_from_tunix_schema(self) -> None:
@@ -868,22 +996,22 @@ class ShowGroupTest(absltest.TestCase):
     self.assertEqual(self.reader.metrics_requests, [["traj_p1_g1"]])
 
 
-class TruncateToLineTest(absltest.TestCase):
+class CutTest(absltest.TestCase):
 
-  def test_collapses_whitespace(self) -> None:
-    self.assertEqual(show._truncate_to_line("a\n  b\t c", 10), "a b c")
+  def test_keeps_whitespace(self) -> None:
+    self.assertEqual(show._cut("a\n  b\t c", 10), "a\n  b\t c")
 
   def test_cuts_with_ellipsis(self) -> None:
-    self.assertEqual(show._truncate_to_line("abcdef", 4), "abc…")
-    self.assertEqual(show._truncate_to_line("abcd", 4), "abcd")
+    self.assertEqual(show._cut("abcdef", 4), "abc…")
+    self.assertEqual(show._cut("abcd", 4), "abcd")
 
   def test_zero_keeps_everything(self) -> None:
-    self.assertEqual(show._truncate_to_line("a" * 500, 0), "a" * 500)
+    self.assertEqual(show._cut("a" * 500, 0), "a" * 500)
 
   def test_negative_keeps_everything(self) -> None:
     # A negative limit must not fall through to Python's negative slicing.
-    self.assertEqual(show._truncate_to_line("abcdef", -1), "abcdef")
-    self.assertEqual(show._truncate_to_line("a" * 500, -3), "a" * 500)
+    self.assertEqual(show._cut("abcdef", -1), "abcdef")
+    self.assertEqual(show._cut("a" * 500, -3), "a" * 500)
 
 
 if __name__ == "__main__":

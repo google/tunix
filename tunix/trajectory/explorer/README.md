@@ -92,8 +92,9 @@ tokens, plus `prompt_id`, `group_index`, `valid`, `logp_mean`, `logp_min` and
 tool calls and observations, and finally the sequence of tool calls.
 
 -   `--trajectory_id` takes one or more IDs, separated by spaces or commas.
--   `--max_chars` (default 200) cuts long texts to that many characters; `0`
-    shows them in full.
+-   `--max_chars` (default 200) cuts long texts to that many characters, on one
+    line; `0` shows them in full, with the line breaks of messages, reasoning
+    and observations.
 -   `--show_group` ends each header with the statistics of the trajectory's
     group (for a Tunix rollout, its recorded trainer advantage or a `grpo`
     preview over the prompt group's stored rewards, plus the prompt group's

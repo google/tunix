@@ -23,6 +23,7 @@ import dataclasses
 import json
 import math
 import sys
+import textwrap
 
 import simple_parsing
 from tunix.trajectory import store
@@ -54,7 +55,9 @@ class ShowCommand(base.BaseCommand):
       default=200,
       help=(
           "Cut messages, reasoning, tool arguments and observations to this"
-          " many characters each; 0 (or a negative value) shows them in full."
+          " many characters each, on one line; 0 (or a negative value) shows"
+          " them in full, with the line breaks of messages, reasoning and"
+          " observations."
       ),
   )
   show_group: bool = simple_parsing.field(
@@ -348,48 +351,63 @@ def _render_step(step: trajectory_lib.Step, max_chars: int) -> str:
   if step_tokens is not None:
     title += f"  tokens {step_tokens}"
 
-  lines = [
-      title,
-      f"  message: {_truncate_to_line(step.message, max_chars)}",
-  ]
+  lines = [title, _render_text("message", step.message, max_chars)]
   if step.reasoning_content:
-    reasoning = _truncate_to_line(step.reasoning_content, max_chars)
-    lines.append(f"  reasoning: {reasoning}")
+    lines.append(_render_text("reasoning", step.reasoning_content, max_chars))
   for call in step.tool_calls or ():
-    args = _truncate_to_line(
-        json.dumps(call.arguments, sort_keys=True), max_chars
+    # The JSON of the arguments is on one line; collapsing its whitespace would
+    # alter the string values.
+    args = _cut(
+        json.dumps(call.arguments, sort_keys=True, ensure_ascii=False),
+        max_chars,
     )
     lines.append(
         f"  tool call[{call.tool_call_id}]: {call.function_name}({args})"
     )
   if step.observation:
     for result in step.observation.results:
-      content = _truncate_to_line(result.content or "", max_chars)
+      label = "observation"
       if result.source_call_id is not None:
-        lines.append(f"  observation[{result.source_call_id}]: {content}")
-      else:
-        lines.append(f"  observation: {content}")
+        label += f"[{result.source_call_id}]"
+      lines.append(_render_text(label, result.content or "", max_chars))
       for ref in result.subagent_trajectory_ref or ():
+        # Indented as a label, not as a line of an observation shown in full.
         # SubagentTrajectoryRef guarantees at least one of these is set.
         if ref.trajectory_id is not None:
-          lines.append(f"    subagent: {ref.trajectory_id}")
+          lines.append(f"  subagent: {ref.trajectory_id}")
         else:
-          lines.append(f"    subagent (external): {ref.trajectory_path}")
+          lines.append(f"  subagent (external): {ref.trajectory_path}")
   return "\n".join(lines)
 
 
-def _truncate_to_line(text: str, max_chars: int) -> str:
-  """Collapses `text` onto one line and cuts it to `max_chars` with an ellipsis.
+def _render_text(label: str, text: str, max_chars: int) -> str:
+  """Returns the line, or lines, that show a text of a step after its `label`.
+
+  Args:
+    label: What the text is, such as "message".
+    text: The text to render.
+    max_chars: If positive, the text is collapsed onto one line and cut to this
+      many characters. Otherwise it is shown in full: a text of several lines
+      starts below the label, and keeps its line breaks and indentation. A
+      carriage return, as between the updates of a progress bar, is shown as a
+      line break, so that the terminal does not write over the line.
+  """
+  if max_chars > 0:
+    return f"  {label}: {_cut(' '.join(text.split()), max_chars)}"
+  text = "\n".join(text.splitlines()).rstrip("\n")
+  if "\n" not in text:
+    return f"  {label}: {text}"
+  return f"  {label}:\n{textwrap.indent(text, '    ')}"
+
+
+def _cut(text: str, max_chars: int) -> str:
+  """Returns `text` cut to `max_chars` characters, the last one an ellipsis.
 
   Args:
     text: The text to shorten.
     max_chars: Maximum number of characters to keep; 0 or a negative value
       keeps everything.
-
-  Returns:
-    The single-line text, at most `max_chars` characters long.
   """
-  text = " ".join(text.split())
   if max_chars > 0 and len(text) > max_chars:
     return text[: max_chars - 1] + "…"
   return text
