@@ -1486,6 +1486,7 @@ class WeightSyncCoordinator:
     self._align_trainer_sharding_to_rollout = align_trainer_sharding_to_rollout
     self._align_trainer_replicate_max_bytes = validated_replicate_max_bytes
     self._aligned_sources: set[_SourceAlignmentKey] = set()
+    self._dtype_seeded_sources: set[_SourceAlignmentKey] = set()
     self._otel = otel_metrics.WeightSyncOtelMetrics(
         mode=handler.mode.value,
         auto_h2d=auto_h2d,
@@ -1675,6 +1676,26 @@ class WeightSyncCoordinator:
     source_errs = [r for r in source_results if isinstance(r, BaseException)]
     if source_errs:
       raise source_errs[0]
+
+  async def _seed_one_source_dtypes(
+      self,
+      source_key: _SourceAlignmentKey,
+      dtypes: Mapping[str, str],
+  ) -> None:
+    """Seeds one source incarnation with per-parameter float32 rollout dtypes."""
+    wid, _, handle = source_key
+    try:
+      await asyncio.wait_for(
+          handle.asubmit("set_rollout_dtypes", dtypes=dtypes),
+          self._timeouts.metadata,
+      )
+    except (AttributeError, remote_execution.RemoteCallError) as exc:
+      if not _is_missing_rpc_error(exc, "set_rollout_dtypes"):
+        raise
+      logging.debug(
+          "Source %r does not support set_rollout_dtypes: %s", wid, exc
+      )
+    self._dtype_seeded_sources.add(source_key)
 
   # ---------------------------------------------------------------- lookup
 
@@ -2490,6 +2511,62 @@ class WeightSyncCoordinator:
       # registration cost no downtime. Failures here need no rollback either.
       # The source goes first so `source_prepared` fires as early as it can.
       try:
+        prefetched_by_wid: dict[str, tuple[weight_sync.WorkUnitMetadata, ...]] = {}
+        source_keys = [
+            (info.worker_id, info.instance_id, handle)
+            for info, handle in source_targets
+        ]
+        self._dtype_seeded_sources.intersection_update(source_keys)
+        unseeded_sources = [
+            k for k in source_keys if k not in self._dtype_seeded_sources
+        ]
+        if unseeded_sources and ctx.delta is None and destination_targets:
+          _, uncached_pref, _ = self._cache.partition_destinations(
+              destination_targets, None
+          )
+          if uncached_pref:
+            await asyncio.gather(*[
+                asyncio.wait_for(
+                    handle.asubmit("bind_weight_sync"),
+                    self._timeouts.bind,
+                )
+                for _, handle in uncached_pref
+            ])
+            pref_meta_lists = await asyncio.gather(*[
+                asyncio.wait_for(
+                    handle.asubmit("get_weight_sync_metadata"),
+                    self._timeouts.metadata,
+                )
+                for _, handle in uncached_pref
+            ])
+            for (info, _), per_dest in zip(
+                uncached_pref, pref_meta_lists, strict=True
+            ):
+              prefetched_by_wid[info.worker_id] = tuple(
+                  weight_sync.dict_to_metadata(m) for m in per_dest
+              )
+          pref_problems: list[str] = []
+          pref_entries = _manifest_entries(
+              list(
+                  itertools.chain.from_iterable(
+                      self._cache.dst_metadata[info.worker_id].metadata
+                      if info.worker_id in self._cache.dst_metadata
+                      else prefetched_by_wid[info.worker_id]
+                      for info, _ in destination_targets
+                  )
+              ),
+              "dst",
+              pref_problems,
+          )
+          float32_dtypes = {
+              name: "float32"
+              for name, (_, item_size) in pref_entries.items()
+              if item_size == 4
+          }
+          await asyncio.gather(*[
+              self._seed_one_source_dtypes(key, float32_dtypes)
+              for key in unseeded_sources
+          ])
 
         async def _prepare_one_source(
             wid: str, handle: remote_execution.ActorHandle
@@ -2549,24 +2626,31 @@ class WeightSyncCoordinator:
                   reject_reset_for_delta=reject_reset,
               )
           )
-        fetched_by_wid: dict[str, tuple[weight_sync.WorkUnitMetadata, ...]] = {}
-        if uncached_targets:
+        fetched_by_wid: dict[str, tuple[weight_sync.WorkUnitMetadata, ...]] = (
+            dict(prefetched_by_wid)
+        )
+        to_bind = [
+            (info, handle)
+            for info, handle in uncached_targets
+            if info.worker_id not in fetched_by_wid
+        ]
+        if to_bind:
           await asyncio.gather(*[
               asyncio.wait_for(
                   handle.asubmit("bind_weight_sync", **bind_kwargs),
                   self._timeouts.bind,
               )
-              for _, handle in uncached_targets
+              for _, handle in to_bind
           ])
           dst_meta_lists = await asyncio.gather(*[
               asyncio.wait_for(
                   handle.asubmit("get_weight_sync_metadata"),
                   self._timeouts.metadata,
               )
-              for _, handle in uncached_targets
+              for _, handle in to_bind
           ])
           for (info, _), per_dest in zip(
-              uncached_targets, dst_meta_lists, strict=True
+              to_bind, dst_meta_lists, strict=True
           ):
             fetched_by_wid[info.worker_id] = tuple(
                 weight_sync.dict_to_metadata(m) for m in per_dest

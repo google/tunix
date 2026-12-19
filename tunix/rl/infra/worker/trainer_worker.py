@@ -703,6 +703,19 @@ class TrainerWorker(abstract_worker.Worker):
     return self._response(rollout_mesh_shapes_configured=True)
 
   @abstract_worker.offload_to_thread
+  def set_rollout_dtypes(
+      self, dtypes: Mapping[str, str] | None
+  ) -> datatypes.Response:
+    """Configures per-parameter rollout dtypes for target-free conversion."""
+    trainer = self._ensure_ready()
+    setter = getattr(trainer, "set_rollout_dtypes", None)
+    if setter is None:
+      return self._response(rollout_dtypes_configured=False)
+    with self._weight_sync_lock:
+      setter(dtypes)
+    return self._response(rollout_dtypes_configured=True)
+
+  @abstract_worker.offload_to_thread
   def fwd_bwd(self, request: datatypes.TrainRequest) -> datatypes.Response:
     """Executes one forward/backward pass."""
     token_counts = otel_metrics.extract_payload_tokens(request.payload)

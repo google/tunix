@@ -913,15 +913,43 @@ class RaidenSynchronizer:
           new_generation=new_generation,
       )
     with _FFI_INIT_LOCK, patch_ctx:
-      eps = raiden_ffi.start_weight_synchronizer(
-          self.arrays,
-          array_mesh,
-          d2h=is_d2h,
-          parallelism=self._parallelism,
-          listener_port=0,
-          num_shards=devices_per_host,
-          **delta_kwargs,
-      )
+      d2h_chunk_size = int(os.environ.get("RAIDEN_FFI_D2H_CHUNK_SIZE", "256"))
+      if (
+          is_d2h
+          and delta_generations is None
+          and d2h_chunk_size > 0
+          and len(self.arrays) > d2h_chunk_size
+          and hasattr(raiden_ffi, "multi_d2h")
+      ):
+        slice_byte_sizes = raiden_ffi._default_slice_byte_sizes(
+            self.arrays, array_mesh
+        )
+        eps = raiden_ffi.start_weight_synchronizer(
+            [self.arrays[0]],
+            array_mesh,
+            d2h=False,
+            slice_byte_sizes=slice_byte_sizes,
+            parallelism=self._parallelism,
+            num_layers=len(self.arrays),
+            listener_port=0,
+            num_shards=devices_per_host,
+        )
+        for start_idx in range(0, len(self.arrays), d2h_chunk_size):
+          chunk = self.arrays[start_idx : start_idx + d2h_chunk_size]
+          status = raiden_ffi.multi_d2h(
+              chunk, mesh=array_mesh, start_layer_idx=start_idx
+          )
+          jax.block_until_ready(status)
+      else:
+        eps = raiden_ffi.start_weight_synchronizer(
+            self.arrays,
+            array_mesh,
+            d2h=is_d2h,
+            parallelism=self._parallelism,
+            listener_port=0,
+            num_shards=devices_per_host,
+            **delta_kwargs,
+        )
     if is_contiguous:
       ips, control_addr = eps.single_unit_registration()
       ffi_devices: Optional[Tuple[jax.Device, ...]] = None
