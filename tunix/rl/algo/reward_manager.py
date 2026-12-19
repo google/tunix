@@ -17,6 +17,7 @@
 import abc
 from collections.abc import Sequence
 from dataclasses import asdict
+import functools
 import inspect
 import os
 from typing import Any, Callable, ClassVar, Dict, List
@@ -37,6 +38,13 @@ def _terminate_pool(pool) -> None:
     pool.terminate()
   except Exception:  # pylint: disable=broad-except
     pass
+
+
+def _fn_name(fn: Any) -> str:
+  """Returns a reward fn's name, which a partial or a callable object lacks."""
+  while isinstance(fn, functools.partial):
+    fn = fn.func
+  return getattr(fn, "__name__", None) or type(fn).__name__
 
 
 def _fork_context():
@@ -192,7 +200,7 @@ class SequenceRewardManager(AbstractRewardManager):
           " rewards."
       )
     reserved = sorted(
-        {fn.__name__ for fn in self.reward_fns} & _RESERVED_REWARD_FN_NAMES
+        {_fn_name(fn) for fn in self.reward_fns} & _RESERVED_REWARD_FN_NAMES
     )
     if reserved:
       raise ValueError(
@@ -404,12 +412,12 @@ class SequenceRewardManager(AbstractRewardManager):
 
       if r is None:
         raise RuntimeError(
-            f"Failed to obtain result from {reward_fn.__name__}. Result is"
+            f"Failed to obtain result from {_fn_name(reward_fn)}. Result is"
             " None."
         )
       if isinstance(r, list) and len(r) != len(prompts):
         raise RuntimeError(
-            f"Length mismatch after {reward_fn.__name__}: "
+            f"Length mismatch after {_fn_name(reward_fn)}: "
             f"len(r)={len(r)}, len(prompts)={num_prompts}. "
             f"Content of r: {r}"
         )
@@ -493,7 +501,7 @@ class SequenceRewardManager(AbstractRewardManager):
 
     # Log individual rewards for this trajectory
     for i, reward_fn in enumerate(self.reward_fns):
-      metric_name = f"rewards/{reward_fn.__name__}"
+      metric_name = f"rewards/{_fn_name(reward_fn)}"
       metrics_to_log[metric_name] = (
           np.where(finite_total, rewards[:, i], np.nan),
           np.nanmean,
@@ -533,7 +541,7 @@ class AgenticSequenceRewardManager(SequenceRewardManager):
           `rewards/env`).
     """
     super().__init__(reward_fns, algo_config, **kwargs)
-    if any(fn.__name__ == "env" for fn in self.reward_fns):
+    if any(_fn_name(fn) == "env" for fn in self.reward_fns):
       raise ValueError(
           "Reward function name 'env' is reserved for environment trajectory"
           " rewards (`rewards/env`) in `reward_mode='env'`."
