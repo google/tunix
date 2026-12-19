@@ -3,6 +3,8 @@
 import asyncio
 from collections.abc import Mapping
 import math
+import threading
+import time
 from typing import Any
 from unittest import mock
 
@@ -244,6 +246,225 @@ class RolloutOrchestratorTest(parameterized.TestCase):
       async for _ in orchestrator.yield_batches(batch_size=1):
         pass
       await producer_task
+
+  async def _wait_until(self, predicate, msg, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+      if time.monotonic() > deadline:
+        raise TimeoutError(msg)
+      await asyncio.sleep(0.001)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='concurrency_2', max_concurrency=2),
+      dict(testcase_name='concurrency_32', max_concurrency=32),
+  )
+  def test_weight_sync_does_not_deadlock_with_concurrency(
+      self, max_concurrency
+  ):
+    lock = utils.RolloutSyncLock()
+    num_pairs = max_concurrency * 2
+    first_rollout_entered = threading.Event()
+    sync_errors: list[BaseException] = []
+    sync_count = 0
+
+    def trainer_loop():
+      nonlocal sync_count
+      try:
+        if not first_rollout_entered.wait(timeout=10.0):
+          raise TimeoutError('Timed out waiting for first rollout to start.')
+        for _ in range(2):
+          lock.acquire_weight_sync()
+          try:
+            if lock._rollouts != 0 or lock._weight_syncs != 1:
+              raise AssertionError(
+                  'Invalid lock state during weight sync:'
+                  f' _rollouts={lock._rollouts},'
+                  f' _weight_syncs={lock._weight_syncs}'
+              )
+            sync_count += 1
+          finally:
+            lock.release_weight_sync()
+      except BaseException as exc:  # pylint: disable=broad-except
+        sync_errors.append(exc)
+
+    async def run_orchestrator():
+      orchestrator = rollout_orchestrator.RolloutOrchestrator(
+          max_concurrency=max_concurrency,
+          rollout_sync_lock=lock,
+      )
+      pair0_can_finish = asyncio.Event()
+      pair1_yielding = asyncio.Event()
+      mutual_exclusion_violations: list[tuple[int, int]] = []
+
+      async def pair_generator():
+        yield MockAgent(), MockEnv(env_id=0, group_id=0, pair_index=0)
+        await self._wait_until(
+            lambda: lock._weight_syncs_waiting > 0,
+            'Timed out waiting for weight sync request.',
+        )
+        pair1_yielding.set()
+        for i in range(1, num_pairs):
+          yield MockAgent(), MockEnv(env_id=i, group_id=0, pair_index=i)
+
+      async def release_pair0_after_waiter_blocks():
+        await pair1_yielding.wait()
+        # Wait deterministically until a subsequent runner blocks on the lock
+        # while the trainer thread is waiting in acquire_weight_sync().
+        await self._wait_until(
+            lambda: bool(lock._async_rollout_waiters),
+            'Timed out waiting for async rollout waiter.',
+        )
+        pair0_can_finish.set()
+
+      async def side_effect_fn(*args, **kwargs):
+        del kwargs
+        env = args[1]
+        if lock._weight_syncs != 0:
+          mutual_exclusion_violations.append(
+              (lock._rollouts, lock._weight_syncs)
+          )
+        if env.env_id == 0:
+          first_rollout_entered.set()
+          await pair0_can_finish.wait()
+        else:
+          await asyncio.sleep(0)
+        return {'trajectory': [f'traj_for_env_{env.env_id}']}
+
+      self.mock_collect.side_effect = side_effect_fn
+
+      trainer_thread = threading.Thread(target=trainer_loop, daemon=True)
+      trainer_thread.start()
+      release_task = asyncio.create_task(release_pair0_after_waiter_blocks())
+      producer_task = asyncio.create_task(
+          orchestrator.run_producers_from_stream(
+              pairs_stream=pair_generator(),
+              num_generations=1,
+              group_key_fn=lambda i, *_: i,
+          )
+      )
+      await asyncio.sleep(0)
+
+      batches = []
+      async for batch in orchestrator.yield_batches(batch_size=max_concurrency):
+        batches.append(batch)
+      await producer_task
+      await release_task
+      trainer_thread.join(timeout=10.0)
+      self.assertFalse(trainer_thread.is_alive())
+      self.assertEmpty(mutual_exclusion_violations)
+      return batches
+
+    result_holder: list[Any] = []
+    loop_errors: list[BaseException] = []
+
+    def run_loop():
+      try:
+        result_holder.append(asyncio.run(run_orchestrator()))
+      except BaseException as exc:  # pylint: disable=broad-except
+        loop_errors.append(exc)
+
+    loop_thread = threading.Thread(target=run_loop, daemon=True)
+    loop_thread.start()
+    loop_thread.join(timeout=15.0)
+    self.assertFalse(
+        loop_thread.is_alive(),
+        f'RolloutOrchestrator deadlocked with max_concurrency={max_concurrency}'
+        f' (_rollouts={lock._rollouts},'
+        f' _weight_syncs_waiting={lock._weight_syncs_waiting})',
+    )
+    self.assertEmpty(loop_errors)
+    self.assertEmpty(sync_errors)
+    self.assertEqual(sync_count, 2)
+    collected_indices = []
+    for batch in result_holder[0]:
+      for item in batch:
+        collected_indices.append(item.group_index)
+    collected_indices.sort()
+    self.assertEqual(collected_indices, list(range(num_pairs)))
+    self.assertEqual(lock._rollouts, 0)
+    self.assertEqual(lock._weight_syncs, 0)
+
+  def test_runner_cancellation_unblocks_weight_sync(self):
+    asyncio.run(self._test_runner_cancellation_unblocks_weight_sync())
+
+  async def _test_runner_cancellation_unblocks_weight_sync(self):
+    lock = utils.RolloutSyncLock()
+    orchestrator = rollout_orchestrator.RolloutOrchestrator(
+        max_concurrency=2,
+        rollout_sync_lock=lock,
+    )
+    episode_started = asyncio.Event()
+    trainer_acquired = threading.Event()
+    trainer_errors: list[BaseException] = []
+
+    async def pair_generator():
+      yield MockAgent(), MockEnv(env_id=0, group_id=0, pair_index=0)
+      await self._wait_until(
+          lambda: lock._weight_syncs_waiting > 0,
+          'Trainer did not enter acquire_weight_sync().',
+          timeout=5.0,
+      )
+      # Yield a second runner while the trainer waits so pair 1 blocks inside
+      # acquire_rollout_async() while pair 0 is mid-episode.
+      yield MockAgent(), MockEnv(env_id=1, group_id=0, pair_index=1)
+
+    async def blocking_side_effect(*args, **kwargs):
+      del args, kwargs
+      episode_started.set()
+      await asyncio.Future()
+
+    self.mock_collect.side_effect = blocking_side_effect
+
+    def trainer_sync():
+      try:
+        lock.acquire_weight_sync()
+        try:
+          if lock._rollouts != 0 or lock._weight_syncs != 1:
+            raise AssertionError(
+                f'Unexpected lock state: _rollouts={lock._rollouts}, '
+                f'_weight_syncs={lock._weight_syncs}'
+            )
+          trainer_acquired.set()
+        finally:
+          lock.release_weight_sync()
+      except BaseException as exc:  # pylint: disable=broad-except
+        trainer_errors.append(exc)
+
+    producer_task = asyncio.create_task(
+        orchestrator.run_producers_from_stream(
+            pairs_stream=pair_generator(),
+            num_generations=1,
+            group_key_fn=lambda i, *_: i,
+        )
+    )
+    await asyncio.sleep(0)
+    consumer_gen = orchestrator.yield_batches(batch_size=1)
+    consumer_task = asyncio.create_task(consumer_gen.__anext__())
+
+    await asyncio.wait_for(episode_started.wait(), timeout=5.0)
+    trainer_thread = threading.Thread(target=trainer_sync, daemon=True)
+    trainer_thread.start()
+    await self._wait_until(
+        lambda: len(lock._async_rollout_waiters) == 1,
+        'Second runner did not block in acquire_rollout_async().',
+        timeout=5.0,
+    )
+
+    consumer_task.cancel()
+    with self.assertRaises(StopAsyncIteration):
+      await consumer_task
+    await consumer_gen.aclose()
+    producer_task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await producer_task
+
+    trainer_thread.join(timeout=5.0)
+    self.assertFalse(trainer_thread.is_alive())
+    self.assertTrue(trainer_acquired.is_set())
+    self.assertEmpty(trainer_errors)
+    self.assertEmpty(lock._async_rollout_waiters)
+    self.assertEqual(lock._rollouts, 0)
+    self.assertEqual(lock._weight_syncs, 0)
 
 
 if __name__ == '__main__':

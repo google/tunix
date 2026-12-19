@@ -161,7 +161,7 @@ class RolloutOrchestrator:
 
     try:
       # Parallel execution for the group
-      self._rollout_sync_lock.acquire_rollout()
+      await self._rollout_sync_lock.acquire_rollout_async()
       try:
         episode_count = await self._run_and_queue_one_episode(
             agent=agent,
