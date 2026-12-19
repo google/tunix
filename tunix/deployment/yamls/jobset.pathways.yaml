@@ -300,6 +300,8 @@ spec:
               - --resource_manager_address=$$(PATHWAYS_HEAD):29001
               - --gcs_scratch_location=${GCS_SCRATCH_LOCATION}
               - --temporary_flags_for_debugging=temporary_flag_for_debugging_pipe_unreachable_timeout=60s
+              - --megascale_use_numa_aware_threadpool=false
+              - --megascale_use_numa_aware_block_allocator=false
               ${COLOCATED_PYTHON_WORKER_ARGS}
               env:
               - name: RAIDEN_BROADCAST_K

@@ -354,8 +354,14 @@ render_rollout_yaml() {
   if [[ -n "${HF_TOKEN:-}" ]]; then
     env_prefix="HF_TOKEN=$(printf '%q' "${HF_TOKEN}") ${env_prefix}"
   fi
+  local rollout_raiden_use_ffi=""
   if [[ "${WEIGHT_SYNC_MODE}" == "raiden" ]]; then
-    env_prefix+=" RAIDEN_USE_FFI=0"
+    if [[ -n "${WEIGHT_SYNC_RAIDEN_USE_FFI}" ]] && is_true "${WEIGHT_SYNC_RAIDEN_USE_FFI}"; then
+      rollout_raiden_use_ffi=1
+    else
+      rollout_raiden_use_ffi=0
+    fi
+    env_prefix+=" RAIDEN_USE_FFI=${rollout_raiden_use_ffi}"
   fi
   if [[ "${K8S_ROLLOUT_JOBSET_YAML}" == "jobset.pathways.yaml" ]] \
     && is_true "${K8S_ROLLOUT_ENABLE_PATHWAYS_PERSISTENCE}"; then
@@ -400,6 +406,10 @@ render_rollout_yaml() {
   # `resolve_config` rejects JAX cache variables in
   # `cluster_config.roles.rollout.env`, so this cannot override the cache
   # settings above.
+  if [[ -n "${rollout_raiden_use_ffi}" ]]; then
+    ray_head_pre_init_cmd+=" && export RAIDEN_USE_FFI=${rollout_raiden_use_ffi}"
+    ray_worker_pre_init_cmd+=" && export RAIDEN_USE_FFI=${rollout_raiden_use_ffi}"
+  fi
   if [[ -n "${ROLE_ENV_ROLLOUT}" ]]; then
     ray_head_pre_init_cmd+=" && export ${ROLE_ENV_ROLLOUT}"
     ray_worker_pre_init_cmd+=" && export ${ROLE_ENV_ROLLOUT}"
