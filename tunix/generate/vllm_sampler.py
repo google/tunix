@@ -1335,6 +1335,11 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
         params = sampling_params
         if idx > 0 and hasattr(sampling_params, "clone"):
           params = sampling_params.clone()
+      if (
+          isinstance(params, SamplingParams)
+          and self._driver.stream_callback is None
+      ):
+        params.output_kind = RequestOutputKind.FINAL_ONLY
       requests.append({
           "request_id": request_id,
           "prompt": prompt,

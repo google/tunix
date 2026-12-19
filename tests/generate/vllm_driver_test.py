@@ -62,9 +62,9 @@ for _name in (
 # hook, which breaks under TAP's import profiler.
 importlib.import_module("torch._inductor.pattern_matcher")
 
+from absl import logging  # pylint: disable=g-import-not-at-top
 from absl.testing import absltest  # pylint: disable=g-import-not-at-top
 from tunix.generate.vllm_async_driver import VLLMInProcessDriver  # pylint: disable=g-import-not-at-top
-
 
 # TODO(b/453660461): Add extensive concurrency tests.
 
@@ -126,6 +126,7 @@ class _FakeLLMEngine:
     self.engine_core = _StubEngineCore()
     self.log_called = threading.Event()
     self.step_count = 0
+    self.num_unfinished_calls = 0
     self.aborted_requests: list[str] = []
     self.prefix_cache_resets = 0
     self.step_entered = threading.Event()
@@ -149,6 +150,7 @@ class _FakeLLMEngine:
 
   def get_num_unfinished_requests(self) -> int:
     with self._lock:
+      self.num_unfinished_calls += 1
       return len(self._pending)
 
   def step(self):
@@ -676,7 +678,23 @@ class VllmDriverAsyncTest(absltest.TestCase):
     with self.assertRaises(ValueError):
       driver.pause(mode="invalid")
 
+  def test_step_engine_skips_unfinished_count_without_debug(self):
+    engine = _FakeLLMEngine([])
+    callback = mock.Mock()
+    driver = VLLMInProcessDriver(
+        llm_engine=engine, stream_callback=callback, auto_start=False
+    )
+    self.addCleanup(driver.shutdown)
+    self.assertIs(driver.stream_callback, callback)
+
+    with mock.patch.object(logging, "level_debug", return_value=False):
+      self.assertEqual(driver._step_engine(), [])
+    self.assertEqual(engine.num_unfinished_calls, 0)
+
+    with mock.patch.object(logging, "level_debug", return_value=True):
+      self.assertEqual(driver._step_engine(), [])
+    self.assertEqual(engine.num_unfinished_calls, 1)
+
 
 if __name__ == "__main__":
   absltest.main()
-
