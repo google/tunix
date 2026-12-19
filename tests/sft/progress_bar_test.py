@@ -85,6 +85,29 @@ class ProgressBarTest(absltest.TestCase):
     exp_output.update({"test_eval_loss": 0.9, "test_eval_perplexity": 2.46})
     self.assertDictEqual(self.progress_bar.metrics, exp_output)
 
+  def test_update_sorts_train_before_eval_with_an_underscore_in_the_prefix(self):
+    prefix = "my_run"
+    for mode, value in (
+        (metrics_logger.Mode.EVAL, 0.6),
+        (metrics_logger.Mode.TRAIN, 0.5),
+    ):
+      self.metrics_logger.log(prefix, "loss", np.array(value), mode, 1)
+    pb = progress_bar.ProgressBar(
+        metrics_logger=self.metrics_logger,
+        initial_steps=0,
+        max_steps=2,
+        metrics_prefix=prefix,
+    )
+    pb.update_metrics(["loss"], metrics_logger.Mode.EVAL)
+    pb.update_metrics(["loss"], metrics_logger.Mode.TRAIN)
+
+    pb.update()
+
+    self.assertListEqual(
+        list(pb.metrics.items()),
+        [("my_run_train_loss", 0.5), ("my_run_eval_loss", 0.6)],
+    )
+
   def test_close(self):
     self.assertDictEqual(self.progress_bar.metrics, {})
 
