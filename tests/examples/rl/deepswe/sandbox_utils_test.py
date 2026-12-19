@@ -14,7 +14,9 @@
 
 """Unit tests for tunix.examples.rl.deepswe.sandbox_utils."""
 
+import builtins
 import os
+import types
 from unittest import mock
 from absl.testing import absltest
 import numpy as np
@@ -423,6 +425,287 @@ class SandboxUtilsTest(absltest.TestCase):
       sandbox_utils.teardown_global_fleet()
       mock_fleet.teardown.assert_called_once_with(verify=True)
       self.assertIsNone(sandbox_utils._GLOBAL_FLEET)
+
+  def test_patch_r2egym_sets_default_namespace_and_guards_fleet_pod_stop(self):
+    docker_mod = types.ModuleType("r2egym.agenthub.runtime.docker")
+    docker_mod.DEFAULT_NAMESPACE = "default"
+
+    class _StubRuntime:
+
+      def __init__(self, backend: str = "kubernetes"):
+        self.backend = backend
+        self.pod_stop_calls = 0
+
+      def _start_kubernetes_sandbox(self) -> str:
+        return "started-sandbox"
+
+      def start_container(
+          self, docker_image: str, command: object, ctr_name: str
+      ) -> str:
+        del docker_image, command, ctr_name
+        return "started-docker"
+
+      def _stop_kubernetes_pod(self) -> str:
+        self.pod_stop_calls += 1
+        return "deleted-pod"
+
+    docker_mod.DockerRuntime = _StubRuntime
+    self.addCleanup(
+        setattr,
+        sandbox_utils,
+        "_R2EGYM_PATCHED",
+        sandbox_utils._R2EGYM_PATCHED,
+    )
+    with (
+        mock.patch.dict(
+            "sys.modules",
+            {
+                "r2egym": types.ModuleType("r2egym"),
+                "r2egym.agenthub": types.ModuleType("r2egym.agenthub"),
+                "r2egym.agenthub.runtime": types.ModuleType(
+                    "r2egym.agenthub.runtime"
+                ),
+                "r2egym.agenthub.runtime.docker": docker_mod,
+            },
+        ),
+        mock.patch.dict(
+            os.environ,
+            {"SANDBOX_NAMESPACE": "sbx-ns", "NAMESPACE": "pod-ns"},
+            clear=True,
+        ),
+    ):
+      sandbox_utils._R2EGYM_PATCHED = False
+      sandbox_utils.patch_r2egym_for_agent_sandbox()
+      self.assertEqual(docker_mod.DEFAULT_NAMESPACE, "sbx-ns")
+
+      plain = _StubRuntime(backend="kubernetes")
+      self.assertEqual(plain._stop_kubernetes_pod(), "deleted-pod")
+      self.assertEqual(plain.pod_stop_calls, 1)
+
+      fleet_owned = _StubRuntime(backend="kubernetes")
+      fleet_owned._handle = object()
+      self.assertIsNone(fleet_owned._stop_kubernetes_pod())
+      self.assertEqual(fleet_owned.pod_stop_calls, 0)
+
+      sbx_rt = _StubRuntime(backend="kubernetes-sandbox")
+      self.assertEqual(
+          sbx_rt.start_container("img", "cmd", "ctr"), "started-sandbox"
+      )
+      self.assertIsNone(sbx_rt._stop_kubernetes_pod())
+      self.assertEqual(sbx_rt.pod_stop_calls, 0)
+
+    # Whitespace-only SANDBOX_NAMESPACE falls back to NAMESPACE.
+    ws_mod = types.ModuleType("r2egym.agenthub.runtime.docker")
+    ws_mod.DEFAULT_NAMESPACE = "default"
+    ws_mod.DockerRuntime = _StubRuntime
+    with mock.patch.dict(
+        os.environ,
+        {"SANDBOX_NAMESPACE": "   ", "NAMESPACE": "fallback-ns"},
+        clear=True,
+    ):
+      sandbox_utils._patch_docker_runtime(ws_mod)
+      self.assertEqual(ws_mod.DEFAULT_NAMESPACE, "fallback-ns")
+
+    # Process-wide USE_AGENT_SANDBOX does not suppress raw-pod deletion without
+    # per-instance fleet ownership markers.
+    for env_val in ("1", "true"):
+      with mock.patch.dict(
+          os.environ, {"USE_AGENT_SANDBOX": env_val}, clear=True
+      ):
+        rt = _StubRuntime(backend="kubernetes")
+        self.assertEqual(rt._stop_kubernetes_pod(), "deleted-pod")
+        self.assertEqual(rt.pod_stop_calls, 1)
+
+  def test_init_global_fleet_namespace_precedence_and_r2egym_propagation(self):
+    docker_mod = types.ModuleType("r2egym.agenthub.runtime.docker")
+    docker_mod.DEFAULT_NAMESPACE = "default"
+
+    class _StubRuntime:
+
+      def __init__(self, backend: str = "kubernetes"):
+        self.backend = backend
+
+      def _stop_kubernetes_pod(self) -> str:
+        return "deleted-pod"
+
+    docker_mod.DockerRuntime = _StubRuntime
+    fake_r2egym_modules = {
+        "r2egym": types.ModuleType("r2egym"),
+        "r2egym.agenthub": types.ModuleType("r2egym.agenthub"),
+        "r2egym.agenthub.runtime": types.ModuleType("r2egym.agenthub.runtime"),
+        "r2egym.agenthub.runtime.docker": docker_mod,
+    }
+    self.addCleanup(
+        setattr,
+        sandbox_utils,
+        "_R2EGYM_PATCHED",
+        sandbox_utils._R2EGYM_PATCHED,
+    )
+    self.addCleanup(
+        setattr,
+        sandbox_utils,
+        "_GLOBAL_FLEET",
+        sandbox_utils._GLOBAL_FLEET,
+    )
+
+    cases = [
+        (
+            "  custom-ns  ",
+            {"SANDBOX_NAMESPACE": "sbx-ns", "NAMESPACE": "pod-ns"},
+            "custom-ns",
+        ),
+        (
+            "   ",
+            {"SANDBOX_NAMESPACE": "sbx-ns", "NAMESPACE": "pod-ns"},
+            "sbx-ns",
+        ),
+        (
+            None,
+            {"SANDBOX_NAMESPACE": "sbx-ns", "NAMESPACE": "pod-ns"},
+            "sbx-ns",
+        ),
+        (
+            None,
+            {"SANDBOX_NAMESPACE": "   ", "NAMESPACE": "fallback-ns"},
+            "fallback-ns",
+        ),
+        (None, {"NAMESPACE": "  padded-ns  "}, "padded-ns"),
+        (None, {}, "rl-tunix-swebench"),
+    ]
+
+    for explicit_ns, env, expected_ns in cases:
+      mock_as_rl = mock.MagicMock()
+      mock_as_rl.SandboxFleet.return_value = mock.MagicMock()
+      docker_mod.DEFAULT_NAMESPACE = "default"
+
+      with (
+          mock.patch.dict(
+              "sys.modules",
+              {"agent_sandbox_rl": mock_as_rl, **fake_r2egym_modules},
+          ),
+          mock.patch.dict(os.environ, env, clear=True),
+          mock.patch.object(sandbox_utils, "_GLOBAL_FLEET", None),
+          mock.patch.object(sandbox_utils.atexit, "register"),
+      ):
+        sandbox_utils._R2EGYM_PATCHED = False
+        sandbox_utils.init_global_fleet(namespace=explicit_ns)
+        mock_as_rl.ClusterConfig.assert_called_once()
+        self.assertEqual(
+            mock_as_rl.ClusterConfig.call_args.kwargs["namespace"], expected_ns
+        )
+        self.assertEqual(docker_mod.DEFAULT_NAMESPACE, expected_ns)
+
+    # Even when method hooks are already patched (_R2EGYM_PATCHED=True),
+    # explicit init_global_fleet(namespace=...) still updates DEFAULT_NAMESPACE
+    # without double-wrapping DockerRuntime methods.
+    docker_mod2 = types.ModuleType("r2egym.agenthub.runtime.docker")
+    docker_mod2.DEFAULT_NAMESPACE = "default"
+
+    class _PrepatchedRuntime:
+
+      def __init__(self, backend: str = "kubernetes"):
+        self.backend = backend
+
+      def _stop_kubernetes_pod(self) -> str:
+        return "deleted-pod"
+
+    docker_mod2.DockerRuntime = _PrepatchedRuntime
+    prepatched_modules = {
+        "r2egym": types.ModuleType("r2egym"),
+        "r2egym.agenthub": types.ModuleType("r2egym.agenthub"),
+        "r2egym.agenthub.runtime": types.ModuleType("r2egym.agenthub.runtime"),
+        "r2egym.agenthub.runtime.docker": docker_mod2,
+    }
+    mock_as_rl = mock.MagicMock()
+    mock_as_rl.SandboxFleet.return_value = mock.MagicMock()
+
+    with (
+        mock.patch.dict(
+            "sys.modules",
+            {"agent_sandbox_rl": mock_as_rl, **prepatched_modules},
+        ),
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(sandbox_utils, "_GLOBAL_FLEET", None),
+        mock.patch.object(sandbox_utils.atexit, "register"),
+    ):
+      sandbox_utils._R2EGYM_PATCHED = False
+      sandbox_utils.patch_r2egym_for_agent_sandbox()
+      self.assertTrue(sandbox_utils._R2EGYM_PATCHED)
+      self.assertEqual(docker_mod2.DEFAULT_NAMESPACE, "default")
+      orig_init = _PrepatchedRuntime._orig_init
+      wrapped_init = _PrepatchedRuntime.__init__
+
+      sandbox_utils.init_global_fleet(namespace="custom-ns")
+      mock_as_rl.ClusterConfig.assert_called_once()
+      self.assertEqual(
+          mock_as_rl.ClusterConfig.call_args.kwargs["namespace"], "custom-ns"
+      )
+      self.assertEqual(docker_mod2.DEFAULT_NAMESPACE, "custom-ns")
+      self.assertIs(_PrepatchedRuntime._orig_init, orig_init)
+      self.assertIs(_PrepatchedRuntime.__init__, wrapped_init)
+
+    # Repeating a bare call with empty env takes the fast path without
+    # re-importing r2egym or re-patching DockerRuntime.
+    with (
+        mock.patch.dict("sys.modules", prepatched_modules),
+        mock.patch.dict(os.environ, {}, clear=True),
+    ):
+      docker_mod2.DEFAULT_NAMESPACE = "default"
+      sandbox_utils._R2EGYM_PATCHED = False
+      sandbox_utils.patch_r2egym_for_agent_sandbox()
+      self.assertTrue(sandbox_utils._R2EGYM_PATCHED)
+      with (
+          mock.patch.object(
+              builtins, "__import__", wraps=builtins.__import__
+          ) as mock_import,
+          mock.patch.object(
+              sandbox_utils,
+              "_patch_docker_runtime",
+              wraps=sandbox_utils._patch_docker_runtime,
+          ) as mock_patch_rt,
+      ):
+        sandbox_utils.patch_r2egym_for_agent_sandbox()
+        sandbox_utils.patch_r2egym_for_agent_sandbox(namespace="   ")
+      mock_import.assert_not_called()
+      mock_patch_rt.assert_not_called()
+      self.assertEqual(docker_mod2.DEFAULT_NAMESPACE, "default")
+
+    # A bare patch_r2egym_for_agent_sandbox() call after
+    # init_global_fleet(namespace="b") with NAMESPACE/SANDBOX_NAMESPACE set
+    # must take the fast path and preserve "b" instead of reverting to env.
+    mock_as_rl = mock.MagicMock()
+    mock_as_rl.SandboxFleet.return_value = mock.MagicMock()
+    docker_mod2.DEFAULT_NAMESPACE = "default"
+    with (
+        mock.patch.dict(
+            "sys.modules",
+            {"agent_sandbox_rl": mock_as_rl, **prepatched_modules},
+        ),
+        mock.patch.dict(
+            os.environ,
+            {"SANDBOX_NAMESPACE": "a", "NAMESPACE": "env-ns"},
+            clear=True,
+        ),
+        mock.patch.object(sandbox_utils, "_GLOBAL_FLEET", None),
+        mock.patch.object(sandbox_utils.atexit, "register"),
+    ):
+      sandbox_utils._R2EGYM_PATCHED = False
+      sandbox_utils.init_global_fleet(namespace="b")
+      self.assertEqual(docker_mod2.DEFAULT_NAMESPACE, "b")
+      with (
+          mock.patch.object(
+              builtins, "__import__", wraps=builtins.__import__
+          ) as mock_import,
+          mock.patch.object(
+              sandbox_utils,
+              "_patch_docker_runtime",
+              wraps=sandbox_utils._patch_docker_runtime,
+          ) as mock_patch_rt,
+      ):
+        sandbox_utils.patch_r2egym_for_agent_sandbox()
+      mock_import.assert_not_called()
+      mock_patch_rt.assert_not_called()
+      self.assertEqual(docker_mod2.DEFAULT_NAMESPACE, "b")
 
 
 if __name__ == "__main__":
