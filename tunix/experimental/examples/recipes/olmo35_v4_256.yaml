@@ -1,0 +1,330 @@
+model_config:
+  model_name: "Olmo-3.5-72B"
+  model_id: "/app/olmo35_hf_config"
+  model_source: "maxtext"
+  dtype: "bfloat16"
+  load_dtype: "float32"
+  remat_config: "none"
+  use_flash_attention: false
+  flash_attention_block_size: null
+  model_download_path: "/dev/shm/models/olmo35-small"
+  kwargs:
+    maxtext_model_name: "olmo35-small-e256k8-sh2x"
+
+tokenizer_config:
+  tokenizer_path: "/app/olmo35_hf_config"
+
+chat_parser_config:
+  type: "auto"
+  enable_thinking: false
+
+actor_model_config:
+  model_path: "gs://niting-maxtext-storage/checkpoints/olmo35-sft/exp6-sft-init-step6600-scanned/1/items"
+  mesh:
+    shape: "(1,1,128)"
+    axis_names: "('fsdp','tp','expert')"
+  kwargs:
+    maxtext_output_dir: "gs://niting-maxtext-storage/maxtext/niting-olmo35-v4"
+    attention: "flash"
+    warmup_steps_fraction: 0.0
+
+rollout_engine: "vllm"
+rollout_model_config:
+  mesh:
+    shape: "(1,4,2)"
+    axis_names: "('fsdp','tp','expert')"
+  kwargs:
+    attention: "vllm_rpa"
+    float32_gate_logits: true
+    float32_logits: true
+    logits_dot_in_fp32: true
+    kda_matmul_precision: "highest"
+    kda_inverse_precision: "highest"
+
+rollout_config:
+  max_prompt_length: 4096
+  total_generation_steps: 20480
+  temperature: 1.0
+  top_p: 1.0
+  top_k: -1
+
+vllm_config:
+  skip_jax_precompile: false
+  max_model_len: 24576
+  max_num_seqs: 16
+  max_num_batched_tokens: 24576
+  async_scheduling: false
+  hbm_utilization: 0.9
+  enable_prefix_caching: false
+  engine_kwargs:
+    enable_expert_parallel: true
+    kv_cache_dtype: "bfloat16"
+    block_size: 16
+    enable_chunked_prefill: false
+    language_model_only: true
+    additional_config:
+      sharding:
+        sharding_strategy:
+          expert_parallelism: 2
+          tensor_parallelism: 4
+
+weight_sync_config:
+  mode: "raiden"
+  use_weight_converter: true
+  in_flight_weight_updates: false
+  verify_weights: false
+  raiden:
+    auto_h2d: false
+    data_nics: "eth0"
+    multi_numa: false
+
+data_module: "tunix.experimental.examples.deepswe_dist.prewarm"
+registry_module: "tunix.experimental.examples.deepswe_dist.deepswe"
+task_name: "deepswe"
+data_config:
+  split: "train"
+  shuffle: false
+  seed: 42
+  dataset_name: "R2E-Gym/R2E-Gym-Subset"
+  dataset_path: "gs://mlperf_dataset/r2e-gym-easy"
+  cache_dir: "/tmp/hf_datasets_cache"
+
+batch_size: 16
+rl_training_config:
+  max_steps: 50
+  mini_batch_size: 16
+  train_micro_batch_size: 64
+  compute_logps_micro_batch_size: 1
+  compute_logps_chunk_size: 512
+  max_seq_token_per_tpu: 24576
+  max_segments_per_packed_row: 16
+  actor_optimizer_config:
+    opt_type: "adamw"
+    learning_rate: 6.0e-6
+    schedule_type: ""
+    b1: 0.9
+    b2: 0.999
+    eps: 1.0e-8
+    weight_decay: 0.0
+    opt_chain_type: "clip_by_global_norm"
+    chain_kwargs:
+      max_norm: 0.125
+  checkpointing_options:
+    save_interval_steps: 0
+    max_to_keep: 5
+  metrics_logging_options:
+    project_name: "trellis-deepswe"
+    run_name: "niting-olmo35-v4"
+    log_dir: "gs://niting-maxtext-storage/deepswe-logs/niting-olmo35-v4"
+    flush_every_n_steps: 1
+  checkpoint_root_directory: "gs://niting-maxtext-storage/deepswe-checkpoints/niting-olmo35-v4"
+
+dist_training_config:
+  precompile_trainer: true
+  segment_alignment_boundary: 64
+  ckpt_d2h_concurrent_gb: 32
+  trajectory_logging: false
+  maxtext_extra_config:
+    override_model_config: true
+    allow_split_physical_axes: true
+    remat_policy: full
+    olmoe3_per_layer_remat: true
+    scan_layers: true
+    emo_enabled: false
+    load_balance_loss_weight: 0.0
+    megablox: true
+    sparse_matmul: true
+    moe_fused_swiglu_gmm: false
+    moe_topk_pallas: false
+    shard_exp_on_fsdp: false
+    capacity_factor: -1
+    ragged_buffer_factor: 2.0
+    wi_tile_fwd_batch_seq: 512
+    wi_tile_fwd_embed_dim: 768
+    wi_tile_fwd_mlp_dim: 768
+    wi_tile_dlhs_batch_seq: 512
+    wi_tile_dlhs_embed_dim: 384
+    wi_tile_dlhs_mlp_dim: 1536
+    wi_tile_drhs_batch_seq: 512
+    wi_tile_drhs_embed_dim: 768
+    wi_tile_drhs_mlp_dim: 768
+    wo_tile_fwd_batch_seq: 512
+    wo_tile_fwd_embed_dim: 384
+    wo_tile_fwd_mlp_dim: 1536
+    wo_tile_dlhs_batch_seq: 512
+    wo_tile_dlhs_embed_dim: 768
+    wo_tile_dlhs_mlp_dim: 768
+    wo_tile_drhs_batch_seq: 512
+    wo_tile_drhs_embed_dim: 384
+    wo_tile_drhs_mlp_dim: 768
+    sa_block_q: 256
+    sa_block_kv: 256
+    sa_block_kv_compute: 256
+    sa_block_q_dkv: 256
+    sa_block_kv_dkv: 256
+    sa_block_kv_dkv_compute: 256
+    sa_block_q_dq: 256
+    sa_block_kv_dq: 256
+    kda_chunked_impl: subblock
+    gdn_chunk_size: 128
+    kda_sub_block: 16
+    kda_outer_block: 32
+    kda_pallas_fused: false
+    kda_flat_head_layout: false
+    kda_fused_token_major: false
+    kda_inverse_precision: high
+    gdn_state_dtype: float32
+    num_vocab_tiling: 16
+    vocab_tiling_seq_major: true
+    packing: true
+    optimizer_memory_host_offload: true
+    float32_gate_logits: true
+    float32_logits: true
+    checkpoint_storage_use_ocdbt: false
+    checkpoint_storage_use_zarr3: false
+    kv_tp_size: 8
+    moe_mlp_tp_size: 1
+
+agentic_grpo_config:
+  num_generations: 8
+  beta: 0.0
+  epsilon: 0.2
+  epsilon_high: 0.28
+  loss_algo: "grpo"
+  loss_agg_mode: "token-mean"
+  kl_loss_mode: "kl"
+  advantage_estimator: "grpo-loo"
+  sampler_is: "token"
+  sampler_is_threshold: null
+  sampler_rs: "geometric"
+  sampler_rs_min: 0.999
+  sampler_rs_max: 1.002
+  seq_logprob_error_threshold: 2.0
+  use_rollout_logps: true
+  max_concurrency: 256
+  off_policy_steps: 1
+  max_version_span: 2
+  trajectory_group_order: "trajectory_completion"
+  reward_mode: "env"
+  episode_timeout: 1800
+  max_turns: 30
+  overlong_filter: false
+
+reward_functions: []
+
+env_class_path: "deepswe_env"
+env_kwargs:
+  max_steps: 30
+  step_timeout: 60
+  reward_timeout: 60
+  backend: "kubernetes-sandbox"
+  use_agent_sandbox: true
+  scaffold: "r2egym"
+  verbose: false
+
+agent_class_path: "codeact_agent"
+agent_kwargs:
+  scaffold: "r2egym"
+
+kubernetes_config:
+  namespace: "niting-deepswe"
+  node_selector_key: "cloud.google.com/gke-nodepool"
+  node_selector_val: "deepswe-cpu-pool"
+
+trajectory_store_config:
+  enable: true
+  backend: "file"
+  dir: "gs://niting-maxtext-storage/trajectories/niting-olmo35-v4/store"
+
+cluster_config:
+  target: "k8s"
+  artifact_root: "artifacts/deepswe"
+  debug: false
+  rpc_timeout_s: 10800
+  init_timeout_s: 7200
+  rollout_replicas: 16
+  k8s:
+    namespace: "default"
+    service_account: "xpk-sa"
+    priority_class: ""
+    cpu_machine: "n2-highmem-96"
+    cpu_nodepool: "deepswe-cpu-pool"
+    tunix_image: "gcr.io/cloud-tpu-multipod-dev/niting_tunix_deepswe:olmo-v4"
+    tpu_reservation: "cloudtpu-20261110205500-1860151388"
+    teardown_gang_on_exit: false
+    jax_cache:
+      local_dir: "/tmp/jax_cache"
+    trainer:
+      jobset_yaml: "jobset.pathways.yaml"
+      tpu_slice: "tpuv4:4x4x8"
+    rollout:
+      jobset_yaml: "jobset.mcjax.ray.yaml"
+      tpu_slice: "tpuv4:2x2x2"
+  pathways:
+    server_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/server:latest"
+    proxy_image: "us-docker.pkg.dev/cloud-tpu-v2-images/cloud-pathways/proxy_server:latest"
+    gcs_scratch_location: "gs://niting-maxtext-storage/pathways-staging/niting-olmo35-v4"
+    proxy_memory:
+      request: "8G"
+      limit: "80G"
+    rm_memory:
+      request: "4G"
+      limit: "80G"
+    server_memory:
+      request: "80G"
+      limit: "90G"
+    trainer:
+      persistence: true
+      ifrt_proxy_large_transfer_threshold_bytes: 16777216
+    worker_env:
+      SKIP_MEGASCALE_PJRT_CLIENT: "true"
+      RAIDEN_BROADCAST_HOST_RATIO: "1.0"
+      RAIDEN_BROADCAST_PIPELINE_STAGES: "4"
+      TPU_RAIDEN_CONTROL_PLANE_BACKEND: "tcp"
+    proxy_extra_args: "--xla_tpu_scoped_vmem_limit_kib=16384"
+  roles:
+    orchestrator:
+      port: 20000
+      memory:
+        request: "240G"
+        limit: ""
+      env:
+        RAIDEN_BROADCAST_HOST_RATIO: "1.0"
+        RAIDEN_BROADCAST_PIPELINE_STAGES: "4"
+        TPU_RAIDEN_CONTROL_PLANE_BACKEND: "tcp"
+        TPU_RAIDEN_H2D_CHUNK_SIZE: "1"
+        TPU_RAIDEN_DISABLE_HOST_DMA_MAP: "1"
+    trainer:
+      port: 20002
+      memory:
+        request: "160G"
+        limit: "200G"
+      env:
+        HF_HOME: "/dev/shm/hf"
+        RAIDEN_TRANSPORT_COALESCE_WINDOW_BYTES: "67108864"
+        RAIDEN_WEIGHT_SYNC_PIPELINE_GROUP_SIZE: "16"
+        RAIDEN_BROADCAST_HOST_RATIO: "1.0"
+        RAIDEN_BROADCAST_PIPELINE_STAGES: "4"
+        RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER: "0"
+        TPU_RAIDEN_CONTROL_PLANE_BACKEND: "tcp"
+        TPU_RAIDEN_H2D_CHUNK_SIZE: "1"
+        TPU_RAIDEN_DISABLE_HOST_DMA_MAP: "1"
+    rollout:
+      port: 20001
+      env:
+        HF_HOME: "/dev/shm/hf"
+        RAIDEN_DEVICES_PER_HOST: "4"
+        VLLM_LOGGING_LEVEL: "INFO"
+        RAIDEN_TRANSPORT_COALESCE_WINDOW_BYTES: "67108864"
+        RAIDEN_WEIGHT_SYNC_PIPELINE_GROUP_SIZE: "16"
+        RAIDEN_PARALLELISM: "16"
+        VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1800"
+        RAIDEN_BROADCAST_HOST_RATIO: "1.0"
+        RAIDEN_BROADCAST_PIPELINE_STAGES: "4"
+        TPU_RAIDEN_CONTROL_PLANE_BACKEND: "tcp"
+        TPU_RAIDEN_H2D_CHUNK_SIZE: "1"
+        TPU_RAIDEN_DISABLE_HOST_DMA_MAP: "1"
+        RPA_V3_DECODE_BLOCK_SIZES: "1,256,1,256"
+        RPA_V3_PREFILL_BLOCK_SIZES: "256,256,256,256"
+        RPA_V3_MIXED_BLOCK_SIZES: "256,256,256,256"
+        VLLM_MOE_CHUNK_SIZE: "8"
