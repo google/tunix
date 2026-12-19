@@ -1,5 +1,5 @@
-maxtext @ git+https://github.com/AI-Hypercomputer/maxtext.git@1b9dfd0831db582e546c44cca42392383811fb55
-maxtext-vllm-adapter @ git+https://github.com/AI-Hypercomputer/maxtext.git@1b9dfd0831db582e546c44cca42392383811fb55#subdirectory=src/maxtext/integration/vllm
+maxtext @ git+https://github.com/AI-Hypercomputer/maxtext.git@33bed16561868ab06a6015536f211cb149ac96d6
+maxtext-vllm-adapter @ git+https://github.com/AI-Hypercomputer/maxtext.git@33bed16561868ab06a6015536f211cb149ac96d6#subdirectory=src/maxtext/integration/vllm
 aqtp
 cheroot
 cloud-accelerator-diagnostics
