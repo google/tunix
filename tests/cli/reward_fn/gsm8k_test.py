@@ -99,6 +99,12 @@ class Gsm8kRewardFnTest(parameterized.TestCase):
           answer="42",
           expected=0,
       ),
+      dict(
+          testcase_name="number_after_answer_end_tag",
+          completion="<answer>none</answer> 42",
+          answer="42",
+          expected=0,
+      ),
   )
   def test_check_numbers(
       self, completion: str, answer: str, expected: float
