@@ -59,8 +59,8 @@ vllm_config:
   engine_kwargs:
     enable_expert_parallel: true
     kv_cache_dtype: "bfloat16"
-    block_size: 128
-    enable_chunked_prefill: false
+    block_size: 64
+    enable_chunked_prefill: true
     language_model_only: true
     additional_config:
       sharding:
