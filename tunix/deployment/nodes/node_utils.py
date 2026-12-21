@@ -35,9 +35,6 @@ import signal
 import sys
 from typing import Final, Literal, ParamSpec, TypeAlias, TypeVar, TypedDict, cast
 
-import jax
-from jax.experimental import mesh_utils
-from jax.sharding import Mesh
 import transformers
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.runtime import context as context_lib
@@ -715,15 +712,10 @@ async def serve_worker(
     raise SystemExit(1)
 
 
-# TODO(noghabi): Delegate to `tunix.utils.mesh.create_mesh` with
-# `hp.parse_mesh_config(model_key)`, as the agentic `BasePipeline` does, keeping
-# the exact device-count check below (`mesh_lib.create_mesh(devices=None)` only
-# rejects meshes larger than the device count). Kept as in the removed
-# `run_*_node.py` mains for now.
-def create_mesh(
+def mesh_shape_2d(
     hp: resolve_config.DistHyperParameters, model_key: str, label: str
-) -> Mesh:
-  """Builds the `(fsdp, tp)` device mesh for `model_key` over all devices.
+) -> tuple[int, int]:
+  """Returns the validated `(fsdp, tp)` mesh shape for `model_key`.
 
   Args:
     hp: Validated distributed RL configuration.
@@ -732,11 +724,10 @@ def create_mesh(
     label: Human-readable node name used in the error message.
 
   Returns:
-    The JAX mesh with axis names `MESH_AXIS_NAMES`.
+    The `(fsdp, tp)` shape matching `MESH_AXIS_NAMES`.
 
   Raises:
-    ValueError: If `dp` or `expert` is not 1, or if `fsdp * tp` does not equal
-      the visible device count.
+    ValueError: If `dp` or `expert` is not 1.
   """
   axes = hp.mesh_axes(model_key)
   if axes["dp"] != 1 or axes["expert"] != 1:
@@ -744,18 +735,7 @@ def create_mesh(
         f"{label} mesh only supports 2D ('fsdp', 'tp') sharding (dp=1,"
         f" expert=1), got {model_key}.mesh axes={axes}."
     )
-  shape = (axes["fsdp"], axes["tp"])
-  if shape[0] * shape[1] != jax.device_count():
-    raise ValueError(
-        f"{label} mesh dimensions must multiply to visible JAX device count. "
-        f"Got {model_key}.mesh shape={shape}, devices={jax.device_count()}."
-    )
-  # Shapes that already factor into whole physical axes get the same device
-  # order; shapes like (8, 8) on a 4x4x4 slice need a split physical axis.
-  devices = mesh_utils.create_device_mesh(
-      shape, jax.devices(), allow_split_physical_axes=True
-  )
-  return Mesh(devices, axis_names=MESH_AXIS_NAMES)
+  return (axes["fsdp"], axes["tp"])
 
 
 # TODO(noghabi): Drop `ensure_local_safetensors` and its helpers and let

@@ -105,14 +105,18 @@
       }
     },
     {
-      "tunix.deployment.nodes.node_utils.Mesh": {
+      "jax.sharding.Mesh": {
         "args": [
-          "<jax.experimental.mesh_utils.create_device_mesh()>"
-        ],
-        "kwargs": {
-          "axis_names": [
+          "<jax.experimental.mesh_utils.create_device_mesh()>",
+          [
             "fsdp",
             "tp"
+          ]
+        ],
+        "kwargs": {
+          "axis_types": [
+            "AxisType.Auto",
+            "AxisType.Auto"
           ]
         }
       }
@@ -122,7 +126,7 @@
         "kwargs": {
           "dtype": "bfloat16",
           "load_dtype": "float32",
-          "mesh": "<tunix.deployment.nodes.node_utils.Mesh()>",
+          "mesh": "<jax.sharding.Mesh()>",
           "model_id": "Qwen3-1.7B",
           "model_path": "/artifacts/models/Qwen3-1.7B"
         }

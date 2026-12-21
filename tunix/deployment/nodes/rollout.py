@@ -694,6 +694,7 @@ def _create_vanilla_sampler(
   from tunix.rl.rollout import (  # pylint: disable=g-import-not-at-top
       vanilla_sampler,
   )
+  from tunix.utils import mesh as mesh_lib  # pylint: disable=g-import-not-at-top
 
   rollout_model = hp.config_mapping(_ROLLOUT_KEY)
   # `model_download_path` is always set by `DistHyperParameters`; make sure it
@@ -704,7 +705,11 @@ def _create_vanilla_sampler(
       model_key=_ROLLOUT_KEY,
   )
   logging.info("Creating native sampler on the rollout mesh...")
-  mesh = node_utils.create_mesh(hp, _ROLLOUT_KEY, "Rollout")
+  mesh = mesh_lib.create_mesh(
+      node_utils.mesh_shape_2d(hp, _ROLLOUT_KEY, "Rollout"),
+      node_utils.MESH_AXIS_NAMES,
+      allow_split_physical_axes=True,
+  )
   logging.info("Rollout mesh: %s", mesh)
   with mesh:
     model, _ = automodel.AutoModel.from_pretrained(
@@ -737,11 +742,16 @@ def _create_inprocess_vllm_sampler(
   )
 
   multihost_backend = os.environ.get("TPU_MULTIHOST_BACKEND", "")
-  rollout_mesh = (
-      None
-      if multihost_backend
-      else node_utils.create_mesh(hp, _ROLLOUT_KEY, "Rollout")
-  )
+  if multihost_backend:
+    rollout_mesh = None
+  else:
+    from tunix.utils import mesh as mesh_lib  # pylint: disable=g-import-not-at-top
+
+    rollout_mesh = mesh_lib.create_mesh(
+        node_utils.mesh_shape_2d(hp, _ROLLOUT_KEY, "Rollout"),
+        node_utils.MESH_AXIS_NAMES,
+        allow_split_physical_axes=True,
+    )
   max_concurrency = int(
       hp.config_mapping("agentic_grpo_config")["max_concurrency"]
   )
