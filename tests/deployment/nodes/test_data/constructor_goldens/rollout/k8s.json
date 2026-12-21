@@ -179,14 +179,18 @@
       }
     },
     {
-      "tunix.deployment.nodes.node_utils.Mesh": {
+      "jax.sharding.Mesh": {
         "args": [
-          "<jax.experimental.mesh_utils.create_device_mesh()>"
-        ],
-        "kwargs": {
-          "axis_names": [
+          "<jax.experimental.mesh_utils.create_device_mesh()>",
+          [
             "fsdp",
             "tp"
+          ]
+        ],
+        "kwargs": {
+          "axis_types": [
+            "AxisType.Auto",
+            "AxisType.Auto"
           ]
         }
       }
@@ -196,7 +200,7 @@
         "kwargs": {
           "config": "<tunix.rl.infra.worker.rollout_worker.RolloutConfig()#2>",
           "max_concurrency": 256,
-          "mesh": "<tunix.deployment.nodes.node_utils.Mesh()>",
+          "mesh": "<jax.sharding.Mesh()>",
           "raiden_sync_delegate": null,
           "server_id": "golden-rollout-1",
           "tokenizer": "<tokenizer>"
@@ -301,7 +305,7 @@
           "init_with_random_weights": true,
           "lora_config": null,
           "mapping_config": "<MappingConfig(**tunix.models.qwen3.mapping_vllm_jax.VLLM_JAX_MAPPING)>",
-          "mesh": "<tunix.deployment.nodes.node_utils.Mesh()>",
+          "mesh": "<jax.sharding.Mesh()>",
           "num_logprobs": 1,
           "overlap_postprocessing": true,
           "partial_rollout": false,

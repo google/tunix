@@ -40,6 +40,7 @@ from typing import Any, Literal, Sequence, get_args, overload
 
 from absl import logging
 import jax
+from jax.experimental import mesh_utils
 import numpy as np
 from tunix.utils import topology
 
@@ -61,6 +62,7 @@ def create_mesh(
     devices: Sequence[Any] | None = None,
     *,
     device_order: DeviceOrder = "preserve",
+    allow_split_physical_axes: bool = False,
 ) -> jax.sharding.Mesh:
   """Builds a JAX mesh from parsed axis metadata.
 
@@ -71,15 +73,21 @@ def create_mesh(
       default JAX device set.
     device_order: How the devices are laid out. * ``"preserve"`` (default):
       ``devices`` are reshaped in the given order; without ``devices`` this is
-      ``jax.make_mesh``. * ``"auto"``: ``jax.make_mesh`` over ``devices``. For
-      single-row meshes, if ``jax.make_mesh`` fails or does not form a closed
-      1-hop chip ring (e.g. a dual-core v5p 2x2x1 tray), falls back to
-      ``"ici_ring"`` when the devices form a supported host-scale chip face
-      (up to 2x2); otherwise keeps ``jax.make_mesh`` or a plain reshape.
-      Without ``devices`` this is ``jax.make_mesh``. * ``"ici_ring"``: orders
-      a single-row host-scale chip face (1x1, 1x2, 2x1, or 2x2) along a closed
-      1-hop ICI ring (`order_devices_ici_ring`). Without ``devices``, the
+      ``jax.make_mesh`` (or ``mesh_utils.create_device_mesh`` when
+      ``allow_split_physical_axes=True``). * ``"auto"``: ``jax.make_mesh`` over
+      ``devices``. For single-row meshes, if ``jax.make_mesh`` fails or does
+      not form a closed 1-hop chip ring (e.g. a dual-core v5p 2x2x1 tray),
+      falls back to ``"ici_ring"`` when the devices form a supported host-scale
+      chip face (up to 2x2); otherwise keeps ``jax.make_mesh`` or a plain
+      reshape. Without ``devices`` this is ``jax.make_mesh``. * ``"ici_ring"``:
+      orders a single-row host-scale chip face (1x1, 1x2, 2x1, or 2x2) along a
+      closed 1-hop ICI ring (`order_devices_ici_ring`). Without ``devices``, the
       devices are allocated from ``jax.devices()``.
+    allow_split_physical_axes: When ``True``, builds the device mesh via
+      ``jax.experimental.mesh_utils.create_device_mesh(...,
+      allow_split_physical_axes=True)`` over ``jax.devices()`` and enforces an
+      exact match between ``prod(axis_shapes)`` and ``jax.device_count()``. Only
+      supported when ``devices is None`` and ``device_order == "preserve"``.
 
   Returns:
     A ``jax.sharding.Mesh`` with the requested logical shape.
@@ -87,8 +95,9 @@ def create_mesh(
   Raises:
     ValueError: If the axis metadata is inconsistent, the requested mesh
       shape does not match the available device count, ``device_order`` is
-      unknown, or ``"ici_ring"`` is used on a multi-row mesh or unsupported
-      chip face.
+      unknown, ``"ici_ring"`` is used on a multi-row mesh or unsupported chip
+      face, or ``allow_split_physical_axes=True`` is combined with
+      ``device_order != "preserve"`` or explicit ``devices``.
 
   Example:
     Build a 2x4 mesh over a topology-aware device slice::
@@ -110,6 +119,17 @@ def create_mesh(
         "must have the same length "
         f"(got {len(axis_shapes)} shapes and {len(axis_names)} names)."
     )
+  if allow_split_physical_axes:
+    if device_order != "preserve":
+      raise ValueError(
+          "allow_split_physical_axes=True is only supported with"
+          f" device_order='preserve', got {device_order!r}."
+      )
+    if devices is not None:
+      raise ValueError(
+          "allow_split_physical_axes=True cannot be combined with explicit"
+          " devices."
+      )
 
   num_devices = len(devices) if devices is not None else jax.device_count()
   required_devices = int(np.prod(axis_shapes))
@@ -140,6 +160,22 @@ def create_mesh(
       return _create_auto_ordered_mesh(axis_shapes, axis_names, devices)
     return jax.sharding.Mesh(
         np.array(list(devices)).reshape(axis_shapes),
+        axis_names,
+        axis_types=(jax.sharding.AxisType.Auto,) * len(axis_names),
+    )
+  if allow_split_physical_axes:
+    if required_devices != num_devices:
+      raise ValueError(
+          f"Mesh shape {axis_shapes} requires {required_devices} devices, "
+          f"but found {num_devices}. axis_names={axis_names}."
+      )
+    device_mesh = mesh_utils.create_device_mesh(
+        axis_shapes,
+        jax.devices(),
+        allow_split_physical_axes=True,
+    )
+    return jax.sharding.Mesh(
+        device_mesh,
         axis_names,
         axis_types=(jax.sharding.AxisType.Auto,) * len(axis_names),
     )
