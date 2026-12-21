@@ -827,19 +827,27 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
     """Builds a SQL-backed store from `config`.
 
     Args:
-      config: Requires "db_url" and "run_id", with optional boolean "copy_step"
-        (defaults to False). Accepts an optional "exclude_step_arrays" list of
-        step array fields to drop before writing.
+      config: Requires "db_url" and "run_id", with optional booleans "auto_init"
+        (defaults to True) and "copy_step" (defaults to False). Accepts an
+        optional "exclude_step_arrays" list of step array fields to drop before
+        writing.
 
     Returns:
       A new SqlTrajectoryStore.
 
     Raises:
       ValueError: If "db_url" or "run_id" is missing or empty.
+      TypeError: If "auto_init" is not a boolean.
     """
+    auto_init = config.get("auto_init", True)
+    if not isinstance(auto_init, bool):
+      raise TypeError(
+          f"'auto_init' must be a bool, got {type(auto_init).__name__}."
+      )
     return cls(
         run_id=config.get("run_id", ""),
         db_url=config.get("db_url", ""),
+        auto_init=auto_init,
         copy_step=bool(config.get("copy_step", False)),
         exclude_step_arrays=(
             ()
@@ -938,6 +946,20 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
   def run_id(self) -> str:
     """Returns the configured run identifier."""
     return self._run_id
+
+  @telemetry_lib.timed_store_call("read")
+  def run_exists(self) -> bool:
+    """Returns True if a write has registered this store's run in the database.
+
+    Raises:
+      sqlalchemy.exc.SQLAlchemyError: If the database cannot be queried, e.g.
+        because it has no Trajectory Store tables.
+    """
+    statement = sa.select(schema.RUNS_TABLE.c.run_id).where(
+        schema.RUNS_TABLE.c.run_id == self._run_id
+    )
+    with self._engine.connect() as conn:
+      return conn.execute(statement).first() is not None
 
   @telemetry_lib.timed_store_call("enqueue")
   def add_step(

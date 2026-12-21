@@ -517,6 +517,22 @@ class TrajectoryStore(
         f"{type(self).__name__} does not implement get_trajectories_metrics."
     )
 
+  def run_exists(self) -> bool:
+    """Returns True if the store's run has been written to.
+
+    Reads of a run that was never written return no trajectories rather than
+    raising, so a reader checks this to tell a mistyped run ID from an empty
+    run. A write counts once it is persisted; call `flush()` first to count
+    this store's own pending writes. The in-memory store is its own run, so it
+    always returns True.
+
+    Raises:
+      NotImplementedError: If the backend does not implement it.
+    """
+    raise NotImplementedError(
+        f"{type(self).__name__} does not implement run_exists."
+    )
+
   @classmethod
   @abc.abstractmethod
   def _from_config(

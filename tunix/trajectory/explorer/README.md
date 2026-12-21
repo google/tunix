@@ -17,6 +17,9 @@ The CLI needs the `experimental` extra. To get the version that this README
 describes, install it from a clone of the repository:
 `pip install -e '.[experimental]'`.
 
+To read a run stored in PostgreSQL, also install the psycopg2 driver:
+`pip install psycopg2-binary`.
+
 To read a run, pass `--store file`, `--root_dir` and `--run_id`: the run is the
 directory `<root_dir>/<run_id>`, on local disk or under a `gs://` URL. These
 global flags, and `--json` (see [JSON output](#json-output)), go before the
@@ -25,6 +28,18 @@ runs under `/tmp/tx_smoke`; use your own directory and run ID:
 
 ```bash
 trajectory-explore --store file --root_dir /tmp/tx_smoke --run_id run_95d297b1 summary
+```
+
+To read a SQL-backed run instead, pass `--store sql`, `--db_url`, and
+`--run_id`. A `file:` URI with `mode=ro` opens a SQLite file read-only, as in
+the first example below. A plain URL such as `sqlite:////tmp/store.db` (four
+slashes for an absolute path) also works, but switches a database that is not in
+WAL mode to WAL. Supply PostgreSQL passwords via `PGPASSWORD` or `~/.pgpass`:
+
+```bash
+trajectory-explore --store sql --db_url 'sqlite:///file:/tmp/store.db?mode=ro&uri=true' --run_id run_1 summary
+PGPASSWORD=... trajectory-explore --store sql \
+  --db_url postgresql+psycopg2://reader@127.0.0.1:5432/trajectories --run_id run_1 find --where status=FAILED
 ```
 
 `trajectory-explore <subcommand> --help` lists the flags of a subcommand.
@@ -180,8 +195,8 @@ with `tunix__` in the records, and are under `schema_stats.tunix` in `stats` and
 Code | Meaning
 ---- | -------
 `0`  | Success.
-`1`  | A trajectory passed to `show` does not exist, or the store holds data that cannot be read.
-`2`  | Invalid flags or conditions.
+`1`  | A trajectory passed to `show` does not exist, the store holds data that cannot be read, or a database query fails while the command runs.
+`2`  | Invalid flags or conditions, such as a run or SQLite file that does not exist or a database that cannot be opened.
 
 Errors and warnings go to stderr.
 

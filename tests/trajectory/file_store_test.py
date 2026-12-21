@@ -113,6 +113,9 @@ class _ListingOnlyFsspecBackend(epath_backend._FileSystemSpecBackend):
   def exists(self, path: Any) -> bool:
     return self._to_local_path(path).exists()
 
+  def isdir(self, path: Any) -> bool:
+    return self._to_local_path(path).is_dir()
+
   def listdir(self, path: Any) -> list[str]:
     return sorted(p.name for p in self._to_local_path(path).iterdir())
 
@@ -410,6 +413,37 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         run_id="my_run_123",
     )
     self.assertEqual(file_s_with_run.root_dir, self.tmp_dir / "my_run_123")
+
+  def test_run_exists_without_run_id_raises(self) -> None:
+    """Verifies a store without a run_id has no run directory to check."""
+    with self.assertRaisesRegex(ValueError, r"without a run_id"):
+      self.file_s.run_exists()
+
+  def test_run_exists_is_false_for_unwritten_sibling_run(self) -> None:
+    """Verifies writing one run does not make another run under root exist."""
+    written = file_store.FileTrajectoryStore(
+        root_dir=self.tmp_dir, run_id="run_1"
+    )
+    self.addCleanup(written.close)
+    written.add_step(trajectory_testing.STEP_1_1, trajectory_testing.METADATA_1)
+    written.flush()
+    sibling = file_store.FileTrajectoryStore(
+        root_dir=self.tmp_dir, run_id="run_2"
+    )
+    self.addCleanup(sibling.close)
+
+    self.assertTrue(written.run_exists())
+    self.assertFalse(sibling.run_exists())
+
+  def test_run_exists_is_false_when_run_path_is_a_file(self) -> None:
+    """Verifies a regular file named like the run is not reported as the run."""
+    (self.tmp_dir / "not_a_run").write_text("unrelated")
+    file_s = file_store.FileTrajectoryStore(
+        root_dir=self.tmp_dir, run_id="not_a_run"
+    )
+    self.addCleanup(file_s.close)
+
+    self.assertFalse(file_s.run_exists())
 
   def test_skips_unrelated_directories_and_files_in_root_dir(self) -> None:
     """Verifies unrelated root files and non-trajectory directories are skipped during metadata listing."""
@@ -3667,11 +3701,12 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     file_s.get_trajectories_metadata([trajectory_testing.TRAJECTORY_ID_1])
     file_s.get_trajectories([trajectory_testing.TRAJECTORY_ID_1])
     file_s.get_trajectories_metrics([trajectory_testing.TRAJECTORY_ID_1])
+    file_s.run_exists()
     file_s.close()
 
     self.assertEqual(telemetry.caller_ops["enqueue"], 2)
     self.assertEqual(telemetry.caller_ops["flush"], 1)
-    self.assertEqual(telemetry.caller_ops["read"], 3)
+    self.assertEqual(telemetry.caller_ops["read"], 4)
     self.assertEqual(telemetry.caller_ops["close"], 1)
     self.assertGreaterEqual(telemetry.write_count, 1)
     self.assertEqual(telemetry.tasks_written, 2)
@@ -4313,6 +4348,53 @@ class FileTrajectoryStoreStreamingFsTest(parameterized.TestCase):
         run_id="run_stream",
     )
     self.addCleanup(self.gcs_store.close)
+
+  def test_run_exists_once_an_object_is_written_under_run(self) -> None:
+    sibling = file_store.FileTrajectoryStore(
+        root_dir=self.gcs_path_cls("gs://test-bucket/trajectories"),
+        run_id="other_run",
+    )
+    self.addCleanup(sibling.close)
+    self.assertFalse(self.gcs_store.run_exists())
+
+    self.gcs_store.add_step(
+        trajectory_testing.STEP_1_1, trajectory_testing.METADATA_1
+    )
+    self.gcs_store.flush()
+
+    self.assertTrue(self.gcs_store.run_exists())
+    self.assertFalse(sibling.run_exists())
+
+  def test_run_exists_is_false_when_run_path_is_an_object(self) -> None:
+    """Verifies an object named like the run is not reported as the run."""
+    run_path = self.tmp_root / "test-bucket" / "trajectories" / "not_a_run"
+    run_path.parent.mkdir(parents=True, exist_ok=True)
+    run_path.write_text("unrelated")
+    gcs_s = file_store.FileTrajectoryStore(
+        root_dir=self.gcs_path_cls("gs://test-bucket/trajectories"),
+        run_id="not_a_run",
+    )
+    self.addCleanup(gcs_s.close)
+
+    self.assertFalse(gcs_s.run_exists())
+
+  def test_run_exists_on_access_error_raises(self) -> None:
+    """Verifies a denied access raises rather than reading as a missing run."""
+    with (
+        mock.patch.object(
+            self.listing_backend,
+            "exists",
+            autospec=True,
+            side_effect=PermissionError("Forbidden"),
+        ),
+        # Like `tf.io.gfile.isdir` and fsspec's `isdir`, which return False on
+        # any error.
+        mock.patch.object(
+            self.listing_backend, "isdir", autospec=True, return_value=False
+        ),
+        self.assertRaises(PermissionError),
+    ):
+      self.gcs_store.run_exists()
 
   def test_add_step_and_get_trajectories_round_trip_via_streaming_fs(
       self,

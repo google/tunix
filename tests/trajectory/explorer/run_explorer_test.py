@@ -20,12 +20,15 @@ import json
 import os
 import socket
 from unittest import mock
+import urllib.parse
 import warnings
 from absl.testing import absltest
 from absl.testing import parameterized
 from etils import epath
+import sqlalchemy as sa
 from tunix.trajectory import file_store
 from tunix.trajectory import in_memory_store
+from tunix.trajectory import sql_store
 from tunix.trajectory import store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
@@ -50,21 +53,29 @@ def _parse_cmd(cmd: str = "") -> run_explorer.ExplorerConfig:
   return run_explorer.parse_args(argv)
 
 
+def _file_store_config(root_dir: str) -> dict[str, str]:
+  """Returns the config of the file store run `my_run` under `root_dir`."""
+  return {"backend": "file", "root_dir": root_dir, "run_id": "my_run"}
+
+
+def _sql_store_config(db_url: str) -> dict[str, str]:
+  """Returns the config of the SQL store run `my_run` at `db_url`."""
+  return {"backend": "sql", "db_url": db_url, "run_id": "my_run"}
+
+
 def _write_run(
-    root_dir: str,
+    store_config: dict[str, str],
     *trajectories: trajectory_lib.Trajectory,
     metrics: dict[str, trajectory_lib.TrajectoryMetrics] | None = None,
 ) -> None:
-  """Writes `trajectories` and `metrics` to the file store run `my_run`.
+  """Writes `trajectories` and `metrics` to the store `store_config` selects.
 
   Args:
-    root_dir: The root directory of the file store.
+    store_config: The `TrajectoryStore.from_config` dict of the store.
     *trajectories: The trajectories to write.
     metrics: The metrics to write, by trajectory ID.
   """
-  writer = store.TrajectoryStore.from_config(
-      {"backend": "file", "root_dir": root_dir, "run_id": "my_run"}
-  )
+  writer = store.TrajectoryStore.from_config(store_config)
   assert writer is not None
   for trajectory in trajectories:
     for step in trajectory.steps:
@@ -73,6 +84,27 @@ def _write_run(
     for trajectory_id, trajectory_metrics in metrics.items():
       writer.update_metrics(trajectory_id, trajectory_metrics)
   writer.close()
+
+
+def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+  """Runs the CLI on `argv`; returns its exit code, stdout and stderr."""
+  stdout = io.StringIO()
+  stderr = io.StringIO()
+  with (
+      warnings.catch_warnings(),
+      contextlib.redirect_stdout(stdout),
+      contextlib.redirect_stderr(stderr),
+  ):
+    # Under test, Python prints to stderr the deprecation warnings that the
+    # argument parser triggers in the standard library, and the resource
+    # warnings of database connections left to the garbage collector, such as
+    # one SQLAlchemy does not close when opening a corrupt SQLite file fails.
+    warnings.simplefilter("ignore", DeprecationWarning)
+    warnings.simplefilter("ignore", ResourceWarning)
+    exit_code = run_explorer.run_cli(
+        argv, diagnostics=(tunix_diagnostics.TunixDiagnostics(),)
+    )
+  return exit_code, stdout.getvalue(), stderr.getvalue()
 
 
 class ParseArgsTest(absltest.TestCase):
@@ -111,6 +143,15 @@ class ParseArgsTest(absltest.TestCase):
         assert isinstance(config.store, run_explorer.FileTrajectoryStoreConfig)
         self.assertEqual(config.store.root_dir, "/tmp/trajectories")
         self.assertEqual(config.store.run_id, "r")
+
+  def test_sql_store_flags(self) -> None:
+    config = _parse_cmd(
+        "--store sql --db_url sqlite:////tmp/store.db --run_id r"
+    )
+    self.assertIsInstance(config.store, run_explorer.SqlTrajectoryStoreConfig)
+    assert isinstance(config.store, run_explorer.SqlTrajectoryStoreConfig)
+    self.assertEqual(config.store.db_url, "sqlite:////tmp/store.db")
+    self.assertEqual(config.store.run_id, "r")
 
   def test_subcommand_ping(self) -> None:
     config = _parse_cmd("ping")
@@ -219,13 +260,14 @@ class GetReaderTest(absltest.TestCase):
 
     self.assertIsInstance(reader, file_store.FileTrajectoryStore)
 
-  def test_file_store_fails_fast_when_run_dir_does_not_exist(self) -> None:
+  def test_file_store_fails_fast_when_the_run_does_not_exist(self) -> None:
     root_dir = self.create_tempdir().full_path
 
-    with self.assertRaisesRegex(ValueError, "Run directory does not exist"):
+    with self.assertRaisesRegex(ValueError, "Run does not exist"):
       run_explorer.get_reader(
           _parse_cmd(f"--store file --root_dir {root_dir} --run_id nonexistent")
       )
+    self.assertFalse((epath.Path(root_dir) / "nonexistent").exists())
 
   def test_file_store_requires_a_root_dir(self) -> None:
     with self.assertRaisesRegex(ValueError, "root_dir"):
@@ -279,6 +321,253 @@ class GetReaderTest(absltest.TestCase):
       store_config = config.store.build_store_config()
     self.assertEqual(store_config["root_dir"], "runs")
 
+  def test_sql_store_opens_the_named_run(self) -> None:
+    db_path = epath.Path(self.create_tempdir().full_path) / "store.db"
+    db_url = f"sqlite:///{db_path}"
+    _write_run(
+        _sql_store_config(db_url), *trajectory_testing.make_prompt_group([1.0])
+    )
+
+    reader = run_explorer.get_reader(
+        _parse_cmd(f"--store sql --db_url {db_url} --run_id my_run")
+    )
+    self.addCleanup(reader.close)
+
+    self.assertIsInstance(reader, sql_store.SqlTrajectoryStore)
+    assert isinstance(reader, sql_store.SqlTrajectoryStore)
+    self.assertEqual(reader.run_id, "my_run")
+
+  def test_sql_store_fails_fast_when_the_run_does_not_exist(self) -> None:
+    db_path = epath.Path(self.create_tempdir().full_path) / "store.db"
+    db_url = f"sqlite:///{db_path}"
+    _write_run(
+        _sql_store_config(db_url), *trajectory_testing.make_prompt_group([1.0])
+    )
+
+    with self.assertRaisesRegex(ValueError, "Run does not exist"):
+      run_explorer.get_reader(
+          _parse_cmd(f"--store sql --db_url {db_url} --run_id typo")
+      )
+
+  def test_closes_the_store_and_redacts_the_url_when_the_run_is_missing(
+      self,
+  ) -> None:
+    db_url = "postgresql+psycopg2://reader:s3cr3t@127.0.0.1/trajectories"
+    fake_store = mock.create_autospec(store.TrajectoryStore, instance=True)
+    fake_store.run_exists.return_value = False
+    fake_store.to_config.return_value = {"backend": "sql", "db_url": db_url}
+    fake_store.to_redacted_config.return_value = {
+        "backend": "sql",
+        "db_url": "postgresql+psycopg2://reader:***@127.0.0.1/trajectories",
+    }
+
+    with (
+        mock.patch.object(
+            store.TrajectoryStore, "from_config", return_value=fake_store
+        ),
+        self.assertRaisesRegex(ValueError, "Run does not exist") as raised,
+    ):
+      run_explorer.get_reader(
+          _parse_cmd(f"--store sql --db_url {db_url} --run_id typo")
+      )
+
+    self.assertNotIn("s3cr3t", str(raised.exception))
+    fake_store.close.assert_called_once()
+
+  def test_closes_the_store_when_checking_the_run_fails(self) -> None:
+    fake_store = mock.create_autospec(store.TrajectoryStore, instance=True)
+    fake_store.run_exists.side_effect = sa.exc.OperationalError(
+        "SELECT runs.run_id FROM runs", {}, Exception("connection refused")
+    )
+
+    with (
+        mock.patch.object(
+            store.TrajectoryStore, "from_config", return_value=fake_store
+        ),
+        self.assertRaises(sa.exc.OperationalError),
+    ):
+      run_explorer.get_reader(
+          _parse_cmd(
+              "--store sql --db_url postgresql+psycopg2://reader@127.0.0.1/db"
+              " --run_id my_run"
+          )
+      )
+
+    fake_store.close.assert_called_once()
+
+  def test_sql_store_creates_no_tables_in_an_in_memory_db(self) -> None:
+    # With auto-init, the store would create the tables and then report the
+    # run as missing instead.
+    with self.assertRaisesRegex(sa.exc.OperationalError, "no such table: runs"):
+      run_explorer.get_reader(
+          _parse_cmd("--store sql --db_url sqlite:///:memory: --run_id my_run")
+      )
+
+  def test_sql_store_fails_fast_when_sqlite_file_does_not_exist(self) -> None:
+    db_path = epath.Path(self.create_tempdir().full_path) / "missing.db"
+    for db_url in (
+        f"sqlite:///{db_path}",
+        f"sqlite:///file:{db_path}?mode=ro&uri=true",
+    ):
+      with self.subTest(db_url=db_url):
+        with self.assertRaisesRegex(
+            ValueError, "SQLite database file does not exist"
+        ):
+          run_explorer.get_reader(
+              _parse_cmd(f"--store sql --db_url {db_url} --run_id my_run")
+          )
+        self.assertFalse(db_path.exists())
+
+  def test_sql_store_checks_a_sqlite_path_that_names_mode_memory(self) -> None:
+    # Only the `mode=memory` query option keeps a database in memory. In the
+    # path, it names a directory where SQLite would create the file.
+    directory = epath.Path(self.create_tempdir().full_path) / "mode=memory"
+    directory.mkdir()
+    db_path = directory / "store.db"
+    db_url = f"sqlite:///{db_path}"
+
+    with self.assertRaisesRegex(
+        ValueError, "SQLite database file does not exist"
+    ):
+      run_explorer.get_reader(
+          _parse_cmd(f"--store sql --db_url {db_url} --run_id my_run")
+      )
+    self.assertFalse(db_path.exists())
+
+  def test_sql_store_opens_a_sqlite_file_uri(self) -> None:
+    directory = epath.Path(self.create_tempdir().full_path) / "my runs"
+    directory.mkdir()
+    db_path = directory / "store.db"
+    _write_run(
+        _sql_store_config(f"sqlite:///{db_path}"),
+        *trajectory_testing.make_prompt_group([1.0]),
+    )
+    # In a `file:` URI, SQLite decodes `%20` back to the space in the path,
+    # and accepts an empty or `localhost` authority.
+    quoted_path = urllib.parse.quote(str(db_path))
+    for uri in (
+        f"file:{quoted_path}",
+        f"file://{quoted_path}",
+        f"file://localhost{quoted_path}",
+    ):
+      with self.subTest(uri=uri):
+        db_url = f"sqlite:///{uri}?mode=ro&uri=true"
+
+        reader = run_explorer.get_reader(
+            _parse_cmd(f"--store sql --db_url {db_url} --run_id my_run")
+        )
+        self.addCleanup(reader.close)
+
+        self.assertIsInstance(reader, sql_store.SqlTrajectoryStore)
+
+  def test_sql_store_rejects_the_uri_option_without_a_file_uri(self) -> None:
+    # SQLite would open the plain path with `?mode=...` appended to its name,
+    # and create an empty database there.
+    db_path = epath.Path(self.create_tempdir().full_path) / "store.db"
+    _write_run(
+        _sql_store_config(f"sqlite:///{db_path}"),
+        *trajectory_testing.make_prompt_group([1.0]),
+    )
+    for mode in ("ro", "memory"):
+      with self.subTest(mode=mode):
+        db_url = f"sqlite:///{db_path}?mode={mode}&uri=true"
+
+        with self.assertRaisesRegex(ValueError, "must be a file: URI"):
+          run_explorer.get_reader(
+              _parse_cmd(f"--store sql --db_url {db_url} --run_id my_run")
+          )
+        self.assertFalse(epath.Path(f"{db_path}?mode={mode}").exists())
+
+  def test_sql_store_checks_no_file_for_an_in_memory_sqlite_uri(self) -> None:
+    # With `uri=true`, `mode=memory` keeps the database in memory, so the CLI
+    # neither requires nor creates the file that the URI names.
+    db_path = epath.Path(self.create_tempdir().full_path) / "memdb"
+    config = run_explorer.SqlTrajectoryStoreConfig(
+        db_url=f"sqlite:///file:{db_path}?mode=memory&uri=true",
+        run_id="my_run",
+    )
+
+    store_config = config.build_store_config()
+
+    self.assertEqual(store_config["db_url"], config.db_url)
+    self.assertFalse(db_path.exists())
+
+  def test_sql_store_rejects_the_mode_option_without_the_uri_option(
+      self,
+  ) -> None:
+    # Without `uri=true`, the SQLite driver ignores `mode`: `mode=memory`
+    # would create the file, and `mode=ro` would open it read-write.
+    db_path = epath.Path(self.create_tempdir().full_path) / "missing.db"
+    for mode in ("memory", "ro"):
+      with self.subTest(mode=mode):
+        db_url = f"sqlite:///{db_path}?mode={mode}"
+
+        with self.assertRaisesRegex(ValueError, "mode option needs uri=true"):
+          run_explorer.get_reader(
+              _parse_cmd(f"--store sql --db_url {db_url} --run_id my_run")
+          )
+        self.assertFalse(db_path.exists())
+
+  def test_sql_store_rejects_a_repeated_uri_or_mode_option(self) -> None:
+    # SQLAlchemy reads a repeated option as a tuple, which the driver misreads.
+    db_path = epath.Path(self.create_tempdir().full_path) / "missing.db"
+    for query in ("mode=ro&uri=true&uri=true", "mode=ro&mode=ro&uri=true"):
+      with self.subTest(query=query):
+        db_url = f"sqlite:///file:{db_path}?{query}"
+
+        with self.assertRaisesRegex(ValueError, "at most once"):
+          run_explorer.get_reader(
+              _parse_cmd(f"--store sql --db_url {db_url} --run_id my_run")
+          )
+        self.assertFalse(db_path.exists())
+
+  def test_sql_store_opens_a_relative_sqlite_path_under_bazel_run(self) -> None:
+    # As with `--root_dir`, a relative SQLite path is relative to the directory
+    # `bazel run` was called from, which it passes in BUILD_WORKING_DIRECTORY.
+    workspace = self.create_tempdir().full_path
+    db_path = epath.Path(workspace) / "runs" / "store.db"
+    db_path.parent.mkdir()
+    _write_run(
+        _sql_store_config(f"sqlite:///{db_path}"),
+        *trajectory_testing.make_prompt_group([1.0]),
+    )
+    quoted_path = urllib.parse.quote(str(db_path))
+
+    with mock.patch.dict(os.environ, {"BUILD_WORKING_DIRECTORY": workspace}):
+      for db_url, expected_db_url in (
+          ("sqlite:///runs/store.db", f"sqlite:///{db_path}"),
+          (
+              "sqlite:///file:runs/store.db?mode=ro&uri=true",
+              f"sqlite:///file:{quoted_path}?mode=ro&uri=true",
+          ),
+      ):
+        with self.subTest(db_url=db_url):
+          reader = run_explorer.get_reader(
+              _parse_cmd(f"--store sql --db_url {db_url} --run_id my_run")
+          )
+          self.addCleanup(reader.close)
+
+          self.assertEqual(reader.to_config()["db_url"], expected_db_url)
+
+  def test_sql_store_keeps_a_relative_sqlite_path_outside_bazel_run(
+      self,
+  ) -> None:
+    config = _parse_cmd("--store sql --db_url sqlite:///runs/store.db")
+    with mock.patch.dict(os.environ):
+      os.environ.pop("BUILD_WORKING_DIRECTORY", None)
+      store_config = config.store.build_store_config()
+    self.assertEqual(store_config["db_url"], "sqlite:///runs/store.db")
+
+  def test_sql_store_requires_a_db_url(self) -> None:
+    with self.assertRaisesRegex(ValueError, "db_url"):
+      run_explorer.get_reader(_parse_cmd("--store sql --run_id my_run"))
+
+  def test_sql_store_requires_a_run_id(self) -> None:
+    with self.assertRaisesRegex(ValueError, "run_id"):
+      run_explorer.get_reader(
+          _parse_cmd("--store sql --db_url sqlite:////tmp/nonexistent.db")
+      )
+
 
 class RunCliTest(absltest.TestCase):
 
@@ -316,7 +605,7 @@ class RunCliTest(absltest.TestCase):
     # trajectory, or its diagnostics would not apply.
     root_dir = self.create_tempdir().full_path
     trajectory = trajectory_testing.PAIRED_TUNIX_TRAJECTORY
-    _write_run(root_dir, trajectory)
+    _write_run(_file_store_config(root_dir), trajectory)
 
     stdout = io.StringIO()
     with contextlib.redirect_stdout(stdout):
@@ -346,7 +635,9 @@ class RunCliTest(absltest.TestCase):
     # `find` filters on `prompt_id` before loading steps, which needs the
     # metadata read back from the file store to be Tunix metadata too.
     root_dir = self.create_tempdir().full_path
-    _write_run(root_dir, trajectory_testing.PAIRED_TUNIX_TRAJECTORY)
+    _write_run(
+        _file_store_config(root_dir), trajectory_testing.PAIRED_TUNIX_TRAJECTORY
+    )
 
     stdout = io.StringIO()
     with contextlib.redirect_stdout(stdout):
@@ -374,7 +665,7 @@ class RunCliTest(absltest.TestCase):
     # raises `TrajectoryMetricsNotFoundError` for it.
     root_dir = self.create_tempdir().full_path
     _write_run(
-        root_dir,
+        _file_store_config(root_dir),
         *trajectory_testing.make_prompt_group([1.0, 0.0, 1.0]),
         metrics={
             "traj_p1_g0": trajectory_lib.TrajectoryMetrics(
@@ -411,14 +702,227 @@ class RunCliTest(absltest.TestCase):
     self.assertEqual(groups[0]["advantage"], 0.5)
 
 
+class SqlStoreCliTest(parameterized.TestCase):
+  """Tests the CLI against a SQLite SqlTrajectoryStore."""
+
+  @parameterized.named_parameters(
+      ("ping", ["ping"]),
+      ("ping_json", ["--json", "ping"]),
+      ("summary", ["summary", "--show_trajectory_table"]),
+      ("summary_json", ["--json", "summary"]),
+      ("find_status", ["find", "--where", "status=SUCCEEDED"]),
+      ("find_prompt_json", ["--json", "find", "--where", "prompt_id=p_1"]),
+      (
+          "show_group",
+          ["show", "--trajectory_id", "traj_p1_g0,traj_p1_g1", "--show_group"],
+      ),
+      (
+          "show_group_json",
+          [
+              "--json",
+              "show",
+              "--trajectory_id",
+              "traj_p1_g0,traj_p1_g1",
+              "--show_group",
+          ],
+      ),
+  )
+  def test_sqlite_store_matches_file_store_output(
+      self, subcommand_args: list[str]
+  ) -> None:
+    root_dir = self.create_tempdir().full_path
+    db_path = epath.Path(self.create_tempdir().full_path) / "store.db"
+    db_url = f"sqlite:///{db_path}"
+    trajectories = trajectory_testing.make_prompt_group([1.0, 0.0, 1.0])
+    metrics = {
+        "traj_p1_g0": trajectory_lib.TrajectoryMetrics(
+            extra={"advantage": 0.5}
+        ),
+    }
+    _write_run(_file_store_config(root_dir), *trajectories, metrics=metrics)
+    _write_run(_sql_store_config(db_url), *trajectories, metrics=metrics)
+
+    file_code, file_out, file_err = _run_cli([
+        "--store",
+        "file",
+        "--root_dir",
+        root_dir,
+        "--run_id",
+        "my_run",
+        *subcommand_args,
+    ])
+    sql_code, sql_out, sql_err = _run_cli([
+        "--store",
+        "sql",
+        "--db_url",
+        db_url,
+        "--run_id",
+        "my_run",
+        *subcommand_args,
+    ])
+
+    self.assertEqual(sql_code, 0)
+    self.assertEqual(sql_code, file_code)
+    self.assertEqual(sql_out, file_out)
+    self.assertEqual(sql_err, file_err)
+
+  @parameterized.named_parameters(
+      ("wal", "WAL"),
+      ("rollback_journal", "DELETE"),
+  )
+  def test_read_only_sqlite_uri_reads_the_run(self, journal_mode: str) -> None:
+    db_path = epath.Path(self.create_tempdir().full_path) / "readonly.db"
+    _write_run(
+        _sql_store_config(f"sqlite:///{db_path}"),
+        *trajectory_testing.make_prompt_group([1.0, 0.0]),
+    )
+    # The store leaves its database in WAL mode, which other tools may change.
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    with engine.connect() as conn:
+      conn.exec_driver_sql(f"PRAGMA journal_mode = {journal_mode}")
+    engine.dispose()
+
+    exit_code, stdout, stderr = _run_cli([
+        "--store",
+        "sql",
+        "--db_url",
+        f"sqlite:///file:{db_path}?mode=ro&uri=true",
+        "--run_id",
+        "my_run",
+        "--json",
+        "summary",
+    ])
+
+    self.assertEqual(exit_code, 0)
+    self.assertEmpty(stderr)
+    self.assertEqual(json.loads(stdout)["run"]["num_trajectories"], 2)
+
+  def test_empty_sqlite_db_exits_2_without_creating_tables(self) -> None:
+    db_path = epath.Path(self.create_tempdir().full_path) / "empty.db"
+    db_path.write_bytes(b"")
+
+    exit_code, stdout, stderr = _run_cli([
+        "--store",
+        "sql",
+        "--db_url",
+        f"sqlite:///{db_path}",
+        "--run_id",
+        "my_run",
+        "ping",
+    ])
+
+    self.assertEqual(exit_code, 2)
+    self.assertEmpty(stdout)
+    self.assertEqual(stderr, "trajectory-explore: error: no such table: runs\n")
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    self.addCleanup(engine.dispose)
+    self.assertEmpty(sa.inspect(engine).get_table_names())
+
+  def test_corrupt_sqlite_file_exits_2(self) -> None:
+    db_path = epath.Path(self.create_tempdir().full_path) / "corrupt.db"
+    db_path.write_text("not a sqlite database")
+
+    exit_code, stdout, stderr = _run_cli([
+        "--store",
+        "sql",
+        "--db_url",
+        f"sqlite:///{db_path}",
+        "--run_id",
+        "my_run",
+        "ping",
+    ])
+
+    self.assertEqual(exit_code, 2)
+    self.assertEmpty(stdout)
+    self.assertEqual(
+        stderr, "trajectory-explore: error: file is not a database\n"
+    )
+
+  def test_database_error_mid_command_exits_1(self) -> None:
+    db_path = epath.Path(self.create_tempdir().full_path) / "store.db"
+    db_url = f"sqlite:///{db_path}"
+    _write_run(
+        _sql_store_config(db_url), *trajectory_testing.make_prompt_group([1.0])
+    )
+    # The run stays registered, but its trajectories can no longer be read.
+    engine = sa.create_engine(db_url)
+    with engine.begin() as conn:
+      conn.exec_driver_sql("DROP TABLE trajectories")
+    engine.dispose()
+
+    exit_code, stdout, stderr = _run_cli([
+        "--store",
+        "sql",
+        "--db_url",
+        db_url,
+        "--run_id",
+        "my_run",
+        "ping",
+    ])
+
+    self.assertEqual(exit_code, 1)
+    self.assertEmpty(stdout)
+    self.assertEqual(
+        stderr,
+        "trajectory-explore: error: database error: no such table:"
+        " trajectories\n",
+    )
+
+  @parameterized.named_parameters(
+      (
+          "malformed_port",
+          "postgresql+psycopg2://reader:s3cr3tP4ss@127.0.0.1:badport/trajectories",
+      ),
+      (
+          "unsupported_dialect",
+          "mysql://reader:s3cr3tP4ss@127.0.0.1/trajectories",
+      ),
+      (
+          "unknown_driver",
+          "postgresql+badplugin://reader:s3cr3tP4ss@127.0.0.1/trajectories",
+      ),
+      (
+          "invalid_sqlite_authority",
+          "sqlite://reader:s3cr3tP4ss@127.0.0.1/trajectories",
+      ),
+  )
+  def test_invalid_sql_urls_exit_2_without_leaking_password(
+      self, bad_url: str
+  ) -> None:
+    exit_code, stdout, stderr = _run_cli([
+        "--store",
+        "sql",
+        "--db_url",
+        bad_url,
+        "--run_id",
+        "my_run",
+        "ping",
+    ])
+
+    self.assertEqual(exit_code, 2)
+    self.assertEmpty(stdout)
+    self.assertIn("trajectory-explore: error:", stderr)
+    self.assertLen(stderr.splitlines(), 1)
+    self.assertNotIn("s3cr3tP4ss", stderr)
+
+
 class DamagedRunTest(parameterized.TestCase):
   """Tests the CLI on a file store run whose last rollout is damaged."""
 
   def setUp(self) -> None:
     super().setUp()
     self.root_dir = self.create_tempdir().full_path
+    self.store_flags = [
+        "--store",
+        "file",
+        "--root_dir",
+        self.root_dir,
+        "--run_id",
+        "my_run",
+    ]
     _write_run(
-        self.root_dir, *trajectory_testing.make_prompt_group([1.0, 0.0, 1.0])
+        _file_store_config(self.root_dir),
+        *trajectory_testing.make_prompt_group([1.0, 0.0, 1.0]),
     )
     run = file_store.FileTrajectoryStore(self.root_dir, run_id="my_run")
     self.addCleanup(run.close)
@@ -428,32 +932,6 @@ class DamagedRunTest(parameterized.TestCase):
         for path in run.get_trajectory_dir("traj_p1_g2").iterdir()
         if path.name.startswith("step")
     )
-
-  def _run_cli(self, *args: str) -> tuple[int, str, str]:
-    """Runs the CLI on the run; returns its exit code, stdout and stderr."""
-    stdout = io.StringIO()
-    stderr = io.StringIO()
-    with (
-        warnings.catch_warnings(),
-        contextlib.redirect_stdout(stdout),
-        contextlib.redirect_stderr(stderr),
-    ):
-      # Under test, Python prints to stderr the deprecation warnings that the
-      # argument parser triggers in the standard library.
-      warnings.simplefilter("ignore", DeprecationWarning)
-      exit_code = run_explorer.run_cli(
-          [
-              "--store",
-              "file",
-              "--root_dir",
-              self.root_dir,
-              "--run_id",
-              "my_run",
-              *args,
-          ],
-          diagnostics=(tunix_diagnostics.TunixDiagnostics(),),
-      )
-    return exit_code, stdout.getvalue(), stderr.getvalue()
 
   @parameterized.named_parameters(
       ("ping", ["ping"], "(2 trajectories accessible)"),
@@ -471,7 +949,7 @@ class DamagedRunTest(parameterized.TestCase):
     # The file store writes the steps of a trajectory before its metadata.
     self.metadata_path.unlink()
 
-    exit_code, stdout, stderr = self._run_cli(*args)
+    exit_code, stdout, stderr = _run_cli([*self.store_flags, *args])
 
     self.assertEqual(exit_code, 0)
     self.assertIn(expected, stdout)
@@ -504,7 +982,7 @@ class DamagedRunTest(parameterized.TestCase):
   ) -> None:
     self.step_paths[-1].write_text('{"step_id":')
 
-    exit_code, stdout, stderr = self._run_cli(*args)
+    exit_code, stdout, stderr = _run_cli([*self.store_flags, *args])
 
     self.assertEqual(exit_code, 0)
     self.assertIn(expected, stdout)
@@ -528,7 +1006,7 @@ class DamagedRunTest(parameterized.TestCase):
   ) -> None:
     self.metadata_path.write_text('{"trajectory_id":"traj_p1_g2","age')
 
-    exit_code, stdout, stderr = self._run_cli(*args)
+    exit_code, stdout, stderr = _run_cli([*self.store_flags, *args])
 
     self.assertEqual(exit_code, 1)
     self.assertEmpty(stdout)
@@ -543,7 +1021,7 @@ class DamagedRunTest(parameterized.TestCase):
     metadata["agent"]["name"] = 5
     self.metadata_path.write_text(json.dumps(metadata))
 
-    exit_code, stdout, stderr = self._run_cli("summary")
+    exit_code, stdout, stderr = _run_cli([*self.store_flags, "summary"])
 
     self.assertEqual(exit_code, 1)
     self.assertEmpty(stdout)

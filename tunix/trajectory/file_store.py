@@ -1301,6 +1301,25 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         else self._raw_root_dir
     )
 
+  @telemetry_lib.timed_store_call("read")
+  def run_exists(self) -> bool:
+    """Returns True if the run's directory exists, which a write creates.
+
+    Raises:
+      ValueError: If this store was constructed without a run_id, so its
+        trajectories sit directly in root_dir and it has no run directory.
+    """
+    if not self._run_id:
+      raise ValueError(
+          "FileTrajectoryStore without a run_id has no run directory to check."
+      )
+    # A regular file or object at the run's path, e.g. one a mistyped run ID
+    # names, holds no trajectories. Object stores have no directory markers,
+    # but report a path with objects under it as a directory. `exists()` comes
+    # first because some backends' `is_dir()` returns False on any error, while
+    # `exists()` raises errors such as denied access.
+    return self.root_dir.exists() and self.root_dir.is_dir()
+
   def get_trajectory_dir(self, trajectory_id: str) -> epath.Path:
     """Returns the directory path for a given trajectory ID."""
     return self.root_dir / f"{_TRAJECTORY_DIR_PREFIX}{trajectory_id}"

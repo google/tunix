@@ -75,6 +75,32 @@ class DbEngineTest(parameterized.TestCase):
         sa.event.contains(engine, "connect", db_engine._set_sqlite_file_pragmas)
     )
 
+  def test_create_trajectory_engine_read_only_sqlite_reads_rollback_journal_db(
+      self,
+  ) -> None:
+    db_path = os.path.join(self.create_tempdir().full_path, "rollback.db")
+    writer = sa.create_engine(f"sqlite:///{db_path}")
+    with writer.begin() as conn:
+      conn.exec_driver_sql("CREATE TABLE t (x INTEGER)")
+    writer.dispose()
+
+    engine = db_engine.create_trajectory_engine(
+        db_engine.EngineConfig(url=f"sqlite:///file:{db_path}?mode=ro&uri=true")
+    )
+    self.addCleanup(engine.dispose)
+
+    with engine.connect() as conn:
+      count = conn.exec_driver_sql("SELECT count(*) FROM t").scalar()
+    self.assertEqual(count, 0)
+    self.assertEqual(_query_pragma(engine, "journal_mode"), "delete")
+    # Only the file journaling pragmas are skipped; the shared ones still apply.
+    self.assertTrue(
+        sa.event.contains(engine, "connect", db_engine._set_sqlite_pragmas)
+    )
+    self.assertFalse(
+        sa.event.contains(engine, "connect", db_engine._set_sqlite_file_pragmas)
+    )
+
   def test_create_trajectory_engine_file_sqlite_configures_pooling(
       self,
   ) -> None:
