@@ -24,6 +24,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax
 import numpy as np
 from tunix.perf.experimental import timeline
 from tunix.perf.experimental import tracer
@@ -299,9 +300,12 @@ class PerfTracerTest(absltest.TestCase):
     """Tests synchronization with devices having different latencies."""
     t = tracer.PerfTracer()
 
-    with mock.patch.object(tracer, "jax", autospec=True) as mock_jax:
-      mock_jax.local_devices.return_value = ["fast_dev", "slow_dev"]
-
+    with (
+        mock.patch.object(
+            jax, "local_devices", return_value=["fast_dev", "slow_dev"]
+        ),
+        mock.patch.object(jax, "device_put") as mock_device_put,
+    ):
       # Mock device_put returning an object with block_until_ready
       mock_future_fast = mock.Mock()
       mock_future_slow = mock.Mock()
@@ -322,7 +326,7 @@ class PerfTracerTest(absltest.TestCase):
         else:
           return mock_future_slow
 
-      mock_jax.device_put.side_effect = side_effect_put
+      mock_device_put.side_effect = side_effect_put
 
       # Override perf_counter to simulate time passing for the assertion
       self.mock_perf_counter.side_effect = [1000.0, 1000.2]
@@ -468,11 +472,9 @@ class AdvancedPerfTracerTest(parameterized.TestCase):
     self.device = MockDevice("tpu", 0)
 
     # Mock JAX to prevent real calls in synchronize()
-    self.mock_jax = self.enter_context(
-        mock.patch.object(tracer, "jax", autospec=True)
-    )
-    self.mock_jax.devices.return_value = ["tpu0"]
-    self.mock_jax.device_put.return_value.block_until_ready.return_value = None
+    self.enter_context(mock.patch.object(jax, "local_devices", return_value=[]))
+    mock_put = self.enter_context(mock.patch.object(jax, "device_put"))
+    mock_put.return_value.block_until_ready.return_value = None
 
   def test_interleaved_device_completion(self):
     """Tests that device spans can complete in a different order than started."""
@@ -674,9 +676,10 @@ class AdvancedPerfTracerTest(parameterized.TestCase):
 class PrivateHelpersTest(absltest.TestCase):
 
   def test_synchronize_devices(self):
-    with mock.patch.object(tracer, "jax", autospec=True) as mock_jax:
-      mock_jax.local_devices.return_value = ["d1"]
-      mock_put = mock_jax.device_put
+    with (
+        mock.patch.object(jax, "local_devices", return_value=["d1"]),
+        mock.patch.object(jax, "device_put") as mock_put,
+    ):
       mock_put.return_value.block_until_ready = mock.Mock()
 
       tracer._synchronize_devices()
@@ -761,24 +764,24 @@ class NoopTracerTest(absltest.TestCase):
 class AsyncFailureTest(absltest.TestCase):
 
   def test_async_wait_failure(self):
-    with mock.patch.object(timeline, "jax", autospec=True) as mock_jax:
-      mock_jax.block_until_ready.side_effect = RuntimeError("jax error")
+    with (
+        mock.patch.object(
+            jax, "block_until_ready", side_effect=RuntimeError("jax error")
+        ),
+        mock.patch.object(jax, "local_devices", return_value=[]),
+        mock.patch.object(jax, "device_put") as mock_put,
+    ):
+      mock_put.return_value.block_until_ready.return_value = None
 
-      with mock.patch.object(tracer, "jax", autospec=True) as mock_tracer_jax:
-        mock_tracer_jax.devices.return_value = ["tpu0"]
-        mock_tracer_jax.device_put.return_value.block_until_ready.return_value = (
-            None
-        )
+      d0 = MockDevice("tpu", 0)
+      t = tracer.PerfTracer(devices=[d0])
 
-        d0 = MockDevice("tpu", 0)
-        t = tracer.PerfTracer(devices=[d0])
+      with self.assertLogs(level="ERROR") as cm:
+        with t.span("failing_op", devices=[d0]) as span:
+          span.async_end(["waitlist"])
+        t.synchronize()
 
-        with self.assertLogs(level="ERROR") as cm:
-          with t.span("failing_op", devices=[d0]) as span:
-            span.async_end(["waitlist"])
-          t.synchronize()
-
-        self.assertRegex("\n".join(cm.output), "jax error")
+      self.assertRegex("\n".join(cm.output), "jax error")
 
 
 if __name__ == "__main__":

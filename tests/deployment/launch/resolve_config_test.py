@@ -4663,14 +4663,74 @@ class K8sOrchestratorPlacementTest(parameterized.TestCase):
           r"execution_targets\.rollout='torch:tpu'.*jobset\.mcjax\.ray\.yaml",
       ),
       (
-          "torch_tpu_jax_rollout_template",
+          "torch_tpu_pathways_rollout_template",
+          [
+              "execution_targets.rollout=torch:tpu",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.pathways.yaml",
+          ],
+          ValueError,
+          r"execution_targets\.rollout='torch:tpu'.*jobset\.mcjax\.ray\.yaml",
+      ),
+      (
+          "torch_tpu_lws_rollout_template",
+          [
+              "execution_targets.rollout=torch:tpu",
+              (
+                  "cluster_config.k8s.rollout.jobset_yaml="
+                  "leaderworkerset.mcjax.ray.yaml"
+              ),
+          ],
+          ValueError,
+          r"execution_targets\.rollout='torch:tpu'.*jobset\.mcjax\.ray\.yaml",
+      ),
+      (
+          "torch_tpu_multihost_default_slice_jobset_tpu",
           [
               "execution_targets.rollout=torch:tpu",
               "weight_sync_config.mode=fs",
               "cluster_config.k8s.rollout.jobset_yaml=jobset.tpu.yaml",
           ],
           ValueError,
-          r"execution_targets\.rollout='torch:tpu'.*jobset\.mcjax\.ray\.yaml",
+          (
+              r"multi-host execution_targets\.rollout='torch:tpu'.*"
+              r"jobset\.mcjax\.ray\.yaml"
+          ),
+      ),
+      (
+          "torch_tpu_multihost_v6e_jobset_tpu",
+          [
+              "execution_targets.rollout=torch:tpu",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.tpu.yaml",
+              "cluster_config.k8s.rollout.tpu_slice=tpuv6e:2x4",
+          ],
+          ValueError,
+          (
+              r"multi-host execution_targets\.rollout='torch:tpu'.*"
+              r"jobset\.mcjax\.ray\.yaml"
+          ),
+      ),
+      (
+          "torch_tpu_multihost_v7x_jobset_tpu",
+          [
+              "execution_targets.rollout=torch:tpu",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.tpu.yaml",
+              "cluster_config.k8s.rollout.tpu_slice=tpu7x:4x4x2",
+          ],
+          ValueError,
+          (
+              r"multi-host execution_targets\.rollout='torch:tpu'.*"
+              r"jobset\.mcjax\.ray\.yaml"
+          ),
+      ),
+      (
+          "torch_tpu_invalid_slice_jobset_tpu",
+          [
+              "execution_targets.rollout=torch:tpu",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.tpu.yaml",
+              "cluster_config.k8s.rollout.tpu_slice=bad-slice",
+          ],
+          ValueError,
+          r"cluster_config\.k8s\.rollout\.tpu_slice='bad-slice' is invalid",
       ),
   )
   def test_invalid_orchestrator_placement_fails_loud(
@@ -4682,6 +4742,25 @@ class K8sOrchestratorPlacementTest(parameterized.TestCase):
           "agentic_grpo_config.beta=0.0",
           *extra_overrides,
       ])
+
+  @parameterized.named_parameters(
+      ("single_host_v6e", "jobset.tpu.yaml", "tpuv6e:2x2"),
+      ("single_host_v7x", "jobset.tpu.yaml", "tpu7x:2x2x1"),
+      ("multihost_v7x_ray", "jobset.mcjax.ray.yaml", "tpu7x:4x4x2"),
+  )
+  def test_torch_tpu_k8s_rollout_jobset_allowed(
+      self, jobset_yaml, tpu_slice
+  ):
+    hp = resolve_config.initialize([
+        "cluster_config.target=k8s",
+        "agentic_grpo_config.beta=0.0",
+        "execution_targets.rollout=torch:tpu",
+        f"cluster_config.k8s.rollout.jobset_yaml={jobset_yaml}",
+        f"cluster_config.k8s.rollout.tpu_slice={tpu_slice}",
+    ])
+    k8s_rollout = hp.config_mapping("cluster_config")["k8s"]["rollout"]
+    self.assertEqual(k8s_rollout["jobset_yaml"], jobset_yaml)
+    self.assertEqual(k8s_rollout["tpu_slice"], tpu_slice)
 
 
 class ChatParserReasoningEffortTest(parameterized.TestCase):

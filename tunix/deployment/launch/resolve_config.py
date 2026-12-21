@@ -1024,24 +1024,43 @@ def _validate_k8s_worker_jobsets(
       value when `teardown_gang_on_exit` is enabled, `head_nodepool` is set
       without `use_dynamic_slicing`, `head_excluded_nodepools` is set with
       `use_dynamic_slicing` or names an invalid node pool, a JobSet-only
-      setting is enabled with a `leaderworkerset.*.yaml` worker template, or
-      `torch:tpu` rollout uses a template other than `jobset.mcjax.ray.yaml`.
+      setting is enabled with a `leaderworkerset.*.yaml` worker template,
+      `torch:tpu` rollout uses a template other than `jobset.mcjax.ray.yaml`
+      or single-host `jobset.tpu.yaml`, or `torch:tpu` rollout uses
+      `jobset.tpu.yaml` with an invalid or multi-host `tpu_slice`.
   """
   cluster = hp.config_mapping("cluster_config")
   if cluster["target"] != "k8s":
     return
   k8s = cluster["k8s"]
   _validate_k8s_orchestrator(k8s)
-  if (
-      cluster_targets.rollout == execution_target.TORCH_TPU
-      and k8s["rollout"]["jobset_yaml"] != "jobset.mcjax.ray.yaml"
-  ):
-    raise ValueError(
-        "execution_targets.rollout='torch:tpu' on cluster_config.target='k8s'"
-        " requires cluster_config.k8s.rollout.jobset_yaml="
-        "'jobset.mcjax.ray.yaml', got"
-        f" {k8s['rollout']['jobset_yaml']!r}."
-    )
+  if cluster_targets.rollout == execution_target.TORCH_TPU:
+    rollout_yaml = k8s["rollout"]["jobset_yaml"]
+    if rollout_yaml == "jobset.tpu.yaml":
+      rollout_slice = str(k8s["rollout"]["tpu_slice"])
+      try:
+        slice_spec = yaml_generator.parse_tpu_slice(rollout_slice)
+      except ValueError as exc:
+        raise ValueError(
+            f"cluster_config.k8s.rollout.tpu_slice={rollout_slice!r} is"
+            f" invalid: {exc}"
+        ) from exc
+      if slice_spec.slice_size > 1:
+        raise ValueError(
+            "multi-host execution_targets.rollout='torch:tpu' on"
+            f" cluster_config.target='k8s' (tpu_slice={rollout_slice!r},"
+            f" slice_size={slice_spec.slice_size} hosts) requires"
+            " cluster_config.k8s.rollout.jobset_yaml='jobset.mcjax.ray.yaml';"
+            " 'jobset.tpu.yaml' is only supported for single-host slices"
+            " (slice_size == 1)."
+        )
+    elif rollout_yaml != "jobset.mcjax.ray.yaml":
+      raise ValueError(
+          "execution_targets.rollout='torch:tpu' on cluster_config.target='k8s'"
+          " requires cluster_config.k8s.rollout.jobset_yaml to be"
+          " 'jobset.mcjax.ray.yaml', or 'jobset.tpu.yaml' for single-host"
+          f" slices, got {rollout_yaml!r}."
+      )
   if k8s["teardown_gang_on_exit"]:
     try:
       yaml_generator.validate_gang_id(str(cluster["run_id"]))

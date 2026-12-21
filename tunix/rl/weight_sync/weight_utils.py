@@ -20,7 +20,6 @@ import collections
 from collections.abc import Mapping, Sequence
 import functools
 import math
-import re
 from typing import Any, Protocol
 
 from absl import logging
@@ -30,10 +29,6 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.rl.weight_sync import weight_sync
 
-# One bracketed component (`['w']`, `[0]`) or one dotted component (`w`).
-_PATH_COMPONENT_RE = re.compile(r"\[([^\]]*)\]|([^.\[\]]+)")
-# A trailing ordinal folded into the name, as in `layers_0`.
-_FOLDED_INDEX_RE = re.compile(r"^(.+?)_(\d+)$")
 _INFERENCE_ONLY_SEGMENTS = frozenset({
     "cache",
     "cached_prefill_key",
@@ -71,27 +66,7 @@ def flatten_weights(state: Any) -> tuple[list[str], list[Any]]:
   return names, arrays
 
 
-def param_key(name: str) -> str:
-  """Canonical dotted key for pairing a bound name with a runner tree path."""
-  has_patch_suffix = name.endswith(weight_sync.PATCH_NAME_SUFFIX)
-  base_name = (
-      name[: -len(weight_sync.PATCH_NAME_SUFFIX)] if has_patch_suffix else name
-  )
-  segments: list[str] = []
-  for bracketed, dotted in _PATH_COMPONENT_RE.findall(base_name):
-    component = (bracketed or dotted).strip("'\"")
-    if not component:
-      continue
-    folded = _FOLDED_INDEX_RE.match(component)
-    segments.extend(folded.groups() if folded else (component,))
-  while segments and segments[0] in ("base", "model"):
-    segments.pop(0)
-  if segments and segments[-1] == "value":
-    segments.pop()
-  key = ".".join(segments)
-  if not key:
-    return ""
-  return key + weight_sync.PATCH_NAME_SUFFIX if has_patch_suffix else key
+param_key = weight_sync.param_key
 
 
 def is_inference_only_buffer(name: str) -> bool:

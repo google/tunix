@@ -1355,6 +1355,64 @@ class MeshUtilsTest(absltest.TestCase):
     self.assertIn("axis_names=('x', 'y')", str(exc.exception))
     self.assertIn("assigned_device_sample", str(exc.exception))
 
+  def test_create_mesh_allow_split_physical_axes_succeeds(self):
+    devices = _chip_box(4, 4, 4, device_kind="TPU v5p")
+    with (
+        mock.patch.object(jax, "devices", return_value=devices),
+        mock.patch.object(jax, "device_count", return_value=len(devices)),
+    ):
+      created = mesh.create_mesh(
+          (8, 8),
+          ("fsdp", "tp"),
+          allow_split_physical_axes=True,
+      )
+
+    self.assertEqual(created.devices.shape, (8, 8))
+    self.assertEqual(created.axis_names, ("fsdp", "tp"))
+    self.assertEqual(created.axis_types, (jax.sharding.AxisType.Auto,) * 2)
+    self.assertCountEqual(_ids(created.devices.flat), range(64))
+
+  def test_create_mesh_allow_split_physical_axes_rejects_device_count_mismatch(
+      self,
+  ):
+    for count in (2, 8):
+      with self.subTest(device_count=count):
+        with mock.patch.object(jax, "device_count", return_value=count):
+          with self.assertRaisesRegex(
+              ValueError, f"requires 4 devices, but found {count}"
+          ):
+            mesh.create_mesh(
+                (2, 2),
+                ("fsdp", "tp"),
+                allow_split_physical_axes=True,
+            )
+
+  def test_create_mesh_allow_split_physical_axes_rejects_non_preserve_order(
+      self,
+  ):
+    for order in ("auto", "ici_ring"):
+      with self.subTest(device_order=order):
+        with self.assertRaisesRegex(
+            ValueError, "only supported with device_order='preserve'"
+        ):
+          mesh.create_mesh(
+              (2, 2),
+              ("fsdp", "tp"),
+              device_order=order,
+              allow_split_physical_axes=True,
+          )
+
+  def test_create_mesh_allow_split_physical_axes_rejects_explicit_devices(self):
+    with self.assertRaisesRegex(
+        ValueError, "cannot be combined with explicit devices"
+    ):
+      mesh.create_mesh(
+          (2, 2),
+          ("fsdp", "tp"),
+          devices=_chip_box(2, 2),
+          allow_split_physical_axes=True,
+      )
+
   def test_allocate_named_mesh_device_slices_uses_jax_devices_by_default(self):
     class FakeDevice:
 

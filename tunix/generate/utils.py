@@ -44,6 +44,7 @@ import jax
 from jax import lax
 import jax.numpy as jnp
 import numpy as np
+from tunix.generate import vllm_utils
 from tunix.rl.common import packing
 
 
@@ -368,35 +369,9 @@ def get_logprobs_from_vllm_output(
   return extracted
 
 
-def get_topk_logprobs_from_vllm_output(
-    logprobs: Sequence[Optional[Dict[int, Any]]] | None, top_k: int
-) -> Tuple[np.ndarray, np.ndarray]:
-  """Returns the `[L, top_k]` most likely token ids and log probs per position.
-
-  Args:
-    logprobs: Per-position vLLM dicts mapping token id to `Logprob`, or `None` /
-      empty on zero-token generations.
-    top_k: Number of candidates to keep per position.
-
-  Returns:
-    `int32` ids and `float32` log probs, padded with `0` / `-inf` where a
-    position has fewer than `top_k` candidates.
-  """
-  if not logprobs:
-    return np.zeros((0, top_k), dtype=np.int32), np.empty(
-        (0, top_k), dtype=np.float32
-    )
-  topk_ids = np.zeros((len(logprobs), top_k), dtype=np.int32)
-  topk_logps = np.full((len(logprobs), top_k), -np.inf, dtype=np.float32)
-  for t, candidates in enumerate(logprobs):
-    if candidates is None:
-      raise ValueError(f'Missing vLLM logprobs at position {t}.')
-    best = sorted(
-        candidates.items(), key=lambda kv: (-kv[1].logprob, kv[0])
-    )[:top_k]
-    topk_ids[t, : len(best)] = [token_id for token_id, _ in best]
-    topk_logps[t, : len(best)] = [logprob.logprob for _, logprob in best]
-  return topk_ids, topk_logps
+get_topk_logprobs_from_vllm_output = (
+    vllm_utils.get_topk_logprobs_from_vllm_output
+)
 
 
 def build_flat_dict(
@@ -2534,15 +2509,7 @@ def detach_incompatible_vllm_cleanup_finalizer(llm_engine: Any) -> None:
   )
 
 
-def is_token_id_sequence(prompt: Any) -> bool:
-  """Returns True if prompt is a 1D integer array or sequence of token IDs."""
-  if isinstance(prompt, np.ndarray):
-    return prompt.ndim == 1 and np.issubdtype(prompt.dtype, np.integer)
-  return (
-      isinstance(prompt, (list, tuple))
-      and bool(prompt)
-      and isinstance(prompt[0], (int, np.integer))
-  )
+is_token_id_sequence = vllm_utils.is_token_id_sequence
 
 
 def unpad_prompt_tokens(
@@ -2679,37 +2646,4 @@ def check_prompt_echo(
       )
 
 
-def merge_additional_config(
-    base: Mapping[str, Any] | None,
-    override: Mapping[str, Any] | None,
-) -> dict[str, Any] | None:
-  """Merges vLLM `additional_config` overrides onto a base config.
-
-  Top-level keys in `override` replace those in `base`, except
-  `maxtext_config`, whose entries are merged one level deep so that an override
-  only replaces the MaxText settings it names.
-
-  Args:
-    base: The base `additional_config`, or None.
-    override: Entries to apply on top of `base`, or None.
-
-  Returns:
-    The merged config, or None if both inputs are None or the merged config is
-    empty.
-  """
-  if base is None and override is None:
-    return None
-  merged: dict[str, Any] = dict(base) if base is not None else {}
-  if override:
-    override_items = dict(override)
-    if 'maxtext_config' in override_items:
-      override_maxtext_config = override_items.pop('maxtext_config')
-      if override_maxtext_config is not None:
-        merged['maxtext_config'] = {
-            **(merged.get('maxtext_config') or {}),
-            **override_maxtext_config,
-        }
-      else:
-        merged['maxtext_config'] = None
-    merged.update(override_items)
-  return merged or None
+merge_additional_config = vllm_utils.merge_additional_config

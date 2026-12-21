@@ -21,11 +21,12 @@ from concurrent import futures
 import dataclasses
 import threading
 import time
-from typing import Any, Callable, cast
+from typing import Any, Callable, TYPE_CHECKING, cast
 
 from absl import logging
-import jax
-import jaxtyping
+
+if TYPE_CHECKING:
+  import jaxtyping  # pylint: disable=g-import-not-at-top
 
 
 @dataclasses.dataclass
@@ -127,6 +128,8 @@ def _async_wait(
   fut.add_done_callback(callback)
 
   def wait() -> None:
+    import jax  # pylint: disable=g-import-not-at-top
+
     try:
       jax.block_until_ready(waitlist)
     except Exception as e:  # pylint: disable=broad-exception-caught
