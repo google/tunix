@@ -290,12 +290,15 @@ class ClusterOrchestrator:
           targets: Sequence[lifecycle.WorkerTarget],
       ) -> dict[str, Any]:
         per_worker_dummy: dict[str, Any] = {}
-        for info, handle in targets:
-          if datatypes.Role.ACTOR.value not in info.roles:
-            continue
-          distributed_rl_engine.configure_trainer_handle(
-              handle, trainer_setup
-          )
+        actor_targets = [
+            (info, handle)
+            for info, handle in targets
+            if datatypes.Role.ACTOR.value in info.roles
+        ]
+        distributed_rl_engine.configure_trainer_handles(
+            [handle for _, handle in actor_targets], trainer_setup
+        )
+        for info, handle in actor_targets:
           configured_trainers[handle] = trainer_setup
           if trainer_setup.compile_dummy is not None:
             precompiled_handles.add(handle)

@@ -4275,6 +4275,337 @@ class DistributedRLEngineTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_multihost_actor_fanout_and_host0_result(self):
+    async def _run():
+      registry = worker_registry.WorkerRegistry()
+      actor_0 = MockActorHandle()
+      actor_1 = MockActorHandle()
+      rollout_0 = MockActorHandle()
+      # Register trainer-1 before trainer-0 to verify WorkerRegistry's sorted
+      # worker_id order ensures trainer-0 is always index 0.
+      for wid, role, handle in (
+          ("trainer-1", datatypes.Role.ACTOR, actor_1),
+          ("trainer-0", datatypes.Role.ACTOR, actor_0),
+          ("rollout-0", datatypes.Role.ROLLOUT, rollout_0),
+      ):
+        registry.register_handle(wid, [role], handle)
+        worker_registry_testing.set_status(
+            registry, wid, worker_registry.AdmissionStatus.ACTIVE
+        )
+
+      engine = distributed_rl_engine.DistributedRLEngine(registry=registry)
+
+      # 1. configure_worker configures all actor hosts concurrently and skips
+      # redundant re-configuration when unchanged.
+      algo_cfg = algorithm_config.GRPOConfig(beta=0.0)
+      assembler = mock.MagicMock(pad_id=7)
+      engine.configure_worker(
+          datatypes.Role.ACTOR, algo_config=algo_cfg, assembler=assembler
+      )
+      actor_0.configure.assert_called_once()
+      actor_1.configure.assert_called_once()
+      engine.configure_worker(
+          datatypes.Role.ACTOR, algo_config=algo_cfg, assembler=assembler
+      )
+      actor_0.configure.assert_called_once()
+      actor_1.configure.assert_called_once()
+
+      # 2. prepare_rollout_policy seeds target_state on every actor host.
+      rollout_0.get_target_state.return_value = {"w": "shape"}
+      await engine.prepare_rollout_policy(sync_weights=False)
+      actor_0.set_target_state.assert_awaited_once_with(
+          target_state={"w": "shape"}
+      )
+      actor_1.set_target_state.assert_awaited_once_with(
+          target_state={"w": "shape"}
+      )
+
+      # 3. per_token_logps fans out to all actor hosts and returns host 0's.
+      resp_0 = datatypes.LogprobsResponse(
+          request_id="r", per_token_logps=np.zeros((1, 2), dtype=np.float32)
+      )
+      resp_1 = datatypes.LogprobsResponse(
+          request_id="r", per_token_logps=np.ones((1, 2), dtype=np.float32)
+      )
+      actor_0.per_token_logps.return_value = resp_0
+      actor_1.per_token_logps.return_value = resp_1
+      got_logps = await engine.per_token_logps(
+          datatypes.Role.ACTOR, items="batch"
+      )
+      self.assertIs(got_logps, resp_0)
+      actor_0.per_token_logps.assert_awaited_once_with(items="batch")
+      actor_1.per_token_logps.assert_awaited_once_with(items="batch")
+
+      # 4. train_step fans out fwd_bwd and update to all hosts, returning host0.
+      actor_0.fwd_bwd.return_value = datatypes.Response(metadata={"host": "0"})
+      actor_1.fwd_bwd.return_value = datatypes.Response(metadata={"host": "1"})
+      actor_0.update.return_value = (4, {"loss": 0.5})
+      actor_1.update.return_value = (4, {"loss": 9.9})
+      payload = mock.MagicMock(
+          spec=datatypes.RLTrainerPayload, metadata={"step": 4}
+      )
+      accum_res = await engine.train_step(
+          payload, accumulate_gradients=True, apply_optimizer=False
+      )
+      self.assertEqual(accum_res.metadata["host"], "0")
+      self.assertEqual(actor_0.fwd_bwd.await_count, 1)
+      self.assertEqual(actor_1.fwd_bwd.await_count, 1)
+      actor_0.update.assert_not_awaited()
+      actor_1.update.assert_not_awaited()
+
+      step_res = await engine.train_step(
+          payload, accumulate_gradients=False, apply_optimizer=True
+      )
+      self.assertEqual(step_res["train_step"], 4)
+      self.assertEqual(step_res["metrics"], {"loss": 0.5})
+      self.assertEqual(actor_0.fwd_bwd.await_count, 2)
+      self.assertEqual(actor_1.fwd_bwd.await_count, 2)
+      actor_0.update.assert_awaited_once_with()
+      actor_1.update.assert_awaited_once_with()
+
+      # 5. get_metrics fans out to all actor hosts and returns host 0's buffer.
+      actor_0.get_metrics.return_value = {"loss": 0.25}
+      actor_1.get_metrics.return_value = {"loss": 0.75}
+      self.assertEqual(
+          await engine.get_metrics(role=datatypes.Role.ACTOR), {"loss": 0.25}
+      )
+      actor_0.get_metrics.assert_awaited_once_with()
+      actor_1.get_metrics.assert_awaited_once_with()
+
+      # 6. save_checkpoint and resume_from_checkpoint fan out to all hosts.
+      actor_0.save_checkpoint.return_value = datatypes.Response(
+          metadata={"saved": True, "host": "0"}
+      )
+      actor_1.save_checkpoint.return_value = datatypes.Response(
+          metadata={"saved": True, "host": "1"}
+      )
+      save_res = await engine.save_checkpoint(
+          metadata={"step": 4}, step=4, force=True
+      )
+      self.assertEqual(save_res.metadata["host"], "0")
+      actor_0.save_checkpoint.assert_awaited_once_with(
+          metadata={"step": 4}, step=4, force=True
+      )
+      actor_1.save_checkpoint.assert_awaited_once_with(
+          metadata={"step": 4}, step=4, force=True
+      )
+
+      actor_0.restore_checkpoint.return_value = {"step": 4, "global_step": 4}
+      actor_1.restore_checkpoint.return_value = {"step": 4, "global_step": 4}
+      restored = await engine.resume_from_checkpoint()
+      self.assertEqual(restored, 4)
+      actor_0.restore_checkpoint.assert_awaited_once_with(step=None)
+      actor_1.restore_checkpoint.assert_awaited_once_with(step=None)
+
+      # 7. Error on non-zero host cancels sibling RPCs before releasing lock.
+      host0_started = asyncio.Event()
+      host0_cancelled = False
+      host0_finished = False
+      lock_was_held_at_host0_exit = False
+      role_lock = engine._multihost_role_locks[datatypes.Role.ACTOR]
+
+      async def _slow_save_host0(**kwargs):
+        del kwargs
+        nonlocal host0_cancelled, host0_finished, lock_was_held_at_host0_exit
+        host0_started.set()
+        try:
+          await asyncio.Future()
+        except asyncio.CancelledError:
+          host0_cancelled = True
+          raise
+        finally:
+          lock_was_held_at_host0_exit = role_lock.locked()
+          host0_finished = True
+
+      async def _failing_save_host1(**kwargs):
+        del kwargs
+        await host0_started.wait()
+        raise RuntimeError("host 1 disk full")
+
+      actor_0.save_checkpoint.side_effect = _slow_save_host0
+      actor_1.save_checkpoint.side_effect = _failing_save_host1
+      with self.assertRaisesRegex(RuntimeError, "host 1 disk full"):
+        await engine.save_checkpoint(step=5)
+      self.assertTrue(host0_cancelled)
+      self.assertTrue(host0_finished)
+      self.assertTrue(lock_was_held_at_host0_exit)
+      self.assertFalse(role_lock.locked())
+
+      await engine.close()
+
+    asyncio.run(_run())
+
+  def test_multihost_fwd_bwd_serializes_while_single_host_overlaps(self):
+    async def _run_multihost():
+      registry = worker_registry.WorkerRegistry()
+      actor_0, actor_1 = MockActorHandle(), MockActorHandle()
+      for wid, handle in (("trainer-0", actor_0), ("trainer-1", actor_1)):
+        registry.register_handle(wid, [datatypes.Role.ACTOR], handle)
+        worker_registry_testing.set_status(
+            registry, wid, worker_registry.AdmissionStatus.ACTIVE
+        )
+
+      events: list[str] = []
+      mb0_started: dict[str, asyncio.Event] = {
+          "h0": asyncio.Event(),
+          "h1": asyncio.Event(),
+      }
+      release_mb0 = asyncio.Event()
+
+      def _make_fwd_bwd(host: str):
+        async def _fwd_bwd(*, request):
+          tag = request.metadata["mb"]
+          events.append(f"{host}:{tag}:start")
+          if tag == "mb0":
+            mb0_started[host].set()
+            await release_mb0.wait()
+          events.append(f"{host}:{tag}:end")
+          return datatypes.Response(metadata={"host": host, "mb": tag})
+
+        return _fwd_bwd
+
+      actor_0.fwd_bwd.side_effect = _make_fwd_bwd("h0")
+      actor_1.fwd_bwd.side_effect = _make_fwd_bwd("h1")
+
+      engine = distributed_rl_engine.DistributedRLEngine(registry=registry)
+      t0 = asyncio.create_task(
+          engine.train_step(
+              mock.MagicMock(
+                  spec=datatypes.RLTrainerPayload, metadata={"mb": "mb0"}
+              ),
+              apply_optimizer=False,
+          )
+      )
+      await asyncio.gather(mb0_started["h0"].wait(), mb0_started["h1"].wait())
+
+      t1 = asyncio.create_task(
+          engine.train_step(
+              mock.MagicMock(
+                  spec=datatypes.RLTrainerPayload, metadata={"mb": "mb1"}
+              ),
+              apply_optimizer=False,
+          )
+      )
+      await asyncio.sleep(0.02)
+      # mb1 must not start on either host while mb0 is still in flight.
+      self.assertNotIn("h0:mb1:start", events)
+      self.assertNotIn("h1:mb1:start", events)
+
+      release_mb0.set()
+      r0, r1 = await asyncio.gather(t0, t1)
+      self.assertEqual(r0.metadata, {"host": "h0", "mb": "mb0"})
+      self.assertEqual(r1.metadata, {"host": "h0", "mb": "mb1"})
+      mb0_last_end = max(events.index("h0:mb0:end"), events.index("h1:mb0:end"))
+      mb1_first_start = min(
+          events.index("h0:mb1:start"), events.index("h1:mb1:start")
+      )
+      self.assertLess(mb0_last_end, mb1_first_start)
+      await engine.close()
+
+    async def _run_single_host():
+      registry = worker_registry.WorkerRegistry()
+      actor_0 = MockActorHandle()
+      registry.register_handle("trainer-0", [datatypes.Role.ACTOR], actor_0)
+      worker_registry_testing.set_status(
+          registry, "trainer-0", worker_registry.AdmissionStatus.ACTIVE
+      )
+
+      mb0_started = asyncio.Event()
+      mb1_started = asyncio.Event()
+      release_mb0 = asyncio.Event()
+
+      async def _fwd_bwd(*, request):
+        tag = request.metadata["mb"]
+        if tag == "mb0":
+          mb0_started.set()
+          await release_mb0.wait()
+        else:
+          mb1_started.set()
+        return datatypes.Response(metadata={"mb": tag})
+
+      actor_0.fwd_bwd.side_effect = _fwd_bwd
+      engine = distributed_rl_engine.DistributedRLEngine(registry=registry)
+      t0 = asyncio.create_task(
+          engine.train_step(
+              mock.MagicMock(
+                  spec=datatypes.RLTrainerPayload, metadata={"mb": "mb0"}
+              ),
+              apply_optimizer=False,
+          )
+      )
+      await mb0_started.wait()
+      t1 = asyncio.create_task(
+          engine.train_step(
+              mock.MagicMock(
+                  spec=datatypes.RLTrainerPayload, metadata={"mb": "mb1"}
+              ),
+              apply_optimizer=False,
+          )
+      )
+      # Single-host keeps pipelined overlap: mb1 enters before mb0 finishes.
+      await asyncio.wait_for(mb1_started.wait(), timeout=2.0)
+      release_mb0.set()
+      await asyncio.gather(t0, t1)
+      await engine.close()
+
+    asyncio.run(_run_multihost())
+    asyncio.run(_run_single_host())
+
+  def test_configure_trainer_handle_delegates_and_offloads_on_running_loop(
+      self,
+  ):
+    worker = MockActorHandle()
+    algo_cfg = algorithm_config.PPOConfig()
+    setup = rl_engine_interface.TrainerSetup(
+        algo_config=algo_cfg, pad_id=5, eos_id=6
+    )
+
+    def _assert_no_running_loop(*args, **kwargs):
+      del args, kwargs
+      with self.assertRaisesRegex(RuntimeError, "no running event loop"):
+        asyncio.get_running_loop()
+
+    worker.configure.side_effect = _assert_no_running_loop
+
+    async def _run():
+      with mock.patch.object(
+          distributed_rl_engine,
+          "configure_trainer_handles",
+          autospec=True,
+          spec_set=True,
+          side_effect=distributed_rl_engine.configure_trainer_handles,
+      ) as mock_configure_handles:
+        distributed_rl_engine.configure_trainer_handle(
+            worker, setup, role=datatypes.Role.CRITIC
+        )
+      mock_configure_handles.assert_called_once_with(
+          [worker], setup, role=datatypes.Role.CRITIC
+      )
+
+    asyncio.run(_run())
+    worker.configure.assert_called_once_with(
+        algo_cfg,
+        loss_fn="ppo",
+        role=datatypes.Role.CRITIC,
+        pad_id=5,
+        eos_id=6,
+    )
+
+    # Outside a running loop, default role=ACTOR still delegates cleanly.
+    actor_worker = MockActorHandle()
+    grpo_cfg = algorithm_config.GRPOConfig(beta=0.0)
+    actor_setup = rl_engine_interface.TrainerSetup(
+        algo_config=grpo_cfg, pad_id=1, eos_id=2
+    )
+    distributed_rl_engine.configure_trainer_handle(actor_worker, actor_setup)
+    actor_worker.configure.assert_called_once_with(
+        grpo_cfg,
+        loss_fn="grpo",
+        role=datatypes.Role.ACTOR,
+        pad_id=1,
+        eos_id=2,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

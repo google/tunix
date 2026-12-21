@@ -221,6 +221,44 @@ class ClusterOrchestratorTest(absltest.TestCase):
     mock_rollout.sync_close.assert_called_once()
     mock_actor.sync_close.assert_called_once()
 
+  def test_bring_up_workers_configures_multiple_actors_concurrently(self):
+    barrier = threading.Barrier(2, timeout=5.0)
+    configured_ids: list[str] = []
+
+    def _make_actor(wid: str) -> mock.MagicMock:
+      handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+
+      def _submit(method_name: str, *args: object, **kwargs: object):
+        del args, kwargs
+        if method_name == "configure":
+          barrier.wait()
+          configured_ids.append(wid)
+        return datatypes.Response()
+
+      handle.submit.side_effect = _submit
+      return handle
+
+    actor_0 = _make_actor("trainer-0")
+    actor_1 = _make_actor("trainer-1")
+    registry = worker_registry.WorkerRegistry()
+    orch = orchestrator.ClusterOrchestrator(
+        registry=registry, monitor=self.mock_monitor
+    )
+    self.addCleanup(orch.shutdown)
+    orch.registry.register_handle("trainer-0", [datatypes.Role.ACTOR], actor_0)
+    orch.registry.register_handle("trainer-1", [datatypes.Role.ACTOR], actor_1)
+
+    setup = rl_engine_interface.TrainerSetup(
+        algo_config=algorithm_config.GRPOConfig(beta=0.0),
+        pad_id=0,
+        eos_id=1,
+        compile_dummy="trainer_dummy",
+    )
+    orch.bring_up_workers(dummy_data="default_dummy", trainer_setup=setup)
+    self.assertCountEqual(configured_ids, ["trainer-0", "trainer-1"])
+    for handle in (actor_0, actor_1):
+      handle.submit.assert_any_call("compile", "trainer_dummy")
+
   def test_create_engine_wraps_local_workers_as_in_process_handles(self):
     class LocalWorker(abstract_worker.Worker):
 
