@@ -55,7 +55,7 @@ vllm_config:
   max_num_batched_tokens: 24576
   async_scheduling: false
   hbm_utilization: 0.9
-  enable_prefix_caching: false
+  enable_prefix_caching: true
   engine_kwargs:
     enable_expert_parallel: true
     kv_cache_dtype: "bfloat16"
