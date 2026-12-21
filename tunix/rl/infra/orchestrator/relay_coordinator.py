@@ -321,10 +321,17 @@ class RelayCoordinator:
     if not worker_metrics:
       return
     dicts = cast(Sequence[Mapping[str, float]], worker_metrics)
-    used_vals = [float(m.get("staging/used_bytes", 0.0)) for m in dicts]
-    reserved_vals = [float(m.get("staging/reserved_bytes", 0.0)) for m in dicts]
+    used_vals = [
+        float(m.get(datatypes.STAGING_USED_BYTES_METRIC_KEY, 0.0))
+        for m in dicts
+    ]
+    reserved_vals = [
+        float(m.get(datatypes.STAGING_RESERVED_BYTES_METRIC_KEY, 0.0))
+        for m in dicts
+    ]
     zombie_vals = [
-        float(m.get("staging/zombie_evictions_total", 0.0)) for m in dicts
+        float(m.get(datatypes.STAGING_ZOMBIE_EVICTIONS_TOTAL_METRIC_KEY, 0.0))
+        for m in dicts
     ]
     for name, value in (
         ("rollout/staging_used_bytes", float(np.sum(used_vals))),

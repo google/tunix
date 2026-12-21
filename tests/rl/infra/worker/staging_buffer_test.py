@@ -379,6 +379,43 @@ class RolloutStagingBufferTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def test_has_staged_latches_on_first_accepted_reserve(self):
+    buf = sb_lib.RolloutStagingBuffer("rollout-0", "inst-0", max_bytes=64)
+    self.assertFalse(buf.has_staged)
+    clearing_buf = sb_lib.RolloutStagingBuffer(
+        "rollout-clearing", "inst-0", max_bytes=64
+    )
+    clearing_buf.begin_clear()
+    closed_buf = sb_lib.RolloutStagingBuffer(
+        "rollout-closed", "inst-0", max_bytes=64
+    )
+    closed_buf.close()
+
+    async def _run():
+      with self.assertRaises(ValueError):
+        await buf.reserve(65)
+      self.assertFalse(buf.has_staged)
+
+      with self.assertRaises(RuntimeError):
+        await clearing_buf.reserve(16)
+      self.assertFalse(clearing_buf.has_staged)
+
+      with self.assertRaises(RuntimeError):
+        await closed_buf.reserve(16)
+      self.assertFalse(closed_buf.has_staged)
+
+      res = await buf.reserve(16)
+      self.assertTrue(buf.has_staged)
+      res.cancel()
+      self.assertTrue(buf.has_staged)
+
+    asyncio.run(_run())
+    buf.begin_clear()
+    buf.finish_clear()
+    self.assertTrue(buf.has_staged)
+    buf.close()
+    self.assertTrue(buf.has_staged)
+
 
 if __name__ == "__main__":
   absltest.main()

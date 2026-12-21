@@ -717,6 +717,9 @@ class RolloutWorkerOtelMetrics:
       ],
       meter_provider: otel_api_types.MeterProvider | None = None,
       vllm_stats_reader: VllmPrometheusStatsReader | None = None,
+      staging_metrics_fn: (
+          Callable[[], Mapping[str, int | float] | None] | None
+      ) = None,
   ):
     """Initializes rollout worker OTel instruments.
 
@@ -733,6 +736,10 @@ class RolloutWorkerOtelMetrics:
         multi-worker harnesses should give all but one worker a reader on an
         empty `CollectorRegistry` so workers do not re-report the same global
         series).
+      staging_metrics_fn: Optional lock-safe callback returning a snapshot dict
+        matching `RolloutStagingBuffer.metrics()`, or None while staging is
+        unused (before the first `reserve()`). When the callback is None or
+        returns None, staging metrics stay Absent.
     """
     self._worker_id = worker_id
     self._inflight_fn = inflight_phase_counts_fn
@@ -741,6 +748,7 @@ class RolloutWorkerOtelMetrics:
         if vllm_stats_reader is not None
         else VllmPrometheusStatsReader()
     )
+    self._staging_metrics_fn = staging_metrics_fn
     self._sync_pause_start_s: float | None = None
     self._meter = WorkerMeter("tunix.worker", worker_id, meter_provider)
     # Per-trajectory recording short-circuits on this flag so a worker without
@@ -809,6 +817,14 @@ class RolloutWorkerOtelMetrics:
             (
                 otel_registry.ROLLOUT_VLLM_MEMORY_BYTES_PER_CHIP_TOTAL_SPEC,
                 RolloutWorkerOtelMetrics._emit_vllm_memory_bytes_per_chip,
+            ),
+            (
+                otel_registry.ROLLOUT_STAGING_BYTES_SPEC,
+                RolloutWorkerOtelMetrics._emit_staging_bytes,
+            ),
+            (
+                otel_registry.ROLLOUT_STAGING_ZOMBIE_EVICTIONS_TOTAL_SPEC,
+                RolloutWorkerOtelMetrics._emit_staging_zombie_evictions,
             ),
         ),
     )
@@ -912,6 +928,34 @@ class RolloutWorkerOtelMetrics:
         "direction",
         otel_registry.VLLM_MEMORY_DIRECTIONS,
         self._vllm_stats_reader.read_memory_bytes_per_chip(),
+    )
+
+  def _emit_staging_bytes(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits atomic used/reserved staging buffer bytes when active."""
+    if (fn := self._staging_metrics_fn) is None or (snapshot := fn()) is None:
+      return ()
+    counts: dict[otel_registry.RolloutStagingByteState, int | float] = {
+        "used": snapshot[datatypes.STAGING_USED_BYTES_METRIC_KEY],
+        "reserved": snapshot[datatypes.STAGING_RESERVED_BYTES_METRIC_KEY],
+    }
+    return self._emit_labeled(
+        observation_cls,
+        "state",
+        otel_registry.ROLLOUT_STAGING_BYTE_STATES,
+        counts,
+    )
+
+  def _emit_staging_zombie_evictions(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative staging buffer zombie evictions when active."""
+    if (fn := self._staging_metrics_fn) is None or (snapshot := fn()) is None:
+      return ()
+    return self._emit_scalar(
+        observation_cls,
+        snapshot[datatypes.STAGING_ZOMBIE_EVICTIONS_TOTAL_METRIC_KEY],
     )
 
   def unregister_inflight(self) -> None:

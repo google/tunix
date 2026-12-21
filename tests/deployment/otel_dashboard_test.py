@@ -387,6 +387,43 @@ class OtelDashboardTest(absltest.TestCase):
         if group_by is not None:
           self.assertEqual(agg["groupByFields"], group_by)
 
+  def test_rollout_staging_charts_render_expected_aggregations(self):
+    dashboard = otel_dashboard.render_dashboard(
+        display_name="d", run_id="run_staging"
+    )
+    by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+    for title, plot_type, aligner, reducer, group_by, y_label in (
+        (
+            "tunix.worker.staging.bytes",
+            "STACKED_AREA",
+            "ALIGN_MEAN",
+            "REDUCE_SUM",
+            ["metric.label.state"],
+            "bytes",
+        ),
+        (
+            "tunix.worker.staging.zombie_evictions.total",
+            "LINE",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            None,
+            "evictions/s",
+        ),
+    ):
+      with self.subTest(title=title):
+        widget = by_title[title]
+        self.assertEqual(widget["xyChart"]["yAxis"]["label"], y_label)
+        self.assertEqual(
+            widget["xyChart"]["dataSets"][0]["plotType"], plot_type
+        )
+        agg = _queries(widget)[0]["aggregation"]
+        self.assertEqual(agg["perSeriesAligner"], aligner)
+        self.assertEqual(agg["crossSeriesReducer"], reducer)
+        if group_by is not None:
+          self.assertEqual(agg["groupByFields"], group_by)
+        else:
+          self.assertNotIn("groupByFields", agg)
+
   def test_fault_tolerance_charts_render_expected_aggregations(self):
     dashboard = otel_dashboard.render_dashboard(
         display_name="d", run_id="run_ft"

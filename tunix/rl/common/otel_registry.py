@@ -51,6 +51,7 @@ Reducer = Literal[
 ]
 PlotType = Literal["LINE", "STACKED_AREA", "STACKED_BAR"]
 RolloutInflightPhase = Literal["sampling", "env", "paused"]
+RolloutStagingByteState = Literal["used", "reserved"]
 VllmRequestState = Literal["running", "waiting"]
 VllmPrefillTokenSource = Literal["computed", "cached"]
 VllmMemoryDirection = Literal["read", "write"]
@@ -109,6 +110,9 @@ TrajStoreRecordType = Literal["step", "metadata", "metrics"]
 
 ROLLOUT_INFLIGHT_PHASES: tuple[RolloutInflightPhase, ...] = get_args(
     RolloutInflightPhase
+)
+ROLLOUT_STAGING_BYTE_STATES: tuple[RolloutStagingByteState, ...] = get_args(
+    RolloutStagingByteState
 )
 VLLM_REQUEST_STATES: tuple[VllmRequestState, ...] = get_args(VllmRequestState)
 VLLM_PREFILL_TOKEN_SOURCES: tuple[VllmPrefillTokenSource, ...] = get_args(
@@ -644,6 +648,44 @@ ROLLOUT_VLLM_MEMORY_BYTES_PER_CHIP_TOTAL_SPEC = register(
         y_label="bytes/s",
         plot_type="STACKED_AREA",
         aggregations=(("ALIGN_RATE", "REDUCE_MEAN"),),
+    )
+)
+ROLLOUT_STAGING_BYTES_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.staging.bytes",
+        kind="gauge",
+        role="rollout",
+        unit="By",
+        description=(
+            "Bytes currently held in the rollout worker MoE routed_experts"
+            " staging buffer by accounting state: used (committed arrays"
+            " awaiting trainer fetch and release) and reserved (worst-case"
+            " bytes reserved for in-flight rollouts). Read atomically per"
+            " scrape from RolloutStagingBuffer.metrics(). Absent until the"
+            " first accepted reserve() call on this worker (so dense runs stay"
+            " absent), when no staging metrics callback is configured, or after"
+            " the worker is stopped; emits 0 once drained back to empty."
+        ),
+        group_by=("state",),
+        y_label="bytes",
+        plot_type="STACKED_AREA",
+        aggregations=(("ALIGN_MEAN", "REDUCE_SUM"),),
+    )
+)
+ROLLOUT_STAGING_ZOMBIE_EVICTIONS_TOTAL_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.staging.zombie_evictions.total",
+        kind="counter",
+        role="rollout",
+        unit="{eviction}",
+        description=(
+            "Cumulative stale MoE routed_experts staging entries evicted during"
+            " post-weight-sync retention pruning. Absent until the first"
+            " accepted reserve() call on this worker (so dense runs stay"
+            " absent), when no staging metrics callback is configured, or after"
+            " the worker is stopped; emits 0 once active with no evictions."
+        ),
+        y_label="evictions/s",
     )
 )
 FT_FLEET_WORKERS_SPEC = register(
