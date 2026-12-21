@@ -5307,7 +5307,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
     self.assertGreaterEqual(payload.prompt_ids.shape[0], 2)
 
     def _make_seq_len_hook(seq_lens: list[int | None]):
-      def _record_seq_len(unused_mod, unused_inp, unused_out):
+      def _record_seq_len(unused_mod, unused_inp):
         seq_lens.append(unflatten_shim.get_unflatten_seq_len())
 
       return _record_seq_len
@@ -5342,7 +5342,7 @@ class TorchTitanWorkerTest(absltest.TestCase):
         assert isinstance(engine_ac.model, Decoder)
         wrapped_layer = engine_ac.model.layers["0"]._checkpoint_wrapped_module
         assert isinstance(wrapped_layer, torch.nn.Module)
-        hook_handle = wrapped_layer.register_forward_hook(
+        hook_handle = wrapped_layer.register_forward_pre_hook(
             _make_seq_len_hook(observed_seq_lens)
         )
         try:
