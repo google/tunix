@@ -108,7 +108,7 @@ class BatchedRpaZeroTimTest(absltest.TestCase):
           is_zero_tim=True,
           return_lse=return_lse,
       )
-      return (res[0], res[2]) if return_lse else res[0]
+      return (res[0], res[2]) if return_lse else res[0]  # pyrefly: ignore[bad-index]
 
     out, lse_rpa = canonical_out(128, return_lse=True)
     np.testing.assert_array_equal(
@@ -124,7 +124,7 @@ class BatchedRpaZeroTimTest(absltest.TestCase):
     # Auto-tuned block sizes must respect kv_compute_size and match bit-for-bit.
     # Also test kv_compute_size=512 (> page_size and MXU width) so lcm changes
     # bkv_step.
-    autotuned_out, _ = rpa_wrapper.ragged_paged_attention(
+    autotuned_out, _ = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking]
         **args,
         kv_cache=jnp.copy(kv_cache),
         kv_compute_size=128,
@@ -132,13 +132,13 @@ class BatchedRpaZeroTimTest(absltest.TestCase):
     )
     np.testing.assert_array_equal(np.asarray(out), np.asarray(autotuned_out))
 
-    autotuned_512, _ = rpa_wrapper.ragged_paged_attention(
+    autotuned_512, _ = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking]
         **args,
         kv_cache=jnp.copy(kv_cache),
         kv_compute_size=512,
         is_zero_tim=True,
     )
-    explicit_512, _ = rpa_wrapper.ragged_paged_attention(
+    explicit_512, _ = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking]
         **args,
         kv_cache=jnp.copy(kv_cache),
         decode_block_sizes=rpa_configs.BlockSizes(
@@ -204,7 +204,7 @@ class BatchedRpaZeroTimTest(absltest.TestCase):
         (num_pages, page_size, num_kv_heads, 2, head_dim), dtype=jnp.bfloat16
     )
 
-    prefill_out, filled_cache, prefill_lse = rpa_wrapper.ragged_paged_attention(
+    prefill_out, filled_cache, prefill_lse = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking]
         queries=q,
         keys=k,
         values=v,
@@ -221,7 +221,7 @@ class BatchedRpaZeroTimTest(absltest.TestCase):
         return_lse=True,
     )
 
-    decode_out, _, decode_lse = rpa_wrapper.ragged_paged_attention(
+    decode_out, _, decode_lse = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking]
         queries=q[-1:],
         keys=k[-1:],
         values=v[-1:],
@@ -267,7 +267,7 @@ class BatchedRpaZeroTimTest(absltest.TestCase):
     kv_cache_head = jnp.zeros(
         (num_pages, page_size, num_kv_heads, 2, head_dim), dtype=jnp.bfloat16
     )
-    out_head, _ = rpa_wrapper.ragged_paged_attention(
+    out_head, _ = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking]
         queries=q,
         keys=k,
         values=v,
@@ -292,7 +292,7 @@ class BatchedRpaZeroTimTest(absltest.TestCase):
     )
 
     def seq_along_lane_out(bkv_sz):
-      out_s, _ = rpa_wrapper.ragged_paged_attention(
+      out_s, _ = rpa_wrapper.ragged_paged_attention(  # pyrefly: ignore[bad-unpacking]
           queries=q,
           keys=k,
           values=v,
@@ -366,7 +366,7 @@ class BatchedRpaZeroTimTest(absltest.TestCase):
           kv_cache=kv_cache_seq_scaled,
           kv_layout=rpa_configs.KVLayout.SEQ_ALONG_LANE,
           use_per_token_scale=True,
-          per_token_scale_dtype=jnp.float32,
+          per_token_scale_dtype=jnp.float32,  # pyrefly: ignore[bad-argument-type]
           is_zero_tim=True,
       )
 
