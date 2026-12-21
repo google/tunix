@@ -4236,5 +4236,116 @@ class PreTransferDestinationEvictionTest(
     )
 
 
+class ParallelStatusProbesTest(CoordinatorTestBase):
+  """Verifies recovery and reporting status probes run concurrently."""
+
+  def _install_status_barriers(
+      self,
+      destinations: Sequence[FakeDestination],
+      gated_calls: Sequence[int],
+  ) -> dict[int, asyncio.Event]:
+    """Blocks each listed 1-based status call until all destinations enter."""
+    barriers = {idx: asyncio.Event() for idx in gated_calls}
+    in_flight = {idx: 0 for idx in gated_calls}
+    expected = len(destinations)
+    for dest in destinations:
+      orig_status = dest.get_weight_sync_status
+
+      async def _gated(target_dest=dest, orig_fn=orig_status):
+        call_idx = target_dest.status_calls + 1
+        result = await orig_fn()
+        if call_idx in barriers:
+          in_flight[call_idx] += 1
+          try:
+            if in_flight[call_idx] == expected:
+              barriers[call_idx].set()
+            await barriers[call_idx].wait()
+          finally:
+            in_flight[call_idx] -= 1
+        return result
+
+      dest.get_weight_sync_status = _gated
+    return barriers
+
+  def test_record_workers_probes_status_concurrently(self):
+    dest_a = FakeDestination("sampler-a", [])
+    dest_b = FakeDestination("sampler-b", [])
+    self.make(
+        dest_a,
+        dest_b,
+        timeouts=dataclasses.replace(FAST_TIMEOUTS, transfer=0.05, status=0.3),
+    )
+    self.handler.transfer_delay = 0.15
+
+    async def scenario():
+      barriers = self._install_status_barriers((dest_a, dest_b), (1,))
+      with self.assertRaises(WeightSyncError) as ctx:
+        await self.coordinator.sync(1)
+      return barriers[1].is_set(), ctx.exception.result
+
+    barrier_opened, result = asyncio.run(scenario())
+    self.assertTrue(barrier_opened)
+    self.assertIs(result.state, RoundState.UNKNOWN_TRANSFER_STATE)
+    self.assertEqual(
+        {w.worker_id: w.phase for w in result.workers},
+        {"sampler-a": "prepared", "sampler-b": "prepared"},
+    )
+
+  def test_cancel_during_post_probes_status_concurrently(self):
+    dest_a = FakeDestination("sampler-a", [], delay_after_phase="post")
+    dest_b = FakeDestination("sampler-b", [], delay_after_phase="post")
+    self.make(
+        dest_a,
+        dest_b,
+        timeouts=dataclasses.replace(FAST_TIMEOUTS, status=0.3),
+    )
+
+    async def scenario():
+      barriers = self._install_status_barriers((dest_a, dest_b), (1,))
+      task = asyncio.ensure_future(self.coordinator.sync(1))
+      while not (
+          "sampler-a:post" in self.log and "sampler-b:post" in self.log
+      ):
+        await asyncio.sleep(0.01)
+      task.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await task
+      return barriers[1].is_set()
+
+    barrier_opened = asyncio.run(scenario())
+    self.assertTrue(barrier_opened)
+    self.assertEqual(self.coordinator.last_committed_version, 1)
+
+  def test_resolve_post_failures_probes_status_concurrently(self):
+    dest_a = FakeDestination(
+        "sampler-a", [], fail_on="post", fail_persistently=True
+    )
+    dest_b = FakeDestination(
+        "sampler-b", [], fail_on="post", fail_persistently=True
+    )
+    self.make(
+        dest_a,
+        dest_b,
+        timeouts=dataclasses.replace(FAST_TIMEOUTS, status=0.3),
+    )
+
+    async def scenario():
+      # Call 2 is the initial post-failure classification loop; call 4 is the
+      # post-retry classification loop (calls 1 and 3 are _call_phase polls).
+      barriers = self._install_status_barriers((dest_a, dest_b), (2, 4))
+      with self.assertRaises(WeightSyncError) as ctx:
+        await self.coordinator.sync(1)
+      return (
+          barriers[2].is_set(),
+          barriers[4].is_set(),
+          ctx.exception.result,
+      )
+
+    b2_opened, b4_opened, result = asyncio.run(scenario())
+    self.assertTrue(b2_opened)
+    self.assertTrue(b4_opened)
+    self.assertIs(result.state, RoundState.ABORTED)
+
+
 if __name__ == "__main__":
   absltest.main()

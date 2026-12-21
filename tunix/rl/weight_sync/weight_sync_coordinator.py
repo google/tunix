@@ -2336,6 +2336,7 @@ class WeightSyncCoordinator:
       final_error: str = "",
   ) -> None:
     """Records final phase reports for destinations not yet reported."""
+    to_probe: list[_Participant] = []
     for destination in destinations:
       wid, handle = destination
       if wid in ctx.worker_reports:
@@ -2352,16 +2353,21 @@ class WeightSyncCoordinator:
             handle=handle,
         )
         continue
-      phase = await self._worker_phase(destination, request)
-      ctx.worker_reports[wid] = WorkerRoundReport(
-          worker_id=wid,
-          phase=phase or "unknown",
-          error=final_error if phase is None else "",
-          needs_restart=(
-              ctx.state is RoundState.UNKNOWN_TRANSFER_STATE or phase is None
-          ),
-          handle=handle,
+      to_probe.append(destination)
+    if to_probe:
+      phases = await asyncio.gather(
+          *[self._worker_phase(d, request) for d in to_probe]
       )
+      for (wid, handle), phase in zip(to_probe, phases):
+        ctx.worker_reports[wid] = WorkerRoundReport(
+            worker_id=wid,
+            phase=phase or "unknown",
+            error=final_error if phase is None else "",
+            needs_restart=(
+                ctx.state is RoundState.UNKNOWN_TRANSFER_STATE or phase is None
+            ),
+            handle=handle,
+        )
 
   def _record_round_metrics(
       self,
@@ -3080,8 +3086,11 @@ class WeightSyncCoordinator:
             recovered_ws: list[_Participant] = []
             abortable: list[_Participant] = []
             unknown_ws: list[_Participant] = []
-            for destination in ctx.destinations:
-              phase = await self._worker_phase(destination, prepared_request)
+            phases = await asyncio.gather(*[
+                self._worker_phase(d, prepared_request)
+                for d in ctx.destinations
+            ])
+            for destination, phase in zip(ctx.destinations, phases):
               if phase == "committed":
                 committed_ws.append(destination)
               elif phase == "aborted":
@@ -3373,8 +3382,10 @@ class WeightSyncCoordinator:
     retryable: list[_Participant] = []
     rolled_back: list[_Participant] = []
     unknown: list[_Participant] = []
-    for destination, error in failed_posts:
-      phase = await self._worker_phase(destination, request)
+    phases = await asyncio.gather(
+        *[self._worker_phase(d, request) for d, _ in failed_posts]
+    )
+    for (destination, error), phase in zip(failed_posts, phases):
       wid, handle = destination
       if phase == "committed":
         # The RPC failed but the worker finished publishing between
@@ -3423,50 +3434,56 @@ class WeightSyncCoordinator:
           request=request,
           timeout=self._timeouts.post,
       )
-      for destination, _, error in retry_results:
-        if error is not None:
-          wid, handle = destination
-          # Classify by the worker's CURRENT report, not the pre-retry one:
-          # the same late-completion and out-of-band-abort races apply here,
-          # and so does the unknown rule -- a worker that was h2d_done before
-          # the retry but cannot confirm it now might have published in
-          # between. Only a POSITIVELY confirmed h2d_done is an abort
-          # candidate; unknown is never aborted, here or anywhere.
-          phase = await self._worker_phase(destination, request)
-          if phase == "committed":
-            continue
-          if phase == "aborted":
-            rolled_back.append(destination)
-            failures.append(
-                f"{wid}: post_weight_sync retry: {error!r} (worker aborted)"
-            )
-            worker_reports[wid] = WorkerRoundReport(
-                worker_id=wid, phase="aborted", error=repr(error), handle=handle
-            )
-            continue
-          if phase == "h2d_done":
-            still_failed.append(destination)
-            failures.append(f"{wid}: post_weight_sync retry: {error!r}")
-            worker_reports[wid] = WorkerRoundReport(
-                worker_id=wid,
-                phase="h2d_done",
-                error=repr(error),
-                needs_restart=True,
-                handle=handle,
-            )
-            continue
-          unknown.append(destination)
+      failed_retries = [
+          (destination, error)
+          for destination, _, error in retry_results
+          if error is not None
+      ]
+      retry_phases = await asyncio.gather(
+          *[self._worker_phase(d, request) for d, _ in failed_retries]
+      )
+      for (destination, error), phase in zip(failed_retries, retry_phases):
+        wid, handle = destination
+        # Classify by the worker's CURRENT report, not the pre-retry one:
+        # the same late-completion and out-of-band-abort races apply here,
+        # and so does the unknown rule -- a worker that was h2d_done before
+        # the retry but cannot confirm it now might have published in
+        # between. Only a POSITIVELY confirmed h2d_done is an abort
+        # candidate; unknown is never aborted, here or anywhere.
+        if phase == "committed":
+          continue
+        if phase == "aborted":
+          rolled_back.append(destination)
           failures.append(
-              f"{wid}: post_weight_sync retry: {error!r} (state unknown"
-              " after retry)"
+              f"{wid}: post_weight_sync retry: {error!r} (worker aborted)"
           )
           worker_reports[wid] = WorkerRoundReport(
+              worker_id=wid, phase="aborted", error=repr(error), handle=handle
+          )
+          continue
+        if phase == "h2d_done":
+          still_failed.append(destination)
+          failures.append(f"{wid}: post_weight_sync retry: {error!r}")
+          worker_reports[wid] = WorkerRoundReport(
               worker_id=wid,
-              phase=phase or "unknown",
+              phase="h2d_done",
               error=repr(error),
               needs_restart=True,
               handle=handle,
           )
+          continue
+        unknown.append(destination)
+        failures.append(
+            f"{wid}: post_weight_sync retry: {error!r} (state unknown"
+            " after retry)"
+        )
+        worker_reports[wid] = WorkerRoundReport(
+            worker_id=wid,
+            phase=phase or "unknown",
+            error=repr(error),
+            needs_restart=True,
+            handle=handle,
+        )
 
     if not unknown and not still_failed and not rolled_back:
       return RoundState.COMMITTED
