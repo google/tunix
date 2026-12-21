@@ -59,7 +59,7 @@ ARG JAX_VERSION=0.11.0
 ARG FLAX_VERSION=0.12.7
 # Keep in sync with the `maxtext` commit pinned in
 # requirements/maxtext_requirements.txt (/app/requirements/ in this image).
-ARG DEFAULT_MAXTEXT_COMMIT=a7ce580184cb55de019b3f0b8dd30eb304a8a3a7
+ARG DEFAULT_MAXTEXT_COMMIT=49c5fa6cffe5da14336b3e29806ade66496920f8
 
 # Install SFT/MaxText dependencies (unconditional) in one constrained resolution
 # so unpinned packages (e.g. tokamax) backtrack to versions compatible with the

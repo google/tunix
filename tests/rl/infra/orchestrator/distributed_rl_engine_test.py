@@ -36,6 +36,10 @@ from tunix.rl.infra.worker import remote_execution
 from tunix.rl.weight_sync import weight_sync_coordinator as weight_sync_coordinator_lib
 from tunix.tests.rl import worker_registry_testing
 
+_TARGET_STATE = {
+    "params": datatypes.WeightSyncParamSpec(shape=(1,), dtype="float32")
+}
+
 
 class MockActorHandle(mock.MagicMock):
   """A smart mock for ActorHandle that routes asubmit/dispatch_task to logical methods.
@@ -90,7 +94,8 @@ class MockActorHandle(mock.MagicMock):
     self.save_checkpoint = mock.AsyncMock()
     self.restore_checkpoint = mock.AsyncMock()
     self.get_metrics = mock.AsyncMock(return_value={})
-    self.get_target_state = mock.AsyncMock(return_value={"params": 1})
+    self.get_target_state = mock.AsyncMock(return_value=_TARGET_STATE)
+    self.set_target_metadata = mock.AsyncMock()
     self.set_target_state = mock.AsyncMock()
     self.fetch_staged = mock.AsyncMock(return_value={})
     self.release_staged = mock.AsyncMock(return_value=0)
@@ -750,9 +755,10 @@ class DistributedRLEngineTest(absltest.TestCase):
 
       self.assertEqual(version, 0)
       self.mock_rollout_1.get_target_state.assert_called_once_with()
-      self.mock_actor.set_target_state.assert_called_once_with(
-          target_state={"params": 1}
+      self.mock_actor.set_target_metadata.assert_called_once_with(
+          metadata=datatypes.WeightSyncTargetMetadata(state=_TARGET_STATE)
       )
+      self.mock_actor.set_target_state.assert_not_called()
       self.assertEqual(coordinator.calls, [0])
 
     asyncio.run(_run())
@@ -769,6 +775,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           datatypes.Role.ACTOR
       )
       self.mock_actor.set_target_state.assert_not_called()
+      self.mock_actor.set_target_metadata.assert_not_called()
 
       # Role with no registered trainer
       await self.engine._maybe_configure_trainer_target_state(
@@ -796,11 +803,40 @@ class DistributedRLEngineTest(absltest.TestCase):
       await engine._maybe_configure_trainer_target_state(datatypes.Role.ACTOR)
 
       self.mock_rollout_1.get_target_state.assert_called_once_with()
-      self.mock_actor.set_target_state.assert_called_once_with(
-          target_state={"params": 1}
+      self.mock_actor.set_target_metadata.assert_called_once_with(
+          metadata=datatypes.WeightSyncTargetMetadata(state=_TARGET_STATE)
       )
+      self.mock_actor.set_target_state.assert_not_called()
 
     asyncio.run(_run())
+
+  def test_maybe_configure_trainer_target_state_propagates_set_target_metadata_error(
+      self,
+  ):
+    errors = {
+        "runtime_error": RuntimeError("Trainer connection timed out"),
+        "missing_method": remote_execution.RemoteCallError(
+            "RemoteExecutionError [AttributeError]: Method"
+            " 'set_target_metadata' not found on bound instance."
+        ),
+        "internal_remote_error": remote_execution.RemoteCallError(
+            "RemoteExecutionError [AttributeError]: 'NoneType' object has no"
+            " attribute 'shape'\nRemote traceback:\nAttributeError: 'NoneType'"
+            " object has no attribute 'shape'"
+        ),
+    }
+
+    async def _run(exc: Exception):
+      self.mock_actor.set_target_metadata.side_effect = exc
+      with self.assertRaises(type(exc)):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+      self.mock_actor.set_target_state.assert_not_called()
+
+    for name, exc in errors.items():
+      with self.subTest(name):
+        asyncio.run(_run(exc))
 
   def test_maybe_configure_trainer_target_state_tolerates_attribute_error(self):
     async def _run():
@@ -812,6 +848,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           datatypes.Role.ACTOR
       )
       self.mock_actor.set_target_state.assert_not_called()
+      self.mock_actor.set_target_metadata.assert_not_called()
 
       # Remote RuntimeError wrapping an AttributeError
       self.mock_rollout_1.get_target_state.side_effect = RuntimeError(
@@ -822,6 +859,7 @@ class DistributedRLEngineTest(absltest.TestCase):
           datatypes.Role.ACTOR
       )
       self.mock_actor.set_target_state.assert_not_called()
+      self.mock_actor.set_target_metadata.assert_not_called()
 
     asyncio.run(_run())
 
@@ -838,6 +876,42 @@ class DistributedRLEngineTest(absltest.TestCase):
         await self.engine._maybe_configure_trainer_target_state(
             datatypes.Role.ACTOR
         )
+
+    asyncio.run(_run())
+
+  def test_maybe_configure_trainer_target_state_rollout_remote_call_errors(
+      self,
+  ):
+    async def _run():
+      # Missing rollout RPC (no remote traceback) skips target seeding cleanly.
+      self.mock_rollout_1.get_target_state.side_effect = (
+          remote_execution.RemoteCallError(
+              "RemoteExecutionError [AttributeError]: Method"
+              " 'get_target_state' not found on bound instance."
+          )
+      )
+      await self.engine._maybe_configure_trainer_target_state(
+          datatypes.Role.ACTOR
+      )
+      self.mock_actor.set_target_state.assert_not_called()
+      self.mock_actor.set_target_metadata.assert_not_called()
+
+      # Internal AttributeError raised inside get_target_state() must propagate.
+      self.mock_rollout_1.get_target_state.side_effect = (
+          remote_execution.RemoteCallError(
+              "RemoteExecutionError [AttributeError]: 'NoneType' object has no"
+              " attribute 'state'\nRemote traceback:\nAttributeError:"
+              " 'NoneType' object has no attribute 'state'"
+          )
+      )
+      with self.assertRaisesRegex(
+          remote_execution.RemoteCallError, "has no attribute 'state'"
+      ):
+        await self.engine._maybe_configure_trainer_target_state(
+            datatypes.Role.ACTOR
+        )
+      self.mock_actor.set_target_state.assert_not_called()
+      self.mock_actor.set_target_metadata.assert_not_called()
 
     asyncio.run(_run())
 
@@ -2066,7 +2140,10 @@ class DistributedRLEngineTest(absltest.TestCase):
 
     asyncio.run(engine.prepare_rollout_policy(sync_weights=False))
     mock_rollout.get_target_state.assert_called_once()
-    actor_active.set_target_state.assert_called_once()
+    actor_active.set_target_metadata.assert_called_once_with(
+        metadata=datatypes.WeightSyncTargetMetadata(state=_TARGET_STATE)
+    )
+    actor_active.set_target_state.assert_not_called()
 
   def test_poll_rollouts_does_not_block_on_slow_or_idle_worker(self):
     async def _run():

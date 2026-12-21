@@ -567,6 +567,25 @@ WeightSyncTargetState: TypeAlias = Mapping[
 ]
 
 
+@dataclasses.dataclass(frozen=True)
+class WeightSyncTargetMetadata:
+  """Target metadata relayed from rollout to trainer before weight sync.
+
+  Wraps the rollout target state so trainer-side conversion inputs can grow
+  without another `AbstractTrainer` protocol change: the HF-mapping manifest
+  and bind-ordered destination parameter keys come next, followed by rollout
+  mesh/sharding metadata. Rollout workers currently expose these individually
+  (e.g. `get_target_state()`); a symmetric `get_target_metadata()` RPC is
+  planned once rollout workers converge on this type.
+
+  Attributes:
+    state: Wire-safe target-state shape/dtype tree, or `None` for rollout
+      engines without a target state (e.g. out-of-process vLLM).
+  """
+
+  state: WeightSyncTargetState | None = None
+
+
 @dataclasses.dataclass(kw_only=True)
 class WeightSyncRequest(Request):
   """Configuration and routing metadata for synchronizing policy model weights.

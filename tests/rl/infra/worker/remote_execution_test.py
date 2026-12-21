@@ -28,6 +28,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
 import portpicker
+from tunix.rl.common import datatypes
 from tunix.rl.common import packing
 from tunix.rl.infra.worker import network as network_lib
 from tunix.rl.infra.worker import remote_execution as remote_lib
@@ -414,6 +415,65 @@ class RemoteExecutionTest(parameterized.TestCase):
         await server.stop_serving()
 
     asyncio.run(_run_test())
+
+  def test_target_metadata_dataclass_round_trips_over_grpc(self):
+    async def _run_test():
+      engine = StubWorkerEngine("grpc_target_metadata_worker")
+      async with running_grpc_server(engine) as (_, handle):
+        for payload in (
+            datatypes.WeightSyncTargetMetadata(state=None),
+            datatypes.WeightSyncTargetMetadata(
+                state={
+                    "w": datatypes.WeightSyncParamSpec(
+                        shape=(2, 2), dtype="bfloat16"
+                    )
+                }
+            ),
+        ):
+          restored = await handle.asubmit("echo", payload=payload)
+          self.assertEqual(restored, payload)
+
+    asyncio.run(_run_test())
+
+  def test_is_missing_method_error_matches_only_absent_methods(self):
+    class _Worker:
+
+      def broken(self):
+        raise AttributeError("'NoneType' object has no attribute 'shape'")
+
+    handle = remote_lib.InProcessActorHandle(
+        remote_lib.InProcessRemoteExecutionServer(_Worker())
+    )
+    with self.assertRaises(remote_lib.RemoteCallError) as missing:
+      asyncio.run(handle.asubmit("absent"))
+    self.assertTrue(
+        remote_lib.is_missing_method_error(missing.exception, "absent")
+    )
+    self.assertFalse(
+        remote_lib.is_missing_method_error(missing.exception, "broken")
+    )
+
+    with self.assertRaises(remote_lib.RemoteCallError) as broken:
+      asyncio.run(handle.asubmit("broken"))
+    self.assertFalse(
+        remote_lib.is_missing_method_error(broken.exception, "broken")
+    )
+    self.assertFalse(
+        remote_lib.is_missing_method_error(AttributeError("absent"), "absent")
+    )
+    self.assertFalse(
+        remote_lib.is_missing_method_error(
+            RuntimeError(str(missing.exception)), "absent"
+        )
+    )
+    self.assertFalse(
+        remote_lib.is_missing_method_error(
+            remote_lib.RemoteCallError(
+                f"{missing.exception}\nRemote traceback:\nAttributeError"
+            ),
+            "absent",
+        )
+    )
 
   def test_server_side_queue_and_polling_in_process(self):
     async def _run():
