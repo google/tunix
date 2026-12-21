@@ -37,7 +37,7 @@ _DUMMY_WORDS = (
 )
 
 
-class MockRollout(base_rollout.BaseRollout):
+class MockRollout(base_rollout.BaseRollout[jax.Array, jaxtyping.PyTree]):
   """Mock rollout worker for testing RL pipelines.
 
   This engine simulates the behavior of a real LLM rollout worker (like vLLM)

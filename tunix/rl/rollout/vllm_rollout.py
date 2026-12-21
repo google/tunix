@@ -25,7 +25,7 @@ from tunix.rl.rollout import base_rollout
 from tunix.utils import mesh as mesh_lib
 
 
-class VllmRollout(base_rollout.BaseRollout):
+class VllmRollout(base_rollout.BaseRollout[jax.Array, jaxtyping.PyTree]):
   """vLLM rollout worker."""
 
   def __init__(
