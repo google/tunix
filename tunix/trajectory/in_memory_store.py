@@ -62,6 +62,10 @@ class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
         "backend": self.BACKEND,
     }
 
+  def run_exists(self) -> bool:
+    """Returns True: an in-memory store is its own run, even while empty."""
+    return True
+
   def get_trajectories_metadata(
       self,
       trajectory_ids: Sequence[str] | None = None,
