@@ -689,6 +689,124 @@ class VllmSamplerTest(parameterized.TestCase):
     self.mock_engine.reset_prefix_cache.assert_not_awaited()
     self.mock_engine.resume_generation.assert_awaited_once()
 
+  @parameterized.named_parameters(
+      ("retry_and_commit", True),
+      ("abort_without_retry", False),
+  )
+  def test_partial_rollout_pause_cancel_resumes_generation(
+      self, retry_and_commit: bool
+  ):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_slice_partial_retry",
+        config=_config(weight_sync_mode="raiden", partial_rollout=True),
+    )
+    sampler._engine = self.mock_engine
+    sampler._is_running = True
+    req = base_sampler_lib.WeightSyncRequest(
+        policy_version=1, extra_config={"req_id": "r1", "uuid": 1}
+    )
+
+    async def _run():
+      pause_entered = asyncio.Event()
+      calls = 0
+
+      async def _pause_side_effect(**kwargs):
+        del kwargs
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+          pause_entered.set()
+          await asyncio.Event().wait()
+
+      self.mock_engine.pause_generation.side_effect = _pause_side_effect
+
+      first = asyncio.create_task(sampler.pre_weight_sync(req))
+      await pause_entered.wait()
+      first.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await first
+
+      if retry_and_commit:
+        await sampler.pre_weight_sync(req)
+        await sampler.post_weight_sync(req)
+      else:
+        await sampler.abort_weight_sync(req)
+
+    asyncio.run(_run())
+    self.assertEqual(
+        self.mock_engine.pause_generation.await_count,
+        2 if retry_and_commit else 1,
+    )
+    self.mock_engine.resume_generation.assert_awaited_once()
+    self.assertFalse(sampler._is_paused)
+    self.assertFalse(sampler._paused_generation)
+
+  @parameterized.named_parameters(
+      ("retry_and_commit", True),
+      ("abort_without_retry", False),
+  )
+  def test_start_weight_update_cancel_cleans_up_active_session(
+      self, retry_and_commit: bool
+  ):
+    sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_slice_start_update_cancel",
+        config=_config(weight_sync_mode="raiden", partial_rollout=True),
+    )
+    sampler._engine = self.mock_engine
+    sampler._is_running = True
+    req = base_sampler_lib.WeightSyncRequest(
+        policy_version=1, extra_config={"req_id": "r1", "uuid": 1}
+    )
+    weight_update_active = False
+
+    async def _run():
+      nonlocal weight_update_active
+      start_entered = asyncio.Event()
+      start_calls = 0
+
+      async def _collective_rpc(method_name, *args, **kwargs):
+        del args, kwargs
+        nonlocal weight_update_active, start_calls
+        if method_name == "start_weight_update":
+          if weight_update_active:
+            raise RuntimeError(
+                "start_weight_update called while an update is already active"
+            )
+          weight_update_active = True
+          start_calls += 1
+          if start_calls == 1:
+            start_entered.set()
+            await asyncio.Event().wait()
+        elif method_name == "finish_weight_update":
+          weight_update_active = False
+        return []
+
+      self.mock_engine.collective_rpc.side_effect = _collective_rpc
+
+      first = asyncio.create_task(sampler.pre_weight_sync(req))
+      await start_entered.wait()
+      first.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await first
+      self.assertTrue(weight_update_active)
+
+      if retry_and_commit:
+        await sampler.pre_weight_sync(req)
+        await sampler.post_weight_sync(req)
+      else:
+        await sampler.abort_weight_sync(req)
+        req2 = base_sampler_lib.WeightSyncRequest(
+            policy_version=2, extra_config={"req_id": "r2", "uuid": 2}
+        )
+        await sampler.pre_weight_sync(req2)
+        await sampler.post_weight_sync(req2)
+
+    asyncio.run(_run())
+    self.assertFalse(weight_update_active)
+    self.assertFalse(sampler._kv_cache_freed)
+    self.assertFalse(sampler._is_paused)
+    self.assertFalse(sampler._paused_generation)
+
   def test_build_vllm_params_forwards_cache_salt(self):
     sampler = vllm_sampler.VllmSampler(
         server_id="cache_salt",

@@ -179,6 +179,16 @@ def is_transport_error(
   return GrpcRemoteActorHandle._is_retryable_transport_error(exc, None)  # pylint: disable=protected-access
 
 
+def is_timeout_error(exc: BaseException) -> bool:
+  """Returns whether `exc` is a local timeout or gRPC `DEADLINE_EXCEEDED`."""
+  return isinstance(exc, TimeoutError) or (
+      _grpc_lib is not None
+      and _grpc_aio_lib is not None
+      and isinstance(exc, _grpc_aio_lib.AioRpcError)
+      and exc.code() == _grpc_lib.StatusCode.DEADLINE_EXCEEDED
+  )
+
+
 def _running_loop() -> Optional["asyncio.AbstractEventLoop"]:
   """Returns the currently running event loop, or None if there is none."""
   try:

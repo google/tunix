@@ -464,6 +464,9 @@ class InprocessVllmSampler(DestinationWeightSyncMixin, Sampler):
     """Pauses inference processing on this worker slice."""
     del kwargs
     if self.vllm_sampler is not None:
+      # TODO(b/577214994): Serialize pause()/resume() calls so a retried
+      # pre_weight_sync cannot overlap an earlier to_thread pause still
+      # unwinding after a peer disconnect.
       await asyncio.to_thread(
           self.vllm_sampler.pause, mode=mode, clear_cache=clear_cache
       )
