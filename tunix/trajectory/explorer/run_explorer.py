@@ -25,9 +25,11 @@ no CLI dependencies.
 from collections.abc import Sequence
 import dataclasses
 import functools
+import io
 import os
+import select
 import sys
-from typing import Any
+from typing import Any, TextIO
 from absl import app
 from absl import flags
 from etils import epath
@@ -239,6 +241,48 @@ def _flags_parser(argv: Sequence[str]) -> Sequence[str]:
   return argv
 
 
+def _fileno(stream: TextIO) -> int | None:
+  """Returns `stream`'s OS file descriptor, or None if it has none."""
+  try:
+    return stream.fileno()
+  except (AttributeError, io.UnsupportedOperation, ValueError):
+    return None
+
+
+def _is_broken_pipe_fd(fd: int) -> bool:
+  """Returns whether `fd` reports a closed peer (`POLLERR` or `POLLHUP`)."""
+  try:
+    poller = select.poll()
+  except AttributeError:
+    return True
+  poller.register(fd, select.POLLOUT)
+  return any(
+      event & (select.POLLERR | select.POLLHUP) for _, event in poller.poll(0)
+  )
+
+
+def _stdout_reader_is_gone() -> bool:
+  """Returns whether the reader of stdout has stopped reading."""
+  stdout_fd = _fileno(sys.stdout)
+  return stdout_fd is not None and _is_broken_pipe_fd(stdout_fd)
+
+
+def _redirect_broken_pipes_to_devnull() -> None:
+  """Redirects stdout and stderr to `os.devnull` if their reader is gone.
+
+  This keeps exit quiet, even when stderr shares the pipe of stdout (`2>&1`).
+  Where `select.poll` is missing, as on Windows, both are redirected.
+  """
+  for stream in (sys.stdout, sys.stderr):
+    fd = _fileno(stream)
+    if fd is not None and _is_broken_pipe_fd(fd):
+      devnull = os.open(os.devnull, os.O_WRONLY)
+      try:
+        os.dup2(devnull, fd)
+      finally:
+        os.close(devnull)
+
+
 def main(
     argv: Sequence[str],
     *,
@@ -246,11 +290,36 @@ def main(
 ) -> None:
   """Main entry point when executed via absl.app.run.
 
+  Exits quietly, with code 0 (or the subcommand's exit code if it already
+  returned), if the reader of stdout stops reading, as `head` does once it has
+  read enough.
+
   Args:
     argv: Command-line arguments passed by absl.app.run.
     diagnostics: Schema diagnostics for the subcommand to compute and render.
   """
-  sys.exit(run_cli(argv[1:], diagnostics=diagnostics))
+  exit_code: int | str | None = 0
+  try:
+    exit_code = run_cli(argv[1:], diagnostics=diagnostics)
+  except SystemExit as exc:
+    exit_code = exc.code
+  except BrokenPipeError:
+    if not _stdout_reader_is_gone():
+      raise
+    _redirect_broken_pipes_to_devnull()
+    sys.exit(exit_code)
+  try:
+    sys.stdout.flush()
+  except BrokenPipeError:
+    _redirect_broken_pipes_to_devnull()
+    sys.exit(exit_code)
+  try:
+    sys.stderr.flush()
+  except BrokenPipeError:
+    if not _stdout_reader_is_gone():
+      raise
+    _redirect_broken_pipes_to_devnull()
+  sys.exit(exit_code)
 
 
 def launch_cli(
