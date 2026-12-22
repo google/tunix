@@ -2344,7 +2344,7 @@ class WeightSyncCoordinator:
       if not ctx.quiesce_attempted:
         # Before `pre_weight_sync`, no destination has opened `(req_id, uuid)`
         # in its round tracker, so polling `get_weight_sync_status` would
-        # always return None after burning serial status RPCs.
+        # always return None after burning status RPCs.
         ctx.worker_reports[wid] = WorkerRoundReport(
             worker_id=wid,
             phase="unknown",

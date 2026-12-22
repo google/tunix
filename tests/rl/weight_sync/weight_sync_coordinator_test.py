@@ -4273,9 +4273,11 @@ class ParallelStatusProbesTest(CoordinatorTestBase):
     self.make(
         dest_a,
         dest_b,
-        timeouts=dataclasses.replace(FAST_TIMEOUTS, transfer=0.05, status=0.3),
+        timeouts=dataclasses.replace(FAST_TIMEOUTS, status=0.3),
     )
-    self.handler.transfer_delay = 0.15
+    self.handler.raise_on_transfer = weight_sync.TransferOutcomeUnknownError(
+        "transfer outcome unknown"
+    )
 
     async def scenario():
       barriers = self._install_status_barriers((dest_a, dest_b), (1,))
@@ -4303,8 +4305,9 @@ class ParallelStatusProbesTest(CoordinatorTestBase):
     async def scenario():
       barriers = self._install_status_barriers((dest_a, dest_b), (1,))
       task = asyncio.ensure_future(self.coordinator.sync(1))
-      while not (
-          "sampler-a:post" in self.log and "sampler-b:post" in self.log
+      while (
+          not ("sampler-a:post" in self.log and "sampler-b:post" in self.log)
+          and not task.done()
       ):
         await asyncio.sleep(0.01)
       task.cancel()
