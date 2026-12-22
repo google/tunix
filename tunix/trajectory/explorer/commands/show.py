@@ -364,7 +364,7 @@ def _render_step(step: trajectory_lib.Step, max_chars: int) -> str:
     lines.append(
         f"  tool call[{call.tool_call_id}]: {call.function_name}({args})"
     )
-  if step.observation:
+  if step.observation and not _observation_repeats_message(step):
     for result in step.observation.results:
       label = "observation"
       if result.source_call_id is not None:
@@ -378,6 +378,29 @@ def _render_step(step: trajectory_lib.Step, max_chars: int) -> str:
         else:
           lines.append(f"  subagent (external): {ref.trajectory_path}")
   return "\n".join(lines)
+
+
+def _observation_repeats_message(step: trajectory_lib.Step) -> bool:
+  """Returns whether `step`'s observation only repeats its message.
+
+  An environment step of a Tunix rollout stores what the environment returned
+  as both its message and a single unattributed observation result.
+
+  Args:
+    step: The step being rendered.
+  """
+  if (
+      step.source == trajectory_lib.Source.AGENT
+      or step.observation is None
+      or len(step.observation.results) != 1
+  ):
+    return False
+  (result,) = step.observation.results
+  return (
+      result.content == step.message
+      and result.source_call_id is None
+      and not result.subagent_trajectory_ref
+  )
 
 
 def _render_text(label: str, text: str, max_chars: int) -> str:

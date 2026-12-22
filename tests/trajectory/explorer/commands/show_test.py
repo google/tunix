@@ -344,6 +344,81 @@ class ShowTest(absltest.TestCase):
     self.assertIn("\n  subagent (external): gs://bucket/sub.json\n", out)
     self.assertNotIn("None", out)
 
+  def test_an_observation_that_repeats_the_message_is_shown_once(self) -> None:
+    # As in an environment step of a Tunix rollout, which stores what the
+    # environment returned as both its message and its observation.
+    out = self._show_step(
+        source=trajectory_lib.Source.SYSTEM,
+        message="total 8 a.py b.py",
+        observation=trajectory_lib.Observation(
+            results=[
+                trajectory_lib.ObservationResult(content="total 8 a.py b.py")
+            ]
+        ),
+    )
+    self.assertEndsWith(out, "\n[1] system\n  message: total 8 a.py b.py\n")
+
+  def test_an_observation_that_adds_to_the_message_is_shown(self) -> None:
+    cases = (
+        (
+            "different_text",
+            trajectory_lib.Source.SYSTEM,
+            [trajectory_lib.ObservationResult(content="other text")],
+            "  observation: other text\n",
+        ),
+        (
+            "source_call_id",
+            trajectory_lib.Source.SYSTEM,
+            [
+                trajectory_lib.ObservationResult(
+                    source_call_id="call_1", content="same text"
+                )
+            ],
+            "  observation[call_1]: same text\n",
+        ),
+        (
+            "subagent_ref",
+            trajectory_lib.Source.SYSTEM,
+            [
+                trajectory_lib.ObservationResult(
+                    content="same text",
+                    subagent_trajectory_ref=[
+                        trajectory_lib.SubagentTrajectoryRef(
+                            trajectory_id="sub_1"
+                        )
+                    ],
+                )
+            ],
+            "  observation: same text\n  subagent: sub_1\n",
+        ),
+        (
+            "agent_step",
+            trajectory_lib.Source.AGENT,
+            [trajectory_lib.ObservationResult(content="same text")],
+            "  observation: same text\n",
+        ),
+        (
+            "multiple_results",
+            trajectory_lib.Source.SYSTEM,
+            [
+                trajectory_lib.ObservationResult(content="same text"),
+                trajectory_lib.ObservationResult(content="other text"),
+            ],
+            "  observation: same text\n  observation: other text\n",
+        ),
+    )
+    for name, source, results, expected_observation in cases:
+      with self.subTest(name=name):
+        out = self._show_step(
+            source=source,
+            message="same text",
+            observation=trajectory_lib.Observation(results=results),
+        )
+        self.assertEndsWith(
+            out,
+            f"\n[1] {source}\n  message: same text\n{expected_observation}",
+        )
+
   def test_status_and_reward_from_tunix_schema(self) -> None:
     mem_store = testing.create_store(trajectories=[_SUCCEEDED_TRAJECTORY])
     cmd = show.ShowCommand(
