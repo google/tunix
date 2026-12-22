@@ -25,6 +25,7 @@ no CLI dependencies.
 from collections.abc import Sequence
 import dataclasses
 import functools
+import os
 import sys
 from typing import Any
 from absl import app
@@ -67,15 +68,37 @@ class FileTrajectoryStoreConfig:
     Raises:
       ValueError: If the target run directory does not exist.
     """
-    if self.root_dir and self.run_id:
-      run_path = epath.Path(self.root_dir) / self.run_id
+    root_dir = _resolve_root_dir(self.root_dir)
+    if root_dir and self.run_id:
+      run_path = epath.Path(root_dir) / self.run_id
       if not run_path.exists():
         raise ValueError(f"Run directory does not exist: {run_path}")
     return {
         "backend": "file",
-        "root_dir": self.root_dir,
+        "root_dir": root_dir,
         "run_id": self.run_id,
     }
+
+
+def _resolve_root_dir(root_dir: str) -> str:
+  """Returns `root_dir` as seen from where the user called the CLI.
+
+  `bazel run` starts the program in its runfiles directory, and passes the
+  directory it was called from in `BUILD_WORKING_DIRECTORY`: a relative local
+  path is relative to that directory. Anything else is returned as it is.
+
+  Args:
+    root_dir: The `--root_dir` flag.
+  """
+  working_directory = os.environ.get("BUILD_WORKING_DIRECTORY")
+  if (
+      not working_directory
+      or not root_dir
+      or "://" in root_dir
+      or os.path.isabs(root_dir)
+  ):
+    return root_dir
+  return os.path.join(working_directory, root_dir)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

@@ -17,6 +17,8 @@
 import contextlib
 import io
 import json
+import os
+from unittest import mock
 import warnings
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -217,6 +219,48 @@ class GetReaderTest(absltest.TestCase):
       run_explorer.get_reader(
           _parse_cmd("--store file --root_dir /tmp/trajectories")
       )
+
+  def test_file_store_opens_a_run_relative_to_the_bazel_working_directory(
+      self,
+  ) -> None:
+    # `bazel run` starts the program in its runfiles directory, and passes the
+    # directory it was called from in BUILD_WORKING_DIRECTORY.
+    workspace = self.create_tempdir().full_path
+    (epath.Path(workspace) / "runs" / "my_run").mkdir(parents=True)
+
+    with mock.patch.dict(os.environ, {"BUILD_WORKING_DIRECTORY": workspace}):
+      reader = run_explorer.get_reader(
+          _parse_cmd("--store file --root_dir runs --run_id my_run")
+      )
+    self.addCleanup(reader.close)
+
+    self.assertIsInstance(reader, file_store.FileTrajectoryStore)
+    assert isinstance(reader, file_store.FileTrajectoryStore)
+    self.assertEqual(reader.root_dir, epath.Path(workspace) / "runs" / "my_run")
+
+  def test_file_store_still_requires_a_root_dir_under_bazel_run(self) -> None:
+    with mock.patch.dict(os.environ, {"BUILD_WORKING_DIRECTORY": "/workspace"}):
+      with self.assertRaisesRegex(ValueError, "root_dir"):
+        run_explorer.get_reader(_parse_cmd("--store file --run_id my_run"))
+
+  def test_file_store_keeps_an_absolute_root_dir_or_a_url_under_bazel_run(
+      self,
+  ) -> None:
+    for root_dir in ("/data/runs", "gs://bucket/runs"):
+      with self.subTest(root_dir=root_dir):
+        config = _parse_cmd(f"--store file --root_dir {root_dir}")
+        with mock.patch.dict(
+            os.environ, {"BUILD_WORKING_DIRECTORY": "/workspace"}
+        ):
+          store_config = config.store.build_store_config()
+        self.assertEqual(store_config["root_dir"], root_dir)
+
+  def test_file_store_keeps_a_relative_root_dir_outside_bazel_run(self) -> None:
+    config = _parse_cmd("--store file --root_dir runs")
+    with mock.patch.dict(os.environ):
+      os.environ.pop("BUILD_WORKING_DIRECTORY", None)
+      store_config = config.store.build_store_config()
+    self.assertEqual(store_config["root_dir"], "runs")
 
 
 class RunCliTest(absltest.TestCase):
