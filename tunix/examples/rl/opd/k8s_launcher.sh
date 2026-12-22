@@ -17,7 +17,7 @@
 # layering the GKE overrides below on top of `opd_gsm8k.yaml`: one single-host
 # `tpuv5:2x2x1` slice each for the trainer and the rollout (Qwen3-0.6B, TP=4).
 # Deploy the frozen Qwen3-8B teacher first with `k8s_teacher.yaml` in the same
-# namespace; its Service `opd-teacher` is the default `opd_config.teacher_url`
+# namespace; its Service `opd-teacher` is `opd_config.teacher_urls.default`
 # (see README.md). `otel` / `stop-otel` deploy / delete the OpenTelemetry
 # collector (see `deployment/launch/k8s.sh`).
 #
@@ -34,7 +34,7 @@ TUNIX_IMAGE=${TUNIX_IMAGE:-}
 
 exec "${DIR}/../../../deployment/launch/launch.sh" \
   "override_config_file=${DIR}/opd_gsm8k.yaml" \
-  opd_config.teacher_url="http://opd-teacher:8000" \
+  opd_config.teacher_urls.default="http://opd-teacher:8000" \
   cluster_config.target="k8s" \
   cluster_config.k8s.tunix_image="${TUNIX_IMAGE}" \
   cluster_config.roles.orchestrator.port=20000 \

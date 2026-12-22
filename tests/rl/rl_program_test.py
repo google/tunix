@@ -8864,6 +8864,7 @@ class RLProgramTest(parameterized.TestCase):
                   "routed_experts": "ignored",
                   "env_config": {"id": 1},
                   "lineage": "ignored",
+                  "opd_teacher": "ignored",
                   "trajectory_rewards": [999.0],
                   "only_on_first": "dropped",
               },
@@ -8893,6 +8894,7 @@ class RLProgramTest(parameterized.TestCase):
                   "routed_experts": "ignored",
                   "env_config": {"id": 1},
                   "lineage": "ignored",
+                  "opd_teacher": "ignored",
                   "trajectory_rewards": [999.0],
               },
           ),
@@ -8951,6 +8953,7 @@ class RLProgramTest(parameterized.TestCase):
           "num_generations",
           "env_config",
           "lineage",
+          "opd_teacher",
       ):
         self.assertNotIn(excluded_key, captured["extra_kwargs"])
       self.assertNotIn("only_on_first", captured["extra_kwargs"])

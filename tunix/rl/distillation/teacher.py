@@ -276,7 +276,9 @@ class TeacherScorerClient:
     try:
       status, raw = await asyncio.to_thread(self._post, body)
     except (OSError, http.client.HTTPException) as exc:
-      raise _TransientError(f"Teacher scoring request failed: {exc!r}") from exc
+      raise _TransientError(
+          f"Teacher scoring request to {self.teacher_url} failed: {exc!r}"
+      ) from exc
     if status == 200:
       return raw
     raw_detail = raw[:_MAX_ERROR_BODY_BYTES].decode("utf-8", errors="replace")
@@ -291,7 +293,8 @@ class TeacherScorerClient:
         _TransientError if status == 429 or status >= 500 else RuntimeError
     )
     raise error_cls(
-        f"Teacher scoring failed with HTTP status {status}{suffix}."
+        f"Teacher scoring failed with HTTP status {status}{suffix}"
+        f" (teacher {self.teacher_url})."
     )
 
   def _prepare_row(

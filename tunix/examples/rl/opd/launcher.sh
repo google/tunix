@@ -19,7 +19,7 @@
 # vLLM. See README.md.
 #
 # Usage:
-#   bash launcher.sh opd_config.teacher_url=http://teacher-host:8000 \
+#   bash launcher.sh opd_config.teacher_urls.default=http://teacher-host:8000 \
 #     [--dry-run] [section.key=value ...]
 
 set -Eeuo pipefail

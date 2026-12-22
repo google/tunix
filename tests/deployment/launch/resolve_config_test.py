@@ -5356,7 +5356,7 @@ class EvalRunTest(parameterized.TestCase):
 # The minimal enabled OPD run: a teacher and Raiden weight sync.
 _OPD = (
     "opd_config.enabled=true",
-    "opd_config.teacher_url=http://teacher:8000",
+    "opd_config.teacher_urls.default=http://teacher:8000",
     "opd_config.teacher_tokenizer_path=/models/teacher",
     "weight_sync_config.mode=raiden",
 )
@@ -5425,13 +5425,19 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
             "in_flight_weight_updates",
         ),
         ("weight_sync_config.mode=none", "raiden"),
-        ("opd_config.teacher_url=''", "teacher_url"),
-        ("opd_config.teacher_url=not-a-url", "teacher_url"),
-        ("opd_config.teacher_url=ftp://teacher:8000", "teacher_url"),
-        ("opd_config.teacher_url=http://[bad", "teacher_url"),
-        ("opd_config.teacher_url=http://teacher:abc", "teacher_url"),
+        ("opd_config.teacher_urls.default=''", "teacher_urls.default"),
+        ("opd_config.teacher_urls.default=not-a-url", "teacher_urls.default"),
         (
-            "opd_config.teacher_url=http://user:secret@teacher:8000",
+            "opd_config.teacher_urls.default=ftp://teacher:8000",
+            "teacher_urls.default",
+        ),
+        ("opd_config.teacher_urls.default=http://[bad", "teacher_urls.default"),
+        (
+            "opd_config.teacher_urls.default=http://teacher:abc",
+            "teacher_urls.default",
+        ),
+        (
+            "opd_config.teacher_urls.default=http://user:secret@teacher:8000",
             "must not embed credentials",
         ),
         (
@@ -5459,15 +5465,15 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
   ):
     for url, message in (
         (
-            "opd_config.teacher_url=http://user:secret@teacher:8000",
+            "opd_config.teacher_urls.default=http://user:secret@teacher:8000",
             "must not embed credentials",
         ),
         (
-            "opd_config.teacher_url=http://teacher:8000?token=secret",
+            "opd_config.teacher_urls.default=http://teacher:8000?token=secret",
             "query string or fragment",
         ),
         (
-            "opd_config.teacher_url=http://teacher:8000#secret",
+            "opd_config.teacher_urls.default=http://teacher:8000#secret",
             "query string or fragment",
         ),
     ):
@@ -5488,11 +5494,11 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
   ):
     for override, field in (
         (
-            "opd_config.teacher_url=[http://user:secret@teacher:8000]",
-            "teacher_url",
+            "opd_config.teacher_urls.default=[http://user:secret@teacher:8000]",
+            "teacher_urls.default",
         ),
-        ("opd_config.teacher_url=123", "teacher_url"),
-        ("opd_config.teacher_url=true", "teacher_url"),
+        ("opd_config.teacher_urls.default=123", "teacher_urls.default"),
+        ("opd_config.teacher_urls.default=true", "teacher_urls.default"),
         ("opd_config.teacher_tokenizer_path=[a]", "teacher_tokenizer_path"),
         ("opd_config.teacher_tokenizer_path=123", "teacher_tokenizer_path"),
         ("opd_config.teacher_tokenizer_path=true", "teacher_tokenizer_path"),
@@ -5506,6 +5512,53 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
             resolve_config.initialize([*prefix, override])
           self.assertNotIn("secret", str(cm.exception))
 
+  def test_teacher_urls_resolve_with_and_without_default(self):
+    math = "opd_config.teacher_urls.math=http://math:8000"
+    no_default = [arg for arg in _OPD if "teacher_urls" not in arg]
+    for argv in (
+        [
+            *_OPD,
+            math,
+            "opd_config.teacher_urls.code-v2=https://code.test/v1",
+        ],
+        [*no_default, math],
+    ):
+      hp = resolve_config.initialize(argv)
+      self.assertEqual(
+          hp.config_mapping("opd_config")["teacher_urls"]["math"],
+          "http://math:8000",
+      )
+
+  def test_rejects_invalid_teacher_urls_even_when_off(self):
+    cases = (
+        (
+            "opd_config.teacher_urls=[http://u:secret@h:8000]",
+            TypeError,
+            "mapping",
+        ),
+        (
+            "opd_config.teacher_urls.m.v2=http://u:secret@h:8000",
+            TypeError,
+            "dots",
+        ),
+        (
+            'opd_config.teacher_urls={"http://u:secret@h:8000": "m"}',
+            ValueError,
+            "no dots",
+        ),
+        (
+            "opd_config.teacher_urls.m=http://u:secret@h:8000",
+            ValueError,
+            "credentials",
+        ),
+    )
+    enabled = [arg for arg in _OPD if "teacher_urls" not in arg]
+    for override, error, message in cases:
+      for prefix in ((), enabled):
+        with self.assertRaisesRegex(error, message) as cm:
+          resolve_config.initialize([*prefix, override])
+        self.assertNotIn("secret", str(cm.exception))
+
   def test_eval_run_turns_off_opd(self):
     training = resolve_config.initialize(list(_OPD))
     evaluation = resolve_config.initialize([*_OPD, "run_mode=eval"])
@@ -5516,9 +5569,9 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
   def test_eval_run_needs_no_teacher_url(self):
     # A recipe sets everything but the teacher URL, which training takes on the
     # command line; an evaluation contacts no teacher.
-    recipe = [arg for arg in _OPD if "teacher_url" not in arg]
+    recipe = [arg for arg in _OPD if "teacher_urls" not in arg]
 
-    with self.assertRaisesRegex(ValueError, "opd_config.teacher_url"):
+    with self.assertRaisesRegex(ValueError, "opd_config.teacher_urls"):
       resolve_config.initialize(recipe)
     evaluation = resolve_config.initialize([*recipe, "run_mode=eval"])
     self.assertFalse(evaluation.config["opd_config"]["enabled"])
