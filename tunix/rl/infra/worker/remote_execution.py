@@ -468,6 +468,38 @@ class RemoteExecutionServer(abc.ABC):
     self._sync_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
     self._sync_executor_lock = threading.Lock()
     self._stopped: bool = False
+    self._before_execute: Optional[Callable[[ExecutionRequest], None]] = None
+
+  def set_before_execute(
+      self, callback: Optional[Callable[[ExecutionRequest], None]]
+  ) -> None:
+    """Registers an observer hook invoked before RPC method dispatch.
+
+    For async execution (`execute_request`, including gRPC `Execute` and
+    `DispatchTask`), the hook runs synchronously on the server's event loop
+    before thread-pool offloading or worker locks. For synchronous execution
+    (`execute_sync_request`, e.g. `InProcessActorHandle.submit`), it runs on
+    the caller's thread right before invoking the method. Exceptions raised by
+    the hook are logged and swallowed so an observer failure never drops the
+    RPC. Pass `None` to unregister.
+
+    Args:
+      callback: Observer called with the resolved `ExecutionRequest`, or `None`.
+    """
+    self._before_execute = callback
+
+  def _notify_before_execute(self, request: ExecutionRequest) -> None:
+    """Invokes the registered pre-dispatch hook, logging and swallowing errors."""
+    callback = self._before_execute
+    if callback is None:
+      return
+    try:
+      callback(request)
+    except Exception:  # pylint: disable=broad-exception-caught
+      logging.exception(
+          "[RemoteExecutionServer] before_execute hook failed for method %r.",
+          request.method_name,
+      )
 
   def _get_sync_executor(self) -> concurrent.futures.ThreadPoolExecutor:
     with self._sync_executor_lock:
@@ -635,6 +667,8 @@ class RemoteExecutionServer(abc.ABC):
           request_id=request.request_id,
       )
 
+    self._notify_before_execute(request)
+
     try:
       result = method(*request.args, **request.kwargs)
       return ExecutionResponse(result=result, request_id=request.request_id)
@@ -687,6 +721,8 @@ class RemoteExecutionServer(abc.ABC):
           error_type="AttributeError",
           request_id=request.request_id,
       )
+
+    self._notify_before_execute(request)
 
     try:
       result = await self._invoke_method(method, request.args, request.kwargs)

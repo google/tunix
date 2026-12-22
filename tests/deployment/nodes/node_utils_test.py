@@ -16,6 +16,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+import contextlib
 import dataclasses
 import itertools
 import json
@@ -26,12 +27,14 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 from typing import Literal
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+import portpicker
 import transformers
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
@@ -748,12 +751,16 @@ class ServeWorkerTest(absltest.TestCase):
     )
     self.server.start_serving_async = mock.AsyncMock()
     self.server.stop_serving = mock.AsyncMock()
-    self.mock_server_cls = self.enter_context(
-        mock.patch.object(
-            remote_execution,
-            "GrpcRemoteExecutionServer",
-            return_value=self.server,
-        )
+    self._server_patcher = mock.patch.object(
+        remote_execution,
+        "GrpcRemoteExecutionServer",
+        return_value=self.server,
+    )
+    self.mock_server_cls = self._server_patcher.start()
+    self.addCleanup(self._server_patcher.stop)
+    # Guard the test runner against accidental real `os._exit(1)` calls.
+    self.mock_hard_exit = self.enter_context(
+        mock.patch.object(node_utils, "_hard_exit")
     )
 
   def test_registers_allocated_chips_when_present(self):
@@ -826,7 +833,14 @@ class ServeWorkerTest(absltest.TestCase):
 
     asyncio.run(_run())
 
-  def _serve_until_remote_stop(self, *, abort: bool, calls: list[str]) -> None:
+  def _serve_until_remote_stop(
+      self,
+      *,
+      abort: bool,
+      calls: list[str],
+      drain_fn: Callable[[], Awaitable[None] | None] | None = None,
+      abort_hard_exit_s: float = node_utils._ABORT_HARD_EXIT_S,  # pylint: disable=protected-access
+  ) -> None:
     """Runs `serve_worker` and invokes `worker.stop(abort=...)` off-thread."""
     registered = asyncio.Event()
     self.context.ipc.discovery.register.side_effect = (
@@ -841,6 +855,9 @@ class ServeWorkerTest(absltest.TestCase):
     self.server.stop_serving.side_effect = lambda **_: calls.append(
         "stop_serving"
     )
+    resolved_drain = (
+        (lambda: calls.append("drain")) if drain_fn is None else drain_fn
+    )
 
     async def _run() -> None:
       loop = asyncio.get_running_loop()
@@ -853,8 +870,9 @@ class ServeWorkerTest(absltest.TestCase):
                 worker_id_str="rollout-0",
                 port=20001,
                 config_sha256="config-sha",
-                drain_fn=lambda: calls.append("drain"),
+                drain_fn=resolved_drain,
                 close_fn=lambda: calls.append("close"),
+                abort_hard_exit_s=abort_hard_exit_s,
             )
         )
         await registered.wait()
@@ -1158,6 +1176,190 @@ class ServeWorkerTest(absltest.TestCase):
     drain.assert_not_called()
     self.server.stop_serving.assert_not_called()
     close.assert_not_called()
+
+  def test_abort_hard_exit_fires_when_teardown_hangs(self):
+    hard_exit_fired = threading.Event()
+    calls: list[str] = []
+
+    def _wedged_drain() -> None:
+      hard_exit_fired.wait(timeout=5.0)
+
+    with mock.patch.object(
+        node_utils,
+        "_hard_exit",
+        side_effect=lambda _code: hard_exit_fired.set(),
+    ) as mock_hard_exit:
+      with self.assertRaises(SystemExit) as cm:
+        self._serve_until_remote_stop(
+            abort=True,
+            calls=calls,
+            drain_fn=_wedged_drain,
+            abort_hard_exit_s=0.05,
+        )
+    self.assertEqual(cm.exception.code, 1)
+    self.assertTrue(hard_exit_fired.is_set())
+    mock_hard_exit.assert_called_once_with(1)
+
+  def test_abort_hard_exit_not_armed_on_clean_stop(self):
+    calls: list[str] = []
+    with mock.patch.object(node_utils, "_hard_exit") as mock_hard_exit:
+      # Normal stop (abort=False) does not arm the timer even when drain exceeds
+      # `abort_hard_exit_s`.
+      self._serve_until_remote_stop(
+          abort=False,
+          calls=calls,
+          drain_fn=lambda: time.sleep(0.05),
+          abort_hard_exit_s=0.01,
+      )
+      mock_hard_exit.assert_not_called()
+
+  def test_abort_hard_exit_cancelled_on_fast_abort(self):
+    calls: list[str] = []
+    with mock.patch.object(
+        node_utils._AbortHardExitTimer,  # pylint: disable=protected-access
+        "cancel",
+        autospec=True,
+        side_effect=node_utils._AbortHardExitTimer.cancel,  # pylint: disable=protected-access
+    ) as spy_cancel:
+      with self.assertRaises(SystemExit) as cm:
+        self._serve_until_remote_stop(
+            abort=True,
+            calls=calls,
+            abort_hard_exit_s=60.0,
+        )
+    self.assertEqual(cm.exception.code, 1)
+    spy_cancel.assert_called_once()
+    self.mock_hard_exit.assert_not_called()
+
+  def test_abort_hard_exit_timer_edge_cases(self):
+    # Disabled when delay_s <= 0.
+    disabled = node_utils._AbortHardExitTimer("trainer-0", delay_s=0.0)  # pylint: disable=protected-access
+    disabled.arm()
+    self.assertIsNone(disabled._timer)  # pylint: disable=protected-access
+    disabled.cancel()
+    self.mock_hard_exit.assert_not_called()
+
+    # Double-arm is idempotent (second arm does not leak an uncancelled timer).
+    timer = node_utils._AbortHardExitTimer("trainer-0", delay_s=60.0)  # pylint: disable=protected-access
+    timer.arm()
+    first_timer = timer._timer  # pylint: disable=protected-access
+    timer.arm()
+    self.assertIs(timer._timer, first_timer)  # pylint: disable=protected-access
+    timer.cancel()
+    # Late arm after cancel is a no-op.
+    timer.arm()
+    self.assertIsNone(timer._timer)  # pylint: disable=protected-access
+    self.mock_hard_exit.assert_not_called()
+
+    # `arm_on_request` arms only for `stop(abort=True)`, never for clean stops
+    # or unrelated methods carrying an `abort=True` kwarg.
+    req_timer = node_utils._AbortHardExitTimer("trainer-0", delay_s=60.0)  # pylint: disable=protected-access
+    for req in (
+        remote_execution.ExecutionRequest(method_name="stop"),
+        remote_execution.ExecutionRequest(
+            method_name="stop", kwargs={"abort": False}
+        ),
+        remote_execution.ExecutionRequest(
+            method_name="initialize", kwargs={"abort": True}
+        ),
+    ):
+      req_timer.arm_on_request(req)
+      self.assertIsNone(req_timer._timer)  # pylint: disable=protected-access
+    req_timer.arm_on_request(
+        remote_execution.ExecutionRequest(
+            method_name="stop", kwargs={"abort": True}
+        )
+    )
+    self.assertIsNotNone(req_timer._timer)  # pylint: disable=protected-access
+    req_timer.cancel()
+
+  def test_abort_hard_exit_fires_on_real_grpc_stop_while_initialize_wedged(
+      self,
+  ):
+    self._server_patcher.stop()
+    port = portpicker.pick_unused_port()
+    init_started = threading.Event()
+    release_init = threading.Event()
+    stop_entered = threading.Event()
+    hard_exit_fired = threading.Event()
+
+    class _WedgedInitWorker(_StubWorker):
+
+      @abstract_worker.offload_to_thread
+      def initialize(self) -> datatypes.Response:
+        init_started.set()
+        release_init.wait(timeout=30.0)
+        return datatypes.Response()
+
+      @abstract_worker.offload_to_thread
+      def stop(self, *, abort: bool = False) -> datatypes.Response:
+        stop_entered.set()
+        return super().stop(abort=abort)
+
+    worker = _WedgedInitWorker()
+    registered = asyncio.Event()
+    self.context.ipc.discovery.register.side_effect = (
+        lambda **_: registered.set()
+    )
+
+    with mock.patch.object(
+        node_utils,
+        "_hard_exit",
+        side_effect=lambda _code: hard_exit_fired.set(),
+    ) as mock_hard_exit:
+
+      async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        with mock.patch.object(loop, "add_signal_handler"):
+          serve_task = asyncio.create_task(
+              node_utils.serve_worker(
+                  worker,
+                  process_context=self.context,
+                  role="trainer",
+                  worker_id_str="trainer-0",
+                  port=port,
+                  config_sha256="config-sha",
+                  abort_hard_exit_s=0.05,
+              )
+          )
+          handle: remote_execution.GrpcRemoteActorHandle | None = None
+          rpc_tasks: list[asyncio.Task[object]] = []
+          try:
+            await asyncio.wait_for(registered.wait(), timeout=5.0)
+            handle = remote_execution.GrpcRemoteActorHandle(
+                f"grpc://localhost:{port}", enable_bulk_transport=False
+            )
+            rpc_tasks.append(asyncio.create_task(handle.asubmit("initialize")))
+            self.assertTrue(await asyncio.to_thread(init_started.wait, 5.0))
+            # `stop(abort=True)` queues behind the wedged `initialize()` on
+            # `_sync_executor`, yet the pre-dispatch hook still arms hard-exit.
+            rpc_tasks.append(
+                asyncio.create_task(handle.asubmit("stop", abort=True))
+            )
+            self.assertTrue(await asyncio.to_thread(hard_exit_fired.wait, 5.0))
+            # Hard-exit must fire while `initialize()` is still wedged, before
+            # `stop()` has even entered `_sync_executor`.
+            self.assertFalse(stop_entered.is_set())
+            release_init.set()
+            await asyncio.wait_for(serve_task, timeout=5.0)
+          finally:
+            release_init.set()
+            for task in rpc_tasks:
+              if not task.done():
+                task.cancel()
+            if rpc_tasks:
+              await asyncio.gather(*rpc_tasks, return_exceptions=True)
+            if handle is not None:
+              await handle.close()
+            if not serve_task.done():
+              serve_task.cancel()
+              with contextlib.suppress(asyncio.CancelledError, SystemExit):
+                await serve_task
+
+      with self.assertRaises(SystemExit) as cm:
+        asyncio.run(_run())
+    self.assertEqual(cm.exception.code, 1)
+    mock_hard_exit.assert_called_once_with(1)
 
 
 class LoadHfTokenizerTest(absltest.TestCase):
