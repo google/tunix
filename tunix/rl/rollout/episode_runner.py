@@ -400,6 +400,7 @@ class EpisodeRunner:
         policy_version=self.request.target_policy_version,
         trajectory_store=self.trajectory_store,
         metadata=self.metadata,
+        trajectory_id=self.traj_id,
         store_routed_experts=self.config.store_routed_experts,
         routed_experts_encode_mode=self.config.routed_experts_encode_mode,
         routed_experts_num_experts=self.config.routed_experts_num_experts,
