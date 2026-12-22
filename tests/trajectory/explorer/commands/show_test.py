@@ -644,6 +644,11 @@ class ShowTest(absltest.TestCase):
     self.assertEqual(data[0]["trajectory"]["trajectory_id"], id_1)
     self.assertEqual(data[1]["trajectory"]["trajectory_id"], id_2)
 
+  def test_whitespace_around_trajectory_ids_is_ignored(self) -> None:
+    # As in the single shell argument `--trajectory_id "traj_1002, t_atif"`.
+    cmd = show.ShowCommand(trajectory_id=["traj_1002, t_atif ", " "])
+    self.assertEqual(cmd.trajectory_id, ["traj_1002", "t_atif"])
+
   def test_multiple_trajectories_missing_id_fails_batch_with_nothing_printed(
       self,
   ) -> None:

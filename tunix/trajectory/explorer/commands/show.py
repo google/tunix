@@ -72,10 +72,13 @@ class ShowCommand(base.BaseCommand):
   )
 
   def __post_init__(self) -> None:
+    # Each value may be a comma-separated list. Whitespace around an ID comes
+    # from a quoted one, such as "t1, t2".
+    parts = ",".join(self.trajectory_id).split(",")
     object.__setattr__(
         self,
         "trajectory_id",
-        [part for raw in self.trajectory_id for part in raw.split(",") if part],
+        [part.strip() for part in parts if part.strip()],
     )
 
   def execute(
