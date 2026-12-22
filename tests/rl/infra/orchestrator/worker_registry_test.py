@@ -1167,6 +1167,163 @@ class WorkerRegistryTest(absltest.TestCase):
         datatypes.ALLOCATED_CHIPS_METADATA_KEY, info_default.resources
     )
 
+  def test_mark_draining_transitions_aba_safety_and_rejections(self):
+    registry = worker_registry.WorkerRegistry()
+    h_active = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_pending = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_reg = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_actor = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_no_inst = mock.MagicMock(spec=remote_execution.ActorHandle)
+
+    registry.register_handle(
+        "r-active", [datatypes.Role.ROLLOUT], h_active, instance_id="inst-a"
+    )
+    registry.register_handle(
+        "r-pending", [datatypes.Role.ROLLOUT], h_pending, instance_id="inst-p"
+    )
+    registry.register_handle(
+        "r-reg", [datatypes.Role.ROLLOUT], h_reg, instance_id="inst-r"
+    )
+    registry.register_handle(
+        "t0", [datatypes.Role.ACTOR], h_actor, instance_id="inst-t"
+    )
+    registry.register_handle("r-no-inst", [datatypes.Role.ROLLOUT], h_no_inst)
+
+    worker_registry_testing.set_status(
+        registry, "r-active", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry,
+        "r-pending",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    worker_registry_testing.set_status(
+        registry, "t0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry, "r-no-inst", worker_registry.AdmissionStatus.ACTIVE
+    )
+
+    # ACTIVE -> DRAINING and idempotent repeat; excluded from default handles().
+    self.assertTrue(registry.mark_draining("r-active", "inst-a"))
+    self.assertEqual(
+        registry.status("r-active"), worker_registry.AdmissionStatus.DRAINING
+    )
+    self.assertTrue(registry.mark_draining("r-active", "inst-a"))
+    self.assertNotIn(h_active, registry.handles(datatypes.Role.ROLLOUT))
+    self.assertEqual(
+        registry.handles(
+            datatypes.Role.ROLLOUT,
+            statuses=(worker_registry.AdmissionStatus.DRAINING,),
+        ),
+        [h_active],
+    )
+
+    # PENDING_WEIGHT_SYNC -> DRAINING (not treated as draining beforehand).
+    self.assertFalse(
+        registry.is_draining_or_unregistered("r-pending", h_pending)
+    )
+    self.assertTrue(registry.mark_draining("r-pending", "inst-p"))
+    self.assertEqual(
+        registry.status("r-pending"), worker_registry.AdmissionStatus.DRAINING
+    )
+
+    # Rejects REGISTERED, non-rollout, fused, unknown, empty, or mismatched.
+    h_fused = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "fused-0",
+        [datatypes.Role.ACTOR, datatypes.Role.ROLLOUT],
+        h_fused,
+        instance_id="inst-f",
+    )
+    worker_registry_testing.set_status(
+        registry, "fused-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertFalse(registry.mark_draining("fused-0", "inst-f"))
+    self.assertFalse(registry.is_draining_or_unregistered("fused-0", h_fused))
+    self.assertTrue(registry.is_draining_or_unregistered("missing", h_fused))
+    self.assertTrue(registry.is_draining_or_unregistered("fused-0", h_active))
+    self.assertFalse(registry.mark_draining("r-reg", "inst-r"))
+    self.assertEqual(
+        registry.status("r-reg"), worker_registry.AdmissionStatus.REGISTERED
+    )
+    self.assertFalse(registry.is_draining_or_unregistered("r-reg", h_reg))
+    self.assertFalse(registry.mark_draining("t0", "inst-t"))
+    self.assertEqual(
+        registry.status("t0"), worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertFalse(registry.mark_draining("missing", "inst-x"))
+    self.assertFalse(registry.mark_draining("r-no-inst", ""))
+    self.assertFalse(registry.mark_draining("r-active", ""))
+
+    # ABA safety + condition wakeup: re-registering the same worker_id with a
+    # new instance_id blocks stale mark_draining, and valid mark_draining wakes
+    # a parked waiter in wait_for_workers(..., statuses=(DRAINING,)).
+    h_rejoined = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "r-active",
+        [datatypes.Role.ROLLOUT],
+        h_rejoined,
+        instance_id="inst-a-new",
+        override=True,
+    )
+    worker_registry_testing.set_status(
+        registry, "r-active", worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertFalse(registry.mark_draining("r-active", "inst-a"))
+    self.assertIsNone(registry.mark_handle_draining(h_active))  # ABA-safe.
+    self.assertIsNone(registry.mark_handle_draining(h_fused))
+    self.assertIsNone(registry.mark_handle_draining(h_reg))
+    self.assertIsNone(registry.mark_handle_draining(h_actor))
+    self.assertEqual(registry.mark_handle_draining(h_pending), "r-pending")
+    self.assertFalse(
+        registry.is_draining_or_unregistered("r-active", h_rejoined)
+    )
+    self.assertTrue(registry.is_draining_or_unregistered("r-active", h_active))
+
+    parked = threading.Event()
+    woke = threading.Event()
+    wait_err: list[BaseException] = []
+    orig_wait = registry._condition.wait  # pylint: disable=protected-access
+
+    def _park_and_wait(timeout=None):
+      # Runs while holding `registry._condition`'s lock, so `mark_draining()`
+      # cannot acquire it until `orig_wait()` has parked and released the lock.
+      parked.set()
+      return orig_wait(timeout=timeout)
+
+    def _waiter():
+      try:
+        # 1 worker ("r-pending") is already DRAINING; wait for 2.
+        registry.wait_for_workers(
+            {datatypes.Role.ROLLOUT: 2},
+            statuses=(worker_registry.AdmissionStatus.DRAINING,),
+            timeout=60.0,
+        )
+        woke.set()
+      except BaseException as exc:  # pylint: disable=broad-except
+        wait_err.append(exc)
+
+    with mock.patch.object(
+        registry._condition, "wait", side_effect=_park_and_wait  # pylint: disable=protected-access
+    ):
+      waiter = threading.Thread(target=_waiter, daemon=True)
+      waiter.start()
+      try:
+        self.assertTrue(parked.wait(timeout=2.0))
+        self.assertEqual(registry.mark_handle_draining(h_rejoined), "r-active")
+        waiter.join(timeout=2.0)
+        self.assertFalse(waiter.is_alive())
+      finally:
+        with registry._condition:  # pylint: disable=protected-access
+          registry._condition.notify_all()  # pylint: disable=protected-access
+        waiter.join(timeout=2.0)
+    self.assertEmpty(wait_err)
+    self.assertTrue(woke.is_set())
+    self.assertTrue(
+        registry.is_draining_or_unregistered("r-active", h_rejoined)
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

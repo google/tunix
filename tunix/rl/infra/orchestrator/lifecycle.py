@@ -365,6 +365,38 @@ class LifecycleDriver:
             exc,
         )
 
+  def _stop_worker(
+      self,
+      info: datatypes.WorkerInfo,
+      handle: remote_execution.ActorHandle,
+      stop_kwargs: Mapping[str, Any],
+  ) -> None:
+    """Stops one worker, treating an exited DRAINING worker as stopped."""
+    wid = info.worker_id
+    try:
+      current_handle = self._registry.handle(wid)
+    except KeyError:
+      current_handle = None
+    if current_handle is not handle:
+      logging.warning(
+          "Worker %r unregistered concurrently, nothing to stop.", wid
+      )
+      return
+    try:
+      handle.submit("stop", **stop_kwargs)
+    except Exception as err:  # pylint: disable=broad-except
+      if remote_execution.is_transport_error(
+          err, handle=handle
+      ) and self._registry.is_draining_or_unregistered(wid, handle):
+        logging.info(
+            "Draining or unregistered worker %r already unreachable during"
+            " shutdown: %s",
+            wid,
+            err,
+        )
+        return
+      raise
+
   # TODO(b/577214994): Add `stop_workers: bool = True` (also on
   # `ClusterOrchestrator.shutdown()`) so `stop_workers_on_exit=False` callers
   # still close registration, the late bring-up executor, and local handles
@@ -378,7 +410,8 @@ class LifecycleDriver:
         see `Worker.stop`.
 
     Raises:
-      LifecycleError: If stopping any worker fails.
+      LifecycleError: If stopping any worker fails (transport errors on
+        already-exited `DRAINING` workers are ignored).
     """
     self._registry.close_registration()
     with self._late_lock:
@@ -404,27 +437,14 @@ class LifecycleDriver:
     # as before (older workers and test doubles take no `abort` argument).
     stop_kwargs = {"abort": True} if abort else {}
 
-    def _stop_worker(
-        info: datatypes.WorkerInfo, handle: remote_execution.ActorHandle
-    ) -> None:
-      wid = info.worker_id
-      try:
-        current_handle = self._registry.handle(wid)
-      except KeyError:
-        current_handle = None
-      if current_handle is not handle:
-        logging.warning(
-            "Worker %r unregistered concurrently, nothing to stop.", wid
-        )
-        return
-      handle.submit("stop", **stop_kwargs)
-
     self._warn_if_exceeds_max_workers("shutdown", len(targets))
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=self._max_workers
     ) as pool:
       futures = {
-          pool.submit(_stop_worker, info, handle): info.worker_id
+          pool.submit(
+              self._stop_worker, info, handle, stop_kwargs
+          ): info.worker_id
           for info, handle in targets
       }
       for future in concurrent.futures.as_completed(futures):

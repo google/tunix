@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import dataclasses
 import inspect
+import math
 import threading
 import types
 from typing import Any, List, Optional, TYPE_CHECKING, Union
@@ -36,6 +37,7 @@ from tunix.rl.common import timeouts
 from tunix.rl.infra.worker import abstract_worker
 from tunix.rl.infra.worker import otel_metrics
 from tunix.rl.infra.worker import staging_buffer as staging_buffer_lib
+from tunix.rl.infra.worker import traffic_controller as traffic_controller_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
@@ -142,7 +144,9 @@ class RolloutWorker(abstract_worker.Worker):
     self.worker_id = worker_id
     self.config: RolloutConfig = config
     self._policy_version = 0
-    self._state = datatypes.WorkerState.PENDING
+    self._traffic = traffic_controller_lib.TrafficController(
+        initial_state=datatypes.WorkerState.PENDING
+    )
     # Set when `stop()` failed to clean up; later stops re-raise it.
     self._stop_error: str | None = None
     self._init_lock = threading.Lock()
@@ -197,6 +201,7 @@ class RolloutWorker(abstract_worker.Worker):
         trajectory_store=self._trajectory_store,
         staging_buffer=self._staging_buffer,
         event_logger=self._events,
+        traffic_controller=self._traffic,
     )
     self._otel = otel_metrics.RolloutWorkerOtelMetrics(
         worker_id=worker_id,
@@ -204,6 +209,16 @@ class RolloutWorker(abstract_worker.Worker):
         meter_provider=otel_meter_provider,
         vllm_stats_reader=vllm_stats_reader,
     )
+
+  @property
+  def state(self) -> datatypes.WorkerState:
+    """Gets the current lifecycle state of the worker."""
+    return self._traffic.state
+
+  @state.setter
+  def state(self, new_state: datatypes.WorkerState) -> None:
+    """Sets a new state, validating the transition."""
+    self._traffic.state = new_state
 
   @property
   def trajectory_store(
@@ -353,6 +368,54 @@ class RolloutWorker(abstract_worker.Worker):
       return self._response(stopped=True, abort=bool(abort))
     finally:
       self._notify_stopped(abort)
+
+  async def drain(self, timeout_s: float | None = None) -> datatypes.Response:
+    """Closes local admission and waits for in-flight rollouts to finish.
+
+    The worker is authoritative for draining: callers (such as a Kubernetes
+    `preStop` or `SIGTERM` handler) may invoke `drain()` directly without prior
+    orchestrator coordination. Once called, new `generate()`, staging
+    reservations, and new `pre_weight_sync()` rounds are rejected with
+    `WorkerDrainingError` so the orchestrator can idempotently mark the worker
+    draining and redirect or drop it.
+
+    Transitions `state` to `DRAINING` immediately when `READY` (idempotent if
+    already `DRAINING`). When called during `SYNCING`, latches draining without
+    interrupting the in-flight sync round, waits within the shared `timeout_s`
+    budget for the sync round to exit atomically into `DRAINING`, and then waits
+    for tracked episodes to finish. Flushes `trajectory_store` once
+    `remaining == 0` and `state == DRAINING`.
+
+    Args:
+      timeout_s: Optional maximum wait in seconds (`>= 0`, finite), or `None` to
+        wait until sync exit and all in-flight tasks finish. Independent of
+        `RolloutConfig.drain_timeout_s` (the pre-weight-sync soft drain window).
+
+    Returns:
+      A `Response` with `drained=(remaining == 0 and state == DRAINING)` and
+      `remaining` (count of still-active tasks). Note that `drained=True` only
+      confirms active episodes finished and `trajectory_store` flushed; it does
+      not cover pending response polls or staged `routed_experts` fetches.
+
+    Raises:
+      ValueError: If `timeout_s` is negative, non-finite, or a bool.
+      RuntimeError: If the worker cannot transition to `DRAINING` from its
+        current state.
+    """
+    if timeout_s is not None and (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s < 0.0
+    ):
+      raise ValueError(
+          f"timeout_s must be a finite float >= 0 or None, got {timeout_s!r}."
+      )
+    remaining = await self.manager.drain(timeout_s)
+    drained = remaining == 0 and self.state == WorkerState.DRAINING
+    if self._trajectory_store is not None and drained:
+      await asyncio.to_thread(self._trajectory_store.flush)
+    return self._response(drained=drained, remaining=remaining)
 
   def pause(self) -> datatypes.Response:
     self.manager.pause_all()
@@ -512,6 +575,21 @@ class RolloutWorker(abstract_worker.Worker):
     self._jax_cache_syncer.sync_after_first_completed(resp.status)
     return resp
 
+  def _is_active_sync_round(
+      self, sync_request: sampler_lib.WeightSyncRequest
+  ) -> bool:
+    """Returns whether `sync_request` retries the active `SYNCING` round."""
+    if self.state != WorkerState.SYNCING:
+      return False
+    extra = sync_request.extra_config or {}
+    req_id = extra.get("req_id")
+    if req_id is None:
+      return False
+    return (
+        req_id == self._sync_round["req_id"]
+        and int(extra.get("uuid", 0)) == self._sync_round["uuid"]
+    )
+
   async def pre_weight_sync(
       self,
       sync_request: sampler_lib.WeightSyncRequest,
@@ -519,16 +597,21 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Quiesces the worker; it stays SYNCING until post or abort."""
     self._ensure_initialized()
+    if self.state != WorkerState.SYNCING:
+      self._traffic.check_admission_open()
     # TODO(b/577214994): Serialize weight-sync phases and make
     # RolloutManager.pre_weight_sync() drain() interruptible so a concurrent
     # abort_weight_sync() cannot reopen admission before a resuming pre pauses
     # collectors or the sampler.
     if await self._pre_already_handled(sync_request):
       return True
-    self.state = WorkerState.SYNCING
+    allow_active = self._is_active_sync_round(sync_request)
+    self._traffic.transition_to_syncing(allow_active_sync=allow_active)
     t0 = self._otel.record_pre_weight_sync_start()
     self._record_round(sync_request, "idle")
-    result = await self.manager.pre_weight_sync(sync_request, **kwargs)
+    result = await self.manager.pre_weight_sync(
+        sync_request, allow_active_sync=True, **kwargs
+    )
     self._otel.record_weight_sync_phase("pre", t0)
     self._record_round(sync_request, "prepared")
     return result
@@ -590,7 +673,7 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Materializes the received weights; the worker stays SYNCING."""
     self._ensure_initialized()
-    self.state = WorkerState.SYNCING
+    self._traffic.transition_to_syncing(allow_active_sync=True)
     t0 = otel_metrics.perf_counter_s()
     result = await self.manager.weight_sync(sync_request, **kwargs)
     self._otel.record_weight_sync_phase("h2d", t0)
@@ -608,7 +691,6 @@ class RolloutWorker(abstract_worker.Worker):
     mgr_version = self.manager._policy_version  # pylint: disable=protected-access
     if mgr_version > 0 or self._policy_version == 0:
       self._policy_version = mgr_version
-    self.state = WorkerState.READY
     self._otel.record_post_weight_sync(t0)
     self._record_round(sync_request, "committed")
     return result
@@ -683,7 +765,6 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Discards the round and resumes serving the previous weights."""
     res = await self.manager.abort_weight_sync(sync_request, **kwargs)
-    self.state = WorkerState.READY
     self._record_round(sync_request, "aborted")
     if self._sync_round["phase"] == "aborted":
       self._otel.record_abort_weight_sync()

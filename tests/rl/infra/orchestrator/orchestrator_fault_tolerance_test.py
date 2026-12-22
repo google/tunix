@@ -24,17 +24,18 @@ Also pins 3 known production edge-case defects via @unittest.expectedFailure.
 
 import asyncio
 from collections.abc import Callable
+import concurrent.futures
 import time
 from typing import Any
 import unittest
 
 from absl.testing import absltest
+from tunix.rl import rl_program
 from tunix.rl.common import datatypes
 from tunix.rl.infra.orchestrator import fault_tolerance_manager
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.infra.worker import task_session
-from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.tests.rl import fake_cluster
 from tunix.tests.rl import fault_injection
@@ -1029,6 +1030,224 @@ class OrchestratorFaultToleranceTest(absltest.TestCase):
 
       self.assertNotIn("rollout_1", harness.orchestrator.registry.worker_ids())
       self.assertEqual(harness.samplers["rollout_0"].policy_version, 2)
+
+  def _make_drain_harness(self, weight_sync_handler=None):
+    return fake_cluster.FakeClusterHarness(
+        num_rollout_workers=2,
+        weight_sync_handler=weight_sync_handler,
+        fault_tolerance_config=datatypes.FaultToleranceConfig(
+            enabled=True, max_task_retries=1, min_active_rollout_workers=1
+        ),
+    )
+
+  def _start_drain_program(self, harness, on_step_begin=None):
+    return harness.start_program(
+        harness.build_program(
+            num_prompts=4,
+            max_steps=2,
+            num_generations=2,
+            mini_batch_size=2,
+            batch_size=2,
+            sync_weights=True,
+            on_step_begin=on_step_begin,
+        )
+    )
+
+  def _drain_r1_and_verify_cluster(
+      self,
+      harness: fake_cluster.FakeClusterHarness,
+      *,
+      gate: fault_injection.FaultGate,
+      wait_cond: Callable[[], bool],
+      wait_desc: str,
+      expected_state_before_release: datatypes.WorkerState,
+      expected_r1_policy_version: int,
+      program_future: concurrent.futures.Future[Any],
+      mark_before_drain: bool = False,
+  ) -> None:
+    r1_worker = harness.rollout_workers["rollout_1"]
+    r1_sampler = harness.samplers["rollout_1"]
+    r1_handle = harness.orchestrator.registry.handle("rollout_1")
+    if mark_before_drain:
+      self.assertTrue(
+          harness.orchestrator.mark_worker_draining(
+              "rollout_1", r1_worker.instance_id
+          )
+      )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+      drain_fut = pool.submit(r1_handle.submit, "drain", timeout_s=10.0)
+      _wait_until(wait_cond, desc=wait_desc)
+      self.assertEqual(r1_worker.state, expected_state_before_release)
+      self.assertFalse(drain_fut.done())
+      gate.release()
+      drain_resp = drain_fut.result(timeout=15.0)
+    self.assertTrue(drain_resp.metadata["drained"])
+    self.assertEqual(drain_resp.metadata["remaining"], 0)
+    self.assertEqual(r1_worker.state, datatypes.WorkerState.DRAINING)
+    self.assertEqual(r1_sampler.policy_version, expected_r1_policy_version)
+    r1_samples_after_drain = r1_sampler.sample_calls
+    if expected_r1_policy_version == 0:
+      self.assertGreaterEqual(r1_samples_after_drain, 1)
+
+    program_future.result(timeout=60.0)
+    self.assertEqual(harness.fake_trainer.step_count, 2)
+    self.assertEqual(r1_sampler.sample_calls, r1_samples_after_drain)
+    self.assertGreater(harness.samplers["rollout_0"].sample_calls, 0)
+    self.assertEqual(harness.samplers["rollout_0"].policy_version, 2)
+    self.assertEqual(r1_sampler.policy_version, expected_r1_policy_version)
+    self.assertEqual(
+        harness.orchestrator.registry.status("rollout_1"),
+        worker_registry.AdmissionStatus.DRAINING,
+    )
+    engine = harness.orchestrator.engine
+    assert engine is not None
+    coordinator = engine._weight_sync_coordinator  # pylint: disable=protected-access
+    assert coordinator is not None
+    self.assertIsNone(coordinator.poisoned)
+    metrics = engine.fault_tolerance_metrics()
+    self.assertEqual(metrics["ft/evictions_total/task_session"], 0.0)
+    self.assertEqual(
+        harness.orchestrator.fault_tolerance_manager.weight_sync_evictions_total,
+        0,
+    )
+    self.assertEqual(metrics["ft/fleet/rollout_active"], 1.0)
+    self.assertEqual(metrics["ft/fleet/rollout_draining"], 1.0)
+    # Exited DRAINING worker must not fail orchestrator.shutdown().
+    harness.stop_worker_server("rollout_1", grace=0.0)
+    harness.orchestrator.shutdown()
+
+  def test_graceful_drain_mid_rollout_finishes_inflight_and_skips_next_sync(
+      self,
+  ) -> None:
+    with self._make_drain_harness() as harness:
+      inflight_gate = fault_injection.FaultGate()
+      r1_sampler = harness.samplers["rollout_1"]
+      orig_sample = r1_sampler.sample
+      blocked_once = False
+
+      async def _gated_sample(sampling_requests):
+        nonlocal blocked_once
+        if not blocked_once:
+          blocked_once = True
+          await inflight_gate.wait_async()
+        return await orig_sample(sampling_requests)
+
+      r1_sampler.sample = _gated_sample
+      future = self._start_drain_program(harness)
+      try:
+        self.assertTrue(inflight_gate.entered.wait(timeout=30.0))
+        r1_worker = harness.rollout_workers["rollout_1"]
+        self._drain_r1_and_verify_cluster(
+            harness,
+            gate=inflight_gate,
+            wait_cond=lambda: r1_worker.state == datatypes.WorkerState.DRAINING,
+            wait_desc="rollout_1 entering DRAINING",
+            expected_state_before_release=datatypes.WorkerState.DRAINING,
+            expected_r1_policy_version=0,
+            program_future=future,
+        )
+      finally:
+        inflight_gate.release()
+
+  def test_graceful_drain_mid_weight_sync_finishes_round_and_continues_on_survivor(
+      self,
+  ) -> None:
+    handler = fake_cluster.RecordingFaultHandler()
+    transfer_gate = fault_injection.FaultGate()
+    with self._make_drain_harness(weight_sync_handler=handler) as harness:
+      future = self._start_drain_program(
+          harness,
+          on_step_begin=lambda s: setattr(
+              handler, "transfer_gate", transfer_gate if s == 0 else None
+          ),
+      )
+      try:
+        self.assertTrue(transfer_gate.entered.wait(timeout=30.0))
+        r1_worker = harness.rollout_workers["rollout_1"]
+        self.assertEqual(r1_worker.state, datatypes.WorkerState.SYNCING)
+        self._drain_r1_and_verify_cluster(
+            harness,
+            gate=transfer_gate,
+            wait_cond=lambda: r1_worker._traffic.is_drain_requested,  # pylint: disable=protected-access
+            wait_desc="rollout_1 latching drain during SYNCING",
+            expected_state_before_release=datatypes.WorkerState.SYNCING,
+            expected_r1_policy_version=1,
+            program_future=future,
+        )
+      finally:
+        transfer_gate.release()
+
+  def test_pre_weight_sync_retry_after_drain_latch_commits_without_stranding(
+      self,
+  ) -> None:
+    with self._make_drain_harness() as harness:
+      harness.orchestrator.bring_up_workers()
+      engine = harness.orchestrator._create_engine()  # pylint: disable=protected-access
+      r1_worker = harness.rollout_workers["rollout_1"]
+      r1_handle = harness.orchestrator.registry.handle("rollout_1")
+      orig_mgr_pre = r1_worker.manager.pre_weight_sync
+      orig_asubmit = r1_handle.asubmit
+      entered_pre = fault_injection.FaultGate()
+      pre_attempts = 0
+      drain_holder: list[concurrent.futures.Future[Any]] = []
+
+      async def _drop_first_mgr_pre(*args: Any, **kwargs: Any) -> Any:
+        nonlocal pre_attempts
+        pre_attempts += 1
+        if pre_attempts == 1:
+          await entered_pre.wait_async()
+          raise RuntimeError("attempt 1 interrupted before prepared")
+        return await orig_mgr_pre(*args, **kwargs)
+
+      r1_worker.manager.pre_weight_sync = _drop_first_mgr_pre
+
+      with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        first_rpc_dropped = False
+
+        async def _drop_first_pre_rpc(
+            method_name: str, *args: Any, **kwargs: Any
+        ) -> Any:
+          nonlocal first_rpc_dropped
+          if method_name == "pre_weight_sync" and not first_rpc_dropped:
+            first_rpc_dropped = True
+            rpc_task = asyncio.create_task(
+                orig_asubmit(method_name, *args, **kwargs)
+            )
+            await asyncio.to_thread(entered_pre.entered.wait, 10.0)
+            # Worker is SYNCING with phase="idle"; latch drain before retry.
+            drain_holder.append(
+                pool.submit(r1_handle.submit, "drain", timeout_s=10.0)
+            )
+            await asyncio.to_thread(
+                _wait_until,
+                lambda: r1_worker._traffic.is_drain_requested,  # pylint: disable=protected-access
+                desc="rollout_1 latching drain before pre retry",
+            )
+            entered_pre.release()
+            try:
+              await rpc_task
+            except Exception:  # pylint: disable=broad-exception-caught
+              pass
+            raise ConnectionError("transient pre_weight_sync reply drop")
+          return await orig_asubmit(method_name, *args, **kwargs)
+
+        r1_handle.asubmit = _drop_first_pre_rpc
+        try:
+          version = asyncio.run(engine.sync_weights(policy_version=1))
+          drain_resp = drain_holder[0].result(timeout=10.0)
+        finally:
+          entered_pre.release()
+          asyncio.run(engine.close())
+
+      self.assertEqual(version, 1)
+      self.assertEqual(pre_attempts, 2)
+      self.assertTrue(drain_resp.metadata["drained"])
+      self.assertEqual(r1_worker.state, datatypes.WorkerState.DRAINING)
+      self.assertEqual(harness.samplers["rollout_1"].policy_version, 1)
+      self.assertEqual(
+          harness.orchestrator.fault_tolerance_manager.weight_sync_evictions_total,
+          0,
+      )
 
   # =========================================================================
   # Bug-Pinning Tests (@unittest.expectedFailure)

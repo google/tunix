@@ -260,7 +260,12 @@ class ClusterOtelMetricsFaultToleranceTest(absltest.TestCase):
         otel_testing.points_by_attr(
             points, otel_registry.FT_FLEET_WORKERS_SPEC, "status"
         ),
-        {"registered": 1.0, "pending_weight_sync": 2.0, "active": 3.0},
+        {
+            "registered": 1.0,
+            "pending_weight_sync": 2.0,
+            "active": 3.0,
+            "draining": 0.0,
+        },
     )
     self.assertEqual(
         points[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name], [({}, 0.75)]
@@ -1149,6 +1154,7 @@ class ClusterOtelMetricsTest(absltest.TestCase):
         (("weight_sync",), "active", 4),
         (("rollout",), "active", 4),
         (("rollout",), "pending_weight_sync", 4),
+        (("rollout",), "draining", 4),
         (("rollout",), "registered", 4),
         (("rollout",), "active", None),
     ]
@@ -1163,12 +1169,16 @@ class ClusterOtelMetricsTest(absltest.TestCase):
         {
             ("trainer", "active"): 8.0,
             ("trainer", "pending_weight_sync"): 0.0,
+            ("trainer", "draining"): 0.0,
             ("reference", "active"): 8.0,
             ("reference", "pending_weight_sync"): 0.0,
+            ("reference", "draining"): 0.0,
             ("rollout", "active"): 4.0,
             ("rollout", "pending_weight_sync"): 4.0,
+            ("rollout", "draining"): 4.0,
             ("all", "active"): 12.0,
             ("all", "pending_weight_sync"): 4.0,
+            ("all", "draining"): 4.0,
         },
     )
 
@@ -1183,12 +1193,16 @@ class ClusterOtelMetricsTest(absltest.TestCase):
         {
             ("trainer", "active"): 8.0,
             ("trainer", "pending_weight_sync"): 0.0,
+            ("trainer", "draining"): 0.0,
             ("reference", "active"): 8.0,
             ("reference", "pending_weight_sync"): 0.0,
+            ("reference", "draining"): 0.0,
             ("rollout", "active"): 0.0,
             ("rollout", "pending_weight_sync"): 0.0,
+            ("rollout", "draining"): 0.0,
             ("all", "active"): 8.0,
             ("all", "pending_weight_sync"): 0.0,
+            ("all", "draining"): 0.0,
         },
     )
 

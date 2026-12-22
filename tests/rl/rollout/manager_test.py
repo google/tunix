@@ -25,6 +25,7 @@ import numpy as np
 from tunix.rl.common import datatypes
 from tunix.rl.infra.worker import rollout_worker
 from tunix.rl.infra.worker import staging_buffer as sb_lib
+from tunix.rl.infra.worker import traffic_controller
 from tunix.rl.rollout import episode_runner as episode_runner_lib
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
@@ -422,7 +423,6 @@ class AdmissionGateTest(unittest.IsolatedAsyncioTestCase):
 
     task = asyncio.create_task(work())
     manager._active_tasks["t0"] = task
-    manager._traffic.track(task)
     pre = asyncio.create_task(manager.pre_weight_sync(_sync_req()))
     await asyncio.sleep(0.01)
     self.assertFalse(pre.done())
@@ -435,7 +435,6 @@ class AdmissionGateTest(unittest.IsolatedAsyncioTestCase):
     manager = self._manager(drain_timeout_s=0.05)
     task = asyncio.create_task(asyncio.Event().wait())
     manager._active_tasks["t0"] = task
-    manager._traffic.track(task)
     await manager.pre_weight_sync(_sync_req())
     task.cancel()
     manager._active_tasks.pop("t0", None)
@@ -645,7 +644,6 @@ class PartialRolloutTest(unittest.IsolatedAsyncioTestCase):
     never_done = asyncio.Event()
     task = asyncio.create_task(never_done.wait())
     manager._active_tasks["t0"] = task
-    manager._traffic.track(task)
     fake_collector = mock.MagicMock()
     manager._active_collectors["t0"] = fake_collector
 
@@ -1311,6 +1309,47 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
       )
     self.assertEqual(buf.reserved_bytes, 0)
 
+  @contextlib.asynccontextmanager
+  async def _blocked_staged_generate(self, mgr, buf, prompt_id: str):
+    held = await buf.reserve(buf.max_bytes)
+    gen_task = asyncio.create_task(
+        mgr.generate(
+            datatypes.RolloutRequest(
+                prompt="hi",
+                prompt_id=prompt_id,
+                max_response_length=16,
+                stage_routed_experts=True,
+            )
+        )
+    )
+    try:
+      for _ in range(100):
+        if buf._waiters:  # pylint: disable=protected-access
+          break
+        await asyncio.sleep(0)
+      self.assertEqual(len(buf._waiters), 1)  # pylint: disable=protected-access
+      yield gen_task
+    finally:
+      if not gen_task.done():
+        gen_task.cancel()
+        with contextlib.suppress(BaseException):
+          await gen_task
+      held.cancel()
+
+  async def test_reserve_watchdog_stalls_when_ready_and_pauses_when_syncing(
+      self,
+  ):
+    mgr, buf = self._make_staged_manager(max_bytes=1024)
+    buf._stall_timeout_s = 0.04  # pylint: disable=protected-access
+    mgr._traffic.transition_to_syncing()  # pylint: disable=protected-access
+    async with self._blocked_staged_generate(mgr, buf, "p-stall") as gen_task:
+      await asyncio.sleep(0.09)
+      self.assertFalse(gen_task.done())
+      mgr._traffic.reopen()  # pylint: disable=protected-access
+      with self.assertRaisesRegex(TimeoutError, "stalled"):
+        await asyncio.wait_for(gen_task, timeout=1.0)
+    self.assertEqual(buf.reserved_bytes, 0)
+
   async def test_done_callback_reclaims_reservation_on_pre_step_and_mid_cancel(
       self,
   ):
@@ -1594,6 +1633,84 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
     evicted = buf.on_post_weight_sync(3, min_retained_policy_version=3)
     self.assertEqual(evicted, 1)
 
+  async def test_drain_during_syncing_fails_reserve_and_shares_budget_or_stops(
+      self,
+  ):
+    # 1. Queued reserve() woken during SYNCING drain raises
+    #    WorkerDrainingError; stop() skips _wait_for_active_tasks.
+    mgr, buf = self._make_staged_manager()
+    await mgr.pre_weight_sync(_sync_req(1))
+    started, gate = asyncio.Event(), asyncio.Event()
+
+    async def _slow_cleanup():
+      try:
+        started.set()
+        await gate.wait()
+      finally:
+        await asyncio.sleep(0.05)
+
+    active = asyncio.create_task(_slow_cleanup())
+    mgr._active_tasks["ep-0"] = active  # pylint: disable=protected-access
+    active.add_done_callback(
+        lambda _: mgr._active_tasks.pop("ep-0", None)  # pylint: disable=protected-access
+    )
+    try:
+      await started.wait()
+      async with self._blocked_staged_generate(mgr, buf, "p_sync") as gen_task:
+        with mock.patch.object(
+            mgr,
+            "_wait_for_active_tasks",
+            wraps=mgr._wait_for_active_tasks,  # pylint: disable=protected-access
+        ) as mock_drain:
+          drain_task = asyncio.create_task(mgr.drain(timeout_s=5.0))
+          with self.assertRaisesRegex(
+              traffic_controller.WorkerDrainingError,
+              "rollout worker is draining",
+          ):
+            await asyncio.wait_for(gen_task, timeout=1.0)
+          self.assertFalse(drain_task.done())
+          self.assertTrue(mgr._traffic.is_drain_requested)  # pylint: disable=protected-access
+          self.assertEqual(mgr._traffic.state, datatypes.WorkerState.SYNCING)  # pylint: disable=protected-access
+          mgr._traffic.stop()  # pylint: disable=protected-access
+          self.assertEqual(await asyncio.wait_for(drain_task, timeout=1.0), 1)
+          mock_drain.assert_not_awaited()
+    finally:
+      gate.set()
+      with contextlib.suppress(BaseException):
+        await active
+
+    # 2. Sync-exit wait and episode drain share one timeout_s budget.
+    mgr2, _ = self._make_staged_manager()
+    await mgr2.pre_weight_sync(_sync_req(1))
+    now = [100.0]
+    with (
+        mock.patch.object(
+            manager_lib, "time", types.SimpleNamespace(monotonic=lambda: now[0])
+        ),
+        mock.patch.object(
+            mgr2,
+            "_wait_for_active_tasks",
+            wraps=mgr2._wait_for_active_tasks,  # pylint: disable=protected-access
+        ) as mock_drain,
+    ):
+      drain_task = asyncio.create_task(mgr2.drain(timeout_s=1.0))
+      await asyncio.sleep(0)
+      now[0] = 100.8
+      await mgr2.post_weight_sync(_sync_req(1))
+      self.assertEqual(await asyncio.wait_for(drain_task, timeout=1.0), 0)
+      mock_drain.assert_awaited_once()
+      self.assertAlmostEqual(mock_drain.await_args.args[0], 0.2, places=6)
+
+    # 3. cancel_all() tolerates tracked tasks whose event loop already closed.
+    mgr3, _ = self._make_staged_manager()
+    closed_loop = asyncio.new_event_loop()
+    closed_task = mock.MagicMock()
+    closed_task.get_loop.return_value = closed_loop
+    closed_loop.close()
+    mgr3._active_tasks["closed-ep"] = closed_task  # pylint: disable=protected-access
+    mgr3.cancel_all()
+    closed_task.cancel.assert_not_called()
+
 
 class InflightPhaseCountsTest(unittest.IsolatedAsyncioTestCase):
 
@@ -1833,9 +1950,8 @@ class InflightPhaseCountsTest(unittest.IsolatedAsyncioTestCase):
     )
 
   async def test_inflight_phase_counts_blocks_on_collectors_lock(self):
-    # `partial_rollout=True` on a fresh manager (with `_traffic_inst is None`)
-    # also verifies that off-loop OTel scrapes do not lazily construct a
-    # TrafficController (which requires a running event loop).
+    # `partial_rollout=True` on a fresh manager also verifies that off-loop
+    # OTel scrapes read the eager TrafficController safely without a loop.
     mgr = self._make_manager(partial_rollout=True)
     entered = threading.Event()
     finished = threading.Event()
