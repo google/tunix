@@ -172,6 +172,7 @@
           "metrics_logging_options": "<tunix.sft.metrics_logger.MetricsLoggerOptions()#2>",
           "on_prompt_finished": null,
           "opd_config": null,
+          "overlap_trainer_with_weight_sync": true,
           "precompile_trainer": true,
           "reward_fns": [],
           "rollout_returns_routed_experts": false,

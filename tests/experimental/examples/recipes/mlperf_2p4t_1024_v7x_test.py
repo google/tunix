@@ -84,6 +84,10 @@ class Mlperf2p4tRecipeTest(launcher_testing.LauncherTestCase):
     self.assertEqual(cfg["rollout_config"]["eos_tokens"], "248046,248044")
     self.assertEqual(cfg["weight_sync_config"]["mode"], "raiden")
     self.assertTrue(cfg["weight_sync_config"]["use_weight_converter"])
+    self.assertTrue(cfg["weight_sync_config"]["in_flight_weight_updates"])
+    self.assertFalse(
+        cfg["dist_training_config"]["overlap_trainer_with_weight_sync"]
+    )
     self.assertFalse(cfg["weight_sync_config"]["raiden"]["auto_h2d"])
 
     vllm_cfg = cfg["vllm_config"]

@@ -821,7 +821,11 @@ class RLProgramTest(parameterized.TestCase):
         rl_program.GroupOrder.PROMPT_ARRIVAL
     )
 
-  def test_on_policy_step_waits_for_weight_sync_to_commit(self):
+  @parameterized.named_parameters(
+      ("on_policy", 0, True),
+      ("off_policy_without_overlap", 1, False),
+  )
+  def test_step_waits_for_weight_sync_to_commit(self, max_staleness, overlap):
     async def _run():
       self._serve_dispatched_rollouts()
       events: list[str] = []
@@ -829,8 +833,6 @@ class RLProgramTest(parameterized.TestCase):
 
       async def _sync(*, role, source_prepared, **_):
         del role
-        # No early signal is offered: nothing could be trained on before the
-        # rollouts serve the new version.
         self.assertIsNone(source_prepared)
         events.append("sync_started")
         await asyncio.sleep(0.05)
@@ -854,7 +856,8 @@ class RLProgramTest(parameterized.TestCase):
           assembler=self.assembler,
           batch_config=self.batch_config,
           sync_weights=True,
-          max_staleness=0,
+          max_staleness=max_staleness,
+          overlap_trainer_with_weight_sync=overlap,
       )
 
       await asyncio.wait_for(program.run_async(self.mock_engine), timeout=30)

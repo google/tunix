@@ -724,6 +724,7 @@ class StandardRLProgram(RLProgram):
       otel_meter_provider: "otel_api_types.MeterProvider | None" = None,
       opd_config: on_policy.OnPolicyDistillationConfig | None = None,
       teacher_scorers: Mapping[str, teacher.TeacherScorer] | None = None,
+      overlap_trainer_with_weight_sync: bool = True,
   ):
     super().__init__()
     self.engine: rl_engine_interface.AbstractRLEngine | None = None
@@ -889,6 +890,7 @@ class StandardRLProgram(RLProgram):
     # `max_consecutive_filtered_groups=None` caps only all-infra-failure drops.
     self._filtered_drops = _FilteredDropAccumulator()
     self.max_staleness = max_staleness
+    self.overlap_trainer_with_weight_sync = overlap_trainer_with_weight_sync
     self.max_version_span = max_version_span
     self.sync_weights = sync_weights
     self.precompile_trainer = precompile_trainer
@@ -2363,14 +2365,16 @@ class StandardRLProgram(RLProgram):
   async def _start_weight_sync(self) -> None:
     """Starts a weight sync round; returns once the trainer may train again.
 
-    That is when the round reports the trainer's weights staged: the rest of
-    it reads only the staged copy. An on-policy program (`max_staleness == 0`)
-    has nothing to train on until the rollouts serve the new version, so it
-    waits for the commit.
+    Off-policy training can resume once the round reads only staged weights.
+    Wait for commit instead when those buffers would compete with the next
+    step for trainer memory. On-policy training always waits for commit.
     """
     assert self.engine is not None
-    # On-policy the trainer waits for the commit, so no early signal is needed.
-    source_prepared = asyncio.Event() if self.max_staleness > 0 else None
+    source_prepared = (
+        asyncio.Event()
+        if self.max_staleness > 0 and self.overlap_trainer_with_weight_sync
+        else None
+    )
     min_retained: int | None = None
     if self._relay is not None:
       min_retained = relay_coordinator.min_retained_policy_version(
