@@ -17,7 +17,7 @@
 import argparse
 import logging
 import os
-from typing import Any, Callable
+from typing import Any
 
 from tunix.deployment.runtime import context
 from tunix.deployment.runtime.discovery import discovery
@@ -98,43 +98,8 @@ class K8sJaxContext(context.JaxContext):
       jax.distributed.initialize()
 
 
-class K8sDiscoveryContext(context.DiscoveryContext):
+class K8sDiscoveryContext(discovery.GrpcDiscoveryContext):
   """Kubernetes discovery context managing registration and server hosting."""
-
-  def __init__(self, args: argparse.Namespace) -> None:
-    """Initializes the Kubernetes discovery context.
-
-    Args:
-      args: Parsed command-line arguments containing discovery options.
-    """
-    self._args = args
-    self._server = discovery.DiscoveryServer()
-
-  def __enter__(self) -> "K8sDiscoveryContext":
-    """Enters the discovery context manager scope."""
-    return self
-
-  def __exit__(
-      self,
-      exc_type: Any | None,
-      exc: Any | None,
-      tb: Any | None,
-  ) -> None:
-    """Stops the discovery server if started."""
-    if self._server.is_started():
-      self._server.stop()
-      logging.info("discovery server stopped")
-
-  def on_register(self, callback: Callable[[str, int, bytes], None]) -> None:
-    """Starts the discovery server on the configured port and registers the callback.
-
-    Args:
-      callback: Invoked when a peer registers with this server.
-    """
-    self._server.start(self._args.discovery_port, callback)
-    logging.info(
-        "discovery server started on port %s", self._args.discovery_port
-    )
 
   def register(self, metadata: bytes) -> None:
     """Registers this Kubernetes pod with the remote discovery server.
@@ -143,14 +108,8 @@ class K8sDiscoveryContext(context.DiscoveryContext):
       metadata: Serialized metadata describing this pod.
     """
     server_address = resolve_discovery_address(self._args.discovery_addrs)
-
     hostname = resolve_self_hostname()
-
-    logging.info("register to discovery server at %s", server_address)
-    discovery.register(
-        server_address, hostname, self._args.discovery_port, metadata
-    )
-    logging.info("registered to discovery server at %s", server_address)
+    self._register_with_server(server_address, hostname, metadata)
 
 
 class K8sIpcContext(context.IpcContext):

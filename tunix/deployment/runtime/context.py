@@ -71,6 +71,14 @@ class DiscoveryContext:
     """
     pass
 
+  def check_session_changed(self) -> bool:
+    """Returns True if the discovery server was replaced by a new incarnation.
+
+    Returns False when the session is unchanged, the discovery server is
+    transiently unreachable, or this context does not track server sessions.
+    """
+    return False
+
 
 class IpcContext:
   """Abstract interface providing inter-process communication contexts."""

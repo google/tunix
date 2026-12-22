@@ -35,10 +35,26 @@ message RegisterRequest {
 }
 
 // Response returned by the discovery service after successful registration.
-message RegisterResponse {}
+message RegisterResponse {
+  // Unique identifier for this discovery server incarnation (changes on
+  // restart). Empty for older servers that do not populate it.
+  string session_id = 1;
+}
+
+// Request message sent by a registered worker to query the discovery server's
+// current session identifier without mutating registration state.
+message GetSessionRequest {}
+
+// Response returned by `GetSession`.
+message GetSessionResponse {
+  // Unique identifier for this discovery server incarnation.
+  string session_id = 1;
+}
 
 // Discovery service used by distributed workers to register their coordinates.
 service DiscoveryService {
   // Registers a worker node with the discovery service.
   rpc Register(RegisterRequest) returns (RegisterResponse);
+  // Returns the discovery server's current session identifier.
+  rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
 }

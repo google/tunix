@@ -14,14 +14,38 @@
 
 """gRPC-based peer discovery server and client helper functions."""
 
+import argparse
 from concurrent import futures
+import dataclasses
 import logging
 import time
-from typing import Callable
+from typing import Any, Callable, Final, Self
+import uuid
 
 import grpc
+from tunix.deployment.runtime import context as context_lib
 from tunix.deployment.runtime.discovery import discovery_service_pb2 as pb2
 from tunix.deployment.runtime.discovery import discovery_service_pb2_grpc as pb2_grpc
+
+_REGISTER_RPC_TIMEOUT_S: Final[float] = 10.0
+_PROBE_RPC_TIMEOUT_S: Final[float] = 5.0
+_RETRYABLE_REGISTER_CODES: Final[frozenset[grpc.StatusCode]] = frozenset({
+    grpc.StatusCode.UNAVAILABLE,
+    grpc.StatusCode.DEADLINE_EXCEEDED,
+})
+_TRANSIENT_PROBE_CODES: Final[frozenset[grpc.StatusCode]] = frozenset({
+    grpc.StatusCode.UNAVAILABLE,
+    grpc.StatusCode.DEADLINE_EXCEEDED,
+    grpc.StatusCode.UNIMPLEMENTED,
+})
+
+
+@dataclasses.dataclass(frozen=True)
+class DiscoverySession:
+  """Endpoint address and incarnation identifier of a discovery server."""
+
+  address: str
+  session_id: str
 
 
 class RegistrationUnavailableError(RuntimeError):
@@ -40,6 +64,12 @@ class DiscoveryServer:
   def __init__(self) -> None:
     """Initializes an unstarted discovery server instance."""
     self._server: grpc.Server | None = None
+    self._session_id: str = ""
+
+  @property
+  def session_id(self) -> str:
+    """Unique incarnation id for the running server, or "" when stopped."""
+    return self._session_id
 
   def is_started(self) -> bool:
     """Returns True if the discovery server is running."""
@@ -63,10 +93,12 @@ class DiscoveryServer:
     if self._server is not None:
       raise RuntimeError("server already started")
 
+    session_id = uuid.uuid4().hex
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
 
     # define and register handler
     class _handler(pb2_grpc.DiscoveryServiceServicer):
+      """gRPC servicer for a single DiscoveryServer incarnation."""
 
       def Register(
           self, request: pb2.RegisterRequest, context: grpc.ServicerContext
@@ -75,7 +107,13 @@ class DiscoveryServer:
           callback(request.hostname, request.port, request.metadata)
         except RegistrationUnavailableError as e:
           context.abort(grpc.StatusCode.UNAVAILABLE, str(e))
-        return pb2.RegisterResponse()
+        return pb2.RegisterResponse(session_id=session_id)
+
+      def GetSession(
+          self, request: pb2.GetSessionRequest, context: grpc.ServicerContext
+      ):
+        del request, context
+        return pb2.GetSessionResponse(session_id=session_id)
 
     pb2_grpc.add_DiscoveryServiceServicer_to_server(_handler(), server)
 
@@ -83,6 +121,7 @@ class DiscoveryServer:
     server.add_insecure_port(f"[::]:{port}")
     server.start()
     self._server = server
+    self._session_id = session_id
 
   def stop(self, timeout: float | None = None) -> None:
     """Stops the discovery gRPC server and waits for termination.
@@ -94,6 +133,7 @@ class DiscoveryServer:
       self._server.stop(timeout)
       self._server.wait_for_termination(timeout)
       self._server = None
+      self._session_id = ""
 
 
 def register(
@@ -102,11 +142,14 @@ def register(
     port: int,
     metadata: bytes,
     address_resolver: Callable[[], str] | None = None,
-) -> None:
+    *,
+    rpc_timeout_s: float = _REGISTER_RPC_TIMEOUT_S,
+) -> DiscoverySession:
   """Registers a node with the remote discovery server using exponential backoff.
 
-  Retries while the server returns `UNAVAILABLE`: it is not up yet, it moved,
-  or it cannot accept registrations right now (`RegistrationUnavailableError`).
+  Retries while the server returns `UNAVAILABLE` or `DEADLINE_EXCEEDED`: it is
+  not up yet, it moved, or it cannot accept registrations right now
+  (`RegistrationUnavailableError`).
 
   Args:
     server_address: Host and port of the target discovery server (e.g.
@@ -119,6 +162,11 @@ def register(
       current host). Called before each retry; when its address differs from the
       current one, the next attempt goes to the new address, starting over from
       the initial backoff. If it raises, the current address is kept.
+    rpc_timeout_s: Per-attempt gRPC deadline in seconds.
+
+  Returns:
+    The `DiscoverySession` identifying the server incarnation that accepted the
+    registration.
 
   Raises:
     ValueError: If `server_address` is empty.
@@ -137,10 +185,12 @@ def register(
     count = 0
     while True:
       try:
-        stub.Register(request)
-        return
+        response = stub.Register(request, timeout=rpc_timeout_s)
+        return DiscoverySession(
+            address=server_address, session_id=response.session_id
+        )
       except grpc.RpcError as e:
-        if e.code() != grpc.StatusCode.UNAVAILABLE:  # pyrefly: ignore[missing-attribute]
+        if e.code() not in _RETRYABLE_REGISTER_CODES:  # pyrefly: ignore[missing-attribute]
           raise RuntimeError(
               f"discovery register failed: {e.code()} - {e.details()}"  # pyrefly: ignore[missing-attribute]
           ) from e
@@ -177,3 +227,121 @@ def register(
         count = 0
   finally:
     channel.close()
+
+
+def get_session(
+    server_address: str,
+    *,
+    rpc_timeout_s: float = _PROBE_RPC_TIMEOUT_S,
+) -> str | None:
+  """Returns the live discovery server's session id, or None if unavailable.
+
+  Opens a fresh channel per call so DNS-backed addresses re-resolve after a
+  server restart.
+
+  Args:
+    server_address: Target `host:port` of the discovery server.
+    rpc_timeout_s: Per-probe gRPC deadline in seconds.
+
+  Returns:
+    The live server's non-empty `session_id`, or `None` on transient gRPC
+    errors, an older server without `GetSession`, or an empty response.
+  """
+  if not server_address:
+    return None
+  with grpc.insecure_channel(server_address) as channel:
+    stub = pb2_grpc.DiscoveryServiceStub(channel)
+    try:
+      response = stub.GetSession(pb2.GetSessionRequest(), timeout=rpc_timeout_s)
+    except grpc.RpcError as e:
+      code = e.code()  # pyrefly: ignore[missing-attribute]
+      if code in _TRANSIENT_PROBE_CODES:
+        logging.debug(
+            "Discovery session probe to %s returned %s.", server_address, code
+        )
+      else:
+        logging.warning(
+            "Discovery session probe to %s failed with %s: %s",
+            server_address,
+            code,
+            e.details(),  # pyrefly: ignore[missing-attribute]
+        )
+      return None
+  return response.session_id or None
+
+
+class GrpcDiscoveryContext(context_lib.DiscoveryContext):
+  """Shared gRPC discovery-server hosting and session tracking for platforms."""
+
+  def __init__(self, args: argparse.Namespace) -> None:
+    """Initializes the discovery context with parsed CLI arguments."""
+    self._args = args
+    self._server = DiscoveryServer()
+    self._session: DiscoverySession | None = None
+    self._address_resolver: Callable[[], str] | None = None
+
+  def __enter__(self) -> Self:
+    """Enters the discovery context manager scope."""
+    return self
+
+  def __exit__(
+      self,
+      exc_type: Any | None,
+      exc: Any | None,
+      tb: Any | None,
+  ) -> None:
+    """Stops the discovery server if started."""
+    if self._server.is_started():
+      self._server.stop()
+      logging.info("discovery server stopped")
+
+  def on_register(self, callback: Callable[[str, int, bytes], None]) -> None:
+    """Starts the discovery server on the configured port."""
+    self._server.start(self._args.discovery_port, callback)
+    logging.info(
+        "discovery server started on port %s", self._args.discovery_port
+    )
+
+  def _register_with_server(
+      self,
+      server_address: str,
+      hostname: str,
+      metadata: bytes,
+      *,
+      address_resolver: Callable[[], str] | None = None,
+  ) -> None:
+    """Registers with `server_address` and records the accepted session."""
+    self._address_resolver = address_resolver
+    logging.info("register to discovery server at %s", server_address)
+    self._session = register(
+        server_address,
+        hostname,
+        self._args.discovery_port,
+        metadata,
+        address_resolver=address_resolver,
+    )
+    logging.info("registered to discovery server at %s", self._session.address)
+
+  def check_session_changed(self) -> bool:
+    """Returns True iff a different live discovery server session responded."""
+    if self._session is None or not self._session.session_id:
+      return False
+    target_address = self._session.address
+    if self._address_resolver is not None:
+      try:
+        resolved = self._address_resolver()
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        logging.debug(
+            "Transient discovery address resolution error while probing %s: %s",
+            target_address,
+            e,
+        )
+        return False
+      if not resolved:
+        return False
+      target_address = resolved
+    live_session_id = get_session(target_address)
+    return (
+        live_session_id is not None
+        and live_session_id != self._session.session_id
+    )
