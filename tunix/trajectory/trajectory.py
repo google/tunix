@@ -18,12 +18,11 @@ import logging
 import math
 import sys
 import types
-from typing import Annotated, Any, ClassVar, Final, Generic, Literal, Self, TypeGuard, TypeVar, TypedDict, Union, cast, get_args, get_origin
+from typing import Annotated, Any, ClassVar, Final, Generic, Literal, Self, TypeVar, TypedDict, Union, cast, get_args, get_origin
 import weakref
 
 import numpy as np
 import pydantic
-from tunix.rl.common import packing
 
 # ==============================================================================
 # --- Pure ATIF Base Classes ---
@@ -191,8 +190,8 @@ def _is_scalar_list_annotation(annotation: Any) -> bool:
 
   Matches `list[T]` (and unions of `list[T]` with non-list types such as `None`
   or `np.ndarray`, like `IntArray` and `FloatArray`) where `T` only admits
-  `_JSON_SCALAR_TYPES` elements. Nested lists such as `Int3DArray`
-  (`list[list[list[int]]]`) and model or dict lists return `False`.
+  `_JSON_SCALAR_TYPES` elements. Nested lists such as `list[list[list[int]]]`
+  and model or dict lists return `False`.
 
   Args:
     annotation: A resolved field annotation from `model_fields`.
@@ -555,28 +554,6 @@ def _unpack_subclass_values_from_extra(
   return values_by_field
 
 
-_StepT = TypeVar("_StepT", "TunixAgentStep", "TunixEnvStep")
-
-
-def _unpack_step_from_atif(
-    step: Step,
-    target_cls: type[_StepT],
-    step_id_offset: int = 1,
-) -> _StepT:
-  """Rehydrates a 1-indexed ATIF Step into a 0-indexed Tunix step subclass."""
-  if isinstance(step, target_cls):
-    return step
-  if step.step_id < step_id_offset:
-    raise ValueError(
-        f"Expected a {step_id_offset}-indexed ATIF step_id, got"
-        f" {step.step_id}; this step may already use the 0-indexed Tunix"
-        " convention."
-    )
-  target_values_by_field = _unpack_subclass_values_from_extra(step, target_cls)
-  target_values_by_field["step_id"] = step.step_id - step_id_offset
-  return target_cls.model_validate(target_values_by_field)
-
-
 _ARRAY_BLOB_KEYS: Final[frozenset[str]] = frozenset({"shape", "dtype", "data"})
 
 IntArrayDtype = Literal[
@@ -605,8 +582,32 @@ _NUMERIC_DTYPE_NAMES: Final[frozenset[str]] = frozenset(
 ) | frozenset(_FLOAT_DTYPE_BY_NAME)
 
 
-def _encode_base64_array(arr: np.ndarray) -> dict[str, Any]:
-  """Encodes a C-contiguous little-endian array into a base64 blob dict."""
+def encode_base64_array(arr: np.ndarray) -> dict[str, Any]:
+  """Encodes a C-contiguous little-endian numeric array into a base64 dict.
+
+  Args:
+    arr: NumPy array to encode. Must use a supported numeric dtype (8- to 64-bit
+      signed or unsigned integer, or float16/float32/float64), be C-contiguous,
+      and use little-endian byte order.
+
+  Returns:
+    Dict with `shape`, `dtype`, and base64-encoded ASCII `data` (`""` when `arr`
+    is empty).
+
+  Raises:
+    ValueError: If `arr` uses an unsupported dtype, is not C-contiguous, or is
+      not little-endian.
+  """
+  if arr.dtype.name not in _NUMERIC_DTYPE_NAMES:
+    raise ValueError(
+        f"Unsupported array dtype {arr.dtype.name!r}; expected"
+        f" {sorted(_NUMERIC_DTYPE_NAMES)}."
+    )
+  if not arr.flags.c_contiguous or arr.dtype != arr.dtype.newbyteorder("<"):
+    raise ValueError(
+        "Expected a C-contiguous little-endian array, got"
+        f" dtype={arr.dtype}, c_contiguous={arr.flags.c_contiguous}."
+    )
   if arr.size == 0:
     data = ""
   else:
@@ -618,14 +619,29 @@ def _encode_base64_array(arr: np.ndarray) -> dict[str, Any]:
   }
 
 
-def _decode_base64_array(
+def decode_base64_array(
     value: Mapping[str, Any],
     *,
     type_label: str,
     dtype_by_name: Mapping[str, np.dtype[Any]],
     validate_shape: Callable[[tuple[int, ...], str], None],
 ) -> np.ndarray:
-  """Validates and decodes a serialized base64 array blob dict."""
+  """Validates and decodes a serialized base64 array blob dict.
+
+  Args:
+    value: Mapping containing `shape`, `dtype`, and base64 `data` keys.
+    type_label: Label included in `ValueError` messages on invalid payloads.
+    dtype_by_name: Allowed dtype name to NumPy dtype mapping.
+    validate_shape: Callback raising `ValueError` if `(shape, dtype_name)` is
+      invalid.
+
+  Returns:
+    A NumPy array in native byte order.
+
+  Raises:
+    ValueError: If keys, dtype, shape, base64 encoding, or byte length fail
+      validation.
+  """
   if set(value.keys()) != _ARRAY_BLOB_KEYS:
     raise ValueError(
         f"Invalid serialized {type_label} keys {sorted(value.keys())};"
@@ -718,7 +734,7 @@ class _Array1DCodec:
     if isinstance(value, np.ndarray):
       return self._validate_ndarray(value)
     if isinstance(value, Mapping):
-      return _decode_base64_array(
+      return decode_base64_array(
           value,
           type_label=self.label,
           dtype_by_name=self.dtype_by_name,
@@ -750,7 +766,7 @@ class _Array1DCodec:
       contig = arr
     else:
       contig = np.ascontiguousarray(arr, dtype=target_dtype)
-    return _encode_base64_array(contig)
+    return encode_base64_array(contig)
 
 
 _INT_1D_CODEC: Final[_Array1DCodec] = _Array1DCodec(
@@ -806,154 +822,6 @@ FloatArray = Annotated[
     pydantic.PlainSerializer(
         _FLOAT_1D_CODEC.serialize,
         return_type=SerializedFloatArray | None,
-        when_used="always",
-    ),
-]
-
-_INT3D_DTYPE: Final[np.dtype[np.int16]] = np.dtype("<i2")
-_UINT8_DTYPE: Final[np.dtype[np.uint8]] = np.dtype("uint8")
-_INT3D_DTYPE_NAME: Final[Literal["int16"]] = "int16"
-_UINT8_DTYPE_NAME: Final[Literal["uint8"]] = "uint8"
-_INT3D_DTYPE_BY_NAME: Final[Mapping[str, np.dtype[Any]]] = {
-    _INT3D_DTYPE_NAME: _INT3D_DTYPE,
-    _UINT8_DTYPE_NAME: _UINT8_DTYPE,
-}
-
-
-class SerializedInt3DArray(TypedDict):
-  """JSON-serializable base64 binary representation of MoE routed experts.
-
-  Supported layouts:
-  - 3D `int16` `(T, L, K)`: raw expert IDs (`0 <= id < E`), `-1` for unset. Raw
-    unshifted expert IDs must be passed as `int16`.
-  - 3D `uint8` `(T, L, K)`: `+1`-shifted expert IDs (`id + 1`), `0` for unset
-    (any `uint8` array is interpreted as already `+1`-shifted).
-  - 4D `uint8` `(T, L, K // 4, 5)` (or `(T, L, 1, ceil(10 * K / 8))` when
-    `K % 4 != 0`): `uint10` packing `+1`-shifted 10-bit values (`id + 1`, `0`
-    for unset) into little-endian bytes.
-
-  Note: Offline readers or older binaries consuming a `TrajectoryStore` written
-  with `dtype="uint8"` blobs must include this schema version (otherwise older
-  readers fail with `Unsupported Int3DArray dtype 'uint8'`).
-  """
-
-  shape: list[int]
-  dtype: Literal["int16", "uint8"]
-  data: str
-
-
-def _is_valid_uint8_routed_shape(shape: Sequence[int]) -> bool:
-  """Returns True if `shape` is a valid 3D uint8 or 4D uint10-packed shape."""
-  return len(shape) == 3 or (
-      len(shape) == 4
-      and packing.uint10_logical_k(shape[2], shape[3]) is not None
-  )
-
-
-def _validate_int_3d_blob_shape(
-    shape: tuple[int, ...], dtype_name: str
-) -> None:
-  """Validates 3D int16/uint8 or 4D uint10-packed uint8 blob shapes."""
-  valid_rank = (dtype_name == _INT3D_DTYPE_NAME and len(shape) == 3) or (
-      dtype_name == _UINT8_DTYPE_NAME and _is_valid_uint8_routed_shape(shape)
-  )
-  if not valid_rank:
-    raise ValueError(
-        f"Invalid Int3DArray shape {list(shape)!r} for dtype {dtype_name!r};"
-        " expected 3 non-negative integers (or 4D uint10 shape for uint8)."
-    )
-
-
-def _is_valid_contiguous_int_3d_array(value: Any) -> TypeGuard[np.ndarray]:
-  """Returns True if `value` is already a C-contiguous valid Int3DArray ndarray."""
-  return (
-      isinstance(value, np.ndarray)
-      and value.flags.c_contiguous
-      and (
-          (value.dtype == _INT3D_DTYPE and value.ndim == 3)
-          or (
-              value.dtype == _UINT8_DTYPE
-              and _is_valid_uint8_routed_shape(value.shape)
-          )
-      )
-  )
-
-
-def _validate_int_3d_array(
-    value: np.ndarray | list[list[list[int]]] | Mapping[str, Any] | None,
-) -> np.ndarray | None:
-  """Validates a 3D int16/uint8 or 4D uint10-packed uint8 array or blob."""
-  if value is None:
-    return None
-  if _is_valid_contiguous_int_3d_array(value):
-    return value
-  if isinstance(value, Mapping):
-    return _decode_base64_array(
-        value,
-        type_label="Int3DArray",
-        dtype_by_name=_INT3D_DTYPE_BY_NAME,
-        validate_shape=_validate_int_3d_blob_shape,
-    )
-  if not isinstance(value, (np.ndarray, list)):
-    raise ValueError(
-        f"Unsupported type for Int3DArray: {type(value).__name__}."
-    )
-  arr = np.asarray(value)
-  if isinstance(value, np.ndarray) and arr.dtype == np.uint8:
-    if _is_valid_uint8_routed_shape(arr.shape):
-      return np.ascontiguousarray(arr, dtype=np.uint8)
-    raise ValueError(
-        "Expected a 3D uint8 array or 4D uint10-packed uint8 array for"
-        f" Int3DArray, got shape {arr.shape}."
-    )
-  if arr.ndim != 3:
-    raise ValueError(
-        f"Expected a 3D array for Int3DArray, got shape {arr.shape}."
-    )
-  if arr.size == 0:
-    return np.zeros(arr.shape, dtype=np.int16)
-  if not np.issubdtype(arr.dtype, np.integer) or np.issubdtype(
-      arr.dtype, np.bool_
-  ):
-    raise ValueError(
-        f"Expected an integer array for Int3DArray, got dtype {arr.dtype}."
-    )
-  if arr.dtype != np.int16:
-    info = np.iinfo(np.int16)
-    min_val, max_val = int(arr.min()), int(arr.max())
-    if min_val < info.min or max_val > info.max:
-      raise ValueError(
-          f"Int3DArray values [{min_val}, {max_val}] exceed int16 range"
-          f" [{info.min}, {info.max}]."
-      )
-  return np.ascontiguousarray(arr, dtype=np.int16)
-
-
-def _serialize_int_3d_array(
-    value: np.ndarray | list[list[list[int]]] | Mapping[str, Any] | None,
-) -> SerializedInt3DArray | None:
-  """Serializes a 3D int16/uint8 or 4D uint10-packed uint8 array into base64."""
-  if value is None:
-    return None
-  if _is_valid_contiguous_int_3d_array(value):
-    contig = value
-  else:
-    arr = _validate_int_3d_array(value)
-    if arr is None:
-      return None
-    contig = np.ascontiguousarray(
-        arr,
-        dtype=_UINT8_DTYPE if arr.dtype == np.uint8 else _INT3D_DTYPE,
-    )
-  return cast(SerializedInt3DArray, _encode_base64_array(contig))
-
-
-Int3DArray = Annotated[
-    np.ndarray | list[list[list[int]]] | None,
-    pydantic.BeforeValidator(_validate_int_3d_array),
-    pydantic.PlainSerializer(
-        _serialize_int_3d_array,
-        return_type=SerializedInt3DArray | None,
         when_used="always",
     ),
 ]
@@ -1322,6 +1190,32 @@ class Step(pydantic.BaseModel):
     target_values_by_field["step_id"] = self.step_id + step_id_offset
     return Step.model_validate(target_values_by_field)
 
+  @classmethod
+  def from_atif_step(cls, step: Step, step_id_offset: int = 0) -> Self:
+    """Rehydrates a base ATIF Step into this step subclass.
+
+    Args:
+      step: Step returned as-is if already of `cls`, or unpacked from `extra`.
+      step_id_offset: Offset subtracted from `step.step_id` when converting to
+        the subclass numbering scheme.
+
+    Returns:
+      An instance of `cls`.
+
+    Raises:
+      ValueError: If `step.step_id` is smaller than `step_id_offset`.
+    """
+    if isinstance(step, cls):
+      return step
+    if step.step_id < step_id_offset:
+      raise ValueError(
+          f"Expected a {step_id_offset}-indexed ATIF step_id, got"
+          f" {step.step_id}. It may already use {cls.__name__}'s numbering."
+      )
+    target_values_by_field = _unpack_subclass_values_from_extra(step, cls)
+    target_values_by_field["step_id"] = step.step_id - step_id_offset
+    return cls.model_validate(target_values_by_field)
+
 
 def validate_step_array_exclusions(
     fields: Collection[str],
@@ -1594,9 +1488,8 @@ class TrajectoryMetadata(pydantic.BaseModel):
         return metadata_cls
     else:
       # `Trajectory` subclasses multiply inherit from `Trajectory` and their
-      # paired `TrajectoryMetadata` subclass (e.g. `TunixTrajectory` inherits
-      # from `Trajectory` and `TunixTrajectoryMetadata`). Walk the Method
-      # Resolution Order (`__mro__`) to find the paired metadata subclass.
+      # paired `TrajectoryMetadata` subclass. Walk the Method Resolution Order
+      # (`__mro__`) to find the paired metadata subclass.
       for base in metadata_cls.__mro__:
         if base in cls._SUBCLASS_FIELDS:
           return base
@@ -1850,7 +1743,7 @@ class TrajectoryMetadata(pydantic.BaseModel):
     When called on a `TrajectoryMetadata` subclass that does not override
     this method, automatically resolves or synthesizes the paired `Trajectory`
     subclass. Subclasses with custom step upcasting should override this
-    method (see `TunixTrajectoryMetadata.create_trajectory`).
+    method (for example, when rehydrating domain-specific step subclasses).
 
     Args:
       steps: Sequence of step instances, or None.
@@ -2040,441 +1933,3 @@ class TrajectoryError:
   error_type: str = "RuntimeError"
   metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
 
-
-# ==============================================================================
-# --- Tunix RL Extensions ---
-# ==============================================================================
-
-TUNIX_EXTENSIONS_KEY: Final[str] = "_tunix_extensions"
-
-
-class TunixAgentStep(Step):
-  """A single turn/interaction agent step with Tunix RL extensions."""
-
-  model_config = pydantic.ConfigDict(
-      arbitrary_types_allowed=True,
-      extra="forbid",
-      ser_json_inf_nan="strings",
-  )
-
-  EXTENSIONS_KEY: ClassVar[str] = TUNIX_EXTENSIONS_KEY
-
-  EXCLUDABLE_ARRAY_FIELDS: ClassVar[frozenset[str]] = frozenset({
-      "assistant_tokens",
-      "assistant_masks",
-      "logprobs",
-      "prefill_routed_experts",
-  })
-
-  # Scalars that must be all set or all None with `prefill_routed_experts` (see
-  # `validate_agent_source`), so they are dropped along with it.
-  _PREFILL_COMPANION_FIELDS: ClassVar[frozenset[str]] = frozenset({
-      "prefill_start",
-      "prefill_num_context",
-  })
-
-  assistant_tokens: IntArray = pydantic.Field(
-      default=None,
-      description="Token IDs generated by the assistant for this step.",
-  )
-  assistant_masks: IntArray = pydantic.Field(
-      default=None,
-      description="Masks for assistant tokens.",
-  )
-  logprobs: FloatArray = pydantic.Field(
-      default=None,
-      description="Log probabilities for assistant tokens.",
-  )
-  policy_version: int | None = pydantic.Field(
-      default=None,
-      description="Policy/weight version used to generate this step.",
-  )
-  prefill_routed_experts: Int3DArray = pydantic.Field(
-      default=None,
-      description=(
-          "MoE routed expert IDs returned by this step's model call, covering"
-          " sequence positions [prefill_start, prefill_start + T). Stored in"
-          " one of three layouts (decode with"
-          " tunix.rl.common.packing.decode_routed_experts): (1) 3D int16 (T, L, K)"
-          " holding raw expert IDs with -1 for unset (raw IDs must be written"
-          " as int16); (2) 3D uint8 (T, L, K) holding +1-shifted expert IDs"
-          " (id + 1) with 0 for unset; or (3) 4D uint8 (T, L, K // 4, 5) (or"
-          " (T, L, 1, ceil(10 * K / 8)) when K % 4 != 0) packing +1-shifted"
-          " 10-bit values (id + 1, 0 for unset) into bytes. The last sampled"
-          " token of a turn (plus any chat-parser"
-          " suffix tokens appended to assistant_tokens) is only routed by the"
-          " next turn's prefill, so rows are: turn 0 = prompt + this turn's"
-          " routed assistant prefix; turn t > 0 = previous turn's unrouted"
-          " assistant tail + previous env tokens + this turn's routed"
-          " assistant prefix. Written once and never rewritten."
-      ),
-  )
-  prefill_start: int | None = pydantic.Field(
-      default=None,
-      description=(
-          "Position of the first `prefill_routed_experts` row in the unpadded"
-          " prompt + conversation token sequence."
-      ),
-  )
-  prefill_num_context: int | None = pydantic.Field(
-      default=None,
-      description=(
-          "Number of leading `prefill_routed_experts` rows that cover tokens"
-          " before this step's generation (turn 0: the prompt; turn t > 0:"
-          " the previous assistant tail + previous env tokens)."
-      ),
-  )
-
-  @pydantic.model_validator(mode="after")
-  def validate_agent_source(self) -> TunixAgentStep:
-    """Validate source and prefill routing invariants for TunixAgentStep."""
-    if self.source != Source.AGENT:
-      raise ValueError(
-          "TunixAgentStep is only applicable when source is 'agent', but source"
-          f" is '{self.source}'"
-      )
-    prefill_fields = (
-        self.prefill_routed_experts,
-        self.prefill_start,
-        self.prefill_num_context,
-    )
-    if any(x is not None for x in prefill_fields) and not all(
-        x is not None for x in prefill_fields
-    ):
-      raise ValueError(
-          "prefill_routed_experts, prefill_start, and prefill_num_context must"
-          " be either all None or all set"
-      )
-    if self.prefill_routed_experts is not None:
-      assert self.prefill_start is not None
-      assert self.prefill_num_context is not None
-      if self.prefill_start < 0:
-        raise ValueError(
-            f"prefill_start must be >= 0, got {self.prefill_start}"
-        )
-      if not (
-          0 <= self.prefill_num_context <= len(self.prefill_routed_experts)
-      ):
-        raise ValueError(
-            "prefill_num_context must be in"
-            f" [0, {len(self.prefill_routed_experts)}], got"
-            f" {self.prefill_num_context}"
-        )
-    return self
-
-  def without_excluded_fields(self, exclude: Set[str]) -> Self:
-    """Drops `exclude` fields, clearing prefill scalars with routed experts.
-
-    Args:
-      exclude: Names of fields to drop.
-
-    Returns:
-      A shallow copy with the fields dropped, or `self` if nothing was dropped.
-    """
-    if "prefill_routed_experts" in exclude:
-      exclude = exclude | self._PREFILL_COMPANION_FIELDS
-    return super().without_excluded_fields(exclude)
-
-  @pydantic.model_validator(mode="after")
-  def validate_assistant_tokens_match_logprobs(self) -> TunixAgentStep:
-    """Validate that `assistant_tokens` and `logprobs` have equal lengths."""
-    if (
-        self.assistant_tokens is not None
-        and self.logprobs is not None
-        and len(self.assistant_tokens) != len(self.logprobs)
-    ):
-      raise ValueError(
-          f"Length of assistant_tokens ({len(self.assistant_tokens)}) must"
-          f" match length of logprobs ({len(self.logprobs)})."
-      )
-    return self
-
-  def to_atif_step(self, step_id_offset: int = 1) -> Step:
-    """Converts this 0-indexed Tunix step to a 1-indexed base ATIF Step."""
-    return super().to_atif_step(step_id_offset=step_id_offset)
-
-  @classmethod
-  def from_atif_step(
-      cls, step: Step, step_id_offset: int = 1
-  ) -> TunixAgentStep:
-    """Rehydrates a 1-indexed ATIF Step into a 0-indexed TunixAgentStep."""
-    return _unpack_step_from_atif(step, cls, step_id_offset=step_id_offset)
-
-
-class TunixEnvStep(Step):
-  """A single turn/interaction environment step with Tunix RL extensions."""
-
-  model_config = pydantic.ConfigDict(
-      arbitrary_types_allowed=True,
-      extra="forbid",
-      ser_json_inf_nan="strings",
-  )
-
-  EXTENSIONS_KEY: ClassVar[str] = TUNIX_EXTENSIONS_KEY
-
-  # Note: `converter.to_tunix_trajectory` uses the previous step's
-  # `env_tokens` length to split `prefill_num_context` when reconstructing
-  # multi-turn MoE routing, so keep `env_tokens` when `prefill_routed_experts`
-  # is retained and that reconstruction is needed.
-  EXCLUDABLE_ARRAY_FIELDS: ClassVar[frozenset[str]] = frozenset({
-      "env_tokens",
-      "env_masks",
-  })
-
-  reward: float | None = pydantic.Field(
-      default=None,
-      description="Immediate reward signal from the environment.",
-  )
-  done: bool | None = pydantic.Field(
-      default=None,
-      description="Terminal state flag indicating if the episode ended.",
-  )
-  env_tokens: IntArray = pydantic.Field(
-      default=None,
-      description="Token IDs generated by the environment for this step.",
-  )
-  env_masks: IntArray = pydantic.Field(
-      default=None,
-      description="Masks for environment tokens.",
-  )
-
-  @pydantic.model_validator(mode="after")
-  def validate_env_source(self) -> TunixEnvStep:
-    """Validate that source is 'system' or 'user' for TunixEnvStep."""
-    if self.source not in (Source.SYSTEM, Source.USER):
-      raise ValueError(
-          "TunixEnvStep is only applicable when source is 'system' or 'user',"
-          f" but source is '{self.source}'"
-      )
-    return self
-
-  def to_atif_step(self, step_id_offset: int = 1) -> Step:
-    """Converts this 0-indexed Tunix step to a 1-indexed base ATIF Step."""
-    return super().to_atif_step(step_id_offset=step_id_offset)
-
-  @classmethod
-  def from_atif_step(cls, step: Step, step_id_offset: int = 1) -> TunixEnvStep:
-    """Rehydrates a 1-indexed ATIF Step into a 0-indexed TunixEnvStep."""
-    return _unpack_step_from_atif(step, cls, step_id_offset=step_id_offset)
-
-
-def _upcast_atif_step(step: Step) -> TunixAgentStep | TunixEnvStep:
-  """Rehydrates a 1-indexed ATIF Step into the Tunix subclass for its source.
-
-  Args:
-    step: A Tunix step (returned as-is) or a 1-indexed base ATIF step.
-
-  Returns:
-    The step as a `TunixAgentStep` or `TunixEnvStep`.
-
-  Raises:
-    ValueError: If `step.source` has no matching Tunix step subclass.
-  """
-  if isinstance(step, (TunixAgentStep, TunixEnvStep)):
-    return step
-  match step.source:
-    case Source.AGENT:
-      return TunixAgentStep.from_atif_step(step)
-    case Source.USER | Source.SYSTEM:
-      return TunixEnvStep.from_atif_step(step)
-    case _:
-      raise ValueError(f"Unsupported step source: {step.source}")
-
-
-class TunixTrajectoryMetadata(TrajectoryMetadata):
-  """Tunix-specific trajectory metadata extending base ATIF TrajectoryMetadata."""
-
-  EXTENSIONS_KEY: ClassVar[str] = TUNIX_EXTENSIONS_KEY
-
-  STEP_CLASSES: ClassVar[tuple[type[Step], ...]] = (
-      TunixAgentStep,
-      TunixEnvStep,
-  )
-
-  prompt_id: str | None = pydantic.Field(
-      default=None,
-      description="Identifier for the initial prompt/task.",
-  )
-  group_index: int = pydantic.Field(
-      default=0,
-      description="Sample index within group for rollouts.",
-  )
-  target_policy_versions: list[int] | None = pydantic.Field(
-      default=None,
-      description="List of policy versions for each step in the trajectory.",
-  )
-  gamma: float | None = pydantic.Field(
-      default=None,
-      description="Discount factor for Monte Carlo return calculation.",
-  )
-  masked_out: bool | None = pydantic.Field(
-      default=None,
-      description=(
-          "True if the overlong filter zeroed this trajectory's training"
-          " masks; None until the episode is post-processed."
-      ),
-  )
-  hyperparams: MetadataDict = pydantic.Field(
-      default=None,
-      description="Hyperparameters / generation kwargs.",
-  )
-  env_time: MetadataDict = pydantic.Field(
-      default=None,
-      description="Timing information for environment operations.",
-  )
-  reward_time: MetadataDict = pydantic.Field(
-      default=None,
-      description="Timing information for reward operations.",
-  )
-
-  def create_trajectory(
-      self,
-      steps: Sequence[Step] | None = None,
-      subagent_trajectories: Sequence[Trajectory[Any]] | None = None,
-      *,
-      strict: bool = True,
-      is_incomplete: bool = False,
-  ) -> TunixTrajectory:
-    """Creates a TunixTrajectory, rehydrating 1-indexed ATIF inputs.
-
-    Args:
-      steps: Tunix steps (kept as-is) or 1-indexed ATIF steps (rehydrated into
-        the Tunix subclass for their source), or None.
-      subagent_trajectories: Embedded Tunix subagent trajectories (kept as-is)
-        or 1-indexed ATIF trajectories (rehydrated recursively), or None.
-      strict: Whether to enforce sequential step IDs and raise on step or
-        subagent rehydration errors. When False, skips corrupted items, retains
-        the longest contiguous prefix from `STEP_ID_START`, and, when
-        incomplete, resets `status` and `total_reward` to `None` and sets
-        `Trajectory.is_incomplete`.
-      is_incomplete: Whether any step was already skipped as corrupted before
-        calling this method.
-
-    Returns:
-      The constructed TunixTrajectory.
-    """
-    return self._create_paired_trajectory(
-        TunixTrajectory,
-        steps,
-        subagent_trajectories,
-        step_rehydrator=_upcast_atif_step,
-        subagent_rehydrator=TunixTrajectory.from_atif_trajectory,
-        strict=strict,
-        is_incomplete=is_incomplete,
-    )
-
-
-class TunixTrajectory(
-    TunixTrajectoryMetadata,
-    Trajectory[TunixAgentStep | TunixEnvStep],
-):
-  """Tunix-specific trajectory object containing the interaction history."""
-
-  STEP_ID_START: ClassVar[int] = 0
-
-  subagent_trajectories: list[TunixTrajectory] | None = pydantic.Field(
-      default=None,
-      description="Array of embedded subagent trajectories.",
-  )
-
-  def add_step(
-      self,
-      source: Source,
-      message: str,
-      *,
-      timestamp: datetime.datetime | None = None,
-      reasoning_content: str | None = None,
-      tool_calls: list[ToolCall] | None = None,
-      observation: Observation | None = None,
-      metrics: Metrics | None = None,
-      model_name: str | None = None,
-      reasoning_effort: str | float | None = None,
-      is_copied_context: bool | None = None,
-      llm_call_count: int | None = None,
-      reward: float | None = None,
-      done: bool | None = None,
-      assistant_tokens: list[int] | np.ndarray | None = None,
-      assistant_masks: list[int] | np.ndarray | None = None,
-      env_tokens: list[int] | np.ndarray | None = None,
-      env_masks: list[int] | np.ndarray | None = None,
-      logprobs: list[float] | np.ndarray | None = None,
-      policy_version: int | None = None,
-      prefill_routed_experts: list[list[list[int]]] | np.ndarray | None = None,
-      prefill_start: int | None = None,
-      prefill_num_context: int | None = None,
-      extra: dict[str, Any] | None = None,
-  ) -> TunixAgentStep | TunixEnvStep:
-    """Helper to create and append a step, automatically assigning step_id."""
-    step_id = len(self.steps) + self.STEP_ID_START
-    ts = timestamp or datetime.datetime.now(datetime.timezone.utc)
-    if source == Source.AGENT:
-      new_step = TunixAgentStep(
-          step_id=step_id,
-          timestamp=ts,
-          source=source,
-          message=message,
-          reasoning_content=reasoning_content,
-          tool_calls=tool_calls,
-          observation=observation,
-          metrics=metrics,
-          model_name=model_name,
-          reasoning_effort=reasoning_effort,
-          is_copied_context=is_copied_context,
-          llm_call_count=llm_call_count,
-          assistant_tokens=assistant_tokens,
-          assistant_masks=assistant_masks,
-          logprobs=logprobs,
-          policy_version=policy_version,
-          prefill_routed_experts=prefill_routed_experts,
-          prefill_start=prefill_start,
-          prefill_num_context=prefill_num_context,
-          extra=extra,
-      )
-    else:
-      if (
-          prefill_routed_experts is not None
-          or prefill_start is not None
-          or prefill_num_context is not None
-      ):
-        raise ValueError(
-            "prefill_routed_experts, prefill_start, and prefill_num_context"
-            f" are only valid when source is 'agent', got '{source}'"
-        )
-      new_step = TunixEnvStep(
-          step_id=step_id,
-          timestamp=ts,
-          source=source,
-          message=message,
-          observation=observation,
-          reward=reward,
-          done=done,
-          env_tokens=env_tokens,
-          env_masks=env_masks,
-          extra=extra,
-      )
-    self.steps.append(new_step)
-    return new_step
-
-  def get_metadata(self) -> TunixTrajectoryMetadata:
-    """Returns trajectory metadata (excluding steps and sub-trajectories)."""
-    data = self.model_dump(exclude={"steps", "subagent_trajectories"})
-    return TunixTrajectoryMetadata(**data)
-
-  @classmethod
-  def from_atif_trajectory(
-      cls,
-      atif_trajectory: Trajectory[Any],
-      *,
-      strict: bool = True,
-  ) -> TunixTrajectory:
-    """Rehydrates a 1-indexed ATIF Trajectory to a 0-indexed TunixTrajectory."""
-    if isinstance(atif_trajectory, cls):
-      return atif_trajectory
-
-    return TunixTrajectoryMetadata.from_atif_metadata(
-        atif_trajectory
-    ).create_trajectory(
-        steps=atif_trajectory.steps,
-        subagent_trajectories=atif_trajectory.subagent_trajectories,
-        strict=strict,
-    )

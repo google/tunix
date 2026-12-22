@@ -24,6 +24,7 @@ from tunix.rl.agentic.agents import agent_types
 from tunix.trajectory import converter
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 
 
 class CreateAgentStepTest(trajectory_testing.TrajectoryTestCase):
@@ -47,7 +48,7 @@ class CreateAgentStepTest(trajectory_testing.TrajectoryTestCase):
 
     agent_step = converter.create_agent_step(mock_agent_step, tunix_step_id=0)
 
-    expected_step = trajectory_lib.TunixAgentStep(
+    expected_step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="Calling bash tool",
@@ -299,7 +300,7 @@ class CreateAgentStepTest(trajectory_testing.TrajectoryTestCase):
       *,
       turn_1_start: int = 3,
       turn_1_num_context: int = 4,
-  ) -> tuple[trajectory_lib.TunixTrajectory, np.ndarray, np.ndarray]:
+  ) -> tuple[trajectory_types.TunixTrajectory, np.ndarray, np.ndarray]:
     """Builds a 2-turn MoE trajectory the way the collector records it.
 
     Prompt: 2 tokens. Turn 0: 3 assistant tokens (1 routed in turn 0, a 2-token
@@ -345,7 +346,7 @@ class CreateAgentStepTest(trajectory_testing.TrajectoryTestCase):
         prefill_start=turn_1_start,
         prefill_num_context=turn_1_num_context,
     )
-    traj = trajectory_lib.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="traj_moe",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -558,7 +559,7 @@ class CreateEnvStepTest(trajectory_testing.TrajectoryTestCase):
 
     env_step = converter.create_env_step(mock_env_step, tunix_step_id=0)
 
-    expected_step = trajectory_lib.TunixEnvStep(
+    expected_step = trajectory_types.TunixEnvStep(
         step_id=2,
         source=trajectory_lib.Source.SYSTEM,
         message="file1.txt\nfile2.txt",
@@ -590,7 +591,7 @@ class CreateEnvStepTest(trajectory_testing.TrajectoryTestCase):
 
     env_step = converter.create_env_step(mock_env_step, tunix_step_id=0)
 
-    expected_step = trajectory_lib.TunixEnvStep(
+    expected_step = trajectory_types.TunixEnvStep(
         step_id=2,
         source=trajectory_lib.Source.SYSTEM,
         message="['file1.txt', 'file2.txt']",
@@ -614,7 +615,7 @@ class CreateEnvStepTest(trajectory_testing.TrajectoryTestCase):
 
     env_step = converter.create_env_step(mock_env_step, tunix_step_id=0)
 
-    expected_step = trajectory_lib.TunixEnvStep(
+    expected_step = trajectory_types.TunixEnvStep(
         step_id=2,
         source=trajectory_lib.Source.SYSTEM,
         message="",
@@ -668,7 +669,7 @@ class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
     self.assertStepEqual(dto_step, agent_types.Step())
 
   def test_to_tunix_step_only_agent_step_passed(self):
-    agent_traj_step = trajectory_lib.TunixAgentStep(
+    agent_traj_step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="Calling search",
@@ -709,7 +710,7 @@ class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
     self.assertStepEqual(dto_step, expected_step)
 
   def test_to_tunix_step_only_env_step_passed(self):
-    env_traj_step = trajectory_lib.TunixEnvStep(
+    env_traj_step = trajectory_types.TunixEnvStep(
         step_id=2,
         source=trajectory_lib.Source.SYSTEM,
         message="Search completed successfully",
@@ -740,7 +741,7 @@ class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
     self.assertStepEqual(dto_step, expected_step)
 
   def test_to_tunix_step_both_passed(self):
-    agent_traj_step = trajectory_lib.TunixAgentStep(
+    agent_traj_step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="Calling search",
@@ -759,7 +760,7 @@ class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
         ),
         extra={"session_id": "sess_1"},
     )
-    env_traj_step = trajectory_lib.TunixEnvStep(
+    env_traj_step = trajectory_types.TunixEnvStep(
         step_id=2,
         source=trajectory_lib.Source.SYSTEM,
         message="search result",
@@ -851,7 +852,7 @@ class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
     self.assertStepEqual(restored_step, expected_step)
 
   def test_to_tunix_step_multiple_tool_calls(self):
-    agent_traj_step = trajectory_lib.TunixAgentStep(
+    agent_traj_step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="Calling multiple tools",
@@ -1042,7 +1043,7 @@ class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
     self.assertIsInstance(restored_step.action.action, CustomCommand)
 
   def test_to_tunix_step_fallback_to_tool_calls_when_raw_action_absent(self):
-    agent_traj_step = trajectory_lib.TunixAgentStep(
+    agent_traj_step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="Calling search",
@@ -1072,7 +1073,7 @@ class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
   def test_to_tunix_step_fallback_multiple_tool_calls_when_raw_action_absent(
       self,
   ):
-    agent_traj_step = trajectory_lib.TunixAgentStep(
+    agent_traj_step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="Calling tools",
@@ -1102,13 +1103,13 @@ class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
     )
 
   def test_to_tunix_step_env_step_raw_action_excluded_from_info(self):
-    agent_step = trajectory_lib.TunixAgentStep(
+    agent_step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="agent msg",
         extra={"raw_action": "agent_action", "other_agent_info": "ok"},
     )
-    env_step = trajectory_lib.TunixEnvStep(
+    env_step = trajectory_types.TunixEnvStep(
         step_id=2,
         source=trajectory_lib.Source.SYSTEM,
         message="env msg",
@@ -1139,7 +1140,7 @@ class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
 class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
 
   def test_to_tunix_trajectory_empty(self):
-    traj = trajectory_lib.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="empty_t",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         steps=[],
@@ -1151,24 +1152,24 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(tunix_traj.status, agent_types.TrajectoryStatus.RUNNING)
 
   def test_to_tunix_trajectory_with_task_and_paired_steps(self):
-    traj = trajectory_lib.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="t1",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         total_reward=2.5,
         status="SUCCEEDED",
         steps=[
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=0,
                 source=trajectory_lib.Source.USER,
                 message="Calculate 3+4",
             ),
-            trajectory_lib.TunixAgentStep(
+            trajectory_types.TunixAgentStep(
                 step_id=1,
                 source=trajectory_lib.Source.AGENT,
                 message="7",
                 reasoning_content="Simple addition",
             ),
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=2,
                 source=trajectory_lib.Source.SYSTEM,
                 message="Correct",
@@ -1198,12 +1199,12 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertIsNone(tunix_traj.masked_out)
 
   def test_to_tunix_trajectory_rehydrates_prompt_tokens_and_masked_out(self):
-    traj = trajectory_lib.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="t_prompt_ids",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         masked_out=True,
         steps=[
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=0,
                 source=trajectory_lib.Source.USER,
                 message="Calculate 3+4",
@@ -1252,7 +1253,7 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
   def test_to_tunix_trajectory_restores_stated_status(
       self, status: agent_types.TrajectoryStatus
   ) -> None:
-    traj = trajectory_lib.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="status_t",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status=status.name,
@@ -1272,7 +1273,7 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
   def test_to_tunix_trajectory_with_unrecognized_status_raises_value_error(
       self, status: str
   ) -> None:
-    traj = trajectory_lib.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="bad_status_t",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status=status,
@@ -1301,7 +1302,7 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
     env_step = converter.create_env_step(orig_rl_step, tunix_step_id=0)
     user_step = converter.create_task_step("Find users")
 
-    traj = trajectory_lib.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="roundtrip_traj_1",
         agent=trajectory_lib.Agent(name="db_agent", version="1.0"),
         total_reward=1.0,
@@ -1499,7 +1500,7 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
       env_st = converter.create_env_step(s, tunix_step_id=idx)
       converted_steps.append(env_st)
 
-    tunix_traj_obj = trajectory_lib.TunixTrajectory(
+    tunix_traj_obj = trajectory_types.TunixTrajectory(
         trajectory_id="deepswe_episode_001",
         agent=trajectory_lib.Agent(name="DeepSWEAgent", version="1.0"),
         total_reward=1.0,
@@ -1645,36 +1646,36 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertEmpty(rl_trajectory.steps)
 
   def test_to_tunix_trajectory_computes_discounted_mc_return(self):
-    traj = trajectory_lib.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="t_discounted",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         total_reward=3.5,
         gamma=0.9,
         status="SUCCEEDED",
         steps=[
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=0,
                 source=trajectory_lib.Source.USER,
                 message="Prompt",
             ),
-            trajectory_lib.TunixAgentStep(
+            trajectory_types.TunixAgentStep(
                 step_id=1,
                 source=trajectory_lib.Source.AGENT,
                 message="Turn 0",
             ),
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=2,
                 source=trajectory_lib.Source.SYSTEM,
                 message="Obs 0",
                 reward=1.0,
                 done=False,
             ),
-            trajectory_lib.TunixAgentStep(
+            trajectory_types.TunixAgentStep(
                 step_id=3,
                 source=trajectory_lib.Source.AGENT,
                 message="Turn 1",
             ),
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=4,
                 source=trajectory_lib.Source.SYSTEM,
                 message="Obs 1",
@@ -1693,7 +1694,7 @@ class CreateTrajectoryMetadataTest(parameterized.TestCase):
 
   def test_create_trajectory_metadata_defaults(self):
     meta = converter.create_trajectory_metadata(traj_id="traj_100")
-    self.assertIsInstance(meta, trajectory_lib.TunixTrajectoryMetadata)
+    self.assertIsInstance(meta, trajectory_types.TunixTrajectoryMetadata)
     self.assertIsInstance(meta, trajectory_lib.TrajectoryMetadata)
     self.assertEqual(meta.trajectory_id, "traj_100")
     self.assertEqual(meta.agent.name, "agent")
@@ -1731,7 +1732,7 @@ class CreateTrajectoryMetadataTest(parameterized.TestCase):
         extra={"custom_tag": "run_1"},
         hyperparams={"temperature": 0.8, "top_k": 40},
     )
-    self.assertIsInstance(meta, trajectory_lib.TunixTrajectoryMetadata)
+    self.assertIsInstance(meta, trajectory_types.TunixTrajectoryMetadata)
     self.assertEqual(meta.trajectory_id, "traj_200")
     self.assertEqual(meta.agent.name, "custom_agent")
     self.assertEqual(meta.agent.version, "2.1")
@@ -1786,7 +1787,7 @@ class UpdateTrajectoryMetadataTest(parameterized.TestCase):
           reward_time={"eval_latency": 0.05},
       )
 
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_1",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="RUNNING",
@@ -1806,7 +1807,7 @@ class UpdateTrajectoryMetadataTest(parameterized.TestCase):
     self.assertEqual(updated_meta.extra, {"checkpoint": "step_100"})
 
   def test_update_trajectory_metadata_status_override(self):
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_2",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="RUNNING",
@@ -1822,7 +1823,7 @@ class UpdateTrajectoryMetadataTest(parameterized.TestCase):
   def test_update_trajectory_metadata_policy_version_appends_and_deduplicates(
       self,
   ):
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_3",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="RUNNING",
@@ -1842,7 +1843,7 @@ class UpdateTrajectoryMetadataTest(parameterized.TestCase):
     self.assertEqual(meta.target_policy_versions, [1, 2])
 
   def test_update_trajectory_metadata_target_policy_versions_override(self):
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_4",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         target_policy_versions=[1, 2],
@@ -1856,7 +1857,7 @@ class UpdateTrajectoryMetadataTest(parameterized.TestCase):
     class MockAgent:
       trajectory = agent_types.Trajectory(masked_out=True)
 
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_masked",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
     )
@@ -1868,7 +1869,7 @@ class UpdateTrajectoryMetadataTest(parameterized.TestCase):
     self.assertTrue(meta.masked_out)
 
   def test_update_trajectory_metadata_sets_final_metrics(self):
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_final_metrics",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
     )
@@ -2012,7 +2013,7 @@ class ComputeFinalMetricsTest(parameterized.TestCase):
     )
 
     atif_json = meta.to_atif_metadata().model_dump_json(exclude_none=True)
-    restored = trajectory_lib.TunixTrajectoryMetadata.from_atif_metadata(
+    restored = trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
         trajectory_lib.TrajectoryMetadata.model_validate_json(atif_json)
     )
 

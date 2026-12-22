@@ -48,6 +48,7 @@ from tunix.rl.rollout import session_runner
 from tunix.trajectory import base_store as store_lib
 from tunix.trajectory import converter as converter_lib
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 _T = TypeVar("_T")
 _FATAL_RENDER_ERRORS: tuple[tuple[type[Exception], str], ...] = (
@@ -244,7 +245,9 @@ class OpenAISessionDriver:
       rollout_config: common_configs.RolloutConfig,
       policy_version_fn: Callable[[], int] | None = None,
       trajectory_store: (
-          store_lib.TrajectoryWriter[trajectory_lib.TunixTrajectoryMetadata]
+          store_lib.TrajectoryWriter[
+              trajectory_types.TunixTrajectoryMetadata
+          ]
           | None
       ) = None,
       on_generation_ended: Callable[[], None] | None = None,
@@ -380,7 +383,9 @@ class OpenAISessionDriver:
     self._rerendered_replies_count = 0
     self._dropped_replies_count = 0
     self._template_thinking_preserved = False
-    self._store_metadata: trajectory_lib.TunixTrajectoryMetadata | None = None
+    self._store_metadata: (
+        trajectory_types.TunixTrajectoryMetadata | None
+    ) = None
     if self._trajectory_store is not None:
       self._init_store_metadata()
 
@@ -1639,7 +1644,7 @@ class OpenAISessionDriver:
             else None
         )
         store.add_step(
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=0,
                 source=trajectory_lib.Source.USER,
                 message=user_msg,

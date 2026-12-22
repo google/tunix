@@ -24,8 +24,8 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
 from tunix.trajectory import store
-from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 from tunix.trajectory.explorer.commands import find
 from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.commands import testing
@@ -39,7 +39,7 @@ _ALL_IDS = ["t1", "t2", "t3", "t4"]
 
 def _rollout(
     trajectory_id: str, **update: Any
-) -> trajectory_lib.TunixTrajectory:
+) -> trajectory_types.TunixTrajectory:
   """Returns the paired Tunix fixture with another ID and `update` applied."""
   return trajectory_testing.PAIRED_TUNIX_TRAJECTORY.model_copy(
       update={"trajectory_id": trajectory_id, **update}

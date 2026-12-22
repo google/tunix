@@ -25,6 +25,7 @@ from unittest import mock
 from absl.testing import absltest
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 from tunix.trajectory.explorer.commands import show
 from tunix.trajectory.explorer.commands import testing
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
@@ -493,7 +494,7 @@ class ShowTest(absltest.TestCase):
   def test_hidden_schema_columns_are_only_in_json(self) -> None:
     class HidingDiagnostics(
         schema_diagnostics.SchemaDiagnostics[
-            trajectory_lib.TunixTrajectoryMetadata
+            trajectory_types.TunixTrajectoryMetadata
         ]
     ):
       COLUMN_DTYPES = {"masked_out": "boolean", "prompt_id": "string"}
@@ -728,7 +729,7 @@ _PROMPT_GROUP_STATS = "valid reward mean 0.429, std 0.535, valid 7/8"
 
 def _prompt_group(
     prompt: int, rewards: Sequence[float]
-) -> list[trajectory_lib.TunixTrajectory]:
+) -> list[trajectory_types.TunixTrajectory]:
   """Returns valid rollouts of prompt `p_<prompt>`, one per reward.
 
   As in `trajectory_testing.make_prompt_group`, rollout i has the ID

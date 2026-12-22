@@ -72,6 +72,7 @@ from tunix.tests.rl import test_utils  # pylint: disable=g-import-not-at-top
 from tunix.trajectory import converter as converter_lib  # pylint: disable=g-import-not-at-top
 from tunix.trajectory import in_memory_store  # pylint: disable=g-import-not-at-top
 from tunix.trajectory import trajectory as trajectory_lib  # pylint: disable=g-import-not-at-top
+from tunix.trajectory import trajectory_types  # pylint: disable=g-import-not-at-top
 
 _ExitReason = session_runner.RunnerExitReason
 _TermReason = openai_wire.SessionTerminalReason
@@ -689,7 +690,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
         ]
       sampler = _ScriptedRLSampler(tok, replies, topk=2, moe_shape=(2, 2))
       store = in_memory_store.InMemoryTrajectoryStore[
-          trajectory_lib.TunixTrajectoryMetadata
+          trajectory_types.TunixTrajectoryMetadata
       ]()
 
       async def _agent(ep: _Endpoint, client: _Client) -> _Outcome:
@@ -1637,7 +1638,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
       tok, renderer = _make_renderer("qwen3", preserve_reasoning=True)
       cfg = _rl_cfg(preserve_reasoning_on_stripping_template=True)
       store = in_memory_store.InMemoryTrajectoryStore[
-          trajectory_lib.TunixTrajectoryMetadata
+          trajectory_types.TunixTrajectoryMetadata
       ]()
 
       # 1. Late on_fatal_error after end_generation() is ignored.
@@ -2010,7 +2011,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
     async def _run() -> None:
       tok, renderer = _make_renderer("qwen3")
       store = in_memory_store.InMemoryTrajectoryStore[
-          trajectory_lib.TunixTrajectoryMetadata
+          trajectory_types.TunixTrajectoryMetadata
       ]()
 
       # 1. Normal episode_timeout_s -> seals/unregisters AND releases idle
@@ -2172,7 +2173,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
     async def _run() -> None:
       tok, renderer = _make_renderer("qwen3")
       store = in_memory_store.InMemoryTrajectoryStore[
-          trajectory_lib.TunixTrajectoryMetadata
+          trajectory_types.TunixTrajectoryMetadata
       ]()
 
       async with _running_server(_rl_cfg(), renderer=renderer) as srv:
@@ -2291,7 +2292,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
         gen_ended += 1
 
       store = in_memory_store.InMemoryTrajectoryStore[
-          trajectory_lib.TunixTrajectoryMetadata
+          trajectory_types.TunixTrajectoryMetadata
       ]()
       req1 = datatypes.RolloutRequest(
           prompt="u0", prompt_id="p_regfail", stage_routed_experts=True

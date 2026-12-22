@@ -17,6 +17,7 @@ from tunix.rl.agentic.agents import agent_types
 from tunix.trajectory import converter
 from tunix.trajectory import trajectory
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 
 _SAMPLE_ATIF_PATH = os.path.join(
     os.path.dirname(trajectory.__file__), "testdata", "sample_atif_v1_7.json"
@@ -96,7 +97,7 @@ class StepTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(step.llm_call_count, 0)
 
   def test_step_policy_version_agent_step_success(self):
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory.Source.AGENT,
         message="Agent turn",
@@ -105,7 +106,7 @@ class StepTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(step.policy_version, 42)
     step_dict = step.model_dump()
     self.assertEqual(step_dict["policy_version"], 42)
-    restored_step = trajectory.TunixAgentStep(**step_dict)
+    restored_step = trajectory_types.TunixAgentStep(**step_dict)
     self.assertEqual(restored_step, step)
 
 
@@ -114,8 +115,8 @@ class StepArrayExclusionTest(trajectory_testing.TrajectoryTestCase):
 
   @parameterized.named_parameters(
       ("step", trajectory.Step),
-      ("tunix_agent_step", trajectory.TunixAgentStep),
-      ("tunix_env_step", trajectory.TunixEnvStep),
+      ("tunix_agent_step", trajectory_types.TunixAgentStep),
+      ("tunix_env_step", trajectory_types.TunixEnvStep),
   )
   def test_excludable_array_fields_are_model_fields(self, step_cls):
     self.assertContainsSubset(
@@ -128,7 +129,10 @@ class StepArrayExclusionTest(trajectory_testing.TrajectoryTestCase):
         frozenset(),
     )
     self.assertEqual(
-        trajectory.TunixTrajectoryMetadata.excludable_step_array_fields(),
+        (
+            trajectory_types.TunixTrajectoryMetadata
+            .excludable_step_array_fields()
+        ),
         frozenset({
             "assistant_tokens",
             "assistant_masks",
@@ -187,7 +191,7 @@ class StepArrayExclusionTest(trajectory_testing.TrajectoryTestCase):
         frozenset({"assistant_tokens", "logprobs"})
     )
 
-    self.assertIsInstance(filtered, trajectory.TunixAgentStep)
+    self.assertIsInstance(filtered, trajectory_types.TunixAgentStep)
     self.assertIsNone(filtered.assistant_tokens)
     self.assertIsNone(filtered.logprobs)
     # Non-excluded arrays and other fields are kept by reference (shallow).
@@ -210,7 +214,7 @@ class StepArrayExclusionTest(trajectory_testing.TrajectoryTestCase):
     self.assertIsNone(filtered.prefill_num_context)
     self.assertIsNotNone(step.prefill_start)
     # The filtered step still satisfies `validate_agent_source`.
-    rehydrated = trajectory.TunixAgentStep.from_atif_step(
+    rehydrated = trajectory_types.TunixAgentStep.from_atif_step(
         filtered.to_atif_step()
     )
     self.assertIsNone(rehydrated.prefill_routed_experts)
@@ -323,7 +327,7 @@ class MetadataDictSerializationTest(parameterized.TestCase):
 
   def test_model_dump_copies_packed_scalar_lists_without_rescanning(self):
     atif_meta = trajectory_testing.TUNIX_METADATA_1.to_atif_metadata()
-    packed = atif_meta.extra[trajectory.TUNIX_EXTENSIONS_KEY]
+    packed = atif_meta.extra[trajectory_types.TUNIX_EXTENSIONS_KEY]
     self.assertIs(type(packed), trajectory._JsonCompatibleDict)
     packed_lists = [
         value for value in packed.values() if isinstance(value, list)
@@ -344,7 +348,7 @@ class MetadataDictSerializationTest(parameterized.TestCase):
       dumped_extra = atif_meta.model_dump()["extra"]
 
     self.assertEqual(dumped_extra, atif_meta.extra)
-    dumped_packed = dumped_extra[trajectory.TUNIX_EXTENSIONS_KEY]
+    dumped_packed = dumped_extra[trajectory_types.TUNIX_EXTENSIONS_KEY]
     self.assertIs(type(dumped_packed), dict)
     # Packed scalar lists are copied in one C call, and scalar extensions skip
     # recursive dispatch altogether.
@@ -369,14 +373,16 @@ class MetadataDictSerializationTest(parameterized.TestCase):
         source=trajectory.Source.AGENT,
         message="msg",
         extra={
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "assistant_tokens": [np.array([1, 2])],
                 "prefill_routed_experts": {"shape": (1, 1, 2)},
             }
         },
     )
 
-    dumped = step.model_dump()["extra"][trajectory.TUNIX_EXTENSIONS_KEY]
+    dumped = step.model_dump()["extra"][
+        trajectory_types.TUNIX_EXTENSIONS_KEY
+    ]
 
     expected = {
         "assistant_tokens": [[1, 2]],
@@ -385,7 +391,7 @@ class MetadataDictSerializationTest(parameterized.TestCase):
     self.assertEqual(dumped, expected)
     self.assertEqual(
         json.loads(step.model_dump_json())["extra"][
-            trajectory.TUNIX_EXTENSIONS_KEY
+            trajectory_types.TUNIX_EXTENSIONS_KEY
         ],
         expected,
     )
@@ -415,7 +421,7 @@ class PackedExtensionsTest(parameterized.TestCase):
     else:
       projected = model.to_atif_metadata()
 
-    packed = projected.extra[trajectory.TUNIX_EXTENSIONS_KEY]
+    packed = projected.extra[trajectory_types.TUNIX_EXTENSIONS_KEY]
 
     self.assertIs(type(packed), trajectory._JsonCompatibleDict)
     for key, value in packed.items():
@@ -434,7 +440,7 @@ class PackedExtensionsTest(parameterized.TestCase):
     metadata.target_policy_versions.append(4)
 
     self.assertEqual(
-        atif_metadata.extra[trajectory.TUNIX_EXTENSIONS_KEY][
+        atif_metadata.extra[trajectory_types.TUNIX_EXTENSIONS_KEY][
             "target_policy_versions"
         ],
         [2, 3],
@@ -443,10 +449,16 @@ class PackedExtensionsTest(parameterized.TestCase):
   def test_to_atif_step_converts_existing_extensions(self) -> None:
     custom_extensions = {"custom": np.array([7])}
     step = trajectory_testing.TUNIX_AGENT_STEP_1.model_copy(
-        update={"extra": {trajectory.TUNIX_EXTENSIONS_KEY: custom_extensions}}
+        update={
+            "extra": {
+                trajectory_types.TUNIX_EXTENSIONS_KEY: custom_extensions
+            }
+        }
     )
 
-    packed = step.to_atif_step().extra[trajectory.TUNIX_EXTENSIONS_KEY]
+    packed = step.to_atif_step().extra[
+        trajectory_types.TUNIX_EXTENSIONS_KEY
+    ]
 
     self.assertIs(type(packed), trajectory._JsonCompatibleDict)
     self.assertEqual(packed["custom"], [7])
@@ -478,35 +490,35 @@ class ArrayFieldValidationTest(parameterized.TestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="assistant_tokens",
-          step_cls=trajectory.TunixAgentStep,
+          step_cls=trajectory_types.TunixAgentStep,
           source=trajectory.Source.AGENT,
           field_name="assistant_tokens",
           dtype=np.int32,
       ),
       dict(
           testcase_name="assistant_masks",
-          step_cls=trajectory.TunixAgentStep,
+          step_cls=trajectory_types.TunixAgentStep,
           source=trajectory.Source.AGENT,
           field_name="assistant_masks",
           dtype=np.int32,
       ),
       dict(
           testcase_name="logprobs",
-          step_cls=trajectory.TunixAgentStep,
+          step_cls=trajectory_types.TunixAgentStep,
           source=trajectory.Source.AGENT,
           field_name="logprobs",
           dtype=np.float32,
       ),
       dict(
           testcase_name="env_tokens",
-          step_cls=trajectory.TunixEnvStep,
+          step_cls=trajectory_types.TunixEnvStep,
           source=trajectory.Source.USER,
           field_name="env_tokens",
           dtype=np.int32,
       ),
       dict(
           testcase_name="env_masks",
-          step_cls=trajectory.TunixEnvStep,
+          step_cls=trajectory_types.TunixEnvStep,
           source=trajectory.Source.USER,
           field_name="env_masks",
           dtype=np.int32,
@@ -514,7 +526,10 @@ class ArrayFieldValidationTest(parameterized.TestCase):
   )
   def test_array_is_stored_without_iterating_its_elements(
       self,
-      step_cls: type[trajectory.TunixAgentStep | trajectory.TunixEnvStep],
+      step_cls: type[
+          trajectory_types.TunixAgentStep
+          | trajectory_types.TunixEnvStep
+      ],
       source: trajectory.Source,
       field_name: str,
       dtype: type[np.generic],
@@ -539,7 +554,7 @@ class ArrayFieldValidationTest(parameterized.TestCase):
       self, tokens: list[int] | tuple[int, ...]
   ) -> None:
     """Verifies lists and tuples of ints are validated into lists of ints."""
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="msg",
@@ -557,7 +572,7 @@ class ArrayFieldValidationTest(parameterized.TestCase):
   def test_invalid_tokens_raise_validation_error(self, tokens: Any) -> None:
     """Verifies tokens other than arrays and sequences of ints are rejected."""
     with self.assertRaises(pydantic.ValidationError):
-      trajectory.TunixAgentStep(
+      trajectory_types.TunixAgentStep(
           step_id=0,
           source=trajectory.Source.AGENT,
           message="msg",
@@ -636,7 +651,7 @@ class DeepCopyTest(trajectory_testing.TrajectoryTestCase):
       ),
       dict(
           testcase_name="mixed_extra",
-          model=trajectory.TunixAgentStep(
+          model=trajectory_types.TunixAgentStep(
               step_id=0,
               source=trajectory.Source.AGENT,
               message="msg",
@@ -663,7 +678,7 @@ class DeepCopyTest(trajectory_testing.TrajectoryTestCase):
 
   def test_deep_copy_shares_no_mutable_state(self) -> None:
     """Verifies changes to the copy leave the original unchanged."""
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="msg",
@@ -832,7 +847,7 @@ class DeepCopyTest(trajectory_testing.TrajectoryTestCase):
   ) -> None:
     """Verifies arrays and scalar-list fields skip the per-element paths."""
     arr = np.array([1, 2, 3], dtype=np.int32)
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="msg",
@@ -901,7 +916,7 @@ class DeepCopyTest(trajectory_testing.TrajectoryTestCase):
   def test_deep_copy_preserves_packed_extensions(self) -> None:
     """Verifies packed extensions keep their type and copy lists directly."""
     atif_meta = trajectory_testing.TUNIX_METADATA_1.to_atif_metadata()
-    packed = atif_meta.extra[trajectory.TUNIX_EXTENSIONS_KEY]
+    packed = atif_meta.extra[trajectory_types.TUNIX_EXTENSIONS_KEY]
     packed_lists = [
         value for value in packed.values() if isinstance(value, list)
     ]
@@ -914,7 +929,7 @@ class DeepCopyTest(trajectory_testing.TrajectoryTestCase):
     ) as mock_deep_copy_into_memo:
       copied = trajectory.deep_copy(atif_meta)
 
-    copied_packed = copied.extra[trajectory.TUNIX_EXTENSIONS_KEY]
+    copied_packed = copied.extra[trajectory_types.TUNIX_EXTENSIONS_KEY]
     self.assertIs(type(copied_packed), trajectory._JsonCompatibleDict)
     self.assertEqual(copied_packed, packed)
     self.assertIsNot(
@@ -929,7 +944,11 @@ class DeepCopyTest(trajectory_testing.TrajectoryTestCase):
       dict(
           testcase_name="caller_supplied_nested_list",
           step_kwargs={
-              "extra": {trajectory.TUNIX_EXTENSIONS_KEY: {"tags": [{"k": "v"}]}}
+              "extra": {
+                  trajectory_types.TUNIX_EXTENSIONS_KEY: {
+                      "tags": [{"k": "v"}]
+                  }
+              }
           },
           packed_key="tags",
           nested_key=0,
@@ -948,17 +967,17 @@ class DeepCopyTest(trajectory_testing.TrajectoryTestCase):
       nested_key: int | str,
   ) -> None:
     """Verifies packed extensions holding nested containers are deep-copied."""
-    atif_step = trajectory.TunixAgentStep(
+    atif_step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="msg",
         **step_kwargs,
     ).to_atif_step()
-    packed = atif_step.extra[trajectory.TUNIX_EXTENSIONS_KEY]
+    packed = atif_step.extra[trajectory_types.TUNIX_EXTENSIONS_KEY]
 
     copied = trajectory.deep_copy(atif_step)
 
-    copied_packed = copied.extra[trajectory.TUNIX_EXTENSIONS_KEY]
+    copied_packed = copied.extra[trajectory_types.TUNIX_EXTENSIONS_KEY]
     self.assertEqual(copied_packed[packed_key], packed[packed_key])
     self.assertIsNot(
         copied_packed[packed_key][nested_key], packed[packed_key][nested_key]
@@ -972,22 +991,22 @@ class DeepCopyTest(trajectory_testing.TrajectoryTestCase):
     )
     self.assertEqual(trajectory.Step.SCALAR_LIST_FIELDS, frozenset())
     self.assertEqual(
-        trajectory.TunixAgentStep.SCALAR_LIST_FIELDS,
+        trajectory_types.TunixAgentStep.SCALAR_LIST_FIELDS,
         frozenset({"assistant_tokens", "assistant_masks", "logprobs"}),
     )
     self.assertEqual(
-        trajectory.TunixEnvStep.SCALAR_LIST_FIELDS,
+        trajectory_types.TunixEnvStep.SCALAR_LIST_FIELDS,
         frozenset({"env_tokens", "env_masks"}),
     )
     self.assertEqual(
         trajectory.TrajectoryMetadata.SCALAR_LIST_FIELDS, frozenset()
     )
     self.assertEqual(
-        trajectory.TunixTrajectoryMetadata.SCALAR_LIST_FIELDS,
+        trajectory_types.TunixTrajectoryMetadata.SCALAR_LIST_FIELDS,
         frozenset({"target_policy_versions"}),
     )
     self.assertEqual(
-        trajectory.TunixTrajectory.SCALAR_LIST_FIELDS,
+        trajectory_types.TunixTrajectory.SCALAR_LIST_FIELDS,
         frozenset({"target_policy_versions"}),
     )
 
@@ -999,7 +1018,7 @@ class DeepCopyTest(trajectory_testing.TrajectoryTestCase):
       token_ids: trajectory.IntArray = None
       scores: trajectory.FloatArray = None
       labels: list[str | None] | None = None
-      routed_experts: trajectory.Int3DArray = None
+      routed_experts: trajectory_types.Int3DArray = None
       nested_lists: list[list[int]] | None = None
       records: list[dict[str, Any]] | None = None
 
@@ -1039,7 +1058,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertTrajectoryEqual(reloaded, traj)
 
   def test_dynamic_step_logging(self):
-    traj = trajectory.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         agent=trajectory.Agent(name="test-agent", version="1.0")
     )
     self.assertEmpty(traj.steps)
@@ -1061,7 +1080,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(traj.steps[1].policy_version, 5)
 
   def test_trajectory_metadata_target_policy_versions(self):
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_pv_test",
         agent=trajectory.Agent(name="test_agent", version="1.0"),
         target_policy_versions=[1, 2, 3],
@@ -1069,7 +1088,9 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(meta.target_policy_versions, [1, 2, 3])
     dumped = meta.model_dump()
     self.assertEqual(dumped["target_policy_versions"], [1, 2, 3])
-    restored = trajectory.TunixTrajectoryMetadata.model_validate(dumped)
+    restored = trajectory_types.TunixTrajectoryMetadata.model_validate(
+        dumped
+    )
     self.assertEqual(restored.target_policy_versions, [1, 2, 3])
 
   def test_observation_and_metrics_serialization(self):
@@ -1339,7 +1360,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertIsNone(traj.subagent_trajectories)
 
   def test_tunix_create_trajectory_with_subagent_trajectories(self):
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="tunix_parent",
         agent=trajectory.Agent(name="agent_test", version="1.0"),
         prompt_id="prompt_abc",
@@ -1349,12 +1370,12 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
         hyperparams={"temperature": 0.7},
     )
     steps = [
-        trajectory.TunixAgentStep(
+        trajectory_types.TunixAgentStep(
             step_id=0, source=trajectory.Source.AGENT, message="Act"
         )
     ]
     subagents = [
-        trajectory.TunixTrajectory(
+        trajectory_types.TunixTrajectory(
             trajectory_id="tunix_sub_1",
             agent=trajectory.Agent(name="sub_agent", version="1.0"),
         )
@@ -1362,7 +1383,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
 
     traj = meta.create_trajectory(steps=steps, subagent_trajectories=subagents)
 
-    self.assertIsInstance(traj, trajectory.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
     self.assertEqual(traj.trajectory_id, "tunix_parent")
     self.assertEqual(traj.prompt_id, "prompt_abc")
     self.assertEqual(traj.group_index, 3)
@@ -1375,7 +1396,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertIsNot(traj.subagent_trajectories, subagents)
 
   def test_tunix_create_trajectory_rehydrates_atif_subagent_trajectories(self):
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="tunix_parent",
         agent=trajectory.Agent(name="agent_test", version="1.0"),
     )
@@ -1396,30 +1417,32 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
 
     self.assertLen(traj.subagent_trajectories, 1)
     subagent = traj.subagent_trajectories[0]
-    self.assertIsInstance(subagent, trajectory.TunixTrajectory)
+    self.assertIsInstance(subagent, trajectory_types.TunixTrajectory)
     self.assertEqual(subagent.trajectory_id, "atif_sub")
     self.assertLen(subagent.steps, 2)
-    self.assertIsInstance(subagent.steps[0], trajectory.TunixEnvStep)
+    self.assertIsInstance(subagent.steps[0], trajectory_types.TunixEnvStep)
     self.assertEqual(subagent.steps[0].step_id, 0)
     self.assertEqual(subagent.steps[0].message, "Sub prompt")
-    self.assertIsInstance(subagent.steps[1], trajectory.TunixAgentStep)
+    self.assertIsInstance(
+        subagent.steps[1], trajectory_types.TunixAgentStep
+    )
     self.assertEqual(subagent.steps[1].step_id, 1)
     self.assertEqual(subagent.steps[1].message, "Sub reply")
 
   def test_tunix_create_trajectory_without_subagent_trajectories(self):
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="tunix_empty",
         agent=trajectory.Agent(name="agent_test", version="1.0"),
     )
 
     traj = meta.create_trajectory()
 
-    self.assertIsInstance(traj, trajectory.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
     self.assertEmpty(traj.steps)
     self.assertIsNone(traj.subagent_trajectories)
 
   def test_tunix_create_trajectory_promotes_plain_atif_steps(self):
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="tunix_promote",
         agent=trajectory.Agent(name="agent_test", version="1.0"),
     )
@@ -1440,25 +1463,25 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
 
     traj = meta.create_trajectory(steps=plain_steps)
 
-    self.assertIsInstance(traj, trajectory.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
     self.assertLen(traj.steps, 4)
-    self.assertIsInstance(traj.steps[0], trajectory.TunixEnvStep)
+    self.assertIsInstance(traj.steps[0], trajectory_types.TunixEnvStep)
     self.assertEqual(traj.steps[0].step_id, 0)
     self.assertEqual(traj.steps[0].message, "User prompt")
-    self.assertIsInstance(traj.steps[1], trajectory.TunixAgentStep)
+    self.assertIsInstance(traj.steps[1], trajectory_types.TunixAgentStep)
     self.assertEqual(traj.steps[1].step_id, 1)
     self.assertEqual(traj.steps[1].message, "Agent response")
-    self.assertIsInstance(traj.steps[2], trajectory.TunixAgentStep)
+    self.assertIsInstance(traj.steps[2], trajectory_types.TunixAgentStep)
     self.assertEqual(traj.steps[2].step_id, 2)
     self.assertEqual(traj.steps[2].message, "Dict agent step")
-    self.assertIsInstance(traj.steps[3], trajectory.TunixEnvStep)
+    self.assertIsInstance(traj.steps[3], trajectory_types.TunixEnvStep)
     self.assertEqual(traj.steps[3].step_id, 3)
     self.assertEqual(traj.steps[3].message, "Dict user step")
 
   def test_tunix_create_trajectory_rejects_non_step_inputs(self):
     # Only typed `Step` instances are accepted; raw dicts are not silently
     # reinterpreted as either ATIF or Tunix steps.
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="tunix_promote_err",
         agent=trajectory.Agent(name="agent_test", version="1.0"),
     )
@@ -1476,7 +1499,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
   def test_tunix_create_trajectory_propagates_step_rehydration_errors(self):
     # Rehydration failures surface as-is instead of falling back to treating
     # the input as an already-Tunix step.
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="tunix_promote_err",
         agent=trajectory.Agent(name="agent_test", version="1.0"),
     )
@@ -1484,14 +1507,16 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
         step_id=1,
         source=trajectory.Source.USER,
         message="m",
-        extra={trajectory.TUNIX_EXTENSIONS_KEY: {"reward": "not_a_float"}},
+        extra={
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {"reward": "not_a_float"}
+        },
     )
 
     with self.assertRaisesRegex(pydantic.ValidationError, "reward"):
       meta.create_trajectory(steps=[bad_ext_step])
 
   def test_tunix_create_trajectory_rejects_unknown_source(self):
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="tunix_unknown_source",
         agent=trajectory.Agent(name="agent_test", version="1.0"),
     )
@@ -1554,7 +1579,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
       trajectory.TrajectoryMetadata._SUBCLASS_FIELDS.pop(_NewField, None)
 
   def test_step_initialization_with_rl_fields(self):
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory.Source.AGENT,
         message="Running bash command",
@@ -1574,7 +1599,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(step.extra, {"custom_key": "custom_val"})
 
   def test_step_env_fields(self):
-    step = trajectory.TunixEnvStep(
+    step = trajectory_types.TunixEnvStep(
         step_id=2,
         source=trajectory.Source.SYSTEM,
         message="Observation result",
@@ -1589,7 +1614,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     np.testing.assert_array_equal(step.env_masks, np.array([1]))
 
   def test_step_json_serialization_and_deserialization(self):
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory.Source.AGENT,
         message="Thinking",
@@ -1607,7 +1632,9 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
         trajectory._FLOAT_1D_CODEC.serialize(np.array([-0.5, -0.3])),
     )
 
-    reloaded_step = trajectory.TunixAgentStep.model_validate_json(json_str)
+    reloaded_step = trajectory_types.TunixAgentStep.model_validate_json(
+        json_str
+    )
     np.testing.assert_array_equal(
         reloaded_step.assistant_tokens, np.array([10, 20])
     )
@@ -1616,19 +1643,19 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     )
 
   def test_step_equality(self):
-    step1 = trajectory.TunixAgentStep(
+    step1 = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory.Source.AGENT,
         message="msg",
         assistant_tokens=np.array([1, 2]),
     )
-    step2 = trajectory.TunixAgentStep(
+    step2 = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory.Source.AGENT,
         message="msg",
         assistant_tokens=np.array([1, 2]),
     )
-    step3 = trajectory.TunixAgentStep(
+    step3 = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory.Source.AGENT,
         message="msg",
@@ -1750,7 +1777,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertNotEqual(step1.model_dump(), step3.model_dump())
 
   def test_trajectory_metadata_first_class_fields(self):
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_1",
         agent=trajectory.Agent(name="agent_test", version="1.0"),
         prompt_id="prompt_abc",
@@ -1762,7 +1789,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
         reward_time={"eval": 0.2},
         extra={"unstructured_key": "val"},
     )
-    self.assertIsInstance(meta, trajectory.TunixTrajectoryMetadata)
+    self.assertIsInstance(meta, trajectory_types.TunixTrajectoryMetadata)
     self.assertIsInstance(meta, trajectory.TrajectoryMetadata)
     self.assertEqual(meta.trajectory_id, "traj_1")
     self.assertEqual(meta.prompt_id, "prompt_abc")
@@ -1775,7 +1802,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(meta.extra, {"unstructured_key": "val"})
 
   def test_trajectory_get_metadata_preserves_first_class_fields(self):
-    traj = trajectory.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="traj_1",
         agent=trajectory.Agent(name="agent_test", version="1.0"),
         prompt_id="prompt_abc",
@@ -1787,7 +1814,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
         reward_time={"eval": 0.2},
         extra={"custom": "field"},
         steps=[
-            trajectory.TunixAgentStep(
+            trajectory_types.TunixAgentStep(
                 step_id=0,
                 source=trajectory.Source.AGENT,
                 message="hello",
@@ -1795,7 +1822,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
         ],
     )
     meta = traj.get_metadata()
-    self.assertIsInstance(meta, trajectory.TunixTrajectoryMetadata)
+    self.assertIsInstance(meta, trajectory_types.TunixTrajectoryMetadata)
     self.assertIsInstance(meta, trajectory.TrajectoryMetadata)
     self.assertEqual(meta.trajectory_id, "traj_1")
     self.assertEqual(meta.prompt_id, "prompt_abc")
@@ -1810,7 +1837,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
   def test_trajectory_serialization_deserialization_with_first_class_metadata(
       self,
   ):
-    traj = trajectory.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="traj_roundtrip",
         agent=trajectory.Agent(name="agent_test", version="1.0"),
         prompt_id="p1",
@@ -1822,7 +1849,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
         reward_time={"reward": 0.01},
         extra={"meta": "data"},
         steps=[
-            trajectory.TunixAgentStep(
+            trajectory_types.TunixAgentStep(
                 step_id=0,
                 source=trajectory.Source.AGENT,
                 message="action message",
@@ -1830,7 +1857,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
         ],
     )
     data = traj.to_json_dict()
-    restored = trajectory.TunixTrajectory.from_json_dict(data)
+    restored = trajectory_types.TunixTrajectory.from_json_dict(data)
     self.assertEqual(restored.trajectory_id, traj.trajectory_id)
     self.assertEqual(restored.prompt_id, "p1")
     self.assertEqual(restored.group_index, 1)
@@ -1969,7 +1996,7 @@ class TrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertIsNotNone(step_6)
     self.assertEqual(step_6.step_id, 6)
 
-    traj = trajectory.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         **meta.model_dump(),
         steps=[step_0, step_1, step_2, step_3, step_4, step_5, step_6],
     )
@@ -2075,15 +2102,17 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
         atif_agent_step.extra,
         {
             "user_key": "val",
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "assistant_tokens": trajectory._INT_1D_CODEC.serialize(
                     [10, 20]
                 ),
                 "assistant_masks": trajectory._INT_1D_CODEC.serialize([1, 1]),
                 "logprobs": trajectory._FLOAT_1D_CODEC.serialize([-0.5, -0.2]),
                 "policy_version": 3,
-                "prefill_routed_experts": trajectory._serialize_int_3d_array(
-                    [[[1, 2]], [[3, 4]], [[5, 6]]]
+                "prefill_routed_experts": (
+                    trajectory_types._serialize_int_3d_array(
+                        [[[1, 2]], [[3, 4]], [[5, 6]]]
+                    )
                 ),
                 "prefill_start": 0,
                 "prefill_num_context": 1,
@@ -2104,7 +2133,7 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
         atif_env_step.extra,
         {
             "env_extra_key": "env_extra_val",
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "reward": 1.0,
                 "done": False,
                 "env_tokens": trajectory._INT_1D_CODEC.serialize([1, 2]),
@@ -2116,12 +2145,12 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="agent_step",
-          step_cls=trajectory.TunixAgentStep,
+          step_cls=trajectory_types.TunixAgentStep,
           tunix_step=trajectory_testing.TUNIX_AGENT_STEP_1,
       ),
       dict(
           testcase_name="env_step",
-          step_cls=trajectory.TunixEnvStep,
+          step_cls=trajectory_types.TunixEnvStep,
           tunix_step=trajectory_testing.TUNIX_ENV_STEP_0,
       ),
   )
@@ -2135,19 +2164,20 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
     atif_step = tunix_step.to_atif_step()
 
     self.assertContainsSubset(
-        tunix_only_field_names, atif_step.extra[trajectory.TUNIX_EXTENSIONS_KEY]
+        tunix_only_field_names,
+        atif_step.extra[trajectory_types.TUNIX_EXTENSIONS_KEY],
     )
 
   def test_to_atif_metadata_packs_every_tunix_only_field_into_extra(self):
     tunix_only_field_names = set(
-        trajectory.TunixTrajectoryMetadata.model_fields
+        trajectory_types.TunixTrajectoryMetadata.model_fields
     ) - set(trajectory.TrajectoryMetadata.model_fields)
 
     atif_metadata = trajectory_testing.TUNIX_METADATA_1.to_atif_metadata()
 
     self.assertContainsSubset(
         tunix_only_field_names,
-        atif_metadata.extra[trajectory.TUNIX_EXTENSIONS_KEY],
+        atif_metadata.extra[trajectory_types.TUNIX_EXTENSIONS_KEY],
     )
 
   def test_to_atif_metadata_on_tunix_metadata_packs_subclass_fields_into_extra(
@@ -2166,7 +2196,7 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
         atif_metadata.extra,
         {
             "user_meta": "val",
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "prompt_id": "p_1",
                 "group_index": 2,
                 "target_policy_versions": [2, 3],
@@ -2197,7 +2227,7 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(
         atif_step.extra,
         {
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "assistant_tokens": None,
                 "assistant_masks": None,
                 "logprobs": None,
@@ -2210,7 +2240,7 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
     )
 
   def test_to_atif_metadata_retains_none_valued_subclass_fields_in_extra(self):
-    sparse_tunix_meta = trajectory.TunixTrajectoryMetadata(
+    sparse_tunix_meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="t_sparse",
         agent=trajectory.Agent(name="agent", version="1.0"),
     )
@@ -2220,15 +2250,15 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
         atif_metadata.model_dump_json(exclude_none=True)
     )
 
-    expected_keys = set(trajectory.TunixTrajectoryMetadata.model_fields) - set(
-        trajectory.TrajectoryMetadata.model_fields
-    )
+    expected_keys = set(
+        trajectory_types.TunixTrajectoryMetadata.model_fields
+    ) - set(trajectory.TrajectoryMetadata.model_fields)
     self.assertEqual(set(atif_metadata.get_extensions().keys()), expected_keys)
     self.assertEqual(set(reloaded.get_extensions().keys()), expected_keys)
     self.assertIsNone(reloaded.get_extensions()["prompt_id"])
     self.assertIs(
         trajectory.TrajectoryMetadata.resolve_subclass(reloaded),
-        trajectory.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
     )
 
   @parameterized.named_parameters(
@@ -2264,7 +2294,7 @@ class AtifProjectionTest(trajectory_testing.TrajectoryTestCase):
         atif_metadata.extra,
         {
             "user_meta": "val",
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "prompt_id": "p_1",
                 "group_index": 2,
                 "target_policy_versions": [2, 3],
@@ -2318,13 +2348,13 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="agent_step",
-          step_cls=trajectory.TunixAgentStep,
+          step_cls=trajectory_types.TunixAgentStep,
           tunix_step=trajectory_testing.TUNIX_AGENT_STEP_1,
           expected_extra={"user_key": "val"},
       ),
       dict(
           testcase_name="env_step",
-          step_cls=trajectory.TunixEnvStep,
+          step_cls=trajectory_types.TunixEnvStep,
           tunix_step=trajectory_testing.TUNIX_ENV_STEP_0,
           expected_extra={"env_extra_key": "env_extra_val"},
       ),
@@ -2342,7 +2372,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="agent_step",
-          step_cls=trajectory.TunixAgentStep,
+          step_cls=trajectory_types.TunixAgentStep,
           tunix_step=trajectory_testing.TUNIX_AGENT_STEP_1,
           array_field_names=(
               "assistant_tokens",
@@ -2353,7 +2383,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
       ),
       dict(
           testcase_name="env_step",
-          step_cls=trajectory.TunixEnvStep,
+          step_cls=trajectory_types.TunixEnvStep,
           tunix_step=trajectory_testing.TUNIX_ENV_STEP_0,
           array_field_names=("env_tokens", "env_masks"),
       ),
@@ -2386,7 +2416,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
         }
     )
 
-    rehydrated_step = trajectory.TunixAgentStep.from_atif_step(
+    rehydrated_step = trajectory_types.TunixAgentStep.from_atif_step(
         sparse_agent_step.to_atif_step()
     )
 
@@ -2396,11 +2426,15 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     tunix_trajectory = trajectory_testing.TUNIX_TRAJECTORY_1
     atif_trajectory = trajectory_testing.to_atif_trajectory(tunix_trajectory)
 
-    rehydrated_trajectory = trajectory.TunixTrajectory.from_atif_trajectory(
-        atif_trajectory
+    rehydrated_trajectory = (
+        trajectory_types.TunixTrajectory.from_atif_trajectory(
+            atif_trajectory
+        )
     )
 
-    self.assertIs(type(rehydrated_trajectory), trajectory.TunixTrajectory)
+    self.assertIs(
+        type(rehydrated_trajectory), trajectory_types.TunixTrajectory
+    )
     # Stores omit subagent trajectories, so the projection carries none and
     # the round trip restores every other field.
     self.assertTrajectoryEqual(
@@ -2414,8 +2448,10 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     )
     self.assertEqual([step.step_id for step in atif_trajectory.steps], [1, 2])
 
-    rehydrated_trajectory = trajectory.TunixTrajectory.from_atif_trajectory(
-        atif_trajectory
+    rehydrated_trajectory = (
+        trajectory_types.TunixTrajectory.from_atif_trajectory(
+            atif_trajectory
+        )
     )
 
     self.assertEqual(
@@ -2427,13 +2463,15 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
         trajectory_testing.TUNIX_TRAJECTORY_1
     )
 
-    rehydrated_trajectory = trajectory.TunixTrajectory.from_atif_trajectory(
-        atif_trajectory
+    rehydrated_trajectory = (
+        trajectory_types.TunixTrajectory.from_atif_trajectory(
+            atif_trajectory
+        )
     )
 
     env_step, agent_step = rehydrated_trajectory.steps
-    self.assertIs(type(env_step), trajectory.TunixEnvStep)
-    self.assertIs(type(agent_step), trajectory.TunixAgentStep)
+    self.assertIs(type(env_step), trajectory_types.TunixEnvStep)
+    self.assertIs(type(agent_step), trajectory_types.TunixAgentStep)
 
   def test_from_atif_trajectory_rehydrates_nested_subagent_trajectories(self):
     atif_subagent_trajectory = trajectory_testing.to_atif_trajectory(
@@ -2443,12 +2481,16 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
         trajectory_testing.TUNIX_TRAJECTORY_1
     ).model_copy(update={"subagent_trajectories": [atif_subagent_trajectory]})
 
-    rehydrated_trajectory = trajectory.TunixTrajectory.from_atif_trajectory(
-        atif_trajectory
+    rehydrated_trajectory = (
+        trajectory_types.TunixTrajectory.from_atif_trajectory(
+            atif_trajectory
+        )
     )
 
     (rehydrated_subagent,) = rehydrated_trajectory.subagent_trajectories
-    self.assertIs(type(rehydrated_subagent), trajectory.TunixTrajectory)
+    self.assertIs(
+        type(rehydrated_subagent), trajectory_types.TunixTrajectory
+    )
     self.assertEqual(rehydrated_subagent.trajectory_id, "sub_traj_1")
     self.assertEqual(
         [step.step_id for step in rehydrated_subagent.steps], [0, 1]
@@ -2458,11 +2500,15 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     tunix_metadata = trajectory_testing.TUNIX_METADATA_1
     atif_metadata = tunix_metadata.to_atif_metadata()
 
-    rehydrated_metadata = trajectory.TunixTrajectoryMetadata.from_atif_metadata(
-        atif_metadata
+    rehydrated_metadata = (
+        trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
+            atif_metadata
+        )
     )
 
-    self.assertIs(type(rehydrated_metadata), trajectory.TunixTrajectoryMetadata)
+    self.assertIs(
+        type(rehydrated_metadata), trajectory_types.TunixTrajectoryMetadata
+    )
     self.assertEqual(rehydrated_metadata, tunix_metadata)
     self.assertEqual(rehydrated_metadata.extra, {"user_meta": "val"})
 
@@ -2472,11 +2518,15 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     tunix_trajectory = trajectory_testing.TUNIX_TRAJECTORY_1
     atif_trajectory = trajectory_testing.to_atif_trajectory(tunix_trajectory)
 
-    rehydrated_metadata = trajectory.TunixTrajectoryMetadata.from_atif_metadata(
-        atif_trajectory
+    rehydrated_metadata = (
+        trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
+            atif_trajectory
+        )
     )
 
-    self.assertIs(type(rehydrated_metadata), trajectory.TunixTrajectoryMetadata)
+    self.assertIs(
+        type(rehydrated_metadata), trajectory_types.TunixTrajectoryMetadata
+    )
     self.assertEqual(rehydrated_metadata, tunix_trajectory.get_metadata())
 
   def test_from_atif_step_without_tunix_extensions_rehydrates_with_defaults(
@@ -2484,9 +2534,11 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
   ):
     base_atif_step = trajectory_testing.STEP_1_1
 
-    rehydrated_step = trajectory.TunixAgentStep.from_atif_step(base_atif_step)
+    rehydrated_step = trajectory_types.TunixAgentStep.from_atif_step(
+        base_atif_step
+    )
 
-    self.assertIsInstance(rehydrated_step, trajectory.TunixAgentStep)
+    self.assertIsInstance(rehydrated_step, trajectory_types.TunixAgentStep)
     self.assertEqual(rehydrated_step.step_id, base_atif_step.step_id - 1)
     self.assertIsNone(rehydrated_step.assistant_tokens)
     self.assertIsNone(rehydrated_step.extra)
@@ -2496,12 +2548,14 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
   ):
     base_atif_metadata = trajectory_testing.METADATA_1
 
-    rehydrated_metadata = trajectory.TunixTrajectoryMetadata.from_atif_metadata(
-        base_atif_metadata
+    rehydrated_metadata = (
+        trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
+            base_atif_metadata
+        )
     )
 
     self.assertIsInstance(
-        rehydrated_metadata, trajectory.TunixTrajectoryMetadata
+        rehydrated_metadata, trajectory_types.TunixTrajectoryMetadata
     )
     self.assertEqual(
         rehydrated_metadata.trajectory_id, base_atif_metadata.trajectory_id
@@ -2526,14 +2580,33 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     finally:
       trajectory.TrajectoryMetadata._SUBCLASS_FIELDS.pop(CustomMetadata, None)
 
+  def test_from_atif_step_default_offset_preserves_step_id(self):
+    base_step = trajectory_testing.STEP_1_1
+
+    class CustomStep(trajectory.Step):
+      EXTENSIONS_KEY = "_test_step_extensions"
+      tag: str = "default_tag"
+
+    tagged_step = base_step.model_copy(
+        update={"extra": {"_test_step_extensions": {"tag": "custom"}}}
+    )
+
+    rehydrated_base = trajectory.Step.from_atif_step(base_step)
+    rehydrated_custom = CustomStep.from_atif_step(tagged_step)
+
+    self.assertIs(rehydrated_base, base_step)
+    self.assertIsInstance(rehydrated_custom, CustomStep)
+    self.assertEqual(rehydrated_custom.step_id, base_step.step_id)
+    self.assertEqual(rehydrated_custom.tag, "custom")
+
   def test_pydantic_init_subclass_registers_metadata_subclasses_only(self):
     self.assertIn(
-        trajectory.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
         trajectory.TrajectoryMetadata._SUBCLASS_FIELDS,
     )
     self.assertEqual(
         trajectory.TrajectoryMetadata._SUBCLASS_FIELDS[
-            trajectory.TunixTrajectoryMetadata
+            trajectory_types.TunixTrajectoryMetadata
         ],
         frozenset({
             "prompt_id",
@@ -2555,7 +2628,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
         trajectory.TrajectoryMetadata._SUBCLASS_FIELDS,
     )
     self.assertNotIn(
-        trajectory.TunixTrajectory,
+        trajectory_types.TunixTrajectory,
         trajectory.TrajectoryMetadata._SUBCLASS_FIELDS,
     )
 
@@ -2583,7 +2656,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     tunix_atif_meta = trajectory_testing.TUNIX_METADATA_1.to_atif_metadata()
     self.assertIs(
         trajectory.TrajectoryMetadata.resolve_subclass(tunix_atif_meta),
-        trajectory.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
     )
 
     class SubclassA(trajectory.TrajectoryMetadata):
@@ -2698,13 +2771,13 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
         trajectory.TrajectoryMetadata.resolve_subclass(
             trajectory_testing.TUNIX_METADATA_1
         ),
-        trajectory.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
     )
     self.assertIs(
         trajectory.TrajectoryMetadata.resolve_subclass(
             trajectory_testing.TUNIX_TRAJECTORY_1
         ),
-        trajectory.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
     )
     self.assertIs(
         trajectory.TrajectoryMetadata.resolve_subclass(
@@ -2715,7 +2788,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     unknown_ext_meta = trajectory_testing.METADATA_1.model_copy(
         update={
             "extra": {
-                trajectory.TUNIX_EXTENSIONS_KEY: {
+                trajectory_types.TUNIX_EXTENSIONS_KEY: {
                     "unregistered_ext_key": "value"
                 }
             }
@@ -2960,20 +3033,20 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     )
     self.assertIsNone(getattr(trajectory.Trajectory, "EXTENSIONS_KEY", None))
     self.assertEqual(
-        trajectory.TunixAgentStep.EXTENSIONS_KEY,
-        trajectory.TUNIX_EXTENSIONS_KEY,
+        trajectory_types.TunixAgentStep.EXTENSIONS_KEY,
+        trajectory_types.TUNIX_EXTENSIONS_KEY,
     )
     self.assertEqual(
-        trajectory.TunixEnvStep.EXTENSIONS_KEY,
-        trajectory.TUNIX_EXTENSIONS_KEY,
+        trajectory_types.TunixEnvStep.EXTENSIONS_KEY,
+        trajectory_types.TUNIX_EXTENSIONS_KEY,
     )
     self.assertEqual(
-        trajectory.TunixTrajectoryMetadata.EXTENSIONS_KEY,
-        trajectory.TUNIX_EXTENSIONS_KEY,
+        trajectory_types.TunixTrajectoryMetadata.EXTENSIONS_KEY,
+        trajectory_types.TUNIX_EXTENSIONS_KEY,
     )
     self.assertEqual(
-        trajectory.TunixTrajectory.EXTENSIONS_KEY,
-        trajectory.TUNIX_EXTENSIONS_KEY,
+        trajectory_types.TunixTrajectory.EXTENSIONS_KEY,
+        trajectory_types.TUNIX_EXTENSIONS_KEY,
     )
 
     with self.assertRaisesRegex(
@@ -3167,27 +3240,31 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
       dict(
           testcase_name="tunix_agent_step",
           tunix_model=trajectory_testing.TUNIX_AGENT_STEP_1,
-          rehydrate=trajectory.TunixAgentStep.from_atif_step,
+          rehydrate=trajectory_types.TunixAgentStep.from_atif_step,
       ),
       dict(
           testcase_name="tunix_env_step",
           tunix_model=trajectory_testing.TUNIX_ENV_STEP_0,
-          rehydrate=trajectory.TunixEnvStep.from_atif_step,
+          rehydrate=trajectory_types.TunixEnvStep.from_atif_step,
       ),
       dict(
           testcase_name="tunix_metadata",
           tunix_model=trajectory_testing.TUNIX_METADATA_1,
-          rehydrate=trajectory.TunixTrajectoryMetadata.from_atif_metadata,
+          rehydrate=(
+              trajectory_types.TunixTrajectoryMetadata.from_atif_metadata
+          ),
       ),
       dict(
           testcase_name="tunix_trajectory",
           tunix_model=trajectory_testing.TUNIX_TRAJECTORY_1,
-          rehydrate=trajectory.TunixTrajectoryMetadata.from_atif_metadata,
+          rehydrate=(
+              trajectory_types.TunixTrajectoryMetadata.from_atif_metadata
+          ),
       ),
       dict(
           testcase_name="tunix_trajectory_from_trajectory",
           tunix_model=trajectory_testing.TUNIX_TRAJECTORY_1,
-          rehydrate=trajectory.TunixTrajectory.from_atif_trajectory,
+          rehydrate=trajectory_types.TunixTrajectory.from_atif_trajectory,
       ),
   )
   def test_from_atif_on_already_tunix_model_is_noop(
@@ -3199,7 +3276,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     tunix_step = trajectory_testing.TUNIX_AGENT_STEP_1
     atif_step = tunix_step.to_atif_step(step_id_offset=0)
 
-    rehydrated_step = trajectory.TunixAgentStep.from_atif_step(
+    rehydrated_step = trajectory_types.TunixAgentStep.from_atif_step(
         atif_step, step_id_offset=0
     )
 
@@ -3213,9 +3290,11 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     )
 
     with self.assertRaisesRegex(
-        ValueError, "Expected a 1-indexed ATIF step_id, got 0"
+        ValueError,
+        r"Expected a 1-indexed ATIF step_id, got 0\. It may already use"
+        r" TunixAgentStep's numbering\.",
     ):
-      trajectory.TunixAgentStep.from_atif_step(zero_indexed_atif_step)
+      trajectory_types.TunixAgentStep.from_atif_step(zero_indexed_atif_step)
 
   def test_from_atif_step_with_foreign_tunix_extensions_key_keeps_it_nested(
       self,
@@ -3227,18 +3306,24 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
         update={
             "extra": {
                 "user_key": "user_val",
-                trajectory.TUNIX_EXTENSIONS_KEY: {"caller_key": "caller_val"},
+                trajectory_types.TUNIX_EXTENSIONS_KEY: {
+                    "caller_key": "caller_val"
+                },
             }
         }
     )
 
-    rehydrated_step = trajectory.TunixAgentStep.from_atif_step(atif_step)
+    rehydrated_step = trajectory_types.TunixAgentStep.from_atif_step(
+        atif_step
+    )
 
     self.assertEqual(
         rehydrated_step.extra,
         {
             "user_key": "user_val",
-            trajectory.TUNIX_EXTENSIONS_KEY: {"caller_key": "caller_val"},
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
+                "caller_key": "caller_val"
+            },
         },
     )
 
@@ -3248,7 +3333,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     atif_step = trajectory_testing.TUNIX_AGENT_STEP_1.to_atif_step()
     extra_before = copy.deepcopy(atif_step.extra)
 
-    trajectory.TunixAgentStep.from_atif_step(atif_step)
+    trajectory_types.TunixAgentStep.from_atif_step(atif_step)
 
     self.assertEqual(atif_step.extra, extra_before)
 
@@ -3259,18 +3344,24 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
     # step already carries.
     atif_step = trajectory_testing.STEP_1_1.model_copy(
         update={
-            "extra": {trajectory.TUNIX_EXTENSIONS_KEY: {"message": "spoofed"}}
+            "extra": {
+                trajectory_types.TUNIX_EXTENSIONS_KEY: {
+                    "message": "spoofed"
+                }
+            }
         }
     )
 
-    rehydrated_step = trajectory.TunixAgentStep.from_atif_step(atif_step)
+    rehydrated_step = trajectory_types.TunixAgentStep.from_atif_step(
+        atif_step
+    )
 
     self.assertEqual(
         rehydrated_step.message, trajectory_testing.STEP_1_1.message
     )
     self.assertEqual(
         rehydrated_step.extra,
-        {trajectory.TUNIX_EXTENSIONS_KEY: {"message": "spoofed"}},
+        {trajectory_types.TUNIX_EXTENSIONS_KEY: {"message": "spoofed"}},
     )
 
   def test_atif_step_round_trip_with_foreign_tunix_extensions_key_is_lossless(
@@ -3283,12 +3374,14 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
         update={
             "extra": {
                 "user_key": "user_val",
-                trajectory.TUNIX_EXTENSIONS_KEY: {"caller_key": "caller_val"},
+                trajectory_types.TUNIX_EXTENSIONS_KEY: {
+                    "caller_key": "caller_val"
+                },
             }
         }
     )
 
-    round_tripped_step = trajectory.TunixAgentStep.from_atif_step(
+    round_tripped_step = trajectory_types.TunixAgentStep.from_atif_step(
         tunix_step.to_atif_step()
     )
 
@@ -3301,7 +3394,9 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
         update={
             "extra": {
                 "user_meta": "val",
-                trajectory.TUNIX_EXTENSIONS_KEY: {"caller_key": "caller_val"},
+                trajectory_types.TUNIX_EXTENSIONS_KEY: {
+                    "caller_key": "caller_val"
+                },
             }
         }
     )
@@ -3309,10 +3404,12 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
 
     self.assertIs(
         trajectory.TrajectoryMetadata.resolve_subclass(atif_metadata),
-        trajectory.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
     )
     round_tripped_metadata = (
-        trajectory.TunixTrajectoryMetadata.from_atif_metadata(atif_metadata)
+        trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
+            atif_metadata
+        )
     )
 
     self.assertEqual(
@@ -3322,7 +3419,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
   @parameterized.named_parameters(
       dict(
           testcase_name="agent_class_rejects_user_source",
-          step_cls=trajectory.TunixAgentStep,
+          step_cls=trajectory_types.TunixAgentStep,
           source=trajectory.Source.USER,
           expected_error=(
               "TunixAgentStep is only applicable when source is 'agent'"
@@ -3330,7 +3427,7 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
       ),
       dict(
           testcase_name="env_class_rejects_agent_source",
-          step_cls=trajectory.TunixEnvStep,
+          step_cls=trajectory_types.TunixEnvStep,
           source=trajectory.Source.AGENT,
           expected_error=(
               "TunixEnvStep is only applicable when source is 'system' or"
@@ -3352,8 +3449,8 @@ class AtifRehydrationTest(trajectory_testing.TrajectoryTestCase):
 class TunixAgentStepTokenLogprobLengthTest(parameterized.TestCase):
   """Covers the `assistant_tokens` / `logprobs` length validator."""
 
-  def _make_step(self, **kwargs: Any) -> trajectory.TunixAgentStep:
-    return trajectory.TunixAgentStep(
+  def _make_step(self, **kwargs: Any) -> trajectory_types.TunixAgentStep:
+    return trajectory_types.TunixAgentStep(
         step_id=1, source=trajectory.Source.AGENT, message="hi", **kwargs
     )
 
@@ -3415,7 +3512,7 @@ class Int3DArraySerializationTest(parameterized.TestCase):
 
   def test_int_3d_array_serializes_to_base64_blob_and_round_trips(self):
     arr = np.arange(24, dtype=np.int16).reshape(3, 4, 2)
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="routed",
@@ -3430,14 +3527,14 @@ class Int3DArraySerializationTest(parameterized.TestCase):
     self.assertEqual(blob["dtype"], "int16")
     self.assertIsInstance(blob["data"], str)
 
-    restored = trajectory.TunixAgentStep.model_validate(dumped)
+    restored = trajectory_types.TunixAgentStep.model_validate(dumped)
     self.assertIsInstance(restored.prefill_routed_experts, np.ndarray)
     self.assertEqual(restored.prefill_routed_experts.dtype, np.int16)
     np.testing.assert_array_equal(restored.prefill_routed_experts, arr)
 
   def test_int_3d_array_empty_shape_round_trips(self):
     arr = np.zeros((0, 4, 2), dtype=np.int16)
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="empty_routed",
@@ -3450,7 +3547,7 @@ class Int3DArraySerializationTest(parameterized.TestCase):
         dumped["prefill_routed_experts"],
         {"shape": [0, 4, 2], "dtype": "int16", "data": ""},
     )
-    restored = trajectory.TunixAgentStep.model_validate(dumped)
+    restored = trajectory_types.TunixAgentStep.model_validate(dumped)
     np.testing.assert_array_equal(restored.prefill_routed_experts, arr)
 
   @parameterized.named_parameters(
@@ -3469,7 +3566,7 @@ class Int3DArraySerializationTest(parameterized.TestCase):
   )
   def test_uint8_routed_experts_serializes_and_round_trips(self, shape):
     arr = np.arange(int(np.prod(shape)), dtype=np.uint8).reshape(shape)
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="routed_u8",
@@ -3484,7 +3581,7 @@ class Int3DArraySerializationTest(parameterized.TestCase):
     self.assertEqual(blob["dtype"], "uint8")
     self.assertIsInstance(blob["data"], str)
 
-    restored = trajectory.TunixAgentStep.model_validate(dumped)
+    restored = trajectory_types.TunixAgentStep.model_validate(dumped)
     self.assertIsInstance(restored.prefill_routed_experts, np.ndarray)
     self.assertEqual(restored.prefill_routed_experts.dtype, np.uint8)
     np.testing.assert_array_equal(restored.prefill_routed_experts, arr)
@@ -3548,7 +3645,7 @@ class Int3DArraySerializationTest(parameterized.TestCase):
   )
   def test_int_3d_array_rejects_invalid_inputs(self, bad_value, expected_error):
     with self.assertRaisesRegex(ValueError, expected_error):
-      trajectory.TunixAgentStep(
+      trajectory_types.TunixAgentStep(
           step_id=0,
           source=trajectory.Source.AGENT,
           message="invalid",
@@ -3593,7 +3690,7 @@ class Int3DArraySerializationTest(parameterized.TestCase):
       self, kwargs, expected_error
   ):
     with self.assertRaisesRegex(ValueError, expected_error):
-      trajectory.TunixAgentStep(
+      trajectory_types.TunixAgentStep(
           step_id=0,
           source=trajectory.Source.AGENT,
           message="bad_prefill",
@@ -3601,7 +3698,7 @@ class Int3DArraySerializationTest(parameterized.TestCase):
       )
 
   def test_add_step_rejects_prefill_fields_for_non_agent_source(self):
-    traj = trajectory.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         session_id="s1",
         agent=trajectory.Agent(name="a", version="1"),
     )
@@ -3634,7 +3731,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
       self, dtype: Any
   ) -> None:
     arr = np.array([10, 20, 30], dtype=dtype)
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="tokens",
@@ -3642,7 +3739,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
     )
 
     dumped = step.model_dump(mode="json")
-    restored = trajectory.TunixAgentStep.model_validate(dumped)
+    restored = trajectory_types.TunixAgentStep.model_validate(dumped)
 
     blob = dumped["assistant_tokens"]
     self.assertEqual(blob["shape"], [3])
@@ -3662,7 +3759,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
       self, dtype: Any
   ) -> None:
     arr = np.array([-0.5, -0.25, 0.0], dtype=dtype)
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="logprobs",
@@ -3670,7 +3767,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
     )
 
     dumped = step.model_dump(mode="json")
-    restored = trajectory.TunixAgentStep.model_validate(dumped)
+    restored = trajectory_types.TunixAgentStep.model_validate(dumped)
 
     blob = dumped["logprobs"]
     self.assertEqual(blob["shape"], [3])
@@ -3711,7 +3808,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
       self, field_name: str, arr: np.ndarray
   ) -> None:
     self.assertFalse(arr.flags.c_contiguous)
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="non_contiguous",
@@ -3719,7 +3816,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
     )
 
     dumped = step.model_dump(mode="json")
-    restored = trajectory.TunixAgentStep.model_validate(dumped)
+    restored = trajectory_types.TunixAgentStep.model_validate(dumped)
 
     restored_arr = getattr(restored, field_name)
     self.assertIsInstance(restored_arr, np.ndarray)
@@ -3731,7 +3828,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
   def test_model_dump_empty_1d_arrays_preserves_shape_and_dtype(self) -> None:
     empty_int = np.array([], dtype=np.int32)
     empty_float = np.array([], dtype=np.float32)
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="empty",
@@ -3740,7 +3837,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
     )
 
     dumped = step.model_dump(mode="json")
-    restored = trajectory.TunixAgentStep.model_validate(dumped)
+    restored = trajectory_types.TunixAgentStep.model_validate(dumped)
 
     self.assertEqual(
         dumped["assistant_tokens"],
@@ -3756,14 +3853,14 @@ class Base641DArraySerializationTest(parameterized.TestCase):
   def test_init_empty_untyped_ndarray_succeeds_for_int_and_float_arrays(
       self,
   ) -> None:
-    env_step = trajectory.TunixEnvStep(
+    env_step = trajectory_types.TunixEnvStep(
         step_id=0,
         source=trajectory.Source.USER,
         message="empty_env",
         env_tokens=np.array([]),
         env_masks=np.array([]),
     )
-    agent_step = trajectory.TunixAgentStep(
+    agent_step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory.Source.AGENT,
         message="empty_agent",
@@ -3776,23 +3873,23 @@ class Base641DArraySerializationTest(parameterized.TestCase):
 
     env_dumped = env_step.to_atif_step().model_dump(mode="json")
     agent_dumped = agent_step.to_atif_step().model_dump(mode="json")
-    restored_env = trajectory.TunixEnvStep.from_atif_step(
+    restored_env = trajectory_types.TunixEnvStep.from_atif_step(
         trajectory.Step.model_validate(env_dumped)
     )
-    restored_agent = trajectory.TunixAgentStep.from_atif_step(
+    restored_agent = trajectory_types.TunixAgentStep.from_atif_step(
         trajectory.Step.model_validate(agent_dumped)
     )
 
     self.assertEqual(
-        env_dumped["extra"][trajectory.TunixEnvStep.EXTENSIONS_KEY][
+        env_dumped["extra"][trajectory_types.TunixEnvStep.EXTENSIONS_KEY][
             "env_tokens"
         ],
         {"shape": [0], "dtype": "int64", "data": ""},
     )
     self.assertEqual(
-        agent_dumped["extra"][trajectory.TunixAgentStep.EXTENSIONS_KEY][
-            "logprobs"
-        ],
+        agent_dumped["extra"][
+            trajectory_types.TunixAgentStep.EXTENSIONS_KEY
+        ]["logprobs"],
         {"shape": [0], "dtype": "float64", "data": ""},
     )
     self.assertIsInstance(restored_env.env_tokens, np.ndarray)
@@ -3805,7 +3902,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
   def test_model_dump_1d_arrays_matches_golden_little_endian_base64_literals(
       self,
   ) -> None:
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="golden",
@@ -3814,7 +3911,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
     )
 
     dumped = step.model_dump(mode="json")
-    restored = trajectory.TunixAgentStep.model_validate(dumped)
+    restored = trajectory_types.TunixAgentStep.model_validate(dumped)
 
     self.assertEqual(
         dumped["assistant_tokens"],
@@ -3839,7 +3936,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
         source=trajectory.Source.AGENT,
         message="legacy",
         extra={
-            trajectory.TunixAgentStep.EXTENSIONS_KEY: {
+            trajectory_types.TunixAgentStep.EXTENSIONS_KEY: {
                 "assistant_tokens": [10, 20, 30],
                 "assistant_masks": [1, 1, 0],
                 "logprobs": [-0.5, -0.25, 0.0],
@@ -3847,7 +3944,9 @@ class Base641DArraySerializationTest(parameterized.TestCase):
         },
     )
 
-    restored = trajectory.TunixAgentStep.from_atif_step(legacy_atif_step)
+    restored = trajectory_types.TunixAgentStep.from_atif_step(
+        legacy_atif_step
+    )
 
     self.assertEqual(restored.step_id, 0)
     self.assertIsInstance(restored.assistant_tokens, list)
@@ -3861,7 +3960,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
     caller_tokens = [10, 20, 30]
     caller_logprobs = [-0.5, -0.25, 0.0]
 
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="lists",
@@ -3875,7 +3974,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
     self.assertEqual(step.logprobs, [-0.5, -0.25, 0.0])
 
   def test_init_mixed_numeric_list_delegates_to_pydantic_coercion(self) -> None:
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="coerced",
@@ -3976,7 +4075,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
       self, field_name: str, bad_value: Any, expected_error: str
   ) -> None:
     with self.assertRaisesRegex(ValueError, expected_error):
-      trajectory.TunixAgentStep(
+      trajectory_types.TunixAgentStep(
           step_id=0,
           source=trajectory.Source.AGENT,
           message="invalid",
@@ -4078,7 +4177,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
   def test_model_dump_json_post_assignment_invalid_input_raises_value_error(
       self, field_name: str, bad_value: Any, expected_error: str
   ) -> None:
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="mutated",
@@ -4091,7 +4190,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
   def test_model_dump_json_post_assignment_int_list_for_float_array(
       self,
   ) -> None:
-    step = trajectory.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="mutated_float",
@@ -4099,7 +4198,7 @@ class Base641DArraySerializationTest(parameterized.TestCase):
     step.logprobs = [-1, 0]  # type: ignore[assignment]
 
     dumped = json.loads(step.model_dump_json())
-    restored = trajectory.TunixAgentStep.model_validate(dumped)
+    restored = trajectory_types.TunixAgentStep.model_validate(dumped)
 
     self.assertEqual(dumped["logprobs"]["dtype"], "float64")
     self.assertEqual(restored.logprobs.dtype, np.float64)
@@ -4176,7 +4275,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_complete_steps_strict_false_preserves_completion(
       self,
   ) -> None:
-    tunix_meta = trajectory.TunixTrajectoryMetadata(
+    tunix_meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="tunix_complete",
         agent=trajectory.Agent(name="test", version="1.0"),
         status="SUCCEEDED",
@@ -4188,7 +4287,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
 
     traj = tunix_meta.create_trajectory(steps=[step1, step2], strict=False)
 
-    self.assertIs(type(traj), trajectory.TunixTrajectory)
+    self.assertIs(type(traj), trajectory_types.TunixTrajectory)
     self.assertEqual([s.step_id for s in traj.steps], [0, 1])
     self.assertEqual(traj.status, "SUCCEEDED")
     self.assertEqual(traj.total_reward, 10.0)
@@ -4217,7 +4316,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_strict_false_retains_prefix_before_gap_and_resets_completion(
       self,
   ) -> None:
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="tunix_gap",
         agent=trajectory.Agent(name="test", version="1.0"),
         status="COMPLETED",
@@ -4230,7 +4329,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
 
     traj = meta.create_trajectory(steps=[step1, step2, step4], strict=False)
 
-    self.assertEqual(trajectory.TunixTrajectory.STEP_ID_START, 0)
+    self.assertEqual(trajectory_types.TunixTrajectory.STEP_ID_START, 0)
     self.assertEqual([s.step_id for s in traj.steps], [0, 1])
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
@@ -4238,19 +4337,19 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_strict_false_missing_first_tunix_step_returns_empty(
       self,
   ) -> None:
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="head_truncated",
         agent=trajectory.Agent(name="test", version="1.0"),
         status="COMPLETED",
         total_reward=10.0,
         final_metrics=trajectory.FinalMetrics(total_steps=2),
     )
-    step1 = trajectory.TunixAgentStep(
+    step1 = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory.Source.AGENT,
         message="step 1",
     )
-    step2 = trajectory.TunixAgentStep(
+    step2 = trajectory_types.TunixAgentStep(
         step_id=2,
         source=trajectory.Source.AGENT,
         message="step 2",
@@ -4265,7 +4364,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_strict_false_resets_completion_on_tail_mismatch(
       self,
   ) -> None:
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="tail_mismatch",
         agent=trajectory.Agent(name="test", version="1.0"),
         status="SUCCEEDED",
@@ -4285,7 +4384,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_strict_false_resets_completion_when_is_incomplete_true(
       self,
   ) -> None:
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="is_incomplete_flag",
         agent=trajectory.Agent(name="test", version="1.0"),
         status="SUCCEEDED",
@@ -4308,7 +4407,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_strict_false_skips_corrupt_subclass_step(
       self,
   ) -> None:
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="corrupt_ext",
         agent=trajectory.Agent(name="test", version="1.0"),
         status="SUCCEEDED",
@@ -4352,7 +4451,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_strict_true_subagent_corrupt_step_raises_error(
       self,
   ) -> None:
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="parent_strict_subagent",
         agent=trajectory.Agent(name="test", version="1.0"),
     )
@@ -4396,7 +4495,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_strict_false_retains_valid_subagent_step_prefix(
       self,
   ) -> None:
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="parent_tolerant_subagent",
         agent=trajectory.Agent(name="test", version="1.0"),
         status="SUCCEEDED",
@@ -4446,7 +4545,9 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     self.assertFalse(traj.is_incomplete)
     self.assertIsNotNone(traj.subagent_trajectories)
     (recovered_subagent,) = traj.subagent_trajectories
-    self.assertIsInstance(recovered_subagent, trajectory.TunixTrajectory)
+    self.assertIsInstance(
+        recovered_subagent, trajectory_types.TunixTrajectory
+    )
     self.assertEqual([s.step_id for s in recovered_subagent.steps], [0])
     self.assertIsNone(recovered_subagent.status)
     self.assertIsNone(recovered_subagent.total_reward)
@@ -4455,7 +4556,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_strict_false_skips_subagent_with_corrupt_metadata(
       self,
   ) -> None:
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="parent_corrupt_subagent_meta",
         agent=trajectory.Agent(name="test", version="1.0"),
     )
@@ -4515,7 +4616,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
         },
     )
 
-    recovered = trajectory.TunixTrajectory.from_atif_trajectory(
+    recovered = trajectory_types.TunixTrajectory.from_atif_trajectory(
         atif_traj, strict=False
     )
 
@@ -4542,7 +4643,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_duplicate_subagent_id_strict_false_skips_duplicate(
       self,
   ) -> None:
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="parent_dup_subagent",
         agent=trajectory.Agent(name="test", version="1.0"),
     )
@@ -4581,7 +4682,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_create_trajectory_failed_status_fewer_steps_preserves_status(
       self,
   ) -> None:
-    meta = trajectory.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="failed_early",
         agent=trajectory.Agent(name="test", version="1.0"),
         status="FAILED",
@@ -4599,7 +4700,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
   def test_add_step_tunix_trajectory_assigns_zero_indexed_step_ids(
       self,
   ) -> None:
-    traj = trajectory.TunixTrajectory(
+    traj = trajectory_types.TunixTrajectory(
         trajectory_id="tunix_add_step",
         agent=trajectory.Agent(name="test", version="1.0"),
     )
@@ -4620,7 +4721,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     self.assertIsNone(default_meta.status)
     self.assertIsNone(default_meta.total_reward)
 
-    populated_meta = trajectory.TunixTrajectoryMetadata(
+    populated_meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="canon_populated",
         agent=trajectory.Agent(name="agent", version="1.0"),
         attempt=3,
@@ -4636,7 +4737,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     self.assertNotIn("total_reward", atif_meta.get_extensions())
     self.assertNotIn("attempt", atif_meta.get_extensions())
 
-    restored = trajectory.TunixTrajectoryMetadata.from_atif_metadata(
+    restored = trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
         trajectory.TrajectoryMetadata.model_validate_json(
             atif_meta.model_dump_json(exclude_none=True)
         )
@@ -4660,7 +4761,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
         "trajectory_id": "legacy_tunix",
         "agent": {"name": "agent", "version": "1.0"},
         "extra": {
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "group_index": 1,
                 "status": "SUCCEEDED",
                 "total_reward": 2.5,
@@ -4669,10 +4770,12 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     })
     self.assertIs(
         trajectory.TrajectoryMetadata.resolve_subclass(legacy_atif),
-        trajectory.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
     )
-    rehydrated = trajectory.TunixTrajectoryMetadata.from_atif_metadata(
-        legacy_atif
+    rehydrated = (
+        trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
+            legacy_atif
+        )
     )
     self.assertEqual(rehydrated.attempt, 1)
     self.assertEqual(rehydrated.group_index, 1)
@@ -4687,7 +4790,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
         status="SUCCEEDED",
         total_reward=1.0,
         extra={
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "status": "FAILED",
                 "total_reward": -9.0,
             }
@@ -4697,7 +4800,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
         trajectory.TrajectoryMetadata.resolve_subclass(spoofed_base),
         trajectory.TrajectoryMetadata,
     )
-    unpacked = trajectory.TunixTrajectoryMetadata.from_atif_metadata(
+    unpacked = trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
         spoofed_base
     )
     self.assertEqual(unpacked.status, "SUCCEEDED")
@@ -4705,7 +4808,7 @@ class TolerantCreateTrajectoryTest(absltest.TestCase):
     self.assertEqual(
         unpacked.extra,
         {
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "status": "FAILED",
                 "total_reward": -9.0,
             }
@@ -4778,20 +4881,20 @@ class NonFiniteFloatSerializationTest(absltest.TestCase):
         restored_custom.extra, {"_nested_ext": {"user_nan": None}}
     )
 
-    env_step = trajectory.TunixEnvStep(
+    env_step = trajectory_types.TunixEnvStep(
         step_id=0,
         source=trajectory.Source.USER,
         message="obs",
         reward=float("nan"),
         extra={
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "nested": [[1, 2]],
                 "caller_nan": float("nan"),
             }
         },
     )
     atif_step = copy.deepcopy(env_step.to_atif_step())
-    restored_step = trajectory.TunixEnvStep.from_atif_step(
+    restored_step = trajectory_types.TunixEnvStep.from_atif_step(
         trajectory.Step.model_validate_json(
             atif_step.model_dump_json(exclude_none=True)
         )
@@ -4801,35 +4904,37 @@ class NonFiniteFloatSerializationTest(absltest.TestCase):
     self.assertEqual(
         restored_step.extra,
         {
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "nested": [[1, 2]],
                 "caller_nan": None,
             }
         },
     )
 
-    tunix_meta = trajectory.TunixTrajectoryMetadata(
+    tunix_meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="nested_ext_meta",
         agent=trajectory.Agent(name="agent", version="1.0"),
         gamma=float("inf"),
         extra={
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "nested": [[1, 2]],
                 "caller_inf": float("inf"),
             }
         },
     )
     atif_meta = copy.deepcopy(tunix_meta.to_atif_metadata())
-    restored_meta = trajectory.TunixTrajectoryMetadata.from_atif_metadata(
-        trajectory.TrajectoryMetadata.model_validate_json(
-            atif_meta.model_dump_json(exclude_none=True)
+    restored_meta = (
+        trajectory_types.TunixTrajectoryMetadata.from_atif_metadata(
+            trajectory.TrajectoryMetadata.model_validate_json(
+                atif_meta.model_dump_json(exclude_none=True)
+            )
         )
     )
     self.assertEqual(restored_meta.gamma, float("inf"))
     self.assertEqual(
         restored_meta.extra,
         {
-            trajectory.TUNIX_EXTENSIONS_KEY: {
+            trajectory_types.TUNIX_EXTENSIONS_KEY: {
                 "nested": [[1, 2]],
                 "caller_inf": None,
             }
@@ -4882,6 +4987,66 @@ class NonFiniteFloatSerializationTest(absltest.TestCase):
     self.assertIsNotNone(reloaded.final_metrics.total_cost_usd)
     self.assertTrue(math.isnan(reloaded.final_metrics.total_cost_usd))
     self.assertEqual(meta.extra, {"meta_nan": None, "ok": 3.0})
+
+
+class EncodeBase64ArrayTest(parameterized.TestCase):
+  """Tests round-trip encoding and validation for `encode_base64_array`."""
+
+  @parameterized.named_parameters(
+      ("int32", np.array([1, -2, 3], dtype="<i4"), "int32"),
+      ("float32", np.array([0.5, -1.25], dtype="<f4"), "float32"),
+      ("empty_int32", np.empty((0, 2), dtype="<i4"), "int32"),
+  )
+  def test_encode_base64_array_valid_input_round_trips(
+      self, arr: np.ndarray, dtype_name: str
+  ) -> None:
+    encoded = trajectory.encode_base64_array(arr)
+    decoded = trajectory.decode_base64_array(
+        encoded,
+        type_label="TestArray",
+        dtype_by_name={dtype_name: arr.dtype},
+        validate_shape=lambda _shape, _name: None,
+    )
+
+    self.assertEqual(encoded["shape"], list(arr.shape))
+    self.assertEqual(encoded["dtype"], dtype_name)
+    np.testing.assert_array_equal(decoded, arr)
+
+  @parameterized.named_parameters(
+      ("non_contiguous", np.array([[1, 2], [3, 4]], dtype="<i4").T),
+      ("big_endian", np.array([1, 2], dtype=">i4")),
+      ("empty_big_endian", np.empty((0,), dtype=">i4")),
+  )
+  def test_encode_base64_array_invalid_input_raises_value_error(
+      self, arr: np.ndarray
+  ) -> None:
+    with self.assertRaisesRegex(ValueError, "C-contiguous little-endian"):
+      trajectory.encode_base64_array(arr)
+
+  @parameterized.named_parameters(
+      ("object", np.array([object()], dtype=object)),
+      ("empty_object", np.empty((0,), dtype=object)),
+      (
+          "structured_void",
+          np.array([(1, 2)], dtype=[("a", "<i4"), ("b", "<u1")]),
+      ),
+      ("bool", np.array([True, False], dtype=np.bool_)),
+      ("complex128", np.array([1.0 + 2.0j], dtype=np.complex128)),
+      ("str", np.array(["a"], dtype="<U1")),
+  )
+  def test_encode_base64_array_unsupported_dtype_raises_value_error(
+      self, arr: np.ndarray
+  ) -> None:
+    with self.assertRaisesRegex(ValueError, "Unsupported array dtype"):
+      trajectory.encode_base64_array(arr)
+
+  def test_encode_base64_array_float128_raises_value_error(self) -> None:
+    float128 = getattr(np, "float128", None)
+    if float128 is None:
+      self.skipTest("Platform NumPy does not define float128.")
+
+    with self.assertRaisesRegex(ValueError, "Unsupported array dtype"):
+      trajectory.encode_base64_array(np.array([1.0], dtype=float128))
 
 
 if __name__ == "__main__":

@@ -47,6 +47,7 @@ from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import file_store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 
 
 class RolloutWorkerTest(parameterized.TestCase):
@@ -756,7 +757,7 @@ class RolloutWorkerTrajectoryStoreTest(absltest.TestCase):
     )
     self.assertIs(
         worker.trajectory_store.bound_metadata_cls,
-        trajectory_lib.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
     )
     worker.stop()
 

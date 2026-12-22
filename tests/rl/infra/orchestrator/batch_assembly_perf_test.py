@@ -44,6 +44,7 @@ from tunix.rl.common import datatypes
 from tunix.rl.common import packing
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 _FULL_SCALE = flags.DEFINE_bool(
     "batch_assembly_full_scale",
@@ -528,7 +529,7 @@ class BatchAssemblyPerfTest(absltest.TestCase):
     num_iters = max(1, _num_iterations())
 
     def _dump_step_json(t_idx: int, prefill_arr: np.ndarray) -> int:
-      step = trajectory_lib.TunixAgentStep(
+      step = trajectory_types.TunixAgentStep(
           step_id=t_idx,
           source=trajectory_lib.Source.AGENT,
           message="ok",

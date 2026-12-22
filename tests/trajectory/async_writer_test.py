@@ -16,6 +16,7 @@ from tunix.trajectory import async_writer
 from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 
 # Bounds for barriers that must never be hit on a healthy run; generous enough
 # to stay reliable on a loaded test machine.
@@ -314,7 +315,9 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     # WriteTask deep-copies metadata on init; _enqueue deep-copies step when
     # writer.copy_step is True.
     self.assertIsNot(task.metadata, meta)
-    self.assertIs(type(task.metadata), trajectory_lib.TunixTrajectoryMetadata)
+    self.assertIs(
+        type(task.metadata), trajectory_types.TunixTrajectoryMetadata
+    )
     self.assertEqual(task.metadata, trajectory_testing.TUNIX_METADATA_1)
     writer._enqueue(task)
 
@@ -953,8 +956,8 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     # the byte watermark so both subsequent steps and small metadata drop.
     writer = self._create_writer(max_queue_size=100, max_queue_bytes=16_000)
 
-    def make_heavy_step(step_id: int) -> trajectory_lib.TunixAgentStep:
-      return trajectory_lib.TunixAgentStep(
+    def make_heavy_step(step_id: int) -> trajectory_types.TunixAgentStep:
+      return trajectory_types.TunixAgentStep(
           step_id=step_id,
           source=trajectory_lib.Source.AGENT,
           message="ok",
@@ -1001,7 +1004,7 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
   def test_enqueue_excluded_step_arrays_do_not_count_toward_byte_budget(
       self,
   ) -> None:
-    heavy_step = trajectory_lib.TunixAgentStep(
+    heavy_step = trajectory_types.TunixAgentStep(
         step_id=2,
         source=trajectory_lib.Source.AGENT,
         message="ok",
@@ -1039,7 +1042,7 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     # reasoning + 4,000 observation + 4,096 ndarray (16*16*8*2) + 3,200 Python
     # list (100 * 32) = 14,844 bytes. Also includes content=None to pin the
     # None-content guard.
-    moe_step = trajectory_lib.TunixAgentStep(
+    moe_step = trajectory_types.TunixAgentStep(
         step_id=2,
         source=trajectory_lib.Source.AGENT,
         message="m" * 1000,
@@ -2246,7 +2249,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     writer = _TestAsyncWriter(telemetry=telemetry)
     self.addCleanup(writer.close)
     arr = np.zeros(32, dtype=np.int32)
-    step = trajectory_lib.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="hello",
@@ -2274,7 +2277,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
         async_writer._BASE_TASK_OVERHEAD_BYTES,
     )
     arr = np.zeros(32, dtype=np.int32)
-    step = trajectory_lib.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="hello",
