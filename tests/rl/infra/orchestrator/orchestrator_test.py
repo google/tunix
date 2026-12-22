@@ -46,8 +46,8 @@ from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing
 from tunix.trajectory import file_store
-from tunix.trajectory import trajectory as trajectory_lib
-from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 
 
 class ClusterOrchestratorTest(absltest.TestCase):
@@ -547,7 +547,7 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
     self.assertIsInstance(orch.trajectory_store, file_store.FileTrajectoryStore)
     self.assertIs(
         orch.trajectory_store.bound_metadata_cls,
-        trajectory_lib.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
     )
     orch.shutdown()
 
@@ -564,8 +564,8 @@ class ClusterOrchestratorTrajectoryStoreTest(absltest.TestCase):
     orch.shutdown()
     with self.assertRaises(RuntimeError):
       store.add_step(
-          trajectory_testing.TUNIX_ENV_STEP_0,
-          trajectory_testing.TUNIX_METADATA_1,
+          trajectory_types_testing.TUNIX_ENV_STEP_0,
+          trajectory_types_testing.TUNIX_METADATA_1,
       )
 
   def test_shutdown_closes_the_store_even_when_a_prior_step_raises(self):

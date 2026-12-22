@@ -21,6 +21,7 @@ from typing import Any, ClassVar, Protocol, Self, TypeVar, cast, get_args, get_o
 from absl import logging
 import pydantic
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 MetadataT = TypeVar("MetadataT", bound=trajectory_lib.TrajectoryMetadata)
 _RawStepT = TypeVar("_RawStepT")
@@ -608,7 +609,7 @@ class TrajectoryStore(
 
 
 class TunixTrajectoryStore(
-    TrajectoryStore[trajectory_lib.TunixTrajectoryMetadata],
+    TrajectoryStore[trajectory_types.TunixTrajectoryMetadata],
 ):
   """TrajectoryStore bound to TunixTrajectoryMetadata.
 

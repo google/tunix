@@ -22,7 +22,8 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import pandas as pd
 from tunix.trajectory import trajectory as trajectory_lib
-from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import stats as stats_lib
 from tunix.trajectory.explorer.diagnostics import tunix_diagnostics
@@ -59,9 +60,9 @@ def _step(
 
 def _tunix_trajectory(
     trajectory_id: str = "traj_test", **kwargs: Any
-) -> trajectory_lib.TunixTrajectory:
+) -> trajectory_types.TunixTrajectory:
   """Builds a Tunix trajectory, which can report `status` and `total_reward`."""
-  return trajectory_lib.TunixTrajectory(
+  return trajectory_types.TunixTrajectory(
       trajectory_id=trajectory_id, agent=_AGENT, **kwargs
   )
 
@@ -452,7 +453,7 @@ class RunStatsTest(parameterized.TestCase):
     reporting = _tunix_trajectory(
         trajectory_id="traj_1",
         steps=[
-            trajectory_lib.TunixAgentStep(
+            trajectory_types.TunixAgentStep(
                 step_id=0,
                 source=trajectory_lib.Source.AGENT,
                 message="m",
@@ -467,7 +468,7 @@ class RunStatsTest(parameterized.TestCase):
                     ),
                 ],
             ),
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=1, source=trajectory_lib.Source.USER, message="m"
             ),
         ],
@@ -543,7 +544,7 @@ class RunStatsTest(parameterized.TestCase):
         _trajectory([_step(1, trajectory_lib.Source.SYSTEM)]),
         # A rollout reports only completion tokens: it adds to `completion`
         # and to `num_with_tokens`, but not to `prompt` or `cached`.
-        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY,
+        trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY,
     ])
 
     self.assertEqual(run.num_trajectories, 4)
@@ -686,7 +687,7 @@ class RunStatsTest(parameterized.TestCase):
     run = stats_lib.RunStats.from_trajectories([
         _tunix_trajectory(
             steps=[
-                trajectory_lib.TunixAgentStep(
+                trajectory_types.TunixAgentStep(
                     step_id=0, source=trajectory_lib.Source.AGENT, message="m"
                 )
             ],
@@ -749,7 +750,7 @@ class RunStatsTest(parameterized.TestCase):
 class JsonDictTest(absltest.TestCase):
 
   def test_unreported_quantities_serialize_as_null(self) -> None:
-    trajectory = trajectory_lib.TunixTrajectory(agent=_AGENT, steps=[])
+    trajectory = trajectory_types.TunixTrajectory(agent=_AGENT, steps=[])
 
     payload = stats_lib.TrajectoryStats.from_trajectory(
         trajectory
@@ -776,7 +777,7 @@ class JsonDictTest(absltest.TestCase):
     )
     # A rollout reports only completion tokens; the other counts stay null.
     rollout_payload = stats_lib.TrajectoryStats.from_trajectory(
-        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY
+        trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY
     ).to_json_dict()
     self.assertEqual(
         rollout_payload["tokens"],
@@ -788,7 +789,7 @@ class JsonDictTest(absltest.TestCase):
         status="SUCCEEDED",
         total_reward=0.85,
         steps=[
-            trajectory_lib.TunixAgentStep(
+            trajectory_types.TunixAgentStep(
                 step_id=0,
                 source=trajectory_lib.Source.AGENT,
                 message="m",
@@ -798,7 +799,7 @@ class JsonDictTest(absltest.TestCase):
                     )
                 ],
             ),
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=1, source=trajectory_lib.Source.USER, message="m"
             ),
         ],
@@ -841,7 +842,7 @@ class JsonDictTest(absltest.TestCase):
   def test_run_records_keep_full_precision_and_nulls_as_none(self) -> None:
     run = stats_lib.RunStats.from_trajectories([
         _tunix_trajectory(total_reward=1 / 3),
-        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY,
+        trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY,
     ])
 
     records = run.to_json_records()
@@ -858,7 +859,7 @@ class JsonDictTest(absltest.TestCase):
   def test_run_records_only_of_the_selected_rows(self) -> None:
     run = stats_lib.RunStats.from_trajectories([
         _tunix_trajectory(total_reward=1 / 3),
-        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY,
+        trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY,
     ])
 
     records = run.to_json_records(rows=run.df["trajectory_id"] == "t_rollout")
@@ -1042,7 +1043,7 @@ class SchemaDiagnosticsTest(parameterized.TestCase):
   ) -> None:
     class Reporting(
         schema_diagnostics.SchemaDiagnostics[
-            trajectory_lib.TunixTrajectoryMetadata
+            trajectory_types.TunixTrajectoryMetadata
         ]
     ):
       COLUMN_DTYPES = {"masked_out": "boolean"}
@@ -1072,7 +1073,7 @@ class SchemaDiagnosticsTest(parameterized.TestCase):
   def test_columns_must_not_have_the_names_of_core_columns(self) -> None:
     class Shadowing(
         schema_diagnostics.SchemaDiagnostics[
-            trajectory_lib.TunixTrajectoryMetadata
+            trajectory_types.TunixTrajectoryMetadata
         ]
     ):
       COLUMN_DTYPES = {"status": "string"}
@@ -1230,7 +1231,7 @@ class MetadataFrameTest(absltest.TestCase):
   def test_diagnostics_are_checked_up_front(self) -> None:
     class Shadowing(
         schema_diagnostics.SchemaDiagnostics[
-            trajectory_lib.TunixTrajectoryMetadata
+            trajectory_types.TunixTrajectoryMetadata
         ]
     ):
       COLUMN_DTYPES = {"status": "string"}
@@ -1380,7 +1381,7 @@ class GroupSummariesTest(parameterized.TestCase):
   ) -> None:
     class OneGroup(
         schema_diagnostics.SchemaDiagnostics[
-            trajectory_lib.TunixTrajectoryMetadata
+            trajectory_types.TunixTrajectoryMetadata
         ]
     ):
       COLUMN_DTYPES = {}

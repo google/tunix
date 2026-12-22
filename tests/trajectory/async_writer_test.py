@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Unit tests verifying lifecycle and queue mechanics of AsyncWriter."""
 
 from collections.abc import Iterator, Sequence
@@ -14,8 +28,11 @@ from absl.testing import parameterized
 import numpy as np
 from tunix.trajectory import async_writer
 from tunix.trajectory import telemetry as telemetry_lib
+from tunix.trajectory import telemetry_testing
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 
 # Bounds for barriers that must never be hit on a healthy run; generous enough
 # to stay reliable on a loaded test machine.
@@ -307,15 +324,17 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
 
   def test_write_task_deep_copies_on_init_and_projects_on_worker(self) -> None:
     writer = self._create_writer(copy_step=True)
-    meta = trajectory_testing.TUNIX_METADATA_1.model_copy(deep=True)
-    step = trajectory_testing.TUNIX_AGENT_STEP_1.model_copy(deep=True)
+    meta = trajectory_types_testing.TUNIX_METADATA_1.model_copy(deep=True)
+    step = trajectory_types_testing.TUNIX_AGENT_STEP_1.model_copy(deep=True)
     task = _TestWriteTask(metadata=meta, step=step)
 
     # WriteTask deep-copies metadata on init; _enqueue deep-copies step when
     # writer.copy_step is True.
     self.assertIsNot(task.metadata, meta)
-    self.assertIs(type(task.metadata), trajectory_lib.TunixTrajectoryMetadata)
-    self.assertEqual(task.metadata, trajectory_testing.TUNIX_METADATA_1)
+    self.assertIs(
+        type(task.metadata), trajectory_types.TunixTrajectoryMetadata
+    )
+    self.assertEqual(task.metadata, trajectory_types_testing.TUNIX_METADATA_1)
     writer._enqueue(task)
 
     # Mutate base ATIF containers after enqueue.
@@ -347,18 +366,18 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     )
     self.assertEqual(
         processed_task.metadata,
-        trajectory_testing.TUNIX_METADATA_1.to_atif_metadata(),
+        trajectory_types_testing.TUNIX_METADATA_1.to_atif_metadata(),
     )
     self.assertIs(type(processed_task.step), trajectory_lib.Step)
     self.assertEqual(
         processed_task.step,
-        trajectory_testing.TUNIX_AGENT_STEP_1.to_atif_step(),
+        trajectory_types_testing.TUNIX_AGENT_STEP_1.to_atif_step(),
     )
 
   def test_write_task_zero_copy_step_by_default(self) -> None:
     writer = self._create_writer()
-    meta = trajectory_testing.TUNIX_METADATA_1.model_copy(deep=True)
-    step = trajectory_testing.TUNIX_AGENT_STEP_1.model_copy(deep=True)
+    meta = trajectory_types_testing.TUNIX_METADATA_1.model_copy(deep=True)
+    step = trajectory_types_testing.TUNIX_AGENT_STEP_1.model_copy(deep=True)
     task = _TestWriteTask(metadata=meta, step=step)
 
     # By default, step is not copied (zero-copy handover to avoid GIL cost).
@@ -374,10 +393,10 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     processed_task = writer.processed_tasks[0]
     self.assertEqual(
         processed_task.step,
-        trajectory_testing.TUNIX_AGENT_STEP_1.to_atif_step(),
+        trajectory_types_testing.TUNIX_AGENT_STEP_1.to_atif_step(),
     )
     # Worker ATIF projection replaces task.step without mutating caller's step.
-    self.assertStepEqual(step, trajectory_testing.TUNIX_AGENT_STEP_1)
+    self.assertStepEqual(step, trajectory_types_testing.TUNIX_AGENT_STEP_1)
 
   def test_writer_copy_step_property(self) -> None:
     writer_default = self._create_writer()
@@ -953,8 +972,8 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     # the byte watermark so both subsequent steps and small metadata drop.
     writer = self._create_writer(max_queue_size=100, max_queue_bytes=16_000)
 
-    def make_heavy_step(step_id: int) -> trajectory_lib.TunixAgentStep:
-      return trajectory_lib.TunixAgentStep(
+    def make_heavy_step(step_id: int) -> trajectory_types.TunixAgentStep:
+      return trajectory_types.TunixAgentStep(
           step_id=step_id,
           source=trajectory_lib.Source.AGENT,
           message="ok",
@@ -1001,7 +1020,7 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
   def test_enqueue_excluded_step_arrays_do_not_count_toward_byte_budget(
       self,
   ) -> None:
-    heavy_step = trajectory_lib.TunixAgentStep(
+    heavy_step = trajectory_types.TunixAgentStep(
         step_id=2,
         source=trajectory_lib.Source.AGENT,
         message="ok",
@@ -1039,7 +1058,7 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     # reasoning + 4,000 observation + 4,096 ndarray (16*16*8*2) + 3,200 Python
     # list (100 * 32) = 14,844 bytes. Also includes content=None to pin the
     # None-content guard.
-    moe_step = trajectory_lib.TunixAgentStep(
+    moe_step = trajectory_types.TunixAgentStep(
         step_id=2,
         source=trajectory_lib.Source.AGENT,
         message="m" * 1000,
@@ -1192,10 +1211,12 @@ class StepArrayFilteringTest(trajectory_testing.TrajectoryTestCase):
     writer = self._create_writer(
         exclude_step_arrays=["assistant_tokens", "logprobs"]
     )
-    step = trajectory_testing.TUNIX_AGENT_STEP_1.model_copy(deep=True)
+    step = trajectory_types_testing.TUNIX_AGENT_STEP_1.model_copy(deep=True)
 
     writer._enqueue(
-        _TestWriteTask(metadata=trajectory_testing.TUNIX_METADATA_1, step=step)
+        _TestWriteTask(
+            metadata=trajectory_types_testing.TUNIX_METADATA_1, step=step
+        )
     )
     writer.flush()
 
@@ -1203,19 +1224,19 @@ class StepArrayFilteringTest(trajectory_testing.TrajectoryTestCase):
     processed_task = writer.processed_tasks[0]
     self.assertEqual(
         processed_task.step,
-        trajectory_testing.TUNIX_AGENT_STEP_1.without_excluded_fields(
+        trajectory_types_testing.TUNIX_AGENT_STEP_1.without_excluded_fields(
             frozenset({"assistant_tokens", "logprobs"})
         ).to_atif_step(),
     )
-    self.assertStepEqual(step, trajectory_testing.TUNIX_AGENT_STEP_1)
+    self.assertStepEqual(step, trajectory_types_testing.TUNIX_AGENT_STEP_1)
 
   def test_enqueue_filters_before_deep_copy(self) -> None:
     writer = self._create_writer(
         copy_step=True, exclude_step_arrays=["assistant_tokens", "logprobs"]
     )
     task = _TestWriteTask(
-        metadata=trajectory_testing.TUNIX_METADATA_1,
-        step=trajectory_testing.TUNIX_AGENT_STEP_1,
+        metadata=trajectory_types_testing.TUNIX_METADATA_1,
+        step=trajectory_types_testing.TUNIX_AGENT_STEP_1,
     )
 
     with mock.patch.object(
@@ -1231,7 +1252,9 @@ class StepArrayFilteringTest(trajectory_testing.TrajectoryTestCase):
     self.assertIsNone(copied_step.assistant_tokens)
     self.assertIsNone(copied_step.logprobs)
     self.assertIsNotNone(copied_step.assistant_masks)
-    self.assertIsNotNone(trajectory_testing.TUNIX_AGENT_STEP_1.assistant_tokens)
+    self.assertIsNotNone(
+        trajectory_types_testing.TUNIX_AGENT_STEP_1.assistant_tokens
+    )
 
 
 class AsyncWriterShutdownHookTest(parameterized.TestCase):
@@ -1964,7 +1987,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
       expected_processed_step_ids: Sequence[int],
       expected_failed_step_ids: Sequence[int],
   ) -> None:
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
     writer = self._create_writer(
         batching=async_writer.BatchConfig(max_items=4, max_wait_s=0.25),
         retryable_error_step_ids=retryable_error_step_ids,
@@ -2067,7 +2090,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     )
 
   def test_telemetry_tracks_queue_full_and_close_timeout(self):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
 
     # Item-limit overflow (`max_queue_size=2`) plus close_timeout while worker
     # thread is blocked on batch 1.
@@ -2116,7 +2139,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     self.assertGreaterEqual(telemetry.caller_ops["close"], 1)
 
     # Byte-limit overflow (`max_queue_bytes=1`) also records `queue_full`.
-    byte_telemetry = trajectory_testing.RecordingTelemetry()
+    byte_telemetry = telemetry_testing.RecordingTelemetry()
     byte_capped = _TestAsyncWriter(
         max_queue_size=10,
         max_queue_bytes=1,
@@ -2137,7 +2160,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(byte_telemetry.tasks_written, 2)
 
   def test_telemetry_tracks_per_task_write_error(self):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
     failing = _TestAsyncWriter(fail_on_step_id=2, telemetry=telemetry)
     self.addCleanup(failing.close)
     failing.enqueue(step_id=1)
@@ -2149,7 +2172,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     self.assertGreater(telemetry.bytes_written["step"], 0)
 
   def test_telemetry_tracks_whole_batch_write_error(self):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
     batch_failing = _TestAsyncWriter(
         batch_error_on_call=2,
         block_on_batch_call=1,
@@ -2171,7 +2194,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(telemetry.tasks_written, 1)
 
   def test_telemetry_does_not_double_count_partial_then_batch_write_error(self):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
     writer = _TestAsyncWriter(block_on_batch_call=1, telemetry=telemetry)
     self.addCleanup(writer.close)
     self.addCleanup(writer.unblock_batch_event.set)
@@ -2203,7 +2226,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(telemetry.tasks_written, 1)
 
   def test_telemetry_tracks_atif_projection_error_without_write_sec(self):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
     proj_failing = _TestAsyncWriter(telemetry=telemetry)
     self.addCleanup(proj_failing.close)
     bad_task = _TestWriteTask(
@@ -2223,7 +2246,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
   def test_telemetry_adapter_error_in_success_callback_does_not_misreport_loss(
       self,
   ):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
     writer = _TestAsyncWriter(telemetry=telemetry)
     self.addCleanup(writer.close)
     with mock.patch.object(
@@ -2242,11 +2265,11 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     self.assertLen(writer.processed_tasks, 2)
 
   def test_telemetry_counts_step_array_bytes_after_atif_projection_flush(self):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
     writer = _TestAsyncWriter(telemetry=telemetry)
     self.addCleanup(writer.close)
     arr = np.zeros(32, dtype=np.int32)
-    step = trajectory_lib.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="hello",
@@ -2274,7 +2297,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
         async_writer._BASE_TASK_OVERHEAD_BYTES,
     )
     arr = np.zeros(32, dtype=np.int32)
-    step = trajectory_lib.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="hello",
@@ -2292,7 +2315,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
   def test_telemetry_close_guard_handles_exited_repeat_and_timed_out_workers(
       self,
   ):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
 
     # 1. First close after the started worker already exited still records once.
     exited = _TestAsyncWriter(telemetry=telemetry)
@@ -2523,7 +2546,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
         nonlocal task_calls
         task_calls += 1
 
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
     writer = _SingleBatchFailWriter(telemetry=telemetry)
     self.addCleanup(writer.close)
 
@@ -2546,7 +2569,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
   def test_execute_batch_unexpected_error_records_remaining_loss_and_stays_alive(
       self,
   ) -> None:
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
     writer = _TestAsyncWriter(block_on_batch_call=1, telemetry=telemetry)
     self.addCleanup(writer.close)
     self.addCleanup(writer.unblock_batch_event.set)

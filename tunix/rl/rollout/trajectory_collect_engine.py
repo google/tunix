@@ -54,6 +54,7 @@ from tunix.rl.rollout import base_rollout
 from tunix.trajectory import base_store as store_lib
 from tunix.trajectory import converter as converter_lib
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 BaseTaskEnv = base_environment.BaseTaskEnv
 ConversationAgentBase = base_agent.ConversationAgentBase
@@ -580,7 +581,7 @@ class TrajectoryCollectEngine:
             break
         if not user_msg and task is not None:
           user_msg = str(task)
-        task_step = trajectory_lib.TunixEnvStep(
+        task_step = trajectory_types.TunixEnvStep(
             step_id=0,
             source=trajectory_lib.Source.USER,
             message=user_msg,

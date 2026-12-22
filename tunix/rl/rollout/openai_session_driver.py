@@ -48,6 +48,7 @@ from tunix.rl.rollout import session_runner
 from tunix.trajectory import base_store as store_lib
 from tunix.trajectory import converter as converter_lib
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 _T = TypeVar("_T")
 _FATAL_RENDER_ERRORS: tuple[tuple[type[Exception], str], ...] = (
@@ -244,7 +245,9 @@ class OpenAISessionDriver:
       rollout_config: common_configs.RolloutConfig,
       policy_version_fn: Callable[[], int] | None = None,
       trajectory_store: (
-          store_lib.TrajectoryWriter[trajectory_lib.TunixTrajectoryMetadata]
+          store_lib.TrajectoryWriter[
+              trajectory_types.TunixTrajectoryMetadata
+          ]
           | None
       ) = None,
       on_generation_ended: Callable[[], None] | None = None,
@@ -380,7 +383,9 @@ class OpenAISessionDriver:
     self._rerendered_replies_count = 0
     self._dropped_replies_count = 0
     self._template_thinking_preserved = False
-    self._store_metadata: trajectory_lib.TunixTrajectoryMetadata | None = None
+    self._store_metadata: (
+        trajectory_types.TunixTrajectoryMetadata | None
+    ) = None
     if self._trajectory_store is not None:
       self._init_store_metadata()
 
@@ -1139,7 +1144,7 @@ class OpenAISessionDriver:
 
   async def run_episode(
       self,
-  ) -> agent_types.TrajectoryItem | trajectory_lib.TrajectoryError:
+  ) -> agent_types.TrajectoryItem | trajectory_types.TrajectoryError:
     """Runs the session end-to-end and returns `TrajectoryItem` or error."""
     with self._state_lock:
       if self._started:
@@ -1217,7 +1222,7 @@ class OpenAISessionDriver:
       *,
       outcome: Any,
       runner_exc: Exception | None,
-  ) -> agent_types.TrajectoryItem | trajectory_lib.TrajectoryError:
+  ) -> agent_types.TrajectoryItem | trajectory_types.TrajectoryError:
     """Maps post-run state to `TrajectoryItem`, `TrajectoryError`, or cancel."""
     with self._state_lock:
       was_cancelled = self._cancelled
@@ -1430,7 +1435,7 @@ class OpenAISessionDriver:
       status: agent_types.TrajectoryStatus,
       reward: float,
       outcome: session_runner.SessionOutcome,
-  ) -> agent_types.TrajectoryItem | trajectory_lib.TrajectoryError:
+  ) -> agent_types.TrajectoryItem | trajectory_types.TrajectoryError:
     """Finalizes Token-mode tensors with leak protection."""
     try:
       with self._stream_lock:
@@ -1525,7 +1530,7 @@ class OpenAISessionDriver:
       error_message: str,
       *,
       outcome: session_runner.SessionOutcome | None,
-  ) -> trajectory_lib.TrajectoryError:
+  ) -> trajectory_types.TrajectoryError:
     """Emits a structured `TrajectoryError` and marks terminal store FAILED."""
     meta = self._base_item_metadata()
     meta["policy_version"] = int(self._request.target_policy_version)
@@ -1536,7 +1541,7 @@ class OpenAISessionDriver:
     )
     self._trajectory_store = None
     self._mark_done()
-    return trajectory_lib.TrajectoryError(
+    return trajectory_types.TrajectoryError(
         trajectory_id=self._traj_id,
         prompt_id=self._request.prompt_id,
         error_message=error_message,
@@ -1639,7 +1644,7 @@ class OpenAISessionDriver:
             else None
         )
         store.add_step(
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=0,
                 source=trajectory_lib.Source.USER,
                 message=user_msg,
