@@ -309,29 +309,73 @@ class _MultiControllerTestCase(parameterized.TestCase):
 class MultiControllerRoutingTest(_MultiControllerTestCase):
 
   def test_single_process_keeps_the_stock_reshard_functions(self):
-    source, target, _ = self.tree()
-    self.assertFalse(reshard._use_multicontroller_reshard(source, target))
+    reshard_fn = reshard._get_reshard_fn_jax_device_put(donate=True)
+    self.assertIs(reshard_fn.func, jax.device_put)
+    self.assertEqual(reshard_fn.keywords, {'donate': True})
+
+  def test_get_reshard_fn_four_arg_wrapper_compatibility(self):
+    source, target, values = self.tree()
+
+    def _four_arg_wrapper(
+        cache_resharding_plans: bool,
+        donate: bool,
+        use_experimental_pre_reshard: bool,
+        get_reshard_fns=None,  # pylint: disable=unused-argument
+    ):
+      return reshard._get_reshard_fn_jax_device_put(
+          cache_resharding_plans=cache_resharding_plans,
+          donate=donate,
+          use_experimental_pre_reshard=use_experimental_pre_reshard,
+      )
+
+    with mock.patch.object(reshard, '_get_reshard_fn', _four_arg_wrapper):
+      got = reshard.reshard_pytree(source, target, cache_plan=False)
+    self.assert_placed(got, target, values)
 
   def test_leaf_spanning_processes_onto_local_devices_is_routed(self):
     leaf = _spanning(_named(self.src_mesh, 'data'))
-    with mock.patch.object(jax, 'process_count', return_value=2):
-      self.assertTrue(
-          reshard._use_multicontroller_reshard(
-              {'w': leaf}, {'w': _named(self.dst_mesh)}
-          )
+    dst = _named(self.dst_mesh)
+    with (
+        mock.patch.object(jax, 'process_count', return_value=2),
+        mock.patch.object(
+            reshard,
+            '_multicontroller_reshard',
+            autospec=True,
+            return_value={'w': 'mc'},
+        ) as run_mc,
+        mock.patch.object(
+            reshard, '_multicontroller_pre_reshard_barrier', autospec=True
+        ) as run_barrier,
+        mock.patch.object(
+            jax, 'device_put', autospec=True, return_value='stock'
+        ) as run_device_put,
+    ):
+      reshard_fn = reshard._get_reshard_fn_jax_device_put(
+          donate=True, pre_reshard_barrier=False
       )
-      with mock.patch.object(
-          reshard.env_utils, 'is_pathways_initialized', return_value=True
-      ):
-        self.assertFalse(
-            reshard._use_multicontroller_reshard(
-                {'w': leaf}, {'w': _named(self.dst_mesh)}
-            )
-        )
-      # Fully addressable leaves only: the stock path.
+      self.assertEqual(reshard_fn({'w': leaf}, {'w': dst}), {'w': 'mc'})
+      run_mc.assert_called_once_with({'w': leaf}, {'w': dst}, donate=True)
+      run_barrier.assert_not_called()
+      run_device_put.assert_not_called()
+
+      # Fully addressable leaves only: delegates straight to jax.device_put.
+      run_mc.reset_mock()
+      reshard._MC_STATE['logged'] = False
       source, target, _ = self.tree()
-      self.assertFalse(reshard._use_multicontroller_reshard(source, target))
+      self.assertEqual(reshard_fn(source, target), 'stock')
+      run_mc.assert_not_called()
+      run_barrier.assert_not_called()
+      self.assertFalse(reshard._MC_STATE['logged'])
+      run_device_put.assert_called_once_with(source, target, donate=True)
+
+      # Tree mismatch: delegates to jax.device_put (which raises on mismatch).
+      run_device_put.reset_mock()
+      self.assertEqual(reshard_fn({'w': leaf}, [dst]), 'stock')
+      run_mc.assert_not_called()
+      run_device_put.assert_called_once_with({'w': leaf}, [dst], donate=True)
+
     self.assertFalse(hasattr(reshard, '_env_flag'))
+    self.assertFalse(hasattr(reshard, '_use_multicontroller_reshard'))
 
   def test_which_leaves_take_the_multicontroller_transfer(self):
     src = _named(self.src_mesh, 'data')
@@ -401,50 +445,18 @@ class MultiControllerRoutingTest(_MultiControllerTestCase):
     self.assertTrue(reshard._mc_transfers(x, _local_sharding(0)))
     self.assertTrue(reshard._mc_transfers(x, _local_sharding(1)))
 
-  def test_get_reshard_fn_routes_structurally(self):
-    source, target, _ = self.tree()
-    with mock.patch.object(
-        reshard, '_get_reshard_fn_multicontroller', autospec=True
-    ) as get_mc:
-      with mock.patch.object(
-          reshard, '_use_multicontroller_reshard', return_value=True
-      ):
-        reshard_fn = reshard._get_reshard_fn(
-            cache_resharding_plans=True,
-            donate=True,
-            use_experimental_pre_reshard=False,
-            get_reshard_fns=[reshard._get_reshard_fn_jax_device_put],
-            source=source,
-            target=target,
-            pre_reshard_barrier=False,
-        )
-      self.assertIs(reshard_fn, get_mc.return_value)
-      get_mc.assert_called_once_with(
-          cache_resharding_plans=True,
-          donate=True,
-          use_experimental_pre_reshard=False,
-          pre_reshard_barrier=False,
-      )
-      get_mc.reset_mock()
-      reshard_fn = reshard._get_reshard_fn(
-          cache_resharding_plans=True,
-          donate=False,
-          use_experimental_pre_reshard=False,
-          get_reshard_fns=[reshard._get_reshard_fn_jax_device_put],
-          source=source,
-          target=target,
-      )
-      get_mc.assert_not_called()
-      self.assertIs(reshard_fn.func, jax.device_put)
-
   @parameterized.parameters(True, False)
   def test_reshard_pytree_passes_pre_reshard_barrier(self, barrier):
     source, target, values = self.tree()
     with (
-        mock.patch.object(
-            reshard, '_use_multicontroller_reshard', return_value=True
-        ),
+        mock.patch.object(jax, 'process_count', return_value=2),
         mock.patch.object(reshard, '_mc_transfers', _bridged_transfers),
+        mock.patch.object(
+            multihost_utils,
+            'process_allgather',
+            autospec=True,
+            side_effect=lambda x: np.stack([x, x], axis=0),
+        ),
         mock.patch.object(
             reshard, '_multicontroller_pre_reshard_barrier', autospec=True
         ) as run_barrier,
@@ -664,12 +676,386 @@ class MultiControllerChunksTest(absltest.TestCase):
     )
 
 
+class MultiControllerDirectPathTest(_MultiControllerTestCase):
+  """Single-process coverage for direct host-grouped path and shared donation."""
+
+  def test_partition_moved_empty_runs_no_collectives(self):
+    with mock.patch.object(
+        multihost_utils, 'process_allgather', autospec=True
+    ) as allgather:
+      direct, fallback = reshard._mc_partition_moved([], [], [])
+    self.assertEqual((direct, fallback), ([], []))
+    allgather.assert_not_called()
+
+  def test_partition_moved_direct_host_axis_collision(self):
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest('needs at least 4 devices')
+    p0_devs = devices[:2]
+    p1_devs = devices[2:4]
+    local_mesh = sharding.Mesh(np.asarray(p0_devs), ('_mc_host',))
+    target_ok = _named(local_mesh, '_mc_host')
+
+    src_shd = mock.MagicMock(spec=sharding.NamedSharding)
+    src_shd.addressable_devices = set(p0_devs)
+    src_shd.device_set = set(devices[:4])
+    src_shd.memory_kind = target_ok.memory_kind
+    leaves = [_spanning(src_shd)]
+    targets = [target_ok]
+
+    p1_ids = [int(d.id) for d in p1_devs]
+    calls = []
+
+    def fake_allgather(arr):
+      arr = np.asarray(arr)
+      calls.append((arr.shape, arr.dtype))
+      peer = arr.copy()
+      peer[0, 3:5] = p1_ids
+      return np.stack([arr, peer], axis=0)
+
+    with (
+        mock.patch.object(jax, 'process_count', return_value=2),
+        mock.patch.object(
+            multihost_utils,
+            'process_allgather',
+            autospec=True,
+            side_effect=fake_allgather,
+        ),
+    ):
+      direct, fallback = reshard._mc_partition_moved([0], leaves, targets)
+
+    self.assertEqual(calls, [((1, 3 + jax.local_device_count()), np.int32)])
+    self.assertEqual(fallback, [])
+    self.assertLen(direct, 1)
+    idx, gshd = direct[0]
+    self.assertEqual(idx, 0)
+    self.assertEqual(gshd.mesh.axis_names, ('__mc_host', '_mc_host'))
+    self.assertEqual(gshd.mesh.devices.shape, (2, 2))
+    self.assertEqual(gshd.spec, target_ok.spec)
+    self.assertEqual(gshd.memory_kind, target_ok.memory_kind)
+
+  @parameterized.named_parameters(
+      ('alt_to_default', True),
+      ('default_to_alt', False),
+  )
+  def test_partition_moved_cross_memory_kind_falls_back(self, src_is_alt):
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest('needs at least 4 devices')
+    p0_devs = devices[:2]
+    default_mem = p0_devs[0].default_memory().kind
+    alt_mem = 'pinned_host' if default_mem != 'pinned_host' else 'unpinned_host'
+    src_mem, dst_mem = (
+        (alt_mem, default_mem) if src_is_alt else (default_mem, alt_mem)
+    )
+    # Permuted local device order combined with cross-memory-kind transfer.
+    local_mesh = sharding.Mesh(np.asarray([p0_devs[1], p0_devs[0]]), ('tp',))
+    local_target = sharding.NamedSharding(
+        local_mesh, sharding.PartitionSpec('tp'), memory_kind=dst_mem
+    )
+
+    src_shd = mock.MagicMock(spec=sharding.NamedSharding)
+    src_shd.addressable_devices = set(p0_devs)
+    src_shd.device_set = set(devices[:4])
+    src_shd.memory_kind = src_mem
+
+    def fake_allgather(arr):
+      arr = np.asarray(arr)
+      self.assertEqual(arr.dtype, np.int32)
+      self.assertEqual(arr.shape, (1, 3 + jax.local_device_count()))
+      self.assertEqual(arr[0, 0], 0)
+      return np.stack([arr, arr], axis=0)
+
+    with (
+        mock.patch.object(jax, 'process_count', return_value=2),
+        mock.patch.object(
+            multihost_utils,
+            'process_allgather',
+            autospec=True,
+            side_effect=fake_allgather,
+        ) as allgather,
+    ):
+      direct, fallback = reshard._mc_partition_moved(
+          [0], [_spanning(src_shd)], [local_target]
+      )
+
+    self.assertEqual(direct, [])
+    self.assertEqual(fallback, [0])
+    self.assertEqual(allgather.call_count, 1)
+
+  @parameterized.named_parameters(
+      ('asymmetric_eligibility', 'ineligible'),
+      ('different_shape', 'shape'),
+      ('different_axis_names', 'axes'),
+      ('different_spec', 'spec'),
+      ('different_memory_kind', 'memory_kind'),
+      ('different_digest_upper_32_bits', 'digest_hi'),
+  )
+  def test_partition_moved_disagreement_falls_back(self, mismatch):
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest('needs at least 4 devices')
+    p0_devs = devices[:2]
+    local_mesh = sharding.Mesh(np.asarray(p0_devs).reshape(1, 2), ('dp', 'tp'))
+    local_target = _named(local_mesh, None, 'tp')
+
+    src_shd = mock.MagicMock(spec=sharding.NamedSharding)
+    src_shd.addressable_devices = set(p0_devs)
+    src_shd.device_set = set(devices[:4])
+    src_shd.memory_kind = local_target.memory_kind
+
+    if mismatch == 'ineligible':
+      peer_row = [0, 0, 0]
+    elif mismatch == 'shape':
+      peer_mesh = sharding.Mesh(np.asarray(p0_devs).reshape(2, 1), ('dp', 'tp'))
+      peer_row = [1, *reshard._mc_layout_digest(_named(peer_mesh, None, 'tp'))]
+    elif mismatch == 'axes':
+      peer_mesh = sharding.Mesh(np.asarray(p0_devs).reshape(1, 2), ('x', 'y'))
+      peer_row = [1, *reshard._mc_layout_digest(_named(peer_mesh, None, 'y'))]
+    elif mismatch == 'spec':
+      peer_row = [1, *reshard._mc_layout_digest(_named(local_mesh, 'dp', None))]
+    elif mismatch == 'digest_hi':
+      self.assertFalse(jax.config.jax_enable_x64)
+      lo, hi = reshard._mc_layout_digest(local_target)
+      peer_row = [1, lo, hi ^ 1]
+    else:
+      alt_mem = (
+          'pinned_host'
+          if local_target.memory_kind != 'pinned_host'
+          else 'unpinned_host'
+      )
+      peer_shd = sharding.NamedSharding(
+          local_mesh, local_target.spec, memory_kind=alt_mem
+      )
+      peer_row = [1, *reshard._mc_layout_digest(peer_shd)]
+
+    def fake_allgather(arr):
+      arr = np.asarray(arr)
+      self.assertEqual(arr.dtype, np.int32)
+      self.assertEqual(arr.shape, (1, 3 + jax.local_device_count()))
+      peer = np.zeros_like(arr)
+      peer[0, :3] = peer_row
+      return np.stack([arr, peer], axis=0)
+
+    with (
+        mock.patch.object(jax, 'process_count', return_value=2),
+        mock.patch.object(
+            multihost_utils,
+            'process_allgather',
+            autospec=True,
+            side_effect=fake_allgather,
+        ) as allgather,
+    ):
+      direct, fallback = reshard._mc_partition_moved(
+          [0], [_spanning(src_shd)], [local_target]
+      )
+
+    self.assertEqual(direct, [])
+    self.assertEqual(fallback, [0])
+    self.assertEqual(allgather.call_count, 1)
+
+  @parameterized.named_parameters(
+      ('explicit_target', 'target'),
+      ('explicit_source', 'source'),
+      ('reduced_target', 'reduced'),
+  )
+  def test_partition_moved_non_auto_mesh_falls_back(self, case):
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest('needs at least 4 devices')
+    p0_devs = devices[:2]
+    auto_mesh = sharding.Mesh(np.asarray(p0_devs).reshape(1, 2), ('dp', 'tp'))
+    explicit_mesh = sharding.Mesh(
+        np.asarray(p0_devs).reshape(1, 2),
+        ('dp', 'tp'),
+        axis_types=(sharding.AxisType.Explicit,) * 2,
+    )
+    if case == 'reduced':
+      local_target = sharding.NamedSharding(
+          explicit_mesh, sharding.PartitionSpec(None, None, reduced={'tp'})
+      )
+    else:
+      local_target = _named(
+          explicit_mesh if case == 'target' else auto_mesh, None, 'tp'
+      )
+    src_shd = mock.MagicMock(spec=sharding.NamedSharding)
+    src_shd.mesh = explicit_mesh if case == 'source' else auto_mesh
+    src_shd.addressable_devices = set(p0_devs)
+    src_shd.device_set = set(devices[:4])
+    src_shd.memory_kind = local_target.memory_kind
+
+    def fake_allgather(arr):
+      arr = np.asarray(arr)
+      self.assertEqual(arr.shape, (1, 3 + jax.local_device_count()))
+      self.assertEqual(arr[0, 0], 0)
+      return np.stack([arr, arr], axis=0)
+
+    with (
+        mock.patch.object(jax, 'process_count', return_value=2),
+        mock.patch.object(
+            multihost_utils,
+            'process_allgather',
+            autospec=True,
+            side_effect=fake_allgather,
+        ) as allgather,
+    ):
+      direct, fallback = reshard._mc_partition_moved(
+          [0], [_spanning(src_shd)], [local_target]
+      )
+
+    self.assertEqual(direct, [])
+    self.assertEqual(fallback, [0])
+    self.assertEqual(allgather.call_count, 1)
+
+  def test_explicit_targets_are_placed_bit_exactly_by_the_fallback(self):
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest('needs at least 4 devices')
+    explicit_types = (sharding.AxisType.Explicit,) * 2
+    explicit_mesh = sharding.Mesh(
+        np.asarray(devices[:2]).reshape(1, 2),
+        ('dp', 'tp'),
+        axis_types=explicit_types,
+    )
+    explicit_mesh_4 = sharding.Mesh(
+        np.asarray(devices[:4]).reshape(2, 2),
+        ('dp', 'tp'),
+        axis_types=explicit_types,
+    )
+    target = {
+        'plain': sharding.NamedSharding(
+            explicit_mesh, sharding.PartitionSpec(None, 'tp')
+        ),
+        'reduced': sharding.NamedSharding(
+            explicit_mesh, sharding.PartitionSpec(None, None, reduced={'tp'})
+        ),
+        'sharded_reduced': sharding.NamedSharding(
+            explicit_mesh_4, sharding.PartitionSpec('dp', None, reduced={'tp'})
+        ),
+    }
+    expected = np.arange(16, dtype=np.float32).reshape(4, 4)
+    src_mesh_2 = sharding.Mesh(
+        np.asarray(devices[:2]).reshape(1, 2), ('data', 'model')
+    )
+    source = {
+        'plain': jax.device_put(
+            expected, _named(self.src_mesh, 'data', 'model')
+        ),
+        'reduced': jax.device_put(
+            expected, _named(self.src_mesh, 'data', 'model')
+        ),
+        'sharded_reduced': jax.device_put(
+            expected, _named(src_mesh_2, 'data', 'model')
+        ),
+    }
+    with (
+        mock.patch.object(reshard, '_mc_transfers', _bridged_transfers),
+        mock.patch.object(
+            reshard, '_mc_run_direct', wraps=reshard._mc_run_direct
+        ) as run_direct,
+    ):
+      got = reshard._multicontroller_reshard(source, target, donate=False)
+    self.assertEqual(run_direct.call_args.args[0], [])
+    for name in target:
+      with self.subTest(name):
+        self.assertEqual(got[name].sharding, target[name])
+        np.testing.assert_array_equal(np.asarray(got[name]), expected)
+
+  def test_unwrap_local_preserves_values_and_buffers_zero_copy(self):
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest('needs at least 4 devices')
+    gmesh = sharding.Mesh(
+        np.asarray(devices[:4]).reshape(2, 2), ('_mc_host', 'tp')
+    )
+    local_mesh = sharding.Mesh(np.asarray(devices[:2]), ('tp',))
+    dst = _named(local_mesh, 'tp')
+    expected = np.arange(16, dtype=np.float32).reshape(4, 4)
+    y = jax.device_put(expected, _named(gmesh, 'tp'))
+
+    out = reshard._mc_unwrap_local(y, dst)
+    self.assertEqual(out.sharding, dst)
+    np.testing.assert_array_equal(np.asarray(out), expected)
+    y_bufs = _buffers(y)
+    self.assertEqual(
+        _buffers(out), {d: y_bufs[d] for d in dst.addressable_devices}
+    )
+
+  @parameterized.parameters(False, True)
+  def test_run_direct_places_and_releases_donated_sources(self, donate):
+    devices = jax.devices()
+    if len(devices) < 4:
+      self.skipTest('needs at least 4 devices')
+    gmesh = sharding.Mesh(
+        np.asarray(devices[:4]).reshape(2, 2), ('_mc_host', 'tp')
+    )
+    local_mesh = sharding.Mesh(np.asarray(devices[:2]), ('tp',))
+    x0 = jax.device_put(
+        np.arange(16, dtype=np.float32).reshape(4, 4),
+        _named(self.src_mesh, 'data', 'model'),
+    )
+    x1 = jax.device_put(
+        np.arange(8, dtype=np.float32),
+        _named(self.src_mesh, 'model'),
+    )
+    leaves = [x0, x1]
+    targets = [_named(local_mesh, 'tp'), _named(local_mesh)]
+    direct = [(0, _named(gmesh, 'tp')), (1, _named(gmesh))]
+    outs: list[Any] = [None, None]
+    remaining = reshard.collections.Counter(id(x) for x in leaves)
+
+    with mock.patch.object(reshard, '_MC_CHUNK_BYTES', 1):
+      reshard._mc_run_direct(
+          direct, leaves, targets, outs, remaining, donate=donate
+      )
+
+    self.assertEqual(outs[0].sharding, targets[0])
+    self.assertEqual(outs[1].sharding, targets[1])
+    np.testing.assert_array_equal(
+        np.asarray(outs[0]), np.arange(16, dtype=np.float32).reshape(4, 4)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(outs[1]), np.arange(8, dtype=np.float32)
+    )
+    self.assertEqual(x0.is_deleted(), donate)
+    self.assertEqual(x1.is_deleted(), donate)
+
+  def test_shared_source_across_non_moved_and_moved_targets_is_freed(self):
+    source, target, values = self.tree(('a_embed',))
+    # Shared between a non-moved target (replicated on same devices, no shard
+    # buffer aliasing) and a moved target.
+    source['same_dev'] = source['a_embed']
+    target['same_dev'] = _named(self.src_mesh)
+    values['same_dev'] = values['a_embed']
+    # Shared between two non-moved targets (both change shard shape).
+    shared_local = jax.device_put(
+        np.arange(8, dtype=np.float32).reshape(2, 4),
+        _named(self.src_mesh, 'data', 'model'),
+    )
+    source['local_a'] = shared_local
+    target['local_a'] = _named(self.src_mesh, None, 'model')
+    values['local_a'] = np.arange(8, dtype=np.float32).reshape(2, 4)
+    source['local_b'] = shared_local
+    target['local_b'] = _named(self.src_mesh)
+    values['local_b'] = values['local_a']
+
+    with mock.patch.object(reshard, '_mc_transfers', _bridged_transfers):
+      got = reshard._multicontroller_reshard(source, target, donate=True)
+    self.assert_placed(got, target, values)
+    self.assertTrue(source['a_embed'].is_deleted())
+    self.assertTrue(shared_local.is_deleted())
+
+
 class MultiControllerCacheTest(absltest.TestCase):
 
   def test_jitted_transfers_are_cached_with_a_bound(self):
     self.assertFalse(hasattr(reshard, '_MC_REPLICATE_FNS'))
     devices = np.asarray(jax.devices()[:1])
-    for cached in (reshard._mc_gather_fn, reshard._mc_slice_fn):
+    for cached in (
+        reshard._mc_gather_fn,
+        reshard._mc_slice_fn,
+        reshard._make_host_grouped_mesh,
+    ):
       self.assertEqual(cached.cache_info().maxsize, reshard._MC_CACHE_SIZE)
     meshes = [
         sharding.Mesh(devices, (f'axis{i}',))
@@ -682,6 +1068,24 @@ class MultiControllerCacheTest(absltest.TestCase):
       self.assertLessEqual(cached.cache_info().currsize, reshard._MC_CACHE_SIZE)
     self.assertIs(
         reshard._mc_gather_fn(meshes[-1]), reshard._mc_gather_fn(meshes[-1])
+    )
+
+    reshard._make_host_grouped_mesh.cache_clear()
+    dev_id = int(devices[0].id)
+    for i in range(reshard._MC_CACHE_SIZE + 8):
+      reshard._make_host_grouped_mesh((dev_id,), (1, 1), (f'axis{i}',))
+    self.assertLessEqual(
+        reshard._make_host_grouped_mesh.cache_info().currsize,
+        reshard._MC_CACHE_SIZE,
+    )
+    last_key = (
+        (dev_id,),
+        (1, 1),
+        (f'axis{reshard._MC_CACHE_SIZE + 7}',),
+    )
+    self.assertIs(
+        reshard._make_host_grouped_mesh(*last_key),
+        reshard._make_host_grouped_mesh(*last_key),
     )
 
 
@@ -702,6 +1106,7 @@ class MultiControllerBarrierTest(absltest.TestCase):
         mock.patch.object(
             multihost_utils,
             'process_allgather',
+            autospec=True,
             return_value=np.asarray([[0], [1]], np.int32),
         )
     )
@@ -726,24 +1131,27 @@ class MultiControllerBarrierTest(absltest.TestCase):
 
   def test_reshard_fn_runs_the_barrier_when_asked(self):
     def get(barrier):
-      return reshard._get_reshard_fn_multicontroller(
+      return reshard._get_reshard_fn_jax_device_put(
           cache_resharding_plans=True,
           donate=False,
           use_experimental_pre_reshard=False,
           pre_reshard_barrier=barrier,
       )
 
+    mesh = sharding.Mesh(np.asarray(jax.devices()[:2]), ('data',))
+    leaf = _spanning(_named(mesh, 'data'))
+    dst = _named(sharding.Mesh(np.asarray(jax.devices()[:1]), ('tp',)))
     with mock.patch.object(
         reshard, '_multicontroller_reshard', lambda x, s, donate: x
     ):
-      get(False)({}, {})
+      get(False)({'w': leaf}, {'w': dst})
       self.sync.assert_not_called()
       self.assertFalse(reshard._MC_STATE['barrier_done'])
       self.assertTrue(reshard._MC_STATE['logged'])
-      get(True)({}, {})
+      get(True)({'w': leaf}, {'w': dst})
       self.assertTrue(reshard._MC_STATE['barrier_done'])
       self.assertEqual(self.sync.call_count, 2)
-      get(True)({}, {})
+      get(True)({'w': leaf}, {'w': dst})
       self.assertEqual(self.sync.call_count, 2)
 
 
@@ -781,7 +1189,6 @@ def _run_publish_child(process_id: int) -> dict[str, Any]:
   target['local'] = _named(dst_mesh)
 
   results = {
-      'routed': reshard._use_multicontroller_reshard(source, target),
       'transfers': sorted(
           name
           for name in source
@@ -853,10 +1260,19 @@ def _run_publish_child(process_id: int) -> dict[str, Any]:
         and target[name].is_fully_replicated
         and zero_copy(got, name)
     )
-    # A second publish, donating copies of the sources: no second barrier.
+    # A second publish with donate_input=True, tying a_embed (direct),
+    # sub_a_embed (fallback), and same_devices (non-moved device_put) to the
+    # exact same source buffer: no second barrier, no premature deletion before
+    # all consumers finish, and freed afterward.
     copies = {name: x * 1 for name, x in source.items()}
-    got = reshard.reshard_pytree(copies, target, donate_input=True)
-    jax.block_until_ready(got)
+    copies['sub_a_embed'] = copies['a_embed']
+    copies['same_devices'] = copies['a_embed']
+    with (
+        jax.transfer_guard_device_to_host('disallow_explicit'),
+        jax.transfer_guard_host_to_device('disallow_explicit'),
+    ):
+      got = reshard.reshard_pytree(copies, target, donate_input=True)
+      jax.block_until_ready(got)
     results['donated_wrong'] = placed(got)
     results['donated_alive'] = sorted(
         name
@@ -865,6 +1281,141 @@ def _run_publish_child(process_id: int) -> dict[str, Any]:
         and not copies[name].is_deleted()
     )
     results['barrier_syncs_after'] = syncs.call_count
+  return results
+
+
+def _run_edge_cases_child(process_id: int) -> dict[str, Any]:
+  """2-process coverage for ring reorder, 0-D scalar, host-axis collision, and asymmetric meshes."""
+  devices = np.asarray(jax.devices()).reshape(_NUM_PROCESSES, -1)
+  local = jax.local_devices()
+  src_mesh = sharding.Mesh(devices, ('data', 'model'))
+
+  gathers = []
+  gather_fn = reshard._mc_gather_fn
+
+  def recording_gather_fn(mesh):
+    gather = gather_fn(mesh)
+
+    def recording_gather(*leaves):
+      gathers.append(len(leaves))
+      return gather(*leaves)
+
+    return recording_gather
+
+  def check_tree(got, target, values):
+    wrong = []
+    for name, value in values.items():
+      x = got[name]
+      if x.sharding != target[name] or x.dtype != value.dtype:
+        wrong.append(name)
+      elif any(
+          np.asarray(s.data).tobytes() != value[s.index].tobytes()
+          for s in x.addressable_shards
+      ):
+        wrong.append(name)
+    return wrong
+
+  results: dict[str, Any] = {}
+  with mock.patch.object(reshard, '_mc_gather_fn', recording_gather_fn):
+    # 1. Permuted local device order (ring-style) takes direct path (0 gathers).
+    ring_mesh = sharding.Mesh(
+        np.asarray([local[0], local[3], local[1], local[2]]), ('tp',)
+    )
+    src, dst, vals = _tree(src_mesh, ring_mesh)
+    with (
+        jax.transfer_guard_device_to_host('disallow_explicit'),
+        jax.transfer_guard_host_to_device('disallow_explicit'),
+    ):
+      got = reshard.reshard_pytree(src, dst)
+      jax.block_until_ready(got)
+    results['ring_wrong'] = check_tree(got, dst, vals)
+    results['ring_gathers'] = list(gathers)
+
+    # 2. 0-D scalar leaf + local mesh axis named '_mc_host' takes direct path.
+    gathers.clear()
+    colliding_mesh = sharding.Mesh(np.asarray(local), ('_mc_host',))
+    scalar_val = np.asarray(3.25, dtype=np.float32)
+    vec_val = np.arange(8, dtype=np.float32)
+    src_col = {
+        'scalar': jax.make_array_from_callback(
+            (), _named(src_mesh), lambda idx: scalar_val[idx]
+        ),
+        'vec': jax.make_array_from_callback(
+            (8,), _named(src_mesh, 'model'), lambda idx: vec_val[idx]
+        ),
+    }
+    dst_col = {
+        'scalar': _named(colliding_mesh),
+        'vec': _named(colliding_mesh, '_mc_host'),
+    }
+    vals_col = {'scalar': scalar_val, 'vec': vec_val}
+    with (
+        jax.transfer_guard_device_to_host('disallow_explicit'),
+        jax.transfer_guard_host_to_device('disallow_explicit'),
+    ):
+      got_col = reshard.reshard_pytree(src_col, dst_col)
+      jax.block_until_ready(got_col)
+    results['collision_wrong'] = check_tree(got_col, dst_col, vals_col)
+    results['collision_gathers'] = list(gathers)
+
+    # 3. Asymmetric host local_mesh shapes ((1, 4) vs (2, 2)) fall back cleanly.
+    gathers.clear()
+    if process_id == 0:
+      asym_mesh = sharding.Mesh(np.asarray(local).reshape(1, 4), ('dp', 'tp'))
+    else:
+      asym_mesh = sharding.Mesh(np.asarray(local).reshape(2, 2), ('dp', 'tp'))
+    src_a, dst_a, vals_a = _tree(src_mesh, asym_mesh, ('a_embed', 'b_norm'))
+    with (
+        jax.transfer_guard_device_to_host('disallow_explicit'),
+        jax.transfer_guard_host_to_device('disallow_explicit'),
+    ):
+      got_a = reshard.reshard_pytree(src_a, dst_a)
+      jax.block_until_ready(got_a)
+    results['asym_wrong'] = check_tree(got_a, dst_a, vals_a)
+    results['asym_gathers'] = list(gathers)
+
+    # 4. Same local mesh shape/axes but different target PartitionSpec across
+    # hosts falls back cleanly instead of passing mismatched specs.
+    gathers.clear()
+    same_mesh = sharding.Mesh(np.asarray(local), ('tp',))
+    src_s, dst_s, vals_s = _tree(src_mesh, same_mesh, ('a_embed',))
+    if process_id == 1:
+      dst_s['a_embed'] = _named(same_mesh, 'tp', None)
+    with (
+        jax.transfer_guard_device_to_host('disallow_explicit'),
+        jax.transfer_guard_host_to_device('disallow_explicit'),
+    ):
+      got_s = reshard.reshard_pytree(src_s, dst_s)
+      jax.block_until_ready(got_s)
+    results['spec_wrong'] = check_tree(got_s, dst_s, vals_s)
+    results['spec_gathers'] = list(gathers)
+
+    # 5. Cross-memory-kind transfer with permuted local device order routes to
+    # fallback instead of global device_put.
+    gathers.clear()
+    default_mem = local[0].default_memory().kind
+    alt_mem = 'pinned_host' if default_mem != 'pinned_host' else 'unpinned_host'
+    mem_val = np.arange(128, dtype=np.float32).reshape(16, 8)
+    src_mem_shd = sharding.NamedSharding(
+        src_mesh, sharding.PartitionSpec('data', 'model'), memory_kind=alt_mem
+    )
+    src_m = {
+        'a_embed': jax.make_array_from_callback(
+            mem_val.shape, src_mem_shd, lambda idx: mem_val[idx]
+        )
+    }
+    dst_m = {
+        'a_embed': sharding.NamedSharding(
+            ring_mesh,
+            sharding.PartitionSpec(None, 'tp'),
+            memory_kind=default_mem,
+        )
+    }
+    got_m = reshard.reshard_pytree(src_m, dst_m)
+    jax.block_until_ready(got_m)
+    results['mem_wrong'] = check_tree(got_m, dst_m, {'a_embed': mem_val})
+    results['mem_gathers'] = list(gathers)
+
   return results
 
 
@@ -882,16 +1433,13 @@ class TwoProcessPublishTest(absltest.TestCase):
     moved = sorted([*_LEAVES, 'sub_a_embed', 'sub_b_norm', 'b_global'])
     for process_id, result in enumerate(results):
       with self.subTest(process_id=process_id):
-        # Chosen from the layout alone: no environment flag is set.
-        self.assertTrue(result['routed'])
         self.assertEqual(result['transfers'], moved)
         self.assertEqual(result['wrong'], [])
-        # Chunks of 1 KiB per source mesh, one jitted gather each.
-        self.assertEqual(result['gathers'], [2, 3, 2, 1])
-        # Replicated host-local targets keep the gathered buffers.
-        self.assertEqual(
-            result['zero_copy'], ['b_norm', 'd_bias', 'sub_b_norm']
-        )
+        # `_LEAVES` use the direct global path (0 gathers); only `b_global`
+        # (1 on src_b) and `sub_a_embed`, `sub_b_norm` (2 on src_mesh) gather.
+        self.assertEqual(result['gathers'], [1, 2])
+        # Replicated fallback target keeps the gathered buffers.
+        self.assertEqual(result['zero_copy'], ['sub_b_norm'])
         # The barrier ran once, before the first publish, and succeeded.
         self.assertTrue(result['barrier_done'])
         self.assertTrue(result['logged'])
@@ -899,6 +1447,23 @@ class TwoProcessPublishTest(absltest.TestCase):
         self.assertEqual(result['barrier_syncs_after'], 2)
         self.assertEqual(result['donated_wrong'], [])
         self.assertEqual(result['donated_alive'], [])
+
+  def test_direct_path_edge_cases(self):
+    results = multiprocess_test_utils.run_jax_processes(
+        _run_edge_cases_child, num_processes=_NUM_PROCESSES, num_cpu_devices=4
+    )
+    for process_id, result in enumerate(results):
+      with self.subTest(process_id=process_id):
+        self.assertEqual(result['ring_wrong'], [])
+        self.assertEqual(result['ring_gathers'], [])
+        self.assertEqual(result['collision_wrong'], [])
+        self.assertEqual(result['collision_gathers'], [])
+        self.assertEqual(result['asym_wrong'], [])
+        self.assertEqual(result['asym_gathers'], [2])
+        self.assertEqual(result['spec_wrong'], [])
+        self.assertEqual(result['spec_gathers'], [1])
+        self.assertEqual(result['mem_wrong'], [])
+        self.assertEqual(result['mem_gathers'], [1])
 
 
 if __name__ == '__main__':
