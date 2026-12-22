@@ -652,8 +652,9 @@ def _logprobs(
   Returns:
     `mean`, the mean of every finite logprob at mask 1, and `min`, the smallest
     (None if there is none); `num_non_finite`, the number of NaN or infinite
-    ones; `num_zero_mask`, the number of rollouts whose masks are all 0; and
-    `num_misaligned`, the number of rollouts with a misaligned step.
+    ones; `num_zero_mask`, the number of rollouts with agent steps whose masks
+    are all 0; and `num_misaligned`, the number of rollouts with a misaligned
+    step.
   """
   reported = tunix[tunix["logp_tokens"].notna()]
   if reported.empty:
@@ -662,11 +663,13 @@ def _logprobs(
   num_tokens = int(weights.sum())
   # A rollout without a finite logprob has a null mean, and a weight of 0.
   weighted_sum = float((reported["logp_mean"].fillna(0) * weights).sum())
+  # A rollout without agent steps has no trainable token either, but no mask.
+  zero_mask = tunix["trainable_tokens"].eq(0) & tunix["steps_agent"].gt(0)
   return {
       "mean": weighted_sum / num_tokens if num_tokens else None,
       "min": float(reported["logp_min"].min()) if num_tokens else None,
       "num_non_finite": int(reported["nonfinite_logp"].sum()),
-      "num_zero_mask": int(tunix["trainable_tokens"].eq(0).sum()),
+      "num_zero_mask": int(zero_mask.sum()),
       "num_misaligned": int(reported["misaligned_logp_steps"].gt(0).sum()),
   }
 

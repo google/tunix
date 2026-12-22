@@ -396,6 +396,22 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         },
     )
 
+  def test_run_zero_mask_counts_only_rollouts_with_agent_steps(self) -> None:
+    task_step = trajectory_testing.TUNIX_ENV_STEP_0
+    logprobs = _run_summary(
+        _rollout("p", 1.0),
+        # Every mask of its agent step is 0 (finished and still running).
+        _rollout("p", 0.0, steps=[_agent_step([0, 0], [0.0, 0.0])]),
+        _rollout(
+            "r", None, status="RUNNING", steps=[_agent_step([0, 0], None)]
+        ),
+        # No agent step: one failed before its first turn, one is still on it.
+        _rollout("q", None, status="FAILED", steps=[task_step]),
+        _rollout("q", None, status="RUNNING", steps=[task_step]),
+    )["logprobs"]
+
+    self.assertEqual(logprobs["num_zero_mask"], 2)
+
   def test_run_without_logprobs_has_no_logprob_summary(self) -> None:
     run_summary = _run_summary(
         _rollout("p", 1.0, steps=[_agent_step([1, 1], None)])
