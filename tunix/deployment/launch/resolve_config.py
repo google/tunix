@@ -1953,6 +1953,20 @@ def _validate_dist_invariants(
           "agentic_grpo_config.max_version_span is only supported with"
           " trajectory_group_order='trajectory_completion'."
       )
+  stagger_s = grpo["initial_dispatch_stagger_s"]
+  if isinstance(stagger_s, bool) or float(stagger_s) < 0:
+    raise ValueError(
+        "agentic_grpo_config.initial_dispatch_stagger_s must be non-negative,"
+        f" got {stagger_s!r}."
+    )
+  first_stagger_s = grpo["initial_dispatch_first_stagger_s"]
+  if first_stagger_s is not None and (
+      isinstance(first_stagger_s, bool) or float(first_stagger_s) < 0
+  ):
+    raise ValueError(
+        "agentic_grpo_config.initial_dispatch_first_stagger_s must be"
+        f" non-negative, got {first_stagger_s!r}."
+    )
   _validate_drop_zero_variance_settings(grpo)
   ws = hp.config_mapping("weight_sync_config")
   if (
