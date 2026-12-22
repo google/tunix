@@ -49,7 +49,7 @@ rollout_config:
   top_k: -1
 
 vllm_config:
-  skip_jax_precompile: false
+  skip_jax_precompile: true
   max_model_len: 24576
   max_num_seqs: 16
   max_num_batched_tokens: 24576
@@ -254,6 +254,8 @@ cluster_config:
     teardown_gang_on_exit: false
     jax_cache:
       local_dir: "/tmp/jax_cache"
+      gcs_dir: "gs://niting-maxtext-storage/jax_cache/niting-olmo35-v4/trainer"
+      rollout_gcs_dir: "gs://niting-maxtext-storage/jax_cache/niting-olmo35-v4/rollout"
     trainer:
       jobset_yaml: "jobset.pathways.yaml"
       tpu_slice: "tpuv4:4x4x8"
