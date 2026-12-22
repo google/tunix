@@ -76,24 +76,40 @@ def _write_run(
 
 class ParseArgsTest(absltest.TestCase):
 
-  def test_defaults_to_an_empty_in_memory_store(self) -> None:
+  def test_defaults_to_the_file_store(self) -> None:
     config = _parse_cmd()
-    self.assertIsInstance(
-        config.store, run_explorer.InMemoryTrajectoryStoreConfig
-    )
+    self.assertIsInstance(config.store, run_explorer.FileTrajectoryStoreConfig)
     self.assertFalse(config.json)
     self.assertIsInstance(config.cmd, ping.PingCommand)
+
+  def test_help_lists_the_flags_that_select_a_run(self) -> None:
+    stdout = io.StringIO()
+    with (
+        self.assertRaises(SystemExit) as cm,
+        contextlib.redirect_stdout(stdout),
+    ):
+      _parse_cmd("--help")
+    self.assertEqual(cm.exception.code, 0)
+    self.assertIn("--root_dir", stdout.getvalue())
+    self.assertIn("--run_id", stdout.getvalue())
 
   def test_json_flag(self) -> None:
     config = _parse_cmd("--json")
     self.assertTrue(config.json)
 
   def test_file_store_flags(self) -> None:
-    config = _parse_cmd("--store file --root_dir /tmp/trajectories --run_id r")
-    self.assertIsInstance(config.store, run_explorer.FileTrajectoryStoreConfig)
-    assert isinstance(config.store, run_explorer.FileTrajectoryStoreConfig)
-    self.assertEqual(config.store.root_dir, "/tmp/trajectories")
-    self.assertEqual(config.store.run_id, "r")
+    for raw_cmd in (
+        "--store file --root_dir /tmp/trajectories --run_id r",
+        "--root_dir /tmp/trajectories --run_id r",
+    ):
+      with self.subTest(raw_cmd=raw_cmd):
+        config = _parse_cmd(raw_cmd)
+        self.assertIsInstance(
+            config.store, run_explorer.FileTrajectoryStoreConfig
+        )
+        assert isinstance(config.store, run_explorer.FileTrajectoryStoreConfig)
+        self.assertEqual(config.store.root_dir, "/tmp/trajectories")
+        self.assertEqual(config.store.run_id, "r")
 
   def test_subcommand_ping(self) -> None:
     config = _parse_cmd("ping")
@@ -268,7 +284,7 @@ class RunCliTest(absltest.TestCase):
   def test_ping_succeeds_with_json_output(self) -> None:
     stdout = io.StringIO()
     with contextlib.redirect_stdout(stdout):
-      exit_code = run_explorer.run_cli(["--json", "ping"])
+      exit_code = run_explorer.run_cli(["--store", "memory", "--json", "ping"])
 
     self.assertEqual(exit_code, 0)
     self.assertEqual(
@@ -277,17 +293,22 @@ class RunCliTest(absltest.TestCase):
     )
 
   def test_missing_store_flag_exits_as_a_usage_error(self) -> None:
-    stdout = io.StringIO()
-    stderr = io.StringIO()
-    with (
-        contextlib.redirect_stdout(stdout),
-        contextlib.redirect_stderr(stderr),
-    ):
-      exit_code = run_explorer.run_cli(["--store", "file", "--json", "ping"])
+    # The file store is the default backend, and needs a root directory.
+    for argv in (["--store", "file", "--json", "ping"], ["summary"], []):
+      with self.subTest(argv=argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+          exit_code = run_explorer.run_cli(argv)
 
-    self.assertEqual(exit_code, 2)
-    self.assertEmpty(stdout.getvalue())
-    self.assertIn("trajectory-explore: error:", stderr.getvalue())
+        self.assertEqual(exit_code, 2)
+        self.assertEmpty(stdout.getvalue())
+        self.assertRegex(
+            stderr.getvalue(), "trajectory-explore: error: .*'root_dir'"
+        )
 
   def test_schema_diagnostics_reach_the_subcommand(self) -> None:
     # A Tunix trajectory read back from a file store must still be a Tunix
@@ -539,7 +560,10 @@ class MainTest(absltest.TestCase):
         self.assertRaises(SystemExit) as cm,
         contextlib.redirect_stdout(io.StringIO()),
     ):
-      run_explorer.main(["trajectory-explore", "--json", "ping"], diagnostics=())
+      run_explorer.main(
+          ["trajectory-explore", "--store", "memory", "--json", "ping"],
+          diagnostics=(),
+      )
     self.assertEqual(cm.exception.code, 0)
 
 

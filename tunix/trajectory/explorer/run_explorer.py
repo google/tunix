@@ -119,12 +119,14 @@ StoreConfig = FileTrajectoryStoreConfig | InMemoryTrajectoryStoreConfig
 class ExplorerConfig:
   """Global flags and subcommand selection."""
 
+  # The in-memory store of a CLI process is always empty, so it is not the
+  # default: a call that forgot the run flags would look like an empty run.
   store: StoreConfig = simple_parsing.subgroups(
       {
           "file": FileTrajectoryStoreConfig,
           "memory": InMemoryTrajectoryStoreConfig,
       },
-      default="memory",
+      default="file",
       help="Trajectory Store backend to read from.",
   )
   json: bool = simple_parsing.field(
