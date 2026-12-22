@@ -23,6 +23,9 @@ from typing import Any, Protocol, runtime_checkable
 from tunix.models import hf_mapping
 
 
+# TODO(b/599846230): Deduplicate Qwen3HfConfig and migrate
+# build_from_hf_manifest to tunix.weights.vllm_jax.qwen3 once the shared
+# manifest builder lands.
 @runtime_checkable
 class Qwen3HfConfig(Protocol):
   """Minimal Hugging Face Qwen3 config contract."""
