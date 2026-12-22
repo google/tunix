@@ -620,8 +620,9 @@ class RemoteExecutionTest(parameterized.TestCase):
     self.assertEqual(restored.error_message, "worker 1 is paused!")
     self.assertEqual(restored.traceback, "Traceback: ...")
     self.assertTrue(restored.retryable)
-    with self.assertRaises(RuntimeError):
+    with self.assertRaises(remote_lib.RemoteCallError) as ctx:
       restored.unwrap()
+    self.assertEqual(ctx.exception.error_type, "ValueError")
 
   def test_execution_response_serialization_success(self):
     res_success = remote_lib.ExecutionResponse(result=42)
@@ -4939,6 +4940,16 @@ class RemoteExecutionTest(parameterized.TestCase):
       self.assertFalse(
           remote_lib.is_transport_error(asyncio.CancelledError(), handle=handle)
       )
+      self.assertFalse(
+          remote_lib.is_transport_error(
+              concurrent.futures.CancelledError(), handle=None
+          )
+      )
+      self.assertFalse(
+          remote_lib.is_transport_error(
+              concurrent.futures.CancelledError(), handle=handle
+          )
+      )
       if remote_lib._grpc_aio_lib is not None:
         self.assertFalse(
             remote_lib.is_transport_error(
@@ -4951,6 +4962,27 @@ class RemoteExecutionTest(parameterized.TestCase):
       self.assertTrue(handle.is_closed)
       self.assertTrue(
           remote_lib.is_transport_error(asyncio.CancelledError(), handle=handle)
+      )
+      self.assertTrue(
+          remote_lib.is_transport_error(
+              concurrent.futures.CancelledError(), handle=handle
+          )
+      )
+      # `is_admission_closed` classifies RemoteCallError by wire error_type.
+      self.assertTrue(
+          remote_lib.is_admission_closed(
+              remote_lib.RemoteCallError(
+                  "draining", error_type=remote_lib.ADMISSION_CLOSED_ERROR_TYPE
+              )
+          )
+      )
+      self.assertFalse(
+          remote_lib.is_admission_closed(
+              remote_lib.RemoteCallError("bug", error_type="RuntimeError")
+          )
+      )
+      self.assertFalse(
+          remote_lib.is_admission_closed(RuntimeError("AdmissionClosedError"))
       )
       if remote_lib._grpc_aio_lib is not None:
         self.assertTrue(

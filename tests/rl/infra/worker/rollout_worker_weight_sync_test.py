@@ -30,6 +30,8 @@ class _FakeManager:
     self.calls = []
     self.bind_kwargs = []
     self.admission_open = True
+    self.is_draining = False
+    self.is_drain_requested = False
     self.sync_result = sync_result
     self._policy_version = 0
     self.mesh_shapes = {"token_embedder.embedding": [8, 1]}
@@ -78,6 +80,9 @@ class _FakeManager:
   def reopen_admission(self):
     self.admission_open = True
     return True
+
+  def stop_traffic(self):
+    pass
 
 
 def _sync_req(req_id: str, uuid: int) -> datatypes.WeightSyncRequest:

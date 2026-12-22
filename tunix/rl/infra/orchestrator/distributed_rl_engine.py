@@ -58,6 +58,11 @@ _WEIGHT_SYNC_DESTINATION_STATUSES = (
     worker_registry.AdmissionStatus.ACTIVE,
     worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
 )
+# Rollout statuses that may hold in-flight tasks or staged routed_experts.
+_RETAINED_ROLLOUT_STATUSES = (
+    worker_registry.AdmissionStatus.ACTIVE,
+    worker_registry.AdmissionStatus.DRAINING,
+)
 _TRAINER_CONFIGURE_KWARGS: frozenset[str] = frozenset(
     {"loss_fn", "pad_id", "eos_id"}
 )
@@ -193,12 +198,12 @@ _RolloutTargetEntry = tuple[
 ]
 
 
-def _resolve_active_staging_handle(
+def _resolve_staging_handle(
     wid: str,
     ref_instance_id: str,
     targets_by_wid: Mapping[str, _RolloutTargetEntry],
 ) -> tuple[remote_execution.ActorHandle | None, str]:
-  """Resolves an `ACTIVE` rollout handle matching `ref_instance_id`.
+  """Resolves an `ACTIVE` or `DRAINING` rollout handle for `ref_instance_id`.
 
   Args:
     wid: Logical rollout worker identifier.
@@ -206,9 +211,9 @@ def _resolve_active_staging_handle(
     targets_by_wid: Registry snapshot keyed by `worker_id`.
 
   Returns:
-    `(handle, "")` when `wid` is currently `ACTIVE` with `instance_id ==
-    ref_instance_id`, or `(None, reason)` explaining why `wid` cannot serve
-    staged references from `ref_instance_id`.
+    `(handle, "")` when `wid` is currently `ACTIVE` or `DRAINING` with
+    `instance_id == ref_instance_id`, or `(None, reason)` explaining why `wid`
+    cannot serve staged references from `ref_instance_id`.
   """
   entry = targets_by_wid.get(wid)
   if entry is None:
@@ -220,13 +225,13 @@ def _resolve_active_staging_handle(
         ),
     )
   info, handle, status = entry
-  if status is not worker_registry.AdmissionStatus.ACTIVE:
+  if status not in _RETAINED_ROLLOUT_STATUSES:
     return (
         None,
         (
             f"Rollout worker {wid!r} is in status {status.value!r} (not"
-            " ACTIVE); staged routed_experts from its prior instance are"
-            " unavailable."
+            " ACTIVE or DRAINING); staged routed_experts from its prior"
+            " instance are unavailable."
         ),
     )
   if info.instance_id != ref_instance_id:
@@ -455,6 +460,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         fault_tolerance_config=(
             self._fault_tolerance_manager.task_session_fault_tolerance_config()
         ),
+        retained_actors=self._retained_rollout_handles,
     )
     self._policy_version = 0
     self._last_routed_actor: remote_execution.ActorHandle | None = None
@@ -491,6 +497,11 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
 
   def _rollout_handles(self) -> list[remote_execution.ActorHandle]:
     return self._registry.handles(datatypes.Role.ROLLOUT)
+
+  def _retained_rollout_handles(self) -> list[remote_execution.ActorHandle]:
+    return self._registry.handles(
+        datatypes.Role.ROLLOUT, statuses=_RETAINED_ROLLOUT_STATUSES
+    )
 
   def _rollout_targets_by_wid(self) -> dict[str, _RolloutTargetEntry]:
     return {
@@ -1306,9 +1317,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         ]
     ] = []
     for (wid, ref_inst), group_refs in by_instance.items():
-      handle, err_msg = _resolve_active_staging_handle(
-          wid, ref_inst, targets_by_wid
-      )
+      handle, err_msg = _resolve_staging_handle(wid, ref_inst, targets_by_wid)
       if handle is None:
         if not ft_enabled:
           raise RuntimeError(err_msg)
@@ -1374,15 +1383,34 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       method_name: str,
       *,
       skip_msg: str,
+      worker_id: str | None = None,
       **kwargs: Any,
   ) -> tuple[bool, Any]:
-    """Invokes `method_name`, returning `(False, None)` on FT transport faults."""
+    """Invokes `method_name`, returning `(False, None)` on allowed transport faults.
+
+    Args:
+      handle: Target worker RPC handle.
+      method_name: Remote worker method to invoke.
+      skip_msg: Warning prefix logged when a transport fault is skipped.
+      worker_id: Optional logical worker ID whose drain/unregister state is
+        re-checked on a transport fault so exited `DRAINING` or unregistered
+        workers are skipped even when fault tolerance is disabled.
+      **kwargs: Keyword arguments forwarded to `method_name`.
+
+    Returns:
+      `(True, result)` on success, or `(False, None)` when a transport fault is
+      skipped.
+    """
     try:
       return True, await self._invoke_worker(handle, method_name, **kwargs)
     except BaseException as exc:  # pylint: disable=broad-exception-caught
-      if not self._fault_tolerance_manager.config.enabled or not (
-          remote_execution.is_transport_error(exc, handle=handle)
-      ):
+      if not remote_execution.is_transport_error(exc, handle=handle):
+        raise
+      allow_skip = self._fault_tolerance_manager.config.enabled or (
+          worker_id is not None
+          and self._registry.is_draining_or_unregistered(worker_id, handle)
+      )
+      if not allow_skip:
         raise
       logging.warning("%s (%s)", skip_msg, exc)
       return False, None
@@ -1415,7 +1443,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     calls: list[tuple[str, remote_execution.ActorHandle, list[int]]] = []
     for (wid, ref_inst), group_refs in by_instance.items():
       ref_ids = [r.ref_id for r in group_refs]
-      handle, _ = _resolve_active_staging_handle(wid, ref_inst, targets_by_wid)
+      handle, _ = _resolve_staging_handle(wid, ref_inst, targets_by_wid)
       if handle is None:
         self._evicted_release_skips_total += len(ref_ids)
         logging.warning(
@@ -1439,6 +1467,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
                   f"Skipping release_staged for {len(ref_ids)} ref(s) on"
                   f" unreachable rollout worker {wid!r}"
               ),
+              worker_id=wid,
               ref_ids=ref_ids,
           )
           for wid, handle, ref_ids in calls
@@ -1457,7 +1486,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
     self._staging_overcommit_factor = 1.0
     self._fault_tolerance_manager.set_staging_slot_floor(None, 0)
     targets = self._registry.targets(
-        datatypes.Role.ROLLOUT, statuses=_WEIGHT_SYNC_DESTINATION_STATUSES
+        datatypes.Role.ROLLOUT, statuses=_RETAINED_ROLLOUT_STATUSES
     )
     if targets:
       await asyncio.gather(*(
@@ -1468,6 +1497,7 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
                   "Skipping clear_staged on unreachable rollout worker"
                   f" {info.worker_id!r}"
               ),
+              worker_id=info.worker_id,
           )
           for info, handle in targets
       ))

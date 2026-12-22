@@ -2531,6 +2531,50 @@ class WeightSyncCoordinator:
           exc_info=True,
       )
 
+  def _drop_or_evict_pre_failures(
+      self,
+      targets: Sequence[_Target],
+      failed: Sequence[tuple[_Target, BaseException]],
+      *,
+      ctx: _RoundState,
+      allow_eviction: bool,
+  ) -> bool:
+    """Drops draining AdmissionClosedError destinations; evicts others if allowed."""
+    draining_ids = {
+        id(handle)
+        for (info, handle), err in failed
+        if remote_execution.is_admission_closed(err)
+        and self._registry.is_draining_or_unregistered(info.worker_id, handle)
+    }
+    if draining_ids:
+      remaining_targets = [t for t in targets if id(t[1]) not in draining_ids]
+      dropped_wids = [
+          info.worker_id
+          for (info, handle), _ in failed
+          if id(handle) in draining_ids
+      ]
+      for wid in dropped_wids:
+        self._cache.dst_metadata.pop(wid, None)
+      self._cache.last_verified_preflight = None
+      logging.info(
+          "Weight sync round %d: dropping draining destination(s) %s after"
+          " AdmissionClosedError in pre_weight_sync.",
+          ctx.round_index,
+          dropped_wids,
+      )
+      ctx.destination_targets = remaining_targets
+      if not remaining_targets:
+        return False
+      failed = [item for item in failed if id(item[0][1]) not in draining_ids]
+      if not failed:
+        return True
+      targets = remaining_targets
+    return allow_eviction and bool(
+        self._try_evict_destinations(
+            targets, failed, phase="pre_weight_sync", ctx=ctx
+        )
+    )
+
   async def _run_pre_phase(
       self,
       ctx: _RoundState,
@@ -2538,7 +2582,7 @@ class WeightSyncCoordinator:
       *,
       allow_eviction: bool,
   ) -> None:
-    """Quiesces destinations; evicts pre-transfer failures or rolls back."""
+    """Quiesces destinations; drops draining/evictable failures or rolls back."""
     # --- downtime starts here ---
     ctx.quiesce_attempted = True
     targets = list(ctx.destination_targets)
@@ -2556,8 +2600,8 @@ class WeightSyncCoordinator:
         if err is not None
     ]
     if failed:
-      if allow_eviction and self._try_evict_destinations(
-          targets, failed, phase="pre_weight_sync", ctx=ctx
+      if self._drop_or_evict_pre_failures(
+          targets, failed, ctx=ctx, allow_eviction=allow_eviction
       ):
         ctx.state = RoundState.PREPARED
         return
