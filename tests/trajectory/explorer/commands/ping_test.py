@@ -14,11 +14,22 @@
 
 """Unit tests for PingCommand execution."""
 
+import contextlib
+import io
 import json
+from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
+import termcolor
 from tunix.trajectory.explorer.commands import ping
 from tunix.trajectory.explorer.commands import testing
+
+
+class _Terminal(io.StringIO):
+  """An in-memory stdout that reports to be a terminal."""
+
+  def isatty(self) -> bool:
+    return True
 
 
 class PingTest(parameterized.TestCase):
@@ -39,10 +50,10 @@ class PingTest(parameterized.TestCase):
         self.cmd, mem_store, output_json=False
     )
     self.assertEqual(exit_code, 0)
-    self.assertIn(
-        "Trajectory Explorer initialized successfully."
-        f" ({expected_count} trajectories accessible)",
+    self.assertEqual(
         out,
+        "Trajectory Explorer initialized successfully."
+        f" ({expected_count} trajectories accessible)\n",
     )
 
   def test_execute_json_output(self) -> None:
@@ -53,6 +64,39 @@ class PingTest(parameterized.TestCase):
     self.assertEqual(exit_code, 0)
     data = json.loads(out)
     self.assertEqual(data, {"status": "ok", "trajectories_count": 2})
+
+  def test_output_that_is_not_a_terminal_has_no_color_codes(self) -> None:
+    # `execute_command` captures stdout, as a pipe or a file would.
+    with mock.patch.object(termcolor, "colored", autospec=True) as mock_colored:
+      exit_code, out = testing.execute_command(
+          self.cmd, testing.create_store(prefill=True)
+      )
+    self.assertEqual(exit_code, 0)
+    mock_colored.assert_not_called()
+    self.assertEqual(
+        out,
+        "Trajectory Explorer initialized successfully."
+        " (2 trajectories accessible)\n",
+    )
+
+  def test_terminal_output_is_colored(self) -> None:
+    terminal = _Terminal()
+    with (
+        contextlib.redirect_stdout(terminal),
+        mock.patch.object(
+            termcolor,
+            "colored",
+            autospec=True,
+            side_effect=lambda text, color: f"<{color}>{text}</{color}>",
+        ),
+    ):
+      exit_code = self.cmd.execute(testing.create_store(prefill=True))
+    self.assertEqual(exit_code, 0)
+    self.assertEqual(
+        terminal.getvalue(),
+        "<green>Trajectory Explorer initialized successfully."
+        " (2 trajectories accessible)</green>\n",
+    )
 
 
 if __name__ == "__main__":

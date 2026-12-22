@@ -17,6 +17,7 @@
 from collections.abc import Sequence
 import dataclasses
 import json
+import sys
 import termcolor
 from tunix.trajectory import store
 from tunix.trajectory.explorer.commands import base
@@ -52,11 +53,13 @@ class PingCommand(base.BaseCommand):
       print(json.dumps({"status": "ok", "trajectories_count": len(metas)}))
       return 0
 
-    print(
-        termcolor.colored(
-            "Trajectory Explorer initialized successfully."
-            f" ({len(metas)} trajectories accessible)",
-            "green",
-        )
+    message = (
+        "Trajectory Explorer initialized successfully."
+        f" ({len(metas)} trajectories accessible)"
     )
+    # Color codes would end up in the text that a pipe or a file receives, and
+    # not every version of termcolor checks for a terminal itself.
+    if sys.stdout.isatty():
+      message = termcolor.colored(message, "green")
+    print(message)
     return 0
