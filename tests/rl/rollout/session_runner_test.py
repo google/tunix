@@ -27,7 +27,7 @@ from tunix.rl.common import datatypes
 from tunix.rl.common import otel_registry
 from tunix.rl.rollout import openai_wire
 from tunix.rl.rollout import session_runner
-from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 _Outcome = session_runner.SessionOutcome
 _E_OK = session_runner.RunnerExitReason.COMPLETED
@@ -90,9 +90,9 @@ class _ErrorDriver(_BaseDriver):
 
   async def run_episode(
       self,
-  ) -> agent_types.TrajectoryItem | trajectory_lib.TrajectoryError:
+  ) -> agent_types.TrajectoryItem | trajectory_types.TrajectoryError:
     self.is_done = True
-    return trajectory_lib.TrajectoryError(
+    return trajectory_types.TrajectoryError(
         trajectory_id=self.traj_id,
         prompt_id="p0",
         error_message="failed",
@@ -145,7 +145,7 @@ class ProtocolConformanceTest(absltest.TestCase):
         asyncio.run(item_drv.run_episode()), agent_types.TrajectoryItem
     )
     self.assertIsInstance(
-        asyncio.run(err_drv.run_episode()), trajectory_lib.TrajectoryError
+        asyncio.run(err_drv.run_episode()), trajectory_types.TrajectoryError
     )
 
     runner: session_runner.AgentSessionRunner = _DummyRunner("ok")

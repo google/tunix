@@ -23,6 +23,7 @@ import pandas as pd
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.algo import advantages
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 from tunix.trajectory.explorer.diagnostics import formatting
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 
@@ -66,7 +67,7 @@ _SAMPLE_HEADERS = (
 
 
 class TunixDiagnostics(
-    schema_diagnostics.SchemaDiagnostics[trajectory_lib.TunixTrajectory]
+    schema_diagnostics.SchemaDiagnostics[trajectory_types.TunixTrajectory]
 ):
   """Diagnostics for Tunix RL trajectories (`TunixTrajectory`).
 
@@ -138,7 +139,7 @@ class TunixDiagnostics(
   METADATA_COLUMNS = frozenset({"masked_out", "prompt_id", "group_index"})
 
   def compute_columns(
-      self, record: trajectory_lib.TunixTrajectory
+      self, record: trajectory_types.TunixTrajectory
   ) -> Mapping[str, schema_diagnostics.JsonScalar]:
     """Returns the record's value of each column."""
     prompt_id = self.group_key(record)
@@ -184,7 +185,7 @@ class TunixDiagnostics(
       The `prompt_id`, or None if it is unset or empty, or if `metadata` is not
       Tunix metadata.
     """
-    if not isinstance(metadata, trajectory_lib.TunixTrajectoryMetadata):
+    if not isinstance(metadata, trajectory_types.TunixTrajectoryMetadata):
       return None
     return metadata.prompt_id or None
 
@@ -355,18 +356,23 @@ class TunixDiagnostics(
     )
 
 
-def _trainable_tokens(trajectory: trajectory_lib.TunixTrajectory) -> int | None:
+def _trainable_tokens(
+    trajectory: trajectory_types.TunixTrajectory,
+) -> int | None:
   """Returns the sum of the agent steps' `assistant_masks`.
 
   A rollout without agent steps (e.g. `max_steps=0`) sampled nothing, so it has
   0 trainable tokens, as the trainer sums its empty `conversation_masks`. None
   if the rollout has agent steps but none reports masks (the store excluded
   them, or the rollout did not track tokens).
+
+  Args:
+    trajectory: Trajectory whose agent step masks are summed.
   """
   agent_steps = [
       step
       for step in trajectory.steps
-      if isinstance(step, trajectory_lib.TunixAgentStep)
+      if isinstance(step, trajectory_types.TunixAgentStep)
   ]
   masks = [
       step.assistant_masks
@@ -379,7 +385,8 @@ def _trainable_tokens(trajectory: trajectory_lib.TunixTrajectory) -> int | None:
 
 
 def _is_valid(
-    trajectory: trajectory_lib.TunixTrajectory, trainable_tokens: int | None
+    trajectory: trajectory_types.TunixTrajectory,
+    trainable_tokens: int | None,
 ) -> bool:
   """Returns the `valid` column of a trajectory; see `TunixDiagnostics`.
 
@@ -405,14 +412,14 @@ def _is_valid(
 
 
 def _logprob_columns(
-    trajectory: trajectory_lib.TunixTrajectory,
+    trajectory: trajectory_types.TunixTrajectory,
 ) -> dict[str, schema_diagnostics.JsonScalar]:
   """Returns the logprob columns of a trajectory; see `TunixDiagnostics`."""
   counted: list[np.ndarray] = []
   num_logprob_steps = 0
   num_misaligned = 0
   for step in trajectory.steps:
-    if not isinstance(step, trajectory_lib.TunixAgentStep):
+    if not isinstance(step, trajectory_types.TunixAgentStep):
       continue
     if step.logprobs is None:
       continue

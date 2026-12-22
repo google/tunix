@@ -17,8 +17,9 @@
 from collections.abc import Mapping
 
 from absl.testing import absltest
-from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import stats
 from tunix.trajectory.explorer.diagnostics import table
@@ -85,19 +86,20 @@ class RenderTrajectoryTableTest(absltest.TestCase):
     # (that is `total_reward`), which a schema column may not shadow either.
     class RewardDiagnostics(
         schema_diagnostics.SchemaDiagnostics[
-            trajectory_lib.TunixTrajectoryMetadata
+            trajectory_types.TunixTrajectoryMetadata
         ]
     ):
       COLUMN_DTYPES = {"reward": "Float64"}
 
       def compute_columns(
-          self, record: trajectory_lib.TunixTrajectoryMetadata
+          self, record: trajectory_types.TunixTrajectoryMetadata
       ) -> Mapping[str, schema_diagnostics.JsonScalar]:
         return {"reward": record.total_reward}
 
     diagnostics = (RewardDiagnostics(),)
     run_stats = stats.RunStats.from_trajectories(
-        [trajectory_testing.PAIRED_TUNIX_TRAJECTORY], diagnostics=diagnostics
+        [trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY],
+        diagnostics=diagnostics,
     )
 
     with self.assertRaisesRegex(ValueError, "'reward' is already in the table"):

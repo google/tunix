@@ -46,7 +46,8 @@ from tunix.tests.rl import otel_testing
 from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import file_store
 from tunix.trajectory import trajectory as trajectory_lib
-from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 
 
 class RolloutWorkerTest(parameterized.TestCase):
@@ -200,7 +201,7 @@ class RolloutWorkerTest(parameterized.TestCase):
         tracking_id="traj_p1_3",
         parent_tracking_ids=["p1"],
     )
-    err = trajectory_lib.TrajectoryError(
+    err = trajectory_types.TrajectoryError(
         trajectory_id="err_traj_1",
         prompt_id="p1",
         error_message="episode failed",
@@ -756,7 +757,7 @@ class RolloutWorkerTrajectoryStoreTest(absltest.TestCase):
     )
     self.assertIs(
         worker.trajectory_store.bound_metadata_cls,
-        trajectory_lib.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
     )
     worker.stop()
 
@@ -795,8 +796,8 @@ class RolloutWorkerTrajectoryStoreTest(absltest.TestCase):
     worker.stop()
     with self.assertRaises(RuntimeError):
       store.add_step(
-          trajectory_testing.TUNIX_ENV_STEP_0,
-          trajectory_testing.TUNIX_METADATA_1,
+          trajectory_types_testing.TUNIX_ENV_STEP_0,
+          trajectory_types_testing.TUNIX_METADATA_1,
       )
 
   def test_stop_closes_the_store_even_when_cancel_all_raises(self):
@@ -1180,7 +1181,7 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
 
   def test_emits_clipped_error_and_single_count_with_on_complete(self):
     # 1. TrajectoryError without lineage uses task_name="" and status="ERROR".
-    err = trajectory_lib.TrajectoryError(
+    err = trajectory_types.TrajectoryError(
         trajectory_id="err_1",
         prompt_id="p_err",
         error_message="boom",
