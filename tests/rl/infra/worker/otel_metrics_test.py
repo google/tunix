@@ -15,7 +15,6 @@
 """Unit tests for worker OpenTelemetry scaffolding and role helpers."""
 
 from collections.abc import Iterable, Sequence
-import dataclasses
 import sys
 import threading
 from unittest import mock
@@ -30,47 +29,27 @@ from tunix.rl.infra.worker import otel_metrics
 from tunix.tests.rl import otel_testing
 
 
-@dataclasses.dataclass(frozen=True)
-class _Sample:
-  name: str
-  value: float
-  labels: dict[str, str] = dataclasses.field(default_factory=dict)
-
-
-@dataclasses.dataclass(frozen=True)
-class _Family:
-  name: str
-  samples: tuple[_Sample, ...]
-
-
-class _FakeRestrictedCollector:
-
-  def __init__(self, families: Sequence[_Family]):
-    self._families = families
-
-  def collect(self) -> Iterable[_Family]:
-    return self._families
-
-
 class _FakeRegistry:
   """Minimal `CollectorRegistry` stand-in recording `restricted_registry` calls."""
 
-  def __init__(self, families: Sequence[_Family] = ()):
-    self.families: list[_Family] = list(families)
+  def __init__(
+      self, families: Sequence[otel_testing.FakePrometheusFamily] = ()
+  ):
+    self.families: list[otel_testing.FakePrometheusFamily] = list(families)
     self.requested_name_sets: list[frozenset[str]] = []
 
   def restricted_registry(
       self, names: Iterable[str]
-  ) -> _FakeRestrictedCollector:
+  ) -> otel_testing.FakePrometheusCollector:
     wanted = frozenset(names)
     self.requested_name_sets.append(wanted)
-    matched: list[_Family] = []
+    matched: list[otel_testing.FakePrometheusFamily] = []
     for fam in self.families:
       if any(s.name in wanted for s in fam.samples) or any(
           n == fam.name or n.startswith(f"{fam.name}_") for n in wanted
       ):
         matched.append(fam)
-    return _FakeRestrictedCollector(matched)
+    return otel_testing.FakePrometheusCollector(matched)
 
 
 def _vllm_families(
@@ -81,31 +60,54 @@ def _vllm_families(
     tokens: Sequence[float] = (10.0,),
     preemptions: Sequence[float] = (0.0,),
     include_created: bool = False,
-) -> list[_Family]:
+) -> list[otel_testing.FakePrometheusFamily]:
   token_samples = tuple(
-      _Sample("vllm:generation_tokens_total", v) for v in tokens
+      otel_testing.FakePrometheusSample("vllm:generation_tokens_total", v)
+      for v in tokens
   )
   preempt_samples = tuple(
-      _Sample("vllm:num_preemptions_total", v) for v in preemptions
+      otel_testing.FakePrometheusSample("vllm:num_preemptions_total", v)
+      for v in preemptions
   )
   if include_created:
-    token_samples += (_Sample("vllm:generation_tokens_created", 1764790000.0),)
-    preempt_samples += (_Sample("vllm:num_preemptions_created", 1764790000.0),)
+    token_samples += (
+        otel_testing.FakePrometheusSample(
+            "vllm:generation_tokens_created", 1764790000.0
+        ),
+    )
+    preempt_samples += (
+        otel_testing.FakePrometheusSample(
+            "vllm:num_preemptions_created", 1764790000.0
+        ),
+    )
   return [
-      _Family(
+      otel_testing.FakePrometheusFamily(
           "vllm:num_requests_running",
-          tuple(_Sample("vllm:num_requests_running", v) for v in running),
+          tuple(
+              otel_testing.FakePrometheusSample("vllm:num_requests_running", v)
+              for v in running
+          ),
       ),
-      _Family(
+      otel_testing.FakePrometheusFamily(
           "vllm:num_requests_waiting",
-          tuple(_Sample("vllm:num_requests_waiting", v) for v in waiting),
+          tuple(
+              otel_testing.FakePrometheusSample("vllm:num_requests_waiting", v)
+              for v in waiting
+          ),
       ),
-      _Family(
+      otel_testing.FakePrometheusFamily(
           "vllm:kv_cache_usage_perc",
-          tuple(_Sample("vllm:kv_cache_usage_perc", v) for v in kv),
+          tuple(
+              otel_testing.FakePrometheusSample("vllm:kv_cache_usage_perc", v)
+              for v in kv
+          ),
       ),
-      _Family("vllm:generation_tokens", token_samples),
-      _Family("vllm:num_preemptions", preempt_samples),
+      otel_testing.FakePrometheusFamily(
+          "vllm:generation_tokens", token_samples
+      ),
+      otel_testing.FakePrometheusFamily(
+          "vllm:num_preemptions", preempt_samples
+      ),
   ]
 
 
@@ -354,19 +356,23 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
             tokens=(420.0,),
             preemptions=(0.0,),
         ),
-        _Family(
+        otel_testing.FakePrometheusFamily(
             "vllm:prompt_tokens_by_source",
             (
-                _Sample(
+                otel_testing.FakePrometheusSample(
                     "vllm:prompt_tokens_by_source_total",
                     900.0,
                     {"source": "local_compute"},
                 ),
             ),
         ),
-        _Family(
+        otel_testing.FakePrometheusFamily(
             "vllm:prompt_tokens_cached",
-            (_Sample("vllm:prompt_tokens_cached_total", 300.0),),
+            (
+                otel_testing.FakePrometheusSample(
+                    "vllm:prompt_tokens_cached_total", 300.0
+                ),
+            ),
         ),
     ])
     w0 = otel_metrics.RolloutWorkerOtelMetrics(
@@ -572,13 +578,21 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
             "only_created_tokens",
             [
                 *_vllm_families(tokens=(), preemptions=(5.0,))[:-2],
-                _Family(
+                otel_testing.FakePrometheusFamily(
                     "vllm:generation_tokens",
-                    (_Sample("vllm:generation_tokens_created", 1764790000.0),),
+                    (
+                        otel_testing.FakePrometheusSample(
+                            "vllm:generation_tokens_created", 1764790000.0
+                        ),
+                    ),
                 ),
-                _Family(
+                otel_testing.FakePrometheusFamily(
                     "vllm:num_preemptions",
-                    (_Sample("vllm:num_preemptions_total", 5.0),),
+                    (
+                        otel_testing.FakePrometheusSample(
+                            "vllm:num_preemptions_total", 5.0
+                        ),
+                    ),
                 ),
             ],
         ),
@@ -673,37 +687,43 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
   ):
     registry = _FakeRegistry([
         *_vllm_families(),
-        _Family(
+        otel_testing.FakePrometheusFamily(
             "vllm:prompt_tokens_by_source",
             (
-                _Sample(
+                otel_testing.FakePrometheusSample(
                     "vllm:prompt_tokens_by_source_total",
                     900.0,
                     {"engine": "0", "source": "local_compute"},
                 ),
-                _Sample(
+                otel_testing.FakePrometheusSample(
                     "vllm:prompt_tokens_by_source_total",
                     400.0,
                     {"engine": "1", "source": "local_compute"},
                 ),
-                _Sample(
+                otel_testing.FakePrometheusSample(
                     "vllm:prompt_tokens_by_source_total",
                     350.0,
                     {"engine": "0", "source": "local_cache_hit"},
                 ),
-                _Sample(
+                otel_testing.FakePrometheusSample(
                     "vllm:prompt_tokens_by_source_created",
                     1764790000.0,
                     {"engine": "0", "source": "local_compute"},
                 ),
             ),
         ),
-        _Family(
+        otel_testing.FakePrometheusFamily(
             "vllm:prompt_tokens_cached",
             (
-                _Sample("vllm:prompt_tokens_cached_total", 350.0),
-                _Sample("vllm:prompt_tokens_cached_total", 100.0),
-                _Sample("vllm:prompt_tokens_cached_created", 1764790000.0),
+                otel_testing.FakePrometheusSample(
+                    "vllm:prompt_tokens_cached_total", 350.0
+                ),
+                otel_testing.FakePrometheusSample(
+                    "vllm:prompt_tokens_cached_total", 100.0
+                ),
+                otel_testing.FakePrometheusSample(
+                    "vllm:prompt_tokens_cached_created", 1764790000.0
+                ),
             ),
         ),
     ])
@@ -726,19 +746,23 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         (50.0, 20.0, {"computed": 1550, "cached": 550}),
     ):
       registry.families[:] = [
-          _Family(
+          otel_testing.FakePrometheusFamily(
               "vllm:prompt_tokens_by_source",
               (
-                  _Sample(
+                  otel_testing.FakePrometheusSample(
                       "vllm:prompt_tokens_by_source_total",
                       raw_comp,
                       {"source": "local_compute"},
                   ),
               ),
           ),
-          _Family(
+          otel_testing.FakePrometheusFamily(
               "vllm:prompt_tokens_cached",
-              (_Sample("vllm:prompt_tokens_cached_total", raw_cached),),
+              (
+                  otel_testing.FakePrometheusSample(
+                      "vllm:prompt_tokens_cached_total", raw_cached
+                  ),
+              ),
           ),
       ]
       self.assertEqual(reader.read_prefill_tokens(), expected)
@@ -749,14 +773,14 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         cached: float | None,
         *,
         source_label: str = "local_compute",
-    ) -> list[_Family]:
-      fams: list[_Family] = []
+    ) -> list[otel_testing.FakePrometheusFamily]:
+      fams: list[otel_testing.FakePrometheusFamily] = []
       if computed is not None:
         fams.append(
-            _Family(
+            otel_testing.FakePrometheusFamily(
                 "vllm:prompt_tokens_by_source",
                 (
-                    _Sample(
+                    otel_testing.FakePrometheusSample(
                         "vllm:prompt_tokens_by_source_total",
                         computed,
                         {"source": source_label},
@@ -766,9 +790,13 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         )
       if cached is not None:
         fams.append(
-            _Family(
+            otel_testing.FakePrometheusFamily(
                 "vllm:prompt_tokens_cached",
-                (_Sample("vllm:prompt_tokens_cached_total", cached),),
+                (
+                    otel_testing.FakePrometheusSample(
+                        "vllm:prompt_tokens_cached_total", cached
+                    ),
+                ),
             )
         )
       return fams
@@ -834,9 +862,13 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
         tokens = 100.0 if idx == 0 else 200.0
         active_calls -= 1
         return [
-            _Family(
+            otel_testing.FakePrometheusFamily(
                 "vllm:generation_tokens",
-                (_Sample("vllm:generation_tokens_total", tokens),),
+                (
+                    otel_testing.FakePrometheusSample(
+                        "vllm:generation_tokens_total", tokens
+                    ),
+                ),
             )
         ]
 
@@ -871,8 +903,8 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
       flops: tuple[float, ...] | None = None,
       read_bytes: tuple[float, ...] | None = None,
       write_bytes: tuple[float, ...] | None = None,
-  ) -> list[_Family]:
-    fams: list[_Family] = []
+  ) -> list[otel_testing.FakePrometheusFamily]:
+    fams: list[otel_testing.FakePrometheusFamily] = []
     for base, values in (
         ("vllm:estimated_flops_per_gpu", flops),
         ("vllm:estimated_read_bytes_per_gpu", read_bytes),
@@ -880,10 +912,12 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     ):
       if values is not None:
         fams.append(
-            _Family(
+            otel_testing.FakePrometheusFamily(
                 base,
                 tuple(
-                    _Sample(f"{base}_total", val, {"engine": str(i)})
+                    otel_testing.FakePrometheusSample(
+                        f"{base}_total", val, {"engine": str(i)}
+                    )
                     for i, val in enumerate(values)
                 ),
             )

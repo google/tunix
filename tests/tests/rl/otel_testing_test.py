@@ -104,6 +104,17 @@ class OtelTestingTest(absltest.TestCase):
         otel_testing.single_value(snap, "test.hist", op="reset"), 1.0
     )
 
+  def test_fake_prometheus_stubs_snapshot_and_defaults(self) -> None:
+    fam = otel_testing.FakePrometheusFamily(
+        "vllm:num_requests_running",
+        (otel_testing.FakePrometheusSample("vllm:num_requests_running", 2.0),),
+    )
+    self.assertEqual(fam.samples[0].labels, {})
+    backing = [fam]
+    collector = otel_testing.FakePrometheusCollector(backing)
+    backing.clear()
+    self.assertEqual(collector.collect(), (fam,))
+
 
 if __name__ == "__main__":
   absltest.main()

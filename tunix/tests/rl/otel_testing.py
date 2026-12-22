@@ -16,6 +16,7 @@
 
 import collections
 from collections.abc import Iterator, Mapping, Sequence
+import dataclasses
 import itertools
 from typing import Any
 
@@ -24,6 +25,34 @@ from tunix.rl.common import otel_metrics
 from tunix.rl.common import otel_registry
 
 MetricPoint = tuple[Any, int | None, dict[str, Any]]
+
+
+@dataclasses.dataclass(frozen=True)
+class FakePrometheusSample:
+  """Minimal Prometheus sample stub for unit tests."""
+
+  name: str
+  value: float
+  labels: Mapping[str, str] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class FakePrometheusFamily:
+  """Minimal Prometheus metric family stub for unit tests."""
+
+  name: str
+  samples: Sequence[FakePrometheusSample]
+
+
+class FakePrometheusCollector:
+  """Read-only Prometheus collector holding an immutable family snapshot."""
+
+  def __init__(self, families: Sequence[FakePrometheusFamily]) -> None:
+    self._families = tuple(families)
+
+  def collect(self) -> tuple[FakePrometheusFamily, ...]:
+    """Returns the snapshotted Prometheus metric families."""
+    return self._families
 
 
 def iter_metrics(
