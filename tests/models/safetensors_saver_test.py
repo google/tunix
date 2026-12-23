@@ -27,8 +27,35 @@ import numpy as np
 from safetensors import numpy as safe_np
 from tunix.models import safetensors_saver
 
+# Files outside the export directory that its symbolic links point at.
+_LINK_TARGET_FILES = {
+    'weights.bin': b'w',
+    'notes.txt': b'n',
+    'model.safetensors.index.json': b'{}',
+}
+
 
 class SaveSafetensorsTest(absltest.TestCase):
+
+  def _export_dir_with_symlinks(self) -> tuple[epath.Path, epath.Path]:
+    """Returns an export dir holding symlinks and the dir they point into."""
+    root = epath.Path(self.create_tempdir().full_path)
+    kept = root / 'kept'
+    kept.mkdir()
+    for name, data in _LINK_TARGET_FILES.items():
+      (kept / name).write_bytes(data)
+    out = root / 'export'
+    (out / 'nested').mkdir(parents=True)
+    (out / 'nested' / 'stale.safetensors').write_bytes(b's')
+    os.symlink(kept, out / 'dir_link')
+    os.symlink(kept / 'notes.txt', out / 'nested' / 'file_link')
+    os.symlink(root / 'missing', out / 'dangling_link')
+    return out, kept
+
+  def _assert_link_targets_intact(self, kept: epath.Path) -> None:
+    self.assertEqual(
+        {p.name: p.read_bytes() for p in kept.iterdir()}, _LINK_TARGET_FILES
+    )
 
   def test_single_shard_identity_round_trip(self):
     out = self.create_tempdir().full_path
@@ -490,6 +517,32 @@ class SaveSafetensorsTest(absltest.TestCase):
       safetensors_saver.remove_tree(out)
       safetensors_saver.remove_tree(root / 'missing')
     self.assertEqual(list(root.iterdir()), [])
+
+  def test_remove_tree_unlinks_symlinks_and_keeps_their_targets(self):
+    out, kept = self._export_dir_with_symlinks()
+    safetensors_saver.remove_tree(out)
+    self.assertEqual(os.listdir(out.parent), ['kept'])
+    self._assert_link_targets_intact(kept)
+
+  def test_remove_tree_of_a_symlink_to_a_dir_removes_only_the_link(self):
+    out, kept = self._export_dir_with_symlinks()
+    safetensors_saver.remove_tree(out / 'dir_link')
+    self.assertCountEqual(os.listdir(out), ['nested', 'dangling_link'])
+    self._assert_link_targets_intact(kept)
+
+  def test_save_into_dir_with_symlinks_keeps_their_targets(self):
+    out, kept = self._export_dir_with_symlinks()
+    safetensors_saver.save_safetensors({'a': np.ones((2,), np.float32)}, out)
+    self.assertEqual(os.listdir(out), ['model.safetensors'])
+    self._assert_link_targets_intact(kept)
+
+  def test_save_into_a_symlinked_dir_replaces_the_link_only(self):
+    out, kept = self._export_dir_with_symlinks()
+    link = out / 'dir_link'
+    safetensors_saver.save_safetensors({'a': np.ones((2,), np.float32)}, link)
+    self.assertFalse(os.path.islink(link))
+    self.assertEqual(os.listdir(link), ['model.safetensors'])
+    self._assert_link_targets_intact(kept)
 
   def test_save_replaces_stale_shards_in_existing_output_dir(self):
     out = epath.Path(self.create_tempdir().full_path)

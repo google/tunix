@@ -280,10 +280,15 @@ def remove_tree(path: epath.Path) -> None:
   objects behind. Deleting children bottom-up before calling `rmtree` ensures
   complete cleanup across local filesystems and remote object stores.
 
+  A symbolic link is removed as a link, whether it is `path` itself or sits
+  below it: what it points at is never listed or deleted.
+
   Args:
     path: File or directory to delete; a missing path is a no-op.
   """
-  if not path.is_dir():
+  # `is_dir()` follows links, so a link to a directory must be caught first.
+  # Remote stores have no links and `islink` is false for their URIs.
+  if os.path.islink(os.fspath(path)) or not path.is_dir():
     path.unlink(missing_ok=True)
     return
   for child in path.iterdir():
@@ -324,7 +329,10 @@ def publish_safetensors_shards(
   for items in shards:
     for key, arr in items:
       _safetensors_dtype(key, arr)
-  (output_dir / 'model.safetensors.index.json').unlink(missing_ok=True)
+  # A symlinked `output_dir` is replaced as a link by `remove_tree`, so the
+  # commit marker of the directory it points at must stay.
+  if not os.path.islink(os.fspath(output_dir)):
+    (output_dir / 'model.safetensors.index.json').unlink(missing_ok=True)
   remove_tree(output_dir)
   output_dir.mkdir(parents=True, exist_ok=True)
   if len(shards) == 1:
