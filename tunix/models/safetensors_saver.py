@@ -49,8 +49,23 @@ def _base_checkpoint_shard_names(local_model_path: str) -> list[str]:
   if os.path.isfile(index_path):
     with open(index_path) as f:
       weight_map = json.load(f)['weight_map']
+    if not isinstance(weight_map, Mapping):
+      raise ValueError(f"'weight_map' in {index_path} must be a JSON object.")
     if not weight_map:
       raise ValueError(f"Empty 'weight_map' in {index_path}.")
+    for shard_name in weight_map.values():
+      # Shard names are joined onto both `local_model_path` and `output_dir`,
+      # so each must be a relative path that stays inside the directory.
+      if (
+          not isinstance(shard_name, str)
+          or not shard_name
+          or os.path.isabs(shard_name)
+          or os.path.normpath(shard_name).split(os.sep)[0] in ('..', '.')
+      ):
+        raise ValueError(
+            f'Invalid shard path {shard_name!r} in {index_path}: expected a'
+            ' non-empty relative path inside the checkpoint directory.'
+        )
     return sorted(set(weight_map.values()))
   if os.path.isfile(os.path.join(local_model_path, 'model.safetensors')):
     return ['model.safetensors']
@@ -131,8 +146,14 @@ def save_lora_merged_model_as_safetensors(
       corresponding lora pair.
   """
 
-  if os.path.exists(output_dir):
-    shutil.rmtree(output_dir)
+  # Validate the inputs before anything under `output_dir` is deleted.
+  shard_names = _base_checkpoint_shard_names(local_model_path)
+  if os.path.realpath(local_model_path) == os.path.realpath(output_dir):
+    raise ValueError(
+        f'output_dir {output_dir} resolves to the base checkpoint directory'
+        f' {local_model_path}; refusing to overwrite the base checkpoint.'
+    )
+  remove_tree(epath.Path(output_dir))
   os.makedirs(output_dir)
 
   lora_layers: dict[str, list[Any]] = {}
@@ -165,7 +186,6 @@ def save_lora_merged_model_as_safetensors(
   # into `model-0000i-of-0000N.safetensors` files listed in
   # `model.safetensors.index.json`. Each output shard keeps its file name, so
   # the copied index stays valid.
-  shard_names = _base_checkpoint_shard_names(local_model_path)
   missing_keys = set(pending)
   for shard_name in shard_names:
     shard_state = safe_flax.load_file(

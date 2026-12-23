@@ -763,6 +763,68 @@ class BaseCheckpointShardNamesTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "Empty 'weight_map'"):
       safetensors_saver._base_checkpoint_shard_names(ckpt)
 
+  def test_index_with_non_mapping_weight_map_raises(self):
+    ckpt = self._checkpoint_dir({'weight_map': ['model.safetensors']})
+    with self.assertRaisesRegex(ValueError, 'must be a JSON object'):
+      safetensors_saver._base_checkpoint_shard_names(ckpt)
+
+  def test_index_with_unsafe_shard_path_raises(self):
+    for shard_name in (
+        '',
+        '/etc/passwd',
+        '../outside.safetensors',
+        'sub/../../outside.safetensors',
+        '.',
+        7,
+    ):
+      with self.subTest(shard_name=shard_name):
+        ckpt = self._checkpoint_dir({'weight_map': {'a': shard_name}})
+        with self.assertRaisesRegex(ValueError, 'Invalid shard path'):
+          safetensors_saver._base_checkpoint_shard_names(ckpt)
+
+
+class SaveLoraMergedModelOutputDirTest(absltest.TestCase):
+
+  def _merge(self, local_model_path: str, output_dir: str) -> None:
+    safetensors_saver.save_lora_merged_model_as_safetensors(
+        local_model_path=local_model_path,
+        output_dir=output_dir,
+        lora_model=None,
+        rank=1,
+        alpha=1.0,
+        state_key_transform_fn=lambda path: path,
+    )
+
+  def test_output_dir_same_as_base_checkpoint_raises_and_keeps_files(self):
+    ckpt = self.create_tempdir()
+    weights = ckpt.create_file('model.safetensors', 'weights')
+    with self.assertRaisesRegex(ValueError, 'base checkpoint directory'):
+      self._merge(ckpt.full_path, ckpt.full_path)
+    self.assertEqual(weights.read_text(), 'weights')
+
+  def test_output_dir_symlink_to_base_checkpoint_raises_and_keeps_files(self):
+    ckpt = self.create_tempdir()
+    weights = ckpt.create_file('model.safetensors', 'weights')
+    link = os.path.join(self.create_tempdir().full_path, 'link')
+    os.symlink(ckpt.full_path, link)
+    with self.assertRaisesRegex(ValueError, 'base checkpoint directory'):
+      self._merge(ckpt.full_path, link)
+    self.assertEqual(weights.read_text(), 'weights')
+    self.assertTrue(os.path.islink(link))
+
+  def test_invalid_index_raises_before_output_dir_is_removed(self):
+    ckpt = self.create_tempdir()
+    ckpt.create_file(
+        'model.safetensors.index.json',
+        json.dumps({'weight_map': {'a': '../outside.safetensors'}}),
+    )
+    out = self.create_tempdir()
+    keep = out.create_file('keep.txt', 'keep')
+    with self.assertRaisesRegex(ValueError, 'Invalid shard path'):
+      self._merge(ckpt.full_path, out.full_path)
+    self.assertTrue(os.path.isdir(out.full_path))
+    self.assertEqual(keep.read_text(), 'keep')
+
 
 if __name__ == '__main__':
   absltest.main()
