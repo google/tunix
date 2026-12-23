@@ -133,8 +133,15 @@ def setup_models_with_feature_projection(
   teacher_shape = teacher_features.shape
   stacked_batch_axis = None
   if batch_axis is not None:
+    layer_ndim = student_features.ndim - 1
+    if not -layer_ndim <= batch_axis < layer_ndim:
+      raise ValueError(
+          f'batch_axis={batch_axis} is out of range for captured features of'
+          f' shape {student_features.shape[1:]}. Pass batch_axis=None if the'
+          ' captured outputs have no batch axis.'
+      )
     # Features of all captured layers are stacked along a new leading axis.
-    stacked_batch_axis = batch_axis % (student_features.ndim - 1) + 1
+    stacked_batch_axis = batch_axis % layer_ndim + 1
     student_shape = (
         student_shape[:stacked_batch_axis]
         + student_shape[stacked_batch_axis + 1 :]

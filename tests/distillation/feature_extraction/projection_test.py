@@ -51,6 +51,22 @@ class BatchedDummyModel(nnx.Module):
     return self.linear2(jax.nn.relu(self.linear1(x)))
 
 
+class SumHead(nnx.Module):
+
+  def __call__(self, x):
+    return jnp.sum(x)
+
+
+class SumDummyModel(nnx.Module):
+  """Captured layer outputs are scalars, so they have no batch axis."""
+
+  def __init__(self):
+    self.head = SumHead()
+
+  def __call__(self, x):
+    return self.head(x)
+
+
 class TestModelWithFeatureProjection(parameterized.TestCase):
 
   @parameterized.named_parameters(
@@ -188,6 +204,45 @@ class TestModelWithFeatureProjection(parameterized.TestCase):
     )
     self.assertEqual(larger.shape, (2, 3, 5, 6))
     npt.assert_allclose(larger[:, :2], features, rtol=1e-5, atol=1e-6)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="scalar_features",
+          model_cls=SumDummyModel,
+          layer_cls=SumHead,
+          input_shape=(3,),
+          batch_axis=0,
+      ),
+      dict(
+          testcase_name="axis_too_large",
+          model_cls=BatchedDummyModel,
+          layer_cls=nnx.Linear,
+          input_shape=(2, 5, 4),
+          batch_axis=3,
+      ),
+      dict(
+          testcase_name="axis_too_small",
+          model_cls=BatchedDummyModel,
+          layer_cls=nnx.Linear,
+          input_shape=(2, 5, 4),
+          batch_axis=-4,
+      ),
+  )
+  def test_setup_rejects_out_of_range_batch_axis(
+      self, model_cls, layer_cls, input_shape, batch_axis
+  ):
+    dummy_input = {"x": jnp.ones(input_shape)}
+    with self.assertRaisesRegex(ValueError, f"batch_axis={batch_axis} "):
+      projection.setup_models_with_feature_projection(
+          model_cls(),
+          model_cls(),
+          layer_cls,
+          layer_cls,
+          dummy_input,
+          dummy_input,
+          rngs=nnx.Rngs(0),
+          batch_axis=batch_axis,
+      )
 
   def test_remove_feature_projection_from_models(self):
     student_model = DummyModel()
