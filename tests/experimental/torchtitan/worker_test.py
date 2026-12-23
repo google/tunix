@@ -42,7 +42,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import _random as dtensor_random
 from torch.distributed.tensor import DTensor
 import torch.multiprocessing as mp
-from torchtitan.components.optimizer.utils import get_flat_optim_state_dict
+from torchtitan.components.optim.utils import get_flat_optim_state_dict
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.experiments.graph_trainer import simple_fsdp
 from torchtitan.experiments.tpu import qwen3 as tpu_qwen3

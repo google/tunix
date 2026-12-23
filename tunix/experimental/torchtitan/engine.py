@@ -37,9 +37,9 @@ from torch.distributed.tensor import _random as dtensor_random
 from torch.distributed.tensor import distribute_tensor
 from torch.distributed.tensor import DTensor
 from torchtitan.components.checkpointer.utils import canonical_fqn
-from torchtitan.components.optimizer.utils import get_flat_optim_state_dict
-from torchtitan.components.optimizer.utils import init_optim_state
-from torchtitan.components.optimizer.utils import load_flat_optim_state_dict
+from torchtitan.components.optim.utils import get_flat_optim_state_dict
+from torchtitan.components.optim.utils import init_optim_state
+from torchtitan.components.optim.utils import load_flat_optim_state_dict
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.distributed.utils import clip_grad_norm_ as titan_clip_grad_norm_
 from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel as simple_fsdp_data_parallel
