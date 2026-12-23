@@ -168,6 +168,11 @@ class LLMEngine:
   def mesh(self) -> jax.sharding.Mesh:
     return self._model_runner_config.mesh
 
+  @property
+  def kv_caches_deleted(self) -> bool:
+    """Whether the engine's physical device KV cache buffers are deleted."""
+    return self._model_runner.kv_caches_deleted
+
   def update_params(
       self,
       updated_weights: jaxtyping.PyTree,

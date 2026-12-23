@@ -785,6 +785,7 @@ class ResetKVCachesTest(absltest.TestCase):
 
   def test_delete_kv_caches_and_reallocate_on_reset(self):
     engine = testing_utils.make_engine()
+    self.assertFalse(engine.kv_caches_deleted)
     prompt = [1, 2, 3, 4, 5]
     engine.add_request(testing_utils.make_request('0', list(prompt)))
     engine.step()
@@ -792,10 +793,12 @@ class ResetKVCachesTest(absltest.TestCase):
     outputs = engine.delete_kv_caches()
     self.assertEmpty(outputs)
     self.assertIsNone(engine._in_flight_step)  # pylint: disable=protected-access
+    self.assertTrue(engine.kv_caches_deleted)
     for arr in engine._model_runner.kv_caches.values():  # pylint: disable=protected-access
       self.assertTrue(arr.is_deleted())
 
     engine.reset_kv_caches()
+    self.assertFalse(engine.kv_caches_deleted)
     for arr in engine._model_runner.kv_caches.values():  # pylint: disable=protected-access
       self.assertFalse(arr.is_deleted())
 

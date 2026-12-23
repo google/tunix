@@ -506,7 +506,13 @@ class Sampler(base_sampler.BaseSampler):
         self._engine.reset_kv_caches()
 
   def delete_cache(self) -> None:
-    """Deletes the engine's physical device KV page buffers to free HBM."""
+    """Deletes the engine's physical device KV page buffers to free HBM.
+
+    In server mode, the driver loop pauses while KV buffers are deleted, so
+    requests submitted before `reinitialize_cache()` or `update_params()`
+    wait in the queue until buffers are reallocated (offline mode raises on
+    step).
+    """
     if self._driver is not None:
       self._driver.delete_kv_caches()
     else:

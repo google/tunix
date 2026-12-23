@@ -659,6 +659,11 @@ class ModelRunner:
     for k, host_slice in host_slices.items():
       self._host_kv_caches[k][host_idxs] = host_slice[: len(device_idxs)]
 
+  @property
+  def kv_caches_deleted(self) -> bool:
+    """Whether any physical device KV cache buffer has been deleted."""
+    return any(arr.is_deleted() for arr in self._kv_caches.values())
+
   def delete_kv_caches(self) -> None:
     """Deletes the physical device KV cache buffers to free HBM."""
     live_arrays = [
@@ -671,7 +676,7 @@ class ModelRunner:
 
   def reallocate_kv_caches(self) -> None:
     """Reallocates physical device KV cache buffers if deleted."""
-    if not any(arr.is_deleted() for arr in self._kv_caches.values()):
+    if not self.kv_caches_deleted:
       return
     reallocated: Cache = {
         k: jax.jit(
