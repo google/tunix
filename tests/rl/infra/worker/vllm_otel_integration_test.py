@@ -75,6 +75,8 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     self.assertIsNone(reader.read_preemptions_total())
     self.assertIsNone(reader.read_flops_per_chip_total())
     self.assertIsNone(reader.read_memory_bytes_per_chip())
+    self.assertIsNone(reader.read_ttft_totals())
+    self.assertIsNone(reader.read_itl_totals())
 
     manager = vllm_loggers.StatLoggerManager(
         vllm_config=vllm_cfg,  # type: ignore[arg-type]
@@ -91,6 +93,8 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     # stay Absent until non-zero perf_stats arrive.
     self.assertIsNone(reader.read_flops_per_chip_total())
     self.assertIsNone(reader.read_memory_bytes_per_chip())
+    self.assertEqual(reader.read_ttft_totals(), (0.0, 0))
+    self.assertEqual(reader.read_itl_totals(), (0.0, 0))
 
     iter0 = vllm_stats.IterationStats()
     iter0.num_generation_tokens = 1100
@@ -100,6 +104,8 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     iter0.prompt_token_stats.external_kv_transfer = 50
     iter0.prompt_token_stats.cached_tokens = 350
     iter0.prompt_token_stats.total = 1250
+    iter0.time_to_first_tokens_iter = [0.2, 0.3]
+    iter0.inter_token_latencies_iter = [0.02, 0.03]
     manager.record(
         scheduler_stats=vllm_stats.SchedulerStats(
             num_running_reqs=5,
@@ -122,6 +128,8 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     iter1.prompt_token_stats.local_cache_hit = 100
     iter1.prompt_token_stats.cached_tokens = 100
     iter1.prompt_token_stats.total = 500
+    iter1.time_to_first_tokens_iter = [0.5]
+    iter1.inter_token_latencies_iter = [0.05, 0.06]
     manager.record(
         scheduler_stats=vllm_stats.SchedulerStats(
             num_running_reqs=3,
@@ -149,10 +157,16 @@ class VllmOtelIntegrationTest(absltest.TestCase):
         reader.read_memory_bytes_per_chip(),
         {"read": 60_000_000_000.0, "write": 300_000_000.0},
     )
+    ttft_totals = reader.read_ttft_totals()
+    itl_totals = reader.read_itl_totals()
+    self.assertAlmostEqual(ttft_totals[0], 1.0)
+    self.assertEqual(ttft_totals[1], 3)
+    self.assertAlmostEqual(itl_totals[0], 0.16)
+    self.assertEqual(itl_totals[1], 4)
 
     # Verify default `RolloutWorkerOtelMetrics` wiring (without passing
-    # `vllm_stats_reader`) emits all seven vLLM OTel instruments end to end from
-    # the live Prometheus registry populated by `StatLoggerManager`.
+    # `vllm_stats_reader`) emits all eleven vLLM OTel instruments end-to-end
+    # from the live Prometheus registry populated by `StatLoggerManager`.
     otel_reader = sdk_metrics_export.InMemoryMetricReader()
     provider = sdk_metrics.MeterProvider(metric_readers=[otel_reader])
     self.addCleanup(provider.shutdown)
@@ -206,6 +220,30 @@ class VllmOtelIntegrationTest(absltest.TestCase):
         },
         {"read": 60_000_000_000.0, "write": 300_000_000.0},
     )
+    self.assertLen(collected["tunix.worker.vllm.ttft.sum_sec"], 1)
+    self.assertAlmostEqual(
+        collected["tunix.worker.vllm.ttft.sum_sec"][0][0], 1.0
+    )
+    self.assertEqual(
+        collected["tunix.worker.vllm.ttft.sum_sec"][0][2],
+        {"worker_id": "rollout-vllm"},
+    )
+    self.assertEqual(
+        collected["tunix.worker.vllm.ttft.count"],
+        [(3, None, {"worker_id": "rollout-vllm"})],
+    )
+    self.assertLen(collected["tunix.worker.vllm.itl.sum_sec"], 1)
+    self.assertAlmostEqual(
+        collected["tunix.worker.vllm.itl.sum_sec"][0][0], 0.16
+    )
+    self.assertEqual(
+        collected["tunix.worker.vllm.itl.sum_sec"][0][2],
+        {"worker_id": "rollout-vllm"},
+    )
+    self.assertEqual(
+        collected["tunix.worker.vllm.itl.count"],
+        [(4, None, {"worker_id": "rollout-vllm"})],
+    )
 
     # Restarting StatLoggerManager unregisters and resets Prometheus counters to
     # 0, while VllmPrometheusStatsReader keeps all counters monotonic.
@@ -222,6 +260,8 @@ class VllmOtelIntegrationTest(absltest.TestCase):
     iter_post.prompt_token_stats.local_cache_hit = 120
     iter_post.prompt_token_stats.cached_tokens = 120
     iter_post.prompt_token_stats.total = 370
+    iter_post.time_to_first_tokens_iter = [0.25]
+    iter_post.inter_token_latencies_iter = [0.03, 0.04]
     restarted.record(
         scheduler_stats=vllm_stats.SchedulerStats(
             num_running_reqs=1,
@@ -251,6 +291,12 @@ class VllmOtelIntegrationTest(absltest.TestCase):
         reader.read_memory_bytes_per_chip(),
         {"read": 70_000_000_000.0, "write": 350_000_000.0},
     )
+    ttft_post = reader.read_ttft_totals()
+    itl_post = reader.read_itl_totals()
+    self.assertAlmostEqual(ttft_post[0], 1.25)
+    self.assertEqual(ttft_post[1], 4)
+    self.assertAlmostEqual(itl_post[0], 0.23)
+    self.assertEqual(itl_post[1], 6)
 
 
 if __name__ == "__main__":
