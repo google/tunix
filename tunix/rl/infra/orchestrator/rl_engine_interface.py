@@ -49,7 +49,8 @@ class RoutedExpertsFetchResult:
     fetched: Mapping from resolved `RoutedExpertsRef` handles to materialized
       wire-encoded `routed_experts` arrays.
     failed_refs: Set of `RoutedExpertsRef` handles whose rollout worker was
-      evicted, non-`ACTIVE`, restarted, or unreachable under fault tolerance.
+      evicted, non-`ACTIVE`/`DRAINING`, restarted, or unreachable under fault
+      tolerance.
   """
 
   fetched: dict[datatypes.RoutedExpertsRef, np.ndarray]
@@ -331,14 +332,16 @@ class AbstractRLEngine(Protocol):
 
     Returns:
       `RoutedExpertsFetchResult` with materialized arrays in `fetched` and, when
-      fault tolerance is enabled, any refs from evicted, non-`ACTIVE`,
+      fault tolerance is enabled, any refs from evicted,
+      non-`ACTIVE`/`DRAINING`,
       restarted, or unreachable rollout workers in `failed_refs`.
 
     Raises:
       RuntimeError: If fault tolerance is disabled and a referenced rollout
-        worker was evicted, non-`ACTIVE`, or restarted, or if an application
-        error occurs on `fetch_staged`.
-      KeyError: If an active matching rollout worker omits a requested `ref_id`.
+        worker was evicted, neither `ACTIVE` nor `DRAINING`, or restarted, or if
+        an application error occurs on `fetch_staged`.
+      KeyError: If an `ACTIVE` or `DRAINING` matching rollout worker omits a
+        requested `ref_id`.
     """
     ...
 
@@ -349,9 +352,11 @@ class AbstractRLEngine(Protocol):
     """Releases worker-staged `routed_experts` entries grouped by worker instance.
 
     Args:
-      refs: Staged `RoutedExpertsRef` handles to free (evicted, non-`ACTIVE`, or
-        instance-mismatched workers—and unreachable workers when fault tolerance
-        is enabled—are logged and skipped).
+      refs: Staged `RoutedExpertsRef` handles to free (evicted,
+        non-`ACTIVE`/`DRAINING`, or instance-mismatched workers, unreachable
+        `DRAINING` workers or workers unregistered/replaced mid-RPC, and
+        unreachable `ACTIVE` workers when fault tolerance is enabled are logged
+        and skipped).
 
     Raises:
       RuntimeError: If releasing more refs for a `(worker_id, instance_id)` than

@@ -69,6 +69,10 @@ _ORCHESTRATOR_TEMPLATES = frozenset({
     "jobset.tpu.orchestrator.yaml",
 })
 
+# Default `terminationGracePeriodSeconds` rendered for non-orchestrator JobSet
+# worker templates when `cluster_config.k8s.termination_grace_seconds` is null.
+DEFAULT_WORKER_TERMINATION_GRACE_SECONDS = 10
+
 
 @dataclasses.dataclass(frozen=True)
 class TpuSliceSpec:
@@ -1017,7 +1021,7 @@ def build_substitutions(
   elif os.path.basename(args.template_file or "") in _ORCHESTRATOR_TEMPLATES:
     termination_grace_seconds = 300
   else:
-    termination_grace_seconds = 10
+    termination_grace_seconds = DEFAULT_WORKER_TERMINATION_GRACE_SECONDS
 
   reservation_name = args.tpu_reservation.strip()
   reservation_selector = (

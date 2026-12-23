@@ -264,6 +264,8 @@
           "extra_metadata": {
             "trajectory_store_config": null
           },
+          "graceful_drain_fn": "<function tunix.deployment.nodes.rollout.main.<locals>.grpc_server_main.<locals>._graceful_drain>",
+          "graceful_drain_timeout_s": 0.0,
           "port": 20001,
           "process_context": "<context>",
           "role": "rollout",

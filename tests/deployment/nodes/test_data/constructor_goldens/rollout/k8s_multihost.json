@@ -229,6 +229,8 @@
           "extra_metadata": {
             "trajectory_store_config": "<tunix.rl.infra.worker.rollout_worker.RolloutWorker().trajectory_store.to_config()>"
           },
+          "graceful_drain_fn": "<function tunix.deployment.nodes.rollout.main.<locals>.grpc_server_main.<locals>._graceful_drain>",
+          "graceful_drain_timeout_s": 20.0,
           "port": 20001,
           "process_context": "<context>",
           "role": "rollout",

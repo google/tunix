@@ -25,6 +25,7 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax.numpy as jnp
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
@@ -32,6 +33,7 @@ from tunix.deployment.nodes import rollout
 from tunix.generate import mappings as mappings_lib
 from tunix.models import automodel
 from tunix.rl.agentic.parser.chat_template_parser import parser
+from tunix.rl.common import datatypes
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import otel_setup
@@ -1416,7 +1418,7 @@ class EvalCheckpointConfigTest(absltest.TestCase):
     )
 
 
-class RolloutMainTest(absltest.TestCase):
+class RolloutMainTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -1574,6 +1576,154 @@ class RolloutMainTest(absltest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "failed to stop cleanly"):
       asyncio.run(drain_fn())
     worker_service.sampler.stop.assert_awaited_once_with()
+
+  @parameterized.named_parameters(
+      ("local_default", (), 0.0),
+      (
+          "local_custom_60",
+          ("cluster_config.local.worker_shutdown_grace_secs=60",),
+          50.0,
+      ),
+      (
+          "k8s_jobset_null",
+          (
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.tunix_image=gcr.io/proj/tunix:latest",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+          ),
+          0.0,
+      ),
+      (
+          "k8s_jobset_90",
+          (
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.tunix_image=gcr.io/proj/tunix:latest",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+              "cluster_config.k8s.termination_grace_seconds=90",
+          ),
+          80.0,
+      ),
+      (
+          "k8s_jobset_5_clamped",
+          (
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.tunix_image=gcr.io/proj/tunix:latest",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+              "cluster_config.k8s.termination_grace_seconds=5",
+          ),
+          0.0,
+      ),
+      (
+          "k8s_jobset_capped_by_episode_drain",
+          (
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.tunix_image=gcr.io/proj/tunix:latest",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+              "cluster_config.k8s.termination_grace_seconds=3600",
+              "agentic_grpo_config.episode_timeout=60",
+          ),
+          120.0,
+      ),
+      (
+          "k8s_lws_default_null",
+          (
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.tunix_image=gcr.io/proj/tunix:latest",
+          ),
+          20.0,
+      ),
+      (
+          "k8s_lws_ignores_termination_grace_seconds",
+          (
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.tunix_image=gcr.io/proj/tunix:latest",
+              "cluster_config.k8s.termination_grace_seconds=90",
+          ),
+          20.0,
+      ),
+      (
+          "external_default",
+          (
+              "cluster_config.target=external",
+              "cluster_config.artifact_root=/artifacts/run",
+          ),
+          20.0,
+      ),
+  )
+  def test_shutdown_drain_timeout_s_derives_bounded_budget_from_grace(
+      self, extra_argv: tuple[str, ...], expected_s: float
+  ):
+    self.assertEqual(
+        rollout._shutdown_drain_timeout_s(_hp(*extra_argv)), expected_s
+    )
+
+  @parameterized.named_parameters(
+      ("negative", "-1"),
+      ("float", "1.5"),
+      ("bool", "true"),
+      ("non_numeric", "abc"),
+  )
+  def test_initialize_rejects_invalid_worker_shutdown_grace_secs(
+      self, bad_value: str
+  ):
+    with self.assertRaisesRegex(ValueError, "worker_shutdown_grace_secs"):
+      _hp(f"cluster_config.local.worker_shutdown_grace_secs={bad_value}")
+
+  def test_main_wires_graceful_drain_fn_for_drainable_states_only(self):
+    worker_service = mock.MagicMock(trajectory_store=None)
+    worker_service.drain = mock.AsyncMock(
+        return_value=datatypes.Response(metadata={"drained": True})
+    )
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(mock.patch.dict(os.environ))
+      stack.enter_context(mock.patch.object(rollout.importlib, "import_module"))
+      stack.enter_context(mock.patch.object(gcs_cache, "restore_jax_cache"))
+      stack.enter_context(mock.patch.object(node_utils, "load_hf_tokenizer"))
+      stack.enter_context(
+          mock.patch.object(
+              rollout, "_create_rollout_worker", return_value=worker_service
+          )
+      )
+      serve_worker = stack.enter_context(
+          mock.patch.object(
+              node_utils, "serve_worker", new_callable=mock.AsyncMock
+          )
+      )
+      rollout.main(
+          [
+              *_TASK_ARGV,
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.tunix_image=gcr.io/proj/tunix:latest",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+              "cluster_config.k8s.termination_grace_seconds=90",
+          ],
+          context=mock.Mock(),
+      )
+
+    graceful_drain_fn = serve_worker.call_args.kwargs["graceful_drain_fn"]
+    self.assertEqual(
+        serve_worker.call_args.kwargs["graceful_drain_timeout_s"], 80.0
+    )
+    for skipped_state in (
+        datatypes.WorkerState.PENDING,
+        datatypes.WorkerState.INITIALIZING,
+        datatypes.WorkerState.COMPILING,
+        datatypes.WorkerState.ERROR,
+        datatypes.WorkerState.STOPPED,
+    ):
+      worker_service.state = skipped_state
+      asyncio.run(graceful_drain_fn(80.0))
+    worker_service.drain.assert_not_awaited()
+
+    for active_state in (
+        datatypes.WorkerState.READY,
+        datatypes.WorkerState.SYNCING,
+        datatypes.WorkerState.DRAINING,
+    ):
+      worker_service.drain.reset_mock()
+      worker_service.state = active_state
+      asyncio.run(graceful_drain_fn(80.0))
+      worker_service.drain.assert_awaited_once_with(timeout_s=80.0)
 
   def test_main_sets_library_env_before_logging_the_resolved_config(self):
     logged_env: dict[str, str] = {}

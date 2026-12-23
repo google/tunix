@@ -16,6 +16,7 @@
 
 import asyncio
 from collections.abc import Callable
+import concurrent.futures
 import pickle
 import threading
 import time
@@ -961,6 +962,100 @@ class LifecycleDriverTest(absltest.TestCase):
     with self.assertNoLogs(level="WARNING"):
       driver.bring_up(_DUMMY_DATA)
       driver.shutdown()
+
+  def test_shutdown_ignores_unreachable_draining_worker(self):
+    registry = worker_registry.WorkerRegistry()
+    survivor = mock_worker.MockWorker("t0", roles={"trainer"})
+    registry.register(survivor)
+    driver = lifecycle.LifecycleDriver(registry)
+    driver.bring_up(_DUMMY_DATA)
+
+    # 1. Transport error on an exited DRAINING worker is ignored cleanly.
+    draining_h = mock.MagicMock(spec=remote_execution.ActorHandle)
+    draining_h.is_closed = False
+    draining_h.submit.side_effect = ConnectionError("pod exited")
+    registry.register_handle(
+        "r-drain",
+        [datatypes.Role.ROLLOUT],
+        draining_h,
+        instance_id="inst-drain",
+    )
+    registry.set_status(
+        "r-drain",
+        worker_registry.AdmissionStatus.ACTIVE,
+        expected_handle=draining_h,
+        expected_status=worker_registry.AdmissionStatus.REGISTERED,
+    )
+    self.assertTrue(registry.mark_draining("r-drain", "inst-drain"))
+    driver.shutdown()
+    self.assertEqual(survivor.state, datatypes.WorkerState.STOPPED)
+
+    # 2. Concurrent ACTIVE -> DRAINING or unregister during `stop` (including
+    # concurrent.futures.CancelledError on a closed handle) is treated as
+    # stopped cleanly without raising LifecycleError.
+    for case in ("concurrent_drain", "concurrent_unregister"):
+      with self.subTest(case=case):
+        reg = worker_registry.WorkerRegistry()
+        h = mock.MagicMock(spec=remote_execution.ActorHandle)
+        h.is_closed = False
+
+        def _sync_close(handle=h):
+          handle.is_closed = True
+
+        h.sync_close.side_effect = _sync_close
+        reg.register_handle(
+            "r0", [datatypes.Role.ROLLOUT], h, instance_id="inst-0"
+        )
+        reg.set_status(
+            "r0",
+            worker_registry.AdmissionStatus.ACTIVE,
+            expected_handle=h,
+            expected_status=worker_registry.AdmissionStatus.REGISTERED,
+        )
+
+        def _stop_side_effect(*_args, _case=case, _reg=reg, **_kwargs):
+          if _case == "concurrent_drain":
+            self.assertTrue(_reg.mark_draining("r0", "inst-0"))
+            raise ConnectionError("pod exited mid-stop")
+          _reg.unregister("r0")
+          raise concurrent.futures.CancelledError()
+
+        h.submit.side_effect = _stop_side_effect
+        with self.assertLogs(level="INFO") as logs:
+          lifecycle.LifecycleDriver(reg).shutdown()
+        h.submit.assert_called_once_with("stop")
+        self.assertTrue(
+            any("already unreachable during shutdown" in m for m in logs.output)
+        )
+
+    # 3. Non-transport error on DRAINING, or transport error on ACTIVE, still
+    # raises LifecycleError("shutdown").
+    for label, mark_draining, stop_err in (
+        ("draining_app_error", True, RuntimeError("stop bug")),
+        ("active_transport_error", False, ConnectionError("crash")),
+    ):
+      with self.subTest(case=label):
+        reg = worker_registry.WorkerRegistry()
+        h = mock.MagicMock(spec=remote_execution.ActorHandle)
+        h.is_closed = False
+        h.submit.side_effect = stop_err
+        reg.register_handle(
+            "r0",
+            [datatypes.Role.ROLLOUT],
+            h,
+            instance_id="inst-0",
+        )
+        reg.set_status(
+            "r0",
+            worker_registry.AdmissionStatus.ACTIVE,
+            expected_handle=h,
+            expected_status=worker_registry.AdmissionStatus.REGISTERED,
+        )
+        if mark_draining:
+          self.assertTrue(reg.mark_draining("r0", "inst-0"))
+        with self.assertRaises(lifecycle.LifecycleError) as ctx:
+          lifecycle.LifecycleDriver(reg).shutdown()
+        self.assertEqual([wid for wid, _ in ctx.exception.failures], ["r0"])
 
 
 if __name__ == "__main__":

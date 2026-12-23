@@ -118,6 +118,24 @@ class ClosedActorError(RuntimeError):
 class RemoteCallError(RuntimeError):
   """Raised when a remote worker method raises an application exception."""
 
+  def __init__(self, *args: Any, error_type: Optional[str] = None) -> None:
+    super().__init__(*args)
+    self.error_type = error_type
+
+
+# Wire-level error_type name for `traffic_controller.WorkerDrainingError`
+# (kept here to avoid a dependency from `remote_execution` on
+# `traffic_controller`; pinned by unit tests).
+WORKER_DRAINING_ERROR_TYPE = "WorkerDrainingError"
+
+
+def is_worker_draining(err: BaseException) -> bool:
+  """Returns whether `err` represents a remote `WorkerDrainingError`."""
+  return (
+      isinstance(err, RemoteCallError)
+      and err.error_type == WORKER_DRAINING_ERROR_TYPE
+  )
+
 
 def _method_not_found_message(method_name: str) -> str:
   return f"Method '{method_name}' not found on bound instance."
@@ -151,8 +169,8 @@ def is_transport_error(
     exc: Exception caught while invoking a remote worker RPC.
     handle: Optional `ActorHandle` used for the call. Required to classify
       `asyncio.CancelledError` (when the current task is not itself being
-      cancelled) and `grpc.aio.UsageError` as closed-handle faults via
-      `handle.is_closed`.
+      cancelled), `concurrent.futures.CancelledError`, and `grpc.aio.UsageError`
+      as closed-handle faults via `handle.is_closed`.
 
   Returns:
     `True` if `exc` represents a retryable transport error or an operation
@@ -163,6 +181,8 @@ def is_transport_error(
     cur_task = asyncio.current_task()
     if cur_task is not None and cur_task.cancelling() > 0:
       return False
+    return handle is not None and handle.is_closed
+  if isinstance(exc, concurrent.futures.CancelledError):
     return handle is not None and handle.is_closed
   if _grpc_aio_lib is not None and isinstance(exc, _grpc_aio_lib.UsageError):
     return handle is not None and handle.is_closed
@@ -446,7 +466,7 @@ class ExecutionResponse:
       )
       if self.traceback:
         message = f"{message}\nRemote traceback:\n{self.traceback}"
-      raise RemoteCallError(message)
+      raise RemoteCallError(message, error_type=self.error_type)
     return self.result
 
 
@@ -469,6 +489,7 @@ class RemoteExecutionServer(abc.ABC):
     self._sync_executor_lock = threading.Lock()
     self._stopped: bool = False
     self._before_execute: Optional[Callable[[ExecutionRequest], None]] = None
+    self._responses_drained_event: Optional[asyncio.Event] = None
 
   def set_before_execute(
       self, callback: Optional[Callable[[ExecutionRequest], None]]
@@ -563,6 +584,52 @@ class RemoteExecutionServer(abc.ABC):
     )
     return req_id
 
+  def _signal_if_responses_drained(self) -> None:
+    if (
+        self._responses_drained_event is not None
+        and not self._in_flight_requests
+    ):
+      self._responses_drained_event.set()
+      self._responses_drained_event = None
+
+  async def wait_for_pending_responses(self, timeout_s: float) -> bool:
+    """Waits up to `timeout_s` for dispatched responses to stream to pollers.
+
+    Wait ends once every dispatched request leaves `_in_flight_requests`
+    (streamed out to a poller or released after cancellation/failure) rather
+    than waiting for a follow-up poll ACK, because `TaskSession._keeps_polling`
+    stops polling a draining worker once its final dispatched task completes;
+    `stop_serving(grace=...)` then flushes the trailing gRPC status frame.
+    Multiple concurrent waiters share the active drain event and re-check
+    `_in_flight_requests` upon waking so requests dispatched before resumption
+    are also awaited within `timeout_s`.
+
+    Args:
+      timeout_s: Maximum seconds to wait for pending responses to drain.
+
+    Returns:
+      True once `_in_flight_requests` is empty, or False if `timeout_s` expires
+      first.
+    """
+    if not self._in_flight_requests:
+      return True
+    if timeout_s <= 0.0:
+      return False
+    deadline = time.monotonic() + timeout_s
+    while self._in_flight_requests:
+      remaining_s = deadline - time.monotonic()
+      if remaining_s <= 0.0:
+        return False
+      event = self._responses_drained_event
+      if event is None:
+        event = asyncio.Event()
+        self._responses_drained_event = event
+      try:
+        await asyncio.wait_for(event.wait(), timeout=remaining_s)
+      except TimeoutError:
+        return False
+    return True
+
   def _release_unanswered_request(
       self, req_id: str, task: asyncio.Task[None]
   ) -> None:
@@ -570,16 +637,17 @@ class RemoteExecutionServer(abc.ABC):
     if task.cancelled():
       if self._in_flight_requests.get(req_id) is task:
         self._in_flight_requests.pop(req_id, None)
-      return
-    exc = task.exception()
-    if exc is not None:
-      if self._in_flight_requests.get(req_id) is task:
-        self._in_flight_requests.pop(req_id, None)
-      logging.error(
-          "[RemoteExecutionServer] Task %s failed without a response: %r",
-          req_id,
-          exc,
-      )
+    else:
+      exc = task.exception()
+      if exc is not None:
+        if self._in_flight_requests.get(req_id) is task:
+          self._in_flight_requests.pop(req_id, None)
+        logging.error(
+            "[RemoteExecutionServer] Task %s failed without a response: %r",
+            req_id,
+            exc,
+        )
+    self._signal_if_responses_drained()
 
   async def _run_and_enqueue(self, request: ExecutionRequest) -> None:
     logging.debug(
@@ -622,6 +690,7 @@ class RemoteExecutionServer(abc.ABC):
     response = await self._dequeue_response(timeout_s=timeout_s)
     if response is not None and response.request_id:
       self._in_flight_requests.pop(response.request_id, None)
+    self._signal_if_responses_drained()
     return response
 
   def register_instance(self, instance: Any) -> None:
@@ -820,6 +889,7 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
         and self._in_flight_requests.get(response.request_id) is orig_task
     ):
       self._in_flight_requests.pop(response.request_id, None)
+    self._signal_if_responses_drained()
 
   def _pop_unacked(self, ack_id: int) -> None:
     popped = self._unacked_responses.pop(ack_id, None)
@@ -1061,6 +1131,7 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
         task.cancel()
       self._unacked_responses.clear()
       self._in_flight_requests.clear()
+      self._signal_if_responses_drained()
       self._shutdown_sync_executor(wait=True, cancel_futures=True)
       if self._bulk_server is not None:
         self._bulk_server.stop()
@@ -1081,6 +1152,7 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
       await asyncio.gather(*tasks, return_exceptions=True)
     self._unacked_responses.clear()
     self._in_flight_requests.clear()
+    self._signal_if_responses_drained()
     await self._drain_sync_executor_async(cancel_futures=True)
     if self._bulk_server is not None:
       bulk_srv = self._bulk_server
