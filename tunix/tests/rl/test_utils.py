@@ -38,6 +38,7 @@ from tunix.rl.rollout import sampler as base_sampler_lib
 from tunix.rl.train import abstract_trainer
 from tunix.rl.weight_sync import weight_sync
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 
 class MockEnvironment(base_environment.BaseTaskEnv):
@@ -803,7 +804,7 @@ class MockTrainer:
 
 
 TrajectoryOrError = Union[
-    trajectory_lib.Trajectory, trajectory_lib.TrajectoryError
+    trajectory_lib.Trajectory, trajectory_types.TrajectoryError
 ]
 
 

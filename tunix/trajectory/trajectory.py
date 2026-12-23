@@ -1922,14 +1922,3 @@ class Trajectory(TrajectoryMetadata, Generic[StepT]):
 
 TrajectoryT = TypeVar("TrajectoryT", bound=Trajectory[Any])
 
-
-@dataclasses.dataclass
-class TrajectoryError:
-  """Structured error payload returned over streams or futures when generation fails."""
-
-  trajectory_id: str
-  prompt_id: str
-  error_message: str
-  error_type: str = "RuntimeError"
-  metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
-

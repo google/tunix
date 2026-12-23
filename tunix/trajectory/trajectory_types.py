@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence, Set
+import dataclasses
 import datetime
 from typing import Annotated, Any, ClassVar, Final, Literal, Self, TypeGuard, TypedDict, cast
 
@@ -617,3 +618,14 @@ class TunixTrajectory(
         subagent_trajectories=atif_trajectory.subagent_trajectories,
         strict=strict,
     )
+
+
+@dataclasses.dataclass
+class TrajectoryError:
+  """Structured error payload returned over streams or futures on failure."""
+
+  trajectory_id: str
+  prompt_id: str
+  error_message: str
+  error_type: str = "RuntimeError"
+  metadata: dict[str, Any] = dataclasses.field(default_factory=dict)

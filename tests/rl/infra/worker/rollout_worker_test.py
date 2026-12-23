@@ -201,7 +201,7 @@ class RolloutWorkerTest(parameterized.TestCase):
         tracking_id="traj_p1_3",
         parent_tracking_ids=["p1"],
     )
-    err = trajectory_lib.TrajectoryError(
+    err = trajectory_types.TrajectoryError(
         trajectory_id="err_traj_1",
         prompt_id="p1",
         error_message="episode failed",
@@ -1181,7 +1181,7 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
 
   def test_emits_clipped_error_and_single_count_with_on_complete(self):
     # 1. TrajectoryError without lineage uses task_name="" and status="ERROR".
-    err = trajectory_lib.TrajectoryError(
+    err = trajectory_types.TrajectoryError(
         trajectory_id="err_1",
         prompt_id="p_err",
         error_message="boom",

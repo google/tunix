@@ -1144,7 +1144,7 @@ class OpenAISessionDriver:
 
   async def run_episode(
       self,
-  ) -> agent_types.TrajectoryItem | trajectory_lib.TrajectoryError:
+  ) -> agent_types.TrajectoryItem | trajectory_types.TrajectoryError:
     """Runs the session end-to-end and returns `TrajectoryItem` or error."""
     with self._state_lock:
       if self._started:
@@ -1222,7 +1222,7 @@ class OpenAISessionDriver:
       *,
       outcome: Any,
       runner_exc: Exception | None,
-  ) -> agent_types.TrajectoryItem | trajectory_lib.TrajectoryError:
+  ) -> agent_types.TrajectoryItem | trajectory_types.TrajectoryError:
     """Maps post-run state to `TrajectoryItem`, `TrajectoryError`, or cancel."""
     with self._state_lock:
       was_cancelled = self._cancelled
@@ -1435,7 +1435,7 @@ class OpenAISessionDriver:
       status: agent_types.TrajectoryStatus,
       reward: float,
       outcome: session_runner.SessionOutcome,
-  ) -> agent_types.TrajectoryItem | trajectory_lib.TrajectoryError:
+  ) -> agent_types.TrajectoryItem | trajectory_types.TrajectoryError:
     """Finalizes Token-mode tensors with leak protection."""
     try:
       with self._stream_lock:
@@ -1530,7 +1530,7 @@ class OpenAISessionDriver:
       error_message: str,
       *,
       outcome: session_runner.SessionOutcome | None,
-  ) -> trajectory_lib.TrajectoryError:
+  ) -> trajectory_types.TrajectoryError:
     """Emits a structured `TrajectoryError` and marks terminal store FAILED."""
     meta = self._base_item_metadata()
     meta["policy_version"] = int(self._request.target_policy_version)
@@ -1541,7 +1541,7 @@ class OpenAISessionDriver:
     )
     self._trajectory_store = None
     self._mark_done()
-    return trajectory_lib.TrajectoryError(
+    return trajectory_types.TrajectoryError(
         trajectory_id=self._traj_id,
         prompt_id=self._request.prompt_id,
         error_message=error_message,

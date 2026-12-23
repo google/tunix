@@ -35,11 +35,11 @@ from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import episode_runner as episode_runner_lib
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.trajectory import base_store as store
-from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 TrajectoryOrError = Union[
     datatypes.TrajectoryItem,
-    trajectory_lib.TrajectoryError,
+    trajectory_types.TrajectoryError,
 ]
 
 
@@ -459,7 +459,7 @@ class RolloutManager:
       error_metadata["prompt_id"] = request.prompt_id
       error_metadata["group_index"] = request.group_index
       error_metadata["policy_version"] = int(request.target_policy_version or 0)
-      trajectory = trajectory_lib.TrajectoryError(
+      trajectory = trajectory_types.TrajectoryError(
           trajectory_id=collector.traj_id,
           prompt_id=request.prompt_id,
           error_message=str(e),

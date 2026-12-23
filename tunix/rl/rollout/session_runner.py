@@ -28,7 +28,7 @@ from tunix.rl.agentic.agents import agent_types
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_registry
 from tunix.rl.rollout import openai_wire
-from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 ScalarDiagnostic: TypeAlias = str | int | float | bool
 _TermReason = openai_wire.SessionTerminalReason
@@ -110,7 +110,7 @@ class RolloutEpisodeDriver(Protocol):
 
   async def run_episode(
       self,
-  ) -> agent_types.TrajectoryItem | trajectory_lib.TrajectoryError:
+  ) -> agent_types.TrajectoryItem | trajectory_types.TrajectoryError:
     ...
 
   def pause(self) -> None:

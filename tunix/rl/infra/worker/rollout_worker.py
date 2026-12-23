@@ -41,6 +41,7 @@ from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.trajectory import store as trajectory_store_lib
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 if TYPE_CHECKING:
   from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
@@ -84,7 +85,7 @@ class RolloutConfig(base_rollout.RolloutConfig):
 
 
 TrajectoryOrError = Union[
-    trajectory_lib.Trajectory, trajectory_lib.TrajectoryError
+    trajectory_lib.Trajectory, trajectory_types.TrajectoryError
 ]
 
 WorkerState = datatypes.WorkerState
@@ -411,7 +412,7 @@ class RolloutWorker(abstract_worker.Worker):
       prompt_tokens: np.ndarray | None = None,
   ) -> datatypes.RolloutResponse:
     """Converts internal Trajectory or TrajectoryError to wire-safe RolloutResponse."""
-    if isinstance(item, trajectory_lib.TrajectoryError):
+    if isinstance(item, trajectory_types.TrajectoryError):
       metadata = dict(item.metadata or {})
       metadata["prompt_id"] = item.prompt_id
       self._stamp_worker_lineage(metadata)
