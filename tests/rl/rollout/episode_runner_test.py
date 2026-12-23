@@ -226,6 +226,7 @@ class EpisodeRunnerTest(absltest.TestCase):
       inner_engine_cls.return_value.collect = mock.AsyncMock(return_value={})
       asyncio.run(engine.run_episode())
 
+    self.assertEqual(inner_engine_cls.call_args.kwargs["trajectory_id"], "t1")
     self.assertEqual(inner_engine_cls.call_args.kwargs["timeout"], 10800)
     self.assertTrue(inner_engine_cls.call_args.kwargs["overlong_filter"])
 
