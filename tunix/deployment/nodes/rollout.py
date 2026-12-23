@@ -43,6 +43,7 @@ from tunix.generate import vllm_model_config
 from tunix.models import automodel
 from tunix.models import naming
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_parser_lib
+from tunix.rl.common import datatypes
 from tunix.rl.common import execution_target
 from tunix.rl.common import gcs_cache
 from tunix.rl.common import timeouts
@@ -62,6 +63,11 @@ LOCAL_WORKER_ID = "rollout-0"
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
 _ROLLOUT_KEY = "rollout_model_config"
+
+# Headroom reserved inside the launcher's pod termination grace window for
+# `TrajectoryStore.flush()`, `server.stop_serving(grace=5s)`, `sampler.stop()`,
+# and OTel metric flush before SIGKILL.
+_SHUTDOWN_TEARDOWN_HEADROOM_S = 10.0
 
 CHAT_PARSERS: dict[str, type[chat_parser_lib.BaseChatTemplateParser]] = (
     chat_parser_lib.MODEL_FAMILY_CHAT_PARSERS
@@ -159,6 +165,40 @@ def _episode_timeout_secs(hp: resolve_config.DistHyperParameters) -> float:
   return timeouts.validate_positive_finite(
       float(hp.config_mapping("agentic_grpo_config")["episode_timeout"]),
       "episode_timeout_secs",
+  )
+
+
+def _shutdown_drain_timeout_s(hp: resolve_config.DistHyperParameters) -> float:
+  """Returns the bounded `RolloutWorker.drain` timeout for SIGTERM scale-in."""
+  grace_s = resolve_config.rollout_termination_grace_seconds(hp)
+  return min(
+      timeouts.drain_timeout_for(_episode_timeout_secs(hp)),
+      max(0.0, grace_s - _SHUTDOWN_TEARDOWN_HEADROOM_S),
+  )
+
+
+async def _graceful_drain_worker(
+    worker_service: rollout_worker.RolloutWorker,
+    *,
+    worker_id: str,
+    timeout_s: float,
+) -> None:
+  """Drains `worker_service` on SIGTERM if it can enter `DRAINING`."""
+  state = worker_service.state
+  if state != datatypes.WorkerState.DRAINING and not state.can_transition_to(
+      datatypes.WorkerState.DRAINING
+  ):
+    logging.info(
+        "Skipping graceful drain for rollout worker %r in state %s.",
+        worker_id,
+        state.name,
+    )
+    return
+  resp = await worker_service.drain(timeout_s=timeout_s)
+  logging.info(
+      "Rollout worker %r graceful drain finished: %s",
+      worker_id,
+      resp.metadata,
   )
 
 
@@ -972,6 +1012,14 @@ def main(
   async def grpc_server_main() -> None:
     logging.info("Creating rollout worker service...")
     worker_service = _create_rollout_worker(hp, worker_id, tokenizer)
+    shutdown_drain_timeout_s = _shutdown_drain_timeout_s(hp)
+
+    async def _graceful_drain(timeout_s: float) -> None:
+      await _graceful_drain_worker(
+          worker_service,
+          worker_id=worker_id,
+          timeout_s=timeout_s,
+      )
 
     async def _drain() -> None:
       # Cancel in-flight trajectory collections, then shut down the engine. The
@@ -996,6 +1044,8 @@ def main(
                 else None
             ),
         },
+        graceful_drain_fn=_graceful_drain,
+        graceful_drain_timeout_s=shutdown_drain_timeout_s,
         drain_fn=_drain,
     )
 

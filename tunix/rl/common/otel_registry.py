@@ -654,7 +654,7 @@ FT_FLEET_WORKERS_SPEC = register(
         unit="{worker}",
         description=(
             "Live rollout workers by WorkerRegistry admission status"
-            " (registered, pending_weight_sync, active)."
+            " (registered, pending_weight_sync, active, draining)."
         ),
         y_label="workers",
         group_by=("status",),

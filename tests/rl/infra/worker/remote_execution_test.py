@@ -620,8 +620,9 @@ class RemoteExecutionTest(parameterized.TestCase):
     self.assertEqual(restored.error_message, "worker 1 is paused!")
     self.assertEqual(restored.traceback, "Traceback: ...")
     self.assertTrue(restored.retryable)
-    with self.assertRaises(RuntimeError):
+    with self.assertRaises(remote_lib.RemoteCallError) as ctx:
       restored.unwrap()
+    self.assertEqual(ctx.exception.error_type, "ValueError")
 
   def test_execution_response_serialization_success(self):
     res_success = remote_lib.ExecutionResponse(result=42)
@@ -4939,6 +4940,16 @@ class RemoteExecutionTest(parameterized.TestCase):
       self.assertFalse(
           remote_lib.is_transport_error(asyncio.CancelledError(), handle=handle)
       )
+      self.assertFalse(
+          remote_lib.is_transport_error(
+              concurrent.futures.CancelledError(), handle=None
+          )
+      )
+      self.assertFalse(
+          remote_lib.is_transport_error(
+              concurrent.futures.CancelledError(), handle=handle
+          )
+      )
       if remote_lib._grpc_aio_lib is not None:
         self.assertFalse(
             remote_lib.is_transport_error(
@@ -4951,6 +4962,35 @@ class RemoteExecutionTest(parameterized.TestCase):
       self.assertTrue(handle.is_closed)
       self.assertTrue(
           remote_lib.is_transport_error(asyncio.CancelledError(), handle=handle)
+      )
+      self.assertTrue(
+          remote_lib.is_transport_error(
+              concurrent.futures.CancelledError(), handle=handle
+          )
+      )
+      # `is_worker_draining` classifies RemoteCallError by wire error_type
+      # and stays False for plain AdmissionClosedError (e.g. STOPPED).
+      self.assertTrue(
+          remote_lib.is_worker_draining(
+              remote_lib.RemoteCallError(
+                  "draining", error_type=remote_lib.WORKER_DRAINING_ERROR_TYPE
+              )
+          )
+      )
+      self.assertFalse(
+          remote_lib.is_worker_draining(
+              remote_lib.RemoteCallError(
+                  "stopped", error_type="AdmissionClosedError"
+              )
+          )
+      )
+      self.assertFalse(
+          remote_lib.is_worker_draining(
+              remote_lib.RemoteCallError("bug", error_type="RuntimeError")
+          )
+      )
+      self.assertFalse(
+          remote_lib.is_worker_draining(RuntimeError("WorkerDrainingError"))
       )
       if remote_lib._grpc_aio_lib is not None:
         self.assertTrue(
@@ -5157,6 +5197,302 @@ class RemoteExecutionTest(parameterized.TestCase):
             ("run", "sync_after_err", {"flag": False}),
         ],
     )
+
+  def test_wait_for_pending_responses_waits_for_dispatch_and_poll_drain(self):
+    async def _run():
+      started = asyncio.Event()
+      release = asyncio.Event()
+      started_count = 0
+
+      class _GatedEngine:
+
+        async def work(self, label: str) -> str:
+          nonlocal started_count
+          started_count += 1
+          if started_count >= 2:
+            started.set()
+          await release.wait()
+          return f"done:{label}"
+
+      # 1. In-process server: idle returns True immediately even with timeout 0;
+      # pending tasks and unpolled responses keep waiting until all are polled.
+      in_proc = remote_lib.InProcessRemoteExecutionServer(_GatedEngine())
+      self.assertTrue(await in_proc.wait_for_pending_responses(0.0))
+
+      await in_proc.dispatch_task(
+          remote_lib.ExecutionRequest(
+              method_name="work", args=("a",), request_id="r1"
+          )
+      )
+      await in_proc.dispatch_task(
+          remote_lib.ExecutionRequest(
+              method_name="work", args=("b",), request_id="r2"
+          )
+      )
+      await asyncio.wait_for(started.wait(), timeout=5.0)
+      self.assertFalse(await in_proc.wait_for_pending_responses(0.0))
+
+      wait_task = asyncio.create_task(in_proc.wait_for_pending_responses(5.0))
+      release.set()
+      await asyncio.sleep(0)
+      # Tasks finished, but responses are still queued for polling.
+      self.assertFalse(wait_task.done())
+
+      resp1 = await in_proc.poll_response(timeout_s=5.0)
+      self.assertIsNotNone(resp1)
+      await asyncio.sleep(0)
+      self.assertFalse(wait_task.done())
+
+      resp2 = await in_proc.poll_response(timeout_s=5.0)
+      self.assertIsNotNone(resp2)
+      self.assertTrue(await asyncio.wait_for(wait_task, timeout=5.0))
+      self.assertCountEqual(
+          [resp1.unwrap(), resp2.unwrap()], ["done:a", "done:b"]
+      )
+
+      # 2. Real gRPC server: times out when unpolled, then wakes immediately
+      # once all queued responses stream out without requiring a trailing ACK.
+      started.clear()
+      release.clear()
+      started_count = 0
+      async with running_grpc_server(_GatedEngine()) as (server, handle):
+        self.assertTrue(await server.wait_for_pending_responses(0.0))
+        await handle.dispatch_task("g1", "work", "x")
+        await handle.dispatch_task("g2", "work", "y")
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        release.set()
+        self.assertFalse(await server.wait_for_pending_responses(0.02))
+
+        grpc_wait = asyncio.create_task(server.wait_for_pending_responses(5.0))
+        got = []
+        for _ in range(2):
+          polled = await handle.poll_responses(timeout_s=5.0)
+          self.assertIsNotNone(polled)
+          assert polled is not None
+          got.append(polled.unwrap())
+        self.assertCountEqual(got, ["done:x", "done:y"])
+        self.assertTrue(await asyncio.wait_for(grpc_wait, timeout=5.0))
+
+    asyncio.run(_run())
+
+  def test_wait_for_pending_responses_wakes_all_concurrent_waiters(self):
+    async def _run():
+      release = asyncio.Event()
+
+      class _GatedEngine:
+
+        async def work(self, label: str) -> str:
+          await release.wait()
+          return f"done:{label}"
+
+      in_proc = remote_lib.InProcessRemoteExecutionServer(_GatedEngine())
+      await in_proc.dispatch_task(
+          remote_lib.ExecutionRequest(
+              method_name="work", args=("a",), request_id="r1"
+          )
+      )
+
+      # Concurrent waiters share one drain event: a short-timeout waiter
+      # timing out and a cancelled waiter must not block remaining waiters.
+      waiter_1 = asyncio.create_task(in_proc.wait_for_pending_responses(5.0))
+      waiter_2 = asyncio.create_task(in_proc.wait_for_pending_responses(5.0))
+      waiter_short = asyncio.create_task(
+          in_proc.wait_for_pending_responses(0.02)
+      )
+      waiter_cancel = asyncio.create_task(
+          in_proc.wait_for_pending_responses(5.0)
+      )
+      await asyncio.sleep(0)
+
+      self.assertFalse(await asyncio.wait_for(waiter_short, timeout=5.0))
+      waiter_cancel.cancel()
+      with self.assertRaises(asyncio.CancelledError):
+        await waiter_cancel
+      self.assertFalse(waiter_1.done())
+      self.assertFalse(waiter_2.done())
+
+      release.set()
+      resp1 = await in_proc.poll_response(timeout_s=5.0)
+      self.assertIsNotNone(resp1)
+      assert resp1 is not None
+      self.assertEqual(resp1.unwrap(), "done:a")
+      self.assertEqual(
+          await asyncio.wait_for(
+              asyncio.gather(waiter_1, waiter_2), timeout=5.0
+          ),
+          [True, True],
+      )
+
+      # After the shared event fires, a subsequent drain cycle creates a fresh
+      # event instead of returning immediately on the already-set event.
+      release.clear()
+      await in_proc.dispatch_task(
+          remote_lib.ExecutionRequest(
+              method_name="work", args=("b",), request_id="r2"
+          )
+      )
+      waiter_next = asyncio.create_task(in_proc.wait_for_pending_responses(5.0))
+      await asyncio.sleep(0)
+      self.assertFalse(waiter_next.done())
+
+      release.set()
+      resp2 = await in_proc.poll_response(timeout_s=5.0)
+      self.assertIsNotNone(resp2)
+      assert resp2 is not None
+      self.assertEqual(resp2.unwrap(), "done:b")
+      self.assertTrue(await asyncio.wait_for(waiter_next, timeout=5.0))
+
+    asyncio.run(_run())
+
+  def test_wait_for_pending_responses_wakes_on_unanswered_and_rechecks_dispatch(
+      self,
+  ):
+    async def _run():
+      release = asyncio.Event()
+
+      class _GatedEngine:
+
+        async def work(self, label: str) -> str:
+          await release.wait()
+          return f"done:{label}"
+
+      in_proc = remote_lib.InProcessRemoteExecutionServer(_GatedEngine())
+
+      # 1. Cancelling the only in-flight task wakes a pending waiter via
+      # `_release_unanswered_request` well before timeout.
+      await in_proc.dispatch_task(
+          remote_lib.ExecutionRequest(
+              method_name="work", args=("cancel",), request_id="r_cancel"
+          )
+      )
+      wait_cancel = asyncio.create_task(in_proc.wait_for_pending_responses(5.0))
+      await asyncio.sleep(0)
+      self.assertFalse(wait_cancel.done())
+      in_proc._in_flight_requests["r_cancel"].cancel()  # pylint: disable=protected-access
+      self.assertTrue(await asyncio.wait_for(wait_cancel, timeout=1.0))
+
+      # 2. A task failing before enqueuing a response also wakes the waiter.
+      orig_execute = in_proc.execute_request
+
+      async def _boom(req: remote_lib.ExecutionRequest):
+        del req
+        await release.wait()
+        raise RuntimeError("boom before enqueue")
+
+      in_proc.execute_request = _boom  # type: ignore[method-assign]
+      try:
+        await in_proc.dispatch_task(
+            remote_lib.ExecutionRequest(
+                method_name="work", args=("err",), request_id="r_err"
+            )
+        )
+        wait_err = asyncio.create_task(in_proc.wait_for_pending_responses(5.0))
+        await asyncio.sleep(0)
+        self.assertFalse(wait_err.done())
+        release.set()
+        self.assertTrue(await asyncio.wait_for(wait_err, timeout=1.0))
+      finally:
+        in_proc.execute_request = orig_execute  # type: ignore[method-assign]
+
+      # 3. If a new request is dispatched between `event.set()` and the waiter
+      # resuming, `wait_for_pending_responses` re-checks `_in_flight_requests`
+      # and waits for the new request to drain before returning True.
+      release.clear()
+      await in_proc.dispatch_task(
+          remote_lib.ExecutionRequest(
+              method_name="work", args=("first",), request_id="r1"
+          )
+      )
+      wait_recheck = asyncio.create_task(
+          in_proc.wait_for_pending_responses(5.0)
+      )
+      await asyncio.sleep(0)
+      self.assertFalse(wait_recheck.done())
+
+      release.set()
+      resp1 = await in_proc.poll_response(timeout_s=5.0)
+      self.assertIsNotNone(resp1)
+      # Dispatch `r2` before yielding so `wait_recheck` resumes with `r2`
+      # already in `_in_flight_requests`.
+      release.clear()
+      await in_proc.dispatch_task(
+          remote_lib.ExecutionRequest(
+              method_name="work", args=("second",), request_id="r2"
+          )
+      )
+      await asyncio.sleep(0)
+      self.assertFalse(wait_recheck.done())
+
+      release.set()
+      resp2 = await in_proc.poll_response(timeout_s=5.0)
+      self.assertIsNotNone(resp2)
+      assert resp2 is not None
+      self.assertEqual(resp2.unwrap(), "done:second")
+      self.assertTrue(await asyncio.wait_for(wait_recheck, timeout=1.0))
+
+    asyncio.run(_run())
+
+  def test_wait_for_pending_responses_wakes_and_resets_on_stop_serving(self):
+    finished = threading.Event()
+
+    class _FastEngine:
+
+      async def work(self, label: str) -> str:
+        finished.set()
+        return f"done:{label}"
+
+    port = portpicker.pick_unused_port()
+    server = remote_lib.GrpcRemoteExecutionServer(
+        _FastEngine(), enable_bulk_transport=False
+    )
+
+    async def _run_and_stop() -> None:
+      await server.start_serving_async(port)
+      handle = remote_lib.GrpcRemoteActorHandle(
+          f"grpc://localhost:{port}", enable_bulk_transport=False
+      )
+      try:
+        await handle.dispatch_task("g_unpolled", "work", "a")
+        self.assertTrue(await asyncio.to_thread(finished.wait, 5.0))
+        # Wait until the completed response is queued (task done, unpolled).
+        await asyncio.gather(*list(server._background_tasks))  # pylint: disable=protected-access
+        self.assertFalse(await server.wait_for_pending_responses(0.01))
+        wait_task = asyncio.create_task(server.wait_for_pending_responses(5.0))
+        await asyncio.sleep(0)
+        self.assertFalse(wait_task.done())
+        await server.stop_serving(grace=0.1)
+        self.assertTrue(await asyncio.wait_for(wait_task, timeout=1.0))
+      finally:
+        await handle.close()
+
+    asyncio.run(_run_and_stop())
+    self.assertIsNone(server._responses_drained_event)  # pylint: disable=protected-access
+
+    # Server can restart and wait on a fresh event loop without loop mismatch.
+    async def _run_again() -> None:
+      finished.clear()
+      await server.start_serving_async(port)
+      handle = remote_lib.GrpcRemoteActorHandle(
+          f"grpc://localhost:{port}", enable_bulk_transport=False
+      )
+      try:
+        await handle.dispatch_task("g_restart", "work", "b")
+        self.assertTrue(await asyncio.to_thread(finished.wait, 5.0))
+        wait_task = asyncio.create_task(server.wait_for_pending_responses(5.0))
+        await asyncio.sleep(0)
+        got = []
+        for _ in range(2):
+          polled = await handle.poll_responses(timeout_s=5.0)
+          self.assertIsNotNone(polled)
+          assert polled is not None
+          got.append(polled.unwrap())
+        self.assertEqual(got, ["done:a", "done:b"])
+        self.assertTrue(await asyncio.wait_for(wait_task, timeout=1.0))
+      finally:
+        await handle.close()
+        await server.stop_serving(grace=0.1)
+
+    asyncio.run(_run_again())
 
 
 if __name__ == "__main__":

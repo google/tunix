@@ -44,6 +44,7 @@ from tunix.rl.common import datatypes
 from tunix.rl.common import otel_setup
 from tunix.rl.infra.worker import abstract_worker
 from tunix.rl.infra.worker import remote_execution
+from tunix.rl.infra.worker import traffic_controller
 
 # A run whose processes another launcher starts; it needs an absolute artifact
 # root.
@@ -743,7 +744,7 @@ class _StubWorker(abstract_worker.Worker):
     return datatypes.HealthReport(state=self.state)
 
 
-class ServeWorkerTest(absltest.TestCase):
+class ServeWorkerTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -756,6 +757,7 @@ class ServeWorkerTest(absltest.TestCase):
     )
     self.server.start_serving_async = mock.AsyncMock()
     self.server.stop_serving = mock.AsyncMock()
+    self.server.wait_for_pending_responses = mock.AsyncMock(return_value=True)
     self._server_patcher = mock.patch.object(
         remote_execution,
         "GrpcRemoteExecutionServer",
@@ -785,6 +787,8 @@ class ServeWorkerTest(absltest.TestCase):
       self,
       *,
       worker: _StubWorker | None = None,
+      graceful_drain_fn: Callable[[float], Awaitable[None]] | None = None,
+      graceful_drain_timeout_s: float = 0.0,
       drain_fn: Callable[[], Awaitable[None] | None] | None = None,
       close_fn: Callable[[], None] | None = None,
       signal_to_send: signal.Signals | None = signal.SIGTERM,
@@ -798,6 +802,8 @@ class ServeWorkerTest(absltest.TestCase):
     Args:
       worker: Worker service passed to `serve_worker`; defaults to
         `self.worker`.
+      graceful_drain_fn: Passed through to `serve_worker`.
+      graceful_drain_timeout_s: Passed through to `serve_worker`.
       drain_fn: Passed through to `serve_worker`.
       close_fn: Passed through to `serve_worker`.
       signal_to_send: Signal whose registered handler is invoked, or None.
@@ -827,6 +833,8 @@ class ServeWorkerTest(absltest.TestCase):
                 port=20001,
                 config_sha256="config-sha",
                 extra_metadata={"trajectory_store_config": {"backend": "file"}},
+                graceful_drain_fn=graceful_drain_fn,
+                graceful_drain_timeout_s=graceful_drain_timeout_s,
                 drain_fn=drain_fn,
                 close_fn=close_fn,
             )
@@ -843,6 +851,8 @@ class ServeWorkerTest(absltest.TestCase):
       *,
       abort: bool,
       calls: list[str],
+      graceful_drain_fn: Callable[[float], Awaitable[None]] | None = None,
+      graceful_drain_timeout_s: float = 0.0,
       drain_fn: Callable[[], Awaitable[None] | None] | None = None,
       abort_hard_exit_s: float = node_utils._ABORT_HARD_EXIT_S,  # pylint: disable=protected-access
   ) -> None:
@@ -875,6 +885,8 @@ class ServeWorkerTest(absltest.TestCase):
                 worker_id_str="rollout-0",
                 port=20001,
                 config_sha256="config-sha",
+                graceful_drain_fn=graceful_drain_fn,
+                graceful_drain_timeout_s=graceful_drain_timeout_s,
                 drain_fn=resolved_drain,
                 close_fn=lambda: calls.append("close"),
                 abort_hard_exit_s=abort_hard_exit_s,
@@ -1398,11 +1410,16 @@ class ServeWorkerTest(absltest.TestCase):
     self.assertEqual(cm.exception.code, 1)
     self.assertEqual(calls, ["stop_serving", "drain", "close"])
 
-  def test_watchdog_clean_stop_wins_over_in_flight_probe(self):
+  @parameterized.named_parameters(
+      ("rpc_stop", "rpc"),
+      ("sigterm_without_graceful_drain", "sigterm"),
+  )
+  def test_watchdog_clean_stop_wins_over_in_flight_probe(self, trigger: str):
     probe_started = threading.Event()
     release_probe = threading.Event()
     self.addCleanup(release_probe.set)
     watchdog_threads: list[threading.Thread] = []
+    sigterm_cb: list[Callable[[], None]] = []
 
     def _slow_probe() -> bool:
       watchdog_threads.append(threading.current_thread())
@@ -1414,7 +1431,12 @@ class ServeWorkerTest(absltest.TestCase):
 
     async def _run() -> None:
       loop = asyncio.get_running_loop()
-      with mock.patch.object(loop, "add_signal_handler"):
+
+      def _add_sig(sig: signal.Signals, cb: Callable[[], None]) -> None:
+        if sig == signal.SIGTERM:
+          sigterm_cb.append(cb)
+
+      with mock.patch.object(loop, "add_signal_handler", side_effect=_add_sig):
         serve_task = asyncio.create_task(
             node_utils.serve_worker(
                 self.worker,
@@ -1427,7 +1449,11 @@ class ServeWorkerTest(absltest.TestCase):
             )
         )
         self.assertTrue(await asyncio.to_thread(probe_started.wait, 5.0))
-        self.worker.stop(abort=False)
+        if trigger == "rpc":
+          self.worker.stop(abort=False)
+        else:
+          self.assertLen(sigterm_cb, 1)
+          sigterm_cb[0]()
         release_probe.set()
         # Join synchronously before `serve_task` resumes so any unguarded
         # watchdog abort would deterministically mutate `aborted` before exit.
@@ -1590,6 +1616,591 @@ class ServeWorkerTest(absltest.TestCase):
     with self.assertRaises(SystemExit) as cm:
       asyncio.run(_run())
     self.assertEqual(cm.exception.code, 1)
+
+  @parameterized.named_parameters(
+      ("negative", -1.0),
+      ("nan", float("nan")),
+      ("inf", float("inf")),
+      ("bool", True),
+  )
+  def test_serve_worker_rejects_invalid_graceful_drain_timeout(
+      self, bad_timeout: float
+  ):
+    with self.assertRaisesRegex(ValueError, "graceful_drain_timeout_s"):
+      self._serve(graceful_drain_timeout_s=bad_timeout)
+    self.server.start_serving_async.assert_not_awaited()
+
+  @parameterized.named_parameters(
+      ("sigterm_async", signal.SIGTERM, False, 12.5, 0.05),
+      ("sigint_async", signal.SIGINT, False, 12.5, 0.05),
+      ("sigterm_async_error", signal.SIGTERM, True, 12.5, 0.05),
+      ("sigterm_budget_exhausted", signal.SIGTERM, False, 0.01, 0.05),
+  )
+  def test_signal_runs_graceful_drain_before_stop_serving_and_continues_on_err(
+      self,
+      sig: signal.Signals,
+      raise_err: bool,
+      budget_s: float,
+      drain_sleep_s: float,
+  ):
+    calls: list[str] = []
+    seen_drain_timeouts: list[float] = []
+    seen_wait_timeouts: list[float] = []
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
+
+    async def _wait_pending(timeout_s: float) -> bool:
+      calls.append("wait_pending_responses")
+      seen_wait_timeouts.append(timeout_s)
+      return True
+
+    self.server.wait_for_pending_responses.side_effect = _wait_pending
+
+    async def _async_gd(timeout_s: float) -> None:
+      calls.append("graceful_drain")
+      seen_drain_timeouts.append(timeout_s)
+      await asyncio.sleep(drain_sleep_s)
+      if raise_err:
+        raise RuntimeError("drain boom")
+
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+      with (
+          mock.patch.object(
+              loop,
+              "add_signal_handler",
+              side_effect=lambda s, cb: (
+                  loop.call_soon(cb) if s == sig else None
+              ),
+          ),
+          mock.patch.object(
+              loop,
+              "remove_signal_handler",
+              side_effect=lambda s: calls.append(f"remove:{s.name}"),
+          ),
+      ):
+        await node_utils.serve_worker(
+            _StubWorker(),
+            process_context=self.context,
+            role="rollout",
+            worker_id_str="rollout-0",
+            port=20001,
+            config_sha256="config-sha",
+            graceful_drain_fn=_async_gd,
+            graceful_drain_timeout_s=budget_s,
+            drain_fn=lambda: calls.append("drain"),
+            close_fn=lambda: calls.append("close"),
+        )
+
+    t0 = time.monotonic()
+    asyncio.run(_run())
+    elapsed_s = time.monotonic() - t0
+    self.assertEqual(seen_drain_timeouts, [budget_s])
+    self.assertLen(seen_wait_timeouts, 1)
+    if drain_sleep_s > budget_s:
+      self.assertEqual(seen_wait_timeouts[0], 0.0)
+    else:
+      self.assertGreaterEqual(
+          seen_wait_timeouts[0], budget_s - elapsed_s - 0.01
+      )
+      self.assertLessEqual(
+          seen_wait_timeouts[0], budget_s - drain_sleep_s + 0.01
+      )
+    self.assertEqual(
+        calls,
+        [
+            "remove:SIGINT",
+            "remove:SIGTERM",
+            "graceful_drain",
+            "wait_pending_responses",
+            "stop_serving",
+            "drain",
+            "close",
+        ],
+    )
+
+  @parameterized.named_parameters(
+      ("remote_clean_stop", "remote_clean"),
+      ("remote_abort_stop", "remote_abort"),
+      ("watchdog_abort", "watchdog"),
+      ("external_cancel", "cancel"),
+  )
+  def test_graceful_drain_skipped_on_non_signal_wakeups(self, source: str):
+    calls: list[str] = []
+    gd = mock.AsyncMock(side_effect=lambda _t: calls.append("graceful_drain"))
+    if source == "remote_clean":
+      self._serve_until_remote_stop(
+          abort=False, calls=calls, graceful_drain_fn=gd
+      )
+    elif source == "remote_abort":
+      with self.assertRaises(SystemExit) as cm:
+        self._serve_until_remote_stop(
+            abort=True, calls=calls, graceful_drain_fn=gd
+        )
+      self.assertEqual(cm.exception.code, 1)
+    elif source == "watchdog":
+      self.server.stop_serving.side_effect = lambda **_: calls.append(
+          "stop_serving"
+      )
+      self.context.ipc.discovery.check_session_changed.side_effect = [True]
+
+      async def _run_watchdog() -> None:
+        loop = asyncio.get_running_loop()
+        with mock.patch.object(loop, "add_signal_handler"):
+          await node_utils.serve_worker(
+              _StubWorker(),
+              process_context=self.context,
+              role="rollout",
+              worker_id_str="rollout-0",
+              port=20001,
+              config_sha256="config-sha",
+              graceful_drain_fn=gd,
+              graceful_drain_timeout_s=10.0,
+              drain_fn=lambda: calls.append("drain"),
+              close_fn=lambda: calls.append("close"),
+              session_poll_interval_s=0.01,
+          )
+
+      with self.assertRaises(SystemExit) as cm:
+        asyncio.run(_run_watchdog())
+      self.assertEqual(cm.exception.code, 1)
+    else:
+      self.server.stop_serving.side_effect = lambda **_: calls.append(
+          "stop_serving"
+      )
+      self._serve(
+          worker=_StubWorker(),
+          graceful_drain_fn=gd,
+          graceful_drain_timeout_s=10.0,
+          drain_fn=lambda: calls.append("drain"),
+          close_fn=lambda: calls.append("close"),
+          signal_to_send=None,
+      )
+    gd.assert_not_called()
+    self.server.wait_for_pending_responses.assert_not_awaited()
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+
+  def test_graceful_drain_skipped_when_stop_arrives_before_drain_starts(self):
+    calls: list[str] = []
+    gd = mock.AsyncMock(side_effect=lambda _t: calls.append("graceful_drain"))
+    worker = _StubWorker()
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
+    sigterm_cb: list[Callable[[], None]] = []
+    registered = asyncio.Event()
+    self.context.ipc.discovery.register.side_effect = (
+        lambda **_: registered.set()
+    )
+
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+
+      def _add_sig(sig: signal.Signals, cb: Callable[[], None]) -> None:
+        if sig == signal.SIGTERM:
+          sigterm_cb.append(cb)
+
+      with mock.patch.object(loop, "add_signal_handler", side_effect=_add_sig):
+        serve_task = asyncio.create_task(
+            node_utils.serve_worker(
+                worker,
+                process_context=self.context,
+                role="rollout",
+                worker_id_str="rollout-0",
+                port=20001,
+                config_sha256="config-sha",
+                graceful_drain_fn=gd,
+                graceful_drain_timeout_s=10.0,
+                drain_fn=lambda: calls.append("drain"),
+                close_fn=lambda: calls.append("close"),
+                session_poll_interval_s=0.0,
+            )
+        )
+        await asyncio.wait_for(registered.wait(), timeout=5.0)
+        await asyncio.sleep(0)
+        self.assertLen(sigterm_cb, 1)
+        # Call `worker.stop()` FIRST so its queued `_cancel_graceful_drain`
+        # callback runs BEFORE `serve_task` resumes (when `sigterm_cb[0]()`
+        # wakes `_stop_event` synchronously). Thus `run_graceful_drain` skips
+        # `gd` solely because `watchdog_stop.is_set()` is True.
+        worker.stop(abort=False)
+        sigterm_cb[0]()
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+    asyncio.run(_run())
+    gd.assert_not_called()
+    self.server.wait_for_pending_responses.assert_not_awaited()
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+
+  def test_graceful_drain_enforces_positive_deadline_and_runs_zero_budget(self):
+    # 1. Positive budget bounds a hung callback via `asyncio.wait_for` so
+    # teardown still runs within the pod grace headroom.
+    calls: list[str] = []
+    seen_wait_timeouts: list[float] = []
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
+
+    async def _wait_pending(timeout_s: float) -> bool:
+      calls.append("wait_pending_responses")
+      seen_wait_timeouts.append(timeout_s)
+      return True
+
+    self.server.wait_for_pending_responses.side_effect = _wait_pending
+
+    async def _hung_drain(timeout_s: float) -> None:
+      del timeout_s
+      calls.append("graceful_drain_start")
+      try:
+        await asyncio.Event().wait()
+      except asyncio.CancelledError:
+        calls.append("graceful_drain_cancelled")
+        raise
+
+    async def _run(
+        gd: Callable[[float], Awaitable[None]], timeout_s: float
+    ) -> None:
+      loop = asyncio.get_running_loop()
+      with mock.patch.object(
+          loop,
+          "add_signal_handler",
+          side_effect=lambda s, cb: (
+              loop.call_soon(cb) if s == signal.SIGTERM else None
+          ),
+      ):
+        await asyncio.wait_for(
+            node_utils.serve_worker(
+                _StubWorker(),
+                process_context=self.context,
+                role="rollout",
+                worker_id_str="rollout-0",
+                port=20001,
+                config_sha256="config-sha",
+                graceful_drain_fn=gd,
+                graceful_drain_timeout_s=timeout_s,
+                drain_fn=lambda: calls.append("drain"),
+                close_fn=lambda: calls.append("close"),
+                session_poll_interval_s=0.0,
+            ),
+            timeout=2.0,
+        )
+
+    asyncio.run(_run(_hung_drain, 0.02))
+    self.assertEqual(seen_wait_timeouts, [0.0])
+    self.assertEqual(
+        calls,
+        [
+            "graceful_drain_start",
+            "graceful_drain_cancelled",
+            "wait_pending_responses",
+            "stop_serving",
+            "drain",
+            "close",
+        ],
+    )
+
+    # 2. Zero budget still runs `graceful_drain_fn(0.0)` to completion so the
+    # worker can transition to `DRAINING` before `stop_serving()`.
+    calls.clear()
+    seen_wait_timeouts.clear()
+
+    async def _zero_budget_drain(timeout_s: float) -> None:
+      self.assertEqual(timeout_s, 0.0)
+      calls.append("graceful_drain_start")
+      await asyncio.sleep(0)
+      calls.append("graceful_drain_done")
+
+    asyncio.run(_run(_zero_budget_drain, 0.0))
+    self.assertEqual(seen_wait_timeouts, [0.0])
+    self.assertEqual(
+        calls,
+        [
+            "graceful_drain_start",
+            "graceful_drain_done",
+            "wait_pending_responses",
+            "stop_serving",
+            "drain",
+            "close",
+        ],
+    )
+
+    # 3. Zero budget still caps a hung callback (e.g. slow flush) via
+    # `_ZERO_BUDGET_GRACEFUL_DRAIN_CAP_S` so teardown runs within headroom.
+    calls.clear()
+    seen_wait_timeouts.clear()
+    with mock.patch.object(
+        node_utils, "_ZERO_BUDGET_GRACEFUL_DRAIN_CAP_S", 0.02
+    ):
+      asyncio.run(_run(_hung_drain, 0.0))
+    self.assertEqual(seen_wait_timeouts, [0.0])
+    self.assertEqual(
+        calls,
+        [
+            "graceful_drain_start",
+            "graceful_drain_cancelled",
+            "wait_pending_responses",
+            "stop_serving",
+            "drain",
+            "close",
+        ],
+    )
+
+  @parameterized.named_parameters(
+      ("watchdog_abort", "watchdog_abort"),
+      ("remote_clean_stop", "remote_clean_stop"),
+      ("watchdog_abort_during_response_wait", "watchdog_response_wait"),
+  )
+  def test_mid_drain_watchdog_abort_or_stop_cancels_graceful_drain(
+      self, trigger: str
+  ):
+    calls: list[str] = []
+    drain_started = threading.Event()
+    worker = _StubWorker()
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
+    is_watchdog = trigger in ("watchdog_abort", "watchdog_response_wait")
+    if is_watchdog:
+      self.context.ipc.discovery.check_session_changed.side_effect = (
+          drain_started.is_set
+      )
+
+    async def _blocking_drain(timeout_s: float) -> None:
+      del timeout_s
+      calls.append("graceful_drain_start")
+      if trigger == "watchdog_response_wait":
+        return
+      drain_started.set()
+      try:
+        await asyncio.Event().wait()
+      except asyncio.CancelledError:
+        calls.append("graceful_drain_cancelled")
+        raise
+
+    if trigger == "watchdog_response_wait":
+
+      async def _blocking_wait(timeout_s: float) -> bool:
+        del timeout_s
+        calls.append("wait_pending_start")
+        drain_started.set()
+        try:
+          await asyncio.Event().wait()
+        except asyncio.CancelledError:
+          calls.append("wait_pending_cancelled")
+          raise
+        return True
+
+      self.server.wait_for_pending_responses.side_effect = _blocking_wait
+
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+      with mock.patch.object(
+          loop,
+          "add_signal_handler",
+          side_effect=lambda sig, cb: (
+              loop.call_soon(cb) if sig == signal.SIGTERM else None
+          ),
+      ):
+        serve_task = asyncio.create_task(
+            node_utils.serve_worker(
+                worker,
+                process_context=self.context,
+                role="rollout",
+                worker_id_str="rollout-0",
+                port=20001,
+                config_sha256="config-sha",
+                graceful_drain_fn=_blocking_drain,
+                graceful_drain_timeout_s=10.0,
+                drain_fn=lambda: calls.append("drain"),
+                close_fn=lambda: calls.append("close"),
+                session_poll_interval_s=0.01,
+            )
+        )
+        if trigger == "remote_clean_stop":
+          self.assertTrue(await asyncio.to_thread(drain_started.wait, 5.0))
+          worker.stop(abort=False)
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+    if is_watchdog:
+      with self.assertRaises(SystemExit) as cm:
+        asyncio.run(_run())
+      self.assertEqual(cm.exception.code, 1)
+    else:
+      asyncio.run(_run())
+    if trigger == "watchdog_response_wait":
+      expected = [
+          "graceful_drain_start",
+          "wait_pending_start",
+          "wait_pending_cancelled",
+          "stop_serving",
+          "drain",
+          "close",
+      ]
+    else:
+      expected = [
+          "graceful_drain_start",
+          "graceful_drain_cancelled",
+          "stop_serving",
+          "drain",
+          "close",
+      ]
+    self.assertEqual(calls, expected)
+
+  def test_real_grpc_sigterm_drains_inflight_and_rejects_new_as_draining(self):
+    self._server_patcher.stop()
+    port = portpicker.pick_unused_port()
+    all_inflight_started = asyncio.Event()
+    inflight_release = asyncio.Event()
+    drain_entered = asyncio.Event()
+    drain_finished = asyncio.Event()
+    calls: list[str] = []
+
+    class _DrainingStubWorker(_StubWorker):
+
+      def __init__(self, expected_inflight: int) -> None:
+        super().__init__()
+        self._traffic = traffic_controller.TrafficController(
+            initial_state=datatypes.WorkerState.READY
+        )
+        self._expected_inflight = expected_inflight
+        self._started_count = 0
+        self._active_count = 0
+        self._inflight_done = asyncio.Event()
+        self._inflight_done.set()
+
+      async def generate(self, *, prompt: str) -> str:
+        self._traffic.check_admission_open()
+        self._active_count += 1
+        self._inflight_done.clear()
+        try:
+          self._started_count += 1
+          if self._started_count >= self._expected_inflight:
+            all_inflight_started.set()
+          await inflight_release.wait()
+          return f"ok:{prompt}"
+        finally:
+          self._active_count -= 1
+          if self._active_count == 0:
+            self._inflight_done.set()
+
+      async def pre_weight_sync(self) -> bool:
+        self._traffic.transition_to_syncing()
+        return True
+
+      async def drain(self, timeout_s: float) -> None:
+        calls.append("graceful_drain_start")
+        self._traffic.request_drain()
+        drain_entered.set()
+        await asyncio.wait_for(self._inflight_done.wait(), timeout=timeout_s)
+        calls.append("graceful_drain_done")
+        drain_finished.set()
+
+    worker = _DrainingStubWorker(expected_inflight=3)
+    registered = asyncio.Event()
+    self.context.ipc.discovery.register.side_effect = (
+        lambda **_: registered.set()
+    )
+    sigterm_cb: list[Callable[[], None]] = []
+
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+
+      def _add_sig(sig: signal.Signals, cb: Callable[[], None]) -> None:
+        if sig == signal.SIGTERM:
+          sigterm_cb.append(cb)
+
+      with mock.patch.object(loop, "add_signal_handler", side_effect=_add_sig):
+        serve_task = asyncio.create_task(
+            node_utils.serve_worker(
+                worker,
+                process_context=self.context,
+                role="rollout",
+                worker_id_str="rollout-0",
+                port=port,
+                config_sha256="config-sha",
+                graceful_drain_fn=worker.drain,
+                graceful_drain_timeout_s=5.0,
+                drain_fn=lambda: calls.append("drain"),
+                close_fn=lambda: calls.append("close"),
+                session_poll_interval_s=0.0,
+            )
+        )
+        handle: remote_execution.GrpcRemoteActorHandle | None = None
+        try:
+          await asyncio.wait_for(registered.wait(), timeout=5.0)
+          handle = remote_execution.GrpcRemoteActorHandle(
+              f"grpc://localhost:{port}", enable_bulk_transport=False
+          )
+          # Exercise the production `dispatch_task` + `poll_responses` path with
+          # 3 concurrent in-flight episodes queued on the worker.
+          for i in range(3):
+            ack = await handle.dispatch_task(
+                f"req_{i}", "generate", prompt=f"p{i}"
+            )
+            self.assertEqual(ack, f"req_{i}")
+          await asyncio.wait_for(all_inflight_started.wait(), timeout=5.0)
+
+          # Fire SIGTERM while all 3 dispatched tasks are in flight.
+          self.assertLen(sigterm_cb, 1)
+          sigterm_cb[0]()
+          await asyncio.wait_for(drain_entered.wait(), timeout=5.0)
+          self.assertFalse(serve_task.done())
+
+          # While draining, gRPC stays open and rejects new `pre_weight_sync`
+          # and dispatched `generate` calls with typed `WorkerDrainingError`.
+          with self.assertRaises(remote_execution.RemoteCallError) as cm:
+            await asyncio.wait_for(
+                handle.asubmit("pre_weight_sync"), timeout=5.0
+            )
+          self.assertTrue(remote_execution.is_worker_draining(cm.exception))
+          self.assertEqual(
+              await handle.dispatch_task("req_new", "generate", prompt="p_new"),
+              "req_new",
+          )
+
+          # Release all 3 in-flight tasks; `worker.drain()` finishes BEFORE the
+          # client polls, and `serve_worker` keeps gRPC serving until every
+          # queued response streams out.
+          inflight_release.set()
+          await asyncio.wait_for(drain_finished.wait(), timeout=5.0)
+          await asyncio.sleep(0)
+          self.assertFalse(serve_task.done())
+
+          completed: dict[str, str] = {}
+          draining_errors: list[str] = []
+          for _ in range(4):
+            polled = await asyncio.wait_for(
+                handle.poll_responses(timeout_s=5.0), timeout=5.0
+            )
+            self.assertIsNotNone(polled)
+            assert polled is not None
+            assert polled.request_id is not None
+            if polled.request_id == "req_new":
+              with self.assertRaises(remote_execution.RemoteCallError) as cm:
+                polled.unwrap()
+              self.assertTrue(remote_execution.is_worker_draining(cm.exception))
+              draining_errors.append(polled.request_id)
+            else:
+              completed[polled.request_id] = polled.unwrap()
+          self.assertEqual(
+              completed, {"req_0": "ok:p0", "req_1": "ok:p1", "req_2": "ok:p2"}
+          )
+          self.assertEqual(draining_errors, ["req_new"])
+          await asyncio.wait_for(serve_task, timeout=5.0)
+        finally:
+          inflight_release.set()
+          if handle is not None:
+            await handle.close()
+          if not serve_task.done():
+            serve_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+              await serve_task
+
+    asyncio.run(_run())
+    self.assertEqual(
+        calls, ["graceful_drain_start", "graceful_drain_done", "drain", "close"]
+    )
 
 
 class LoadHfTokenizerTest(absltest.TestCase):

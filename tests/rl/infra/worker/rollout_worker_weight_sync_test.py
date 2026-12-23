@@ -26,7 +26,8 @@ WorkerState = datatypes.WorkerState
 
 class _FakeManager:
 
-  def __init__(self, sync_result=1):
+  def __init__(self, traffic, sync_result=1):
+    self._traffic = traffic
     self.calls = []
     self.bind_kwargs = []
     self.admission_open = True
@@ -49,6 +50,7 @@ class _FakeManager:
     self.calls.append("post")
     if sync_request is not None:
       self._policy_version = sync_request.policy_version
+    self._traffic.reopen()
     return "ok"
 
   async def bind_weight_sync(self, **kwargs):
@@ -76,8 +78,8 @@ class _FakeManager:
     self.calls.append("resume")
 
   def reopen_admission(self):
-    self.admission_open = True
-    return True
+    self.admission_open = self._traffic.reopen()
+    return self.admission_open
 
 
 def _sync_req(req_id: str, uuid: int) -> datatypes.WeightSyncRequest:
@@ -99,8 +101,8 @@ class WeightSyncPhasesTest(unittest.IsolatedAsyncioTestCase):
         tokenizer="mock",
         chat_parser="mock",
     )
-    worker.manager = _FakeManager()
-    worker._state = WorkerState.READY
+    worker.initialize()
+    worker.manager = _FakeManager(worker._traffic)  # pylint: disable=protected-access
     return worker
 
   async def test_pre_leaves_worker_syncing(self):
