@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import threading
+import types
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -198,11 +199,24 @@ _K8S_SANDBOX_INIT_TLS = threading.local()
 def _is_k8s_sandbox_runtime(obj: object) -> bool:
   """Returns whether `obj` is an R2E-Gym runtime using `kubernetes-sandbox`."""
   return (
-      hasattr(obj, "_actual_backend")
-      and getattr(obj, "_actual_backend") == "kubernetes-sandbox"
-  ) or (
-      hasattr(obj, "backend")
-      and getattr(obj, "backend") == "kubernetes-sandbox"
+      getattr(obj, "_actual_backend", None) == "kubernetes-sandbox"
+      or getattr(obj, "backend", None) == "kubernetes-sandbox"
+  )
+
+
+def _is_fleet_owned_runtime(obj: object) -> bool:
+  """Returns whether `obj` is owned by `SandboxFleet` rather than a raw pod."""
+  return (
+      _is_k8s_sandbox_runtime(obj) or getattr(obj, "_handle", None) is not None
+  )
+
+
+def _env_sandbox_namespace(default: str = "") -> str:
+  """Returns the stripped sandbox namespace from env, or `default`."""
+  return (
+      os.environ.get("SANDBOX_NAMESPACE", "").strip()
+      or os.environ.get("NAMESPACE", "").strip()
+      or default
   )
 
 
@@ -230,7 +244,9 @@ class _K8sInitSkipProxy:
     return _guarded
 
 
-def _r2egym_patched_init(self: object, *args: object, **kwargs: object):
+def _r2egym_patched_init(
+    self: object, *args: object, **kwargs: object
+) -> object:
   """Routes `kubernetes-sandbox` backend initialization on `DockerRuntime`."""
   is_sandbox = "backend" in kwargs and kwargs["backend"] == "kubernetes-sandbox"
   if not is_sandbox:
@@ -251,7 +267,7 @@ def _r2egym_patched_start_container(
     command: object,
     ctr_name: str,
     **kwargs: object,
-):
+) -> object:
   """Routes `kubernetes-sandbox` backend start to `_start_kubernetes_sandbox`."""
   if not _is_k8s_sandbox_runtime(self):
     return getattr(self, "_orig_start_container")(
@@ -269,24 +285,23 @@ def _r2egym_patched_stop_container(
   return getattr(self, "_stop_kubernetes_sandbox")()
 
 
+def _r2egym_patched_stop_kubernetes_pod(
+    self: object, *args: object, **kwargs: object
+) -> object:
+  """Skips direct pod deletion when `SandboxFleet` owns the claim lifecycle."""
+  if _is_fleet_owned_runtime(self):
+    return None
+  return getattr(self, "_orig_stop_kubernetes_pod")(*args, **kwargs)
+
+
 def _r2egym_patched_setup_env(self: object, *args: object, **kwargs: object):
   """Defers `setup_env` on OpenHands `eval` sidecars until reward grading."""
-  defer_self = hasattr(self, "_defer_setup_env") and bool(
-      getattr(self, "_defer_setup_env")
-  )
-  handle = getattr(self, "_handle") if hasattr(self, "_handle") else None
-  defer_handle = (
-      handle is not None
-      and hasattr(handle, "_defer_setup_env")
-      and bool(getattr(handle, "_defer_setup_env"))
-  )
+  defer_self = bool(getattr(self, "_defer_setup_env", False))
+  handle = getattr(self, "_handle", None)
+  defer_handle = bool(getattr(handle, "_defer_setup_env", False))
   if defer_self or defer_handle:
     setattr(self, "_needs_deferred_setup_env", True)
-    ctr = (
-        getattr(self, "_container")
-        if hasattr(self, "_container") and getattr(self, "_container")
-        else EVAL_CONTAINER_NAME
-    )
+    ctr = getattr(self, "_container", None) or EVAL_CONTAINER_NAME
     logging.debug(
         "[SandboxFleet] Deferring setup_env on container '%s' until evaluation",
         ctr,
@@ -296,8 +311,14 @@ def _r2egym_patched_setup_env(self: object, *args: object, **kwargs: object):
   return getattr(self, "_orig_setup_env")(*args, **kwargs)
 
 
-def _patch_docker_runtime(docker_mod: Any) -> None:
+def _patch_docker_runtime(
+    docker_mod: types.ModuleType, namespace: str | None = None
+) -> None:
   """Applies `kubernetes-sandbox` init/start/stop/setup_env hooks on `docker_mod`."""
+  target_ns = (namespace or "").strip() or _env_sandbox_namespace()
+  if target_ns:
+    setattr(docker_mod, "DEFAULT_NAMESPACE", target_ns)
+
   for mod_attr, skip_attrs in (
       ("config", frozenset({"load_incluster_config", "load_kube_config"})),
       ("client", frozenset({"CoreV1Api"})),
@@ -319,6 +340,11 @@ def _patch_docker_runtime(docker_mod: Any) -> None:
           "_orig_stop_container",
           _r2egym_patched_stop_container,
       ),
+      (
+          "_stop_kubernetes_pod",
+          "_orig_stop_kubernetes_pod",
+          _r2egym_patched_stop_kubernetes_pod,
+      ),
       ("setup_env", "_orig_setup_env", _r2egym_patched_setup_env),
   ):
     if not hasattr(runtime_cls, orig_attr) and hasattr(
@@ -328,40 +354,49 @@ def _patch_docker_runtime(docker_mod: Any) -> None:
       setattr(runtime_cls, method_name, replacement)
 
 
-def patch_r2egym_for_agent_sandbox() -> None:
+def patch_r2egym_for_agent_sandbox(namespace: str | None = None) -> None:
   """In-memory compatibility patch for r2egym to route 'kubernetes-sandbox' backend."""
   global _R2EGYM_PATCHED
+  explicit_ns = (namespace or "").strip()
   with _PATCH_LOCK:
-    if _R2EGYM_PATCHED:
+    already_patched = _R2EGYM_PATCHED
+    if already_patched and not explicit_ns:
       return
+    target_ns = explicit_ns or _env_sandbox_namespace()
     _R2EGYM_PATCHED = True
-  try:
-    import huggingface_hub  # pyrefly: ignore[missing-import]
-
-    if not hasattr(huggingface_hub, "HfFolder"):
+    if not already_patched:
       try:
-        from huggingface_hub._login import HfFolder  # pyrefly: ignore[missing-import]
+        import huggingface_hub  # pyrefly: ignore[missing-import]
 
-        huggingface_hub.HfFolder = HfFolder
-      except ImportError:
+        if not hasattr(huggingface_hub, "HfFolder"):
+          try:
+            from huggingface_hub._login import HfFolder  # pyrefly: ignore[missing-import]
 
-        class DummyHfFolder:
+            huggingface_hub.HfFolder = HfFolder
+          except ImportError:
 
-          @staticmethod
-          def get_token() -> None:
-            return None
+            class DummyHfFolder:
 
-        huggingface_hub.HfFolder = DummyHfFolder
-  except ImportError as e:
-    logging.debug("[SandboxFleet] HfFolder patch note: %s", e)
+              @staticmethod
+              def get_token() -> None:
+                return None
 
-  try:
-    from r2egym.agenthub.runtime import docker as docker_mod  # pyrefly: ignore[missing-import]
-  except ImportError as e:
-    logging.debug("[SandboxFleet] r2egym not installed, skipping patch: %s", e)
-    return
+            huggingface_hub.HfFolder = DummyHfFolder
+      except ImportError as e:
+        logging.debug("[SandboxFleet] HfFolder patch note: %s", e)
 
-  _patch_docker_runtime(docker_mod)
+    try:
+      from r2egym.agenthub.runtime import docker as docker_mod  # pyrefly: ignore[missing-import]
+    except ImportError as e:
+      logging.debug(
+          "[SandboxFleet] r2egym not installed, skipping patch: %s", e
+      )
+      return
+
+    if already_patched:
+      docker_mod.DEFAULT_NAMESPACE = target_ns
+    else:
+      _patch_docker_runtime(docker_mod, namespace=target_ns)
 
 
 def get_image_rewrite_fn(
@@ -604,11 +639,8 @@ def init_global_fleet(
   global _GLOBAL_FLEET, _GLOBAL_FLEET_KEY, _GLOBAL_FLEET_NS
   global _GLOBAL_FLEET_IN_CLUSTER, _GLOBAL_IMAGE_REWRITE_FN
   with _FLEET_LOCK:
-    fleet_ns = (
-        namespace
-        or os.getenv("SANDBOX_NAMESPACE")
-        or os.getenv("NAMESPACE")
-        or "rl-tunix-swebench"
+    fleet_ns = (namespace or "").strip() or _env_sandbox_namespace(
+        "rl-tunix-swebench"
     )
     requested_key = (
         fleet_ns,
@@ -631,7 +663,7 @@ def init_global_fleet(
         )
       return _GLOBAL_FLEET
 
-    patch_r2egym_for_agent_sandbox()
+    patch_r2egym_for_agent_sandbox(namespace=fleet_ns)
 
     try:
       from agent_sandbox_rl import ClusterConfig  # pyrefly: ignore[missing-import]
