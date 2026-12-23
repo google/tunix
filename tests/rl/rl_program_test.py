@@ -12814,6 +12814,71 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
     finally:
       program.close()
 
+  def test_initial_dispatch_stagger_offsets_and_hold(self):
+    def _make(**kwargs):
+      return rl_program.StandardRLProgram(
+          algo_config=rl_program.algorithm_config.GRPOConfig(
+              reward_mode="env",
+          ),
+          dataset=["prompt_1"],
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          sync_weights=False,
+          **kwargs,
+      )
+
+    def _offsets(**kwargs):
+      p = _make(**kwargs)
+      try:
+        return [p._initial_dispatch_offset(k) for k in range(4)]  # pylint: disable=protected-access
+      finally:
+        p.close()
+
+    self.assertEqual(
+        _offsets(initial_dispatch_stagger_s=75.0), [0.0, 75.0, 150.0, 225.0]
+    )
+    self.assertEqual(
+        _offsets(
+            initial_dispatch_stagger_s=75.0,
+            initial_dispatch_first_stagger_s=175.0,
+        ),
+        [0.0, 175.0, 250.0, 325.0],
+    )
+    self.assertEqual(
+        _offsets(initial_dispatch_first_stagger_s=175.0),
+        [0.0, 175.0, 175.0, 175.0],
+    )
+    self.assertEqual(_offsets(), [0.0, 0.0, 0.0, 0.0])
+    with self.assertRaisesRegex(ValueError, "initial_dispatch_stagger_s"):
+      _make(initial_dispatch_stagger_s=-1.0)
+    with self.assertRaisesRegex(ValueError, "initial_dispatch_first_stagger_s"):
+      _make(initial_dispatch_first_stagger_s=-1.0)
+
+    program = _make(
+        initial_dispatch_stagger_s=75.0,
+        initial_dispatch_first_stagger_s=175.0,
+    )
+    sleeps = []
+
+    async def fake_sleep(s):
+      sleeps.append(round(s, 3))
+
+    async def _run():
+      with mock.patch.object(rl_program.time, "monotonic", return_value=1000.0):
+        await program._hold_initial_stagger(0)  # pylint: disable=protected-access
+      with (
+          mock.patch.object(rl_program.time, "monotonic", return_value=1010.0),
+          mock.patch.object(rl_program.asyncio, "sleep", fake_sleep),
+      ):
+        await program._hold_initial_stagger(1)  # pylint: disable=protected-access
+        await program._hold_initial_stagger(2)  # pylint: disable=protected-access
+
+    try:
+      asyncio.run(_run())
+    finally:
+      program.close()
+    self.assertEqual(sleeps, [165.0, 240.0])
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -800,6 +800,10 @@ def build_program(
   grpo = hp.config_mapping("agentic_grpo_config")
   raw_max_span = grpo["max_version_span"]
   max_version_span = int(raw_max_span) if raw_max_span is not None else None
+  raw_first_stagger = grpo["initial_dispatch_first_stagger_s"]
+  first_stagger_s = (
+      float(raw_first_stagger) if raw_first_stagger is not None else None
+  )
   with _keeping_signal_handlers():
     return rl_program.StandardRLProgram(
         algo_config=algo_config,
@@ -819,6 +823,8 @@ def build_program(
         trajectory_store=trajectory_store,
         max_staleness=int(grpo["off_policy_steps"]),
         max_version_span=max_version_span,
+        initial_dispatch_stagger_s=float(grpo["initial_dispatch_stagger_s"]),
+        initial_dispatch_first_stagger_s=first_stagger_s,
         group_order=rl_program.GroupOrder(str(grpo["trajectory_group_order"])),
         sync_weights=_weight_sync_mode(hp) != weight_sync.WeightSyncMode.NONE,
         overlap_trainer_with_weight_sync=bool(
