@@ -76,7 +76,7 @@ class VllmSamplerTest(parameterized.TestCase):
     self.mock_engine = mock.MagicMock()
     self.mock_engine.pause_generation = mock.AsyncMock()
     self.mock_engine.resume_generation = mock.AsyncMock()
-    self.mock_engine.reset_prefix_cache = mock.AsyncMock()
+    self.mock_engine.reset_prefix_cache = mock.AsyncMock(return_value=True)
     self.mock_engine.collective_rpc = mock.AsyncMock(return_value=[])
     self.mock_engine.do_log_stats = mock.AsyncMock()
     self.mock_engine.vllm_config = SimpleNamespace(
@@ -1159,9 +1159,24 @@ class VllmSamplerTest(parameterized.TestCase):
 
   def test_clear_prefix_cache(self):
     self.sampler._cache_valid = True
+    self.mock_engine.reset_prefix_cache.return_value = True
     asyncio.run(self.sampler._clear_prefix_cache())
     self.assertFalse(self.sampler._cache_valid)
     self.mock_engine.reset_prefix_cache.assert_awaited_once()
+
+  def test_clear_prefix_cache_raises_when_reset_returns_false(self):
+    self.mock_engine.reset_prefix_cache.return_value = False
+    with self.assertRaisesRegex(
+        RuntimeError, r"reset_prefix_cache\(\) returned False"
+    ):
+      asyncio.run(self.sampler._clear_prefix_cache())
+
+    dp_sampler, _ = self._make_dp_sampler(4)
+    self.mock_engine.reset_prefix_cache.return_value = False
+    with self.assertRaisesRegex(
+        RuntimeError, r"reset_prefix_cache\(\) returned False"
+    ):
+      asyncio.run(dp_sampler._clear_prefix_cache())
 
   def test_raiden_h2d_forwards_uuid(self):
     asyncio.run(self.sampler.raiden_h2d(uuid=123))
@@ -1686,7 +1701,7 @@ class VllmSamplerTest(parameterized.TestCase):
   def test_get_weight_mesh_shapes_merges_and_validates_workers(self):
     self.sampler._is_running = False
     self.sampler._engine = None
-    self.mock_engine.collective_rpc.return_value = [
+    mesh_shapes_reply = [
         None,
         {
             "decoder.layers.0.moe.routed_experts.wo_scale": [8, 1, 1],
@@ -1697,6 +1712,11 @@ class VllmSamplerTest(parameterized.TestCase):
             "decoder.layers.0.mlp.wi": [1, 8],
         },
     ]
+    self.mock_engine.collective_rpc.side_effect = lambda method, **kw: (
+        [True, True, True]
+        if method == "supports_processed_logprobs"
+        else mesh_shapes_reply
+    )
     mock_llm_cls = mock.MagicMock()
     mock_llm_cls.from_engine_args.return_value = self.mock_engine
 
@@ -1721,6 +1741,7 @@ class VllmSamplerTest(parameterized.TestCase):
       asyncio.run(run_test())
 
     # Empty worker responses return None.
+    self.mock_engine.collective_rpc.side_effect = None
     self.sampler._engine = self.mock_engine
     self.sampler._is_running = True
     self.mock_engine.collective_rpc.return_value = [{}, {}]
@@ -2143,6 +2164,372 @@ class VllmSamplerLogStatsTest(absltest.TestCase):
         )
     )
     self.assertEqual(engine_moe.routed_experts_shape(), (48, 6))
+
+
+class VllmSamplerCircuitBreakerTest(absltest.TestCase):
+  """Tests the _serving_corrupted circuit breaker on VllmSampler."""
+
+  def setUp(self):
+    super().setUp()
+    self.mock_engine = mock.MagicMock()
+    self.mock_engine.pause_generation = mock.AsyncMock()
+    self.mock_engine.resume_generation = mock.AsyncMock()
+    self.mock_engine.reset_prefix_cache = mock.AsyncMock(return_value=True)
+    self.mock_engine.collective_rpc = mock.AsyncMock(return_value=[])
+    self.mock_engine.do_log_stats = mock.AsyncMock()
+    self.mock_engine.vllm_config = SimpleNamespace(
+        parallel_config=_parallel_config(1)
+    )
+    self.sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_cb",
+        config=_config(
+            temperature=0.7,
+            return_logprobs=True,
+            weight_sync_mode="raiden",
+            partial_rollout=True,
+        ),
+    )
+    self.sampler._engine = self.mock_engine
+    self.sampler._is_running = True
+
+  def _req(self, req_id: str = "r1", uuid: int = 1, policy_version: int = 1):
+    return base_sampler_lib.WeightSyncRequest(
+        policy_version=policy_version,
+        extra_config={"req_id": req_id, "uuid": uuid},
+    )
+
+  def _assert_all_ops_fail_fast(self, sync_req):
+    self.assertTrue(self.sampler.serving_corrupted)
+    for coro in (
+        self.sampler.start(),
+        self.sampler.sample(
+            base_sampler_lib.SamplingRequest(request_id="s1", prompt="p")
+        ),
+        self.sampler.resume(),
+        self.sampler.bind_weight_sync(),
+        self.sampler.get_weight_sync_metadata(),
+        self.sampler.get_weight_mesh_shapes(),
+        self.sampler.pre_weight_sync(sync_req),
+        self.sampler.weight_sync(sync_req),
+        self.sampler.post_weight_sync(sync_req),
+        self.sampler.abort_weight_sync(sync_req),
+    ):
+      with self.assertRaisesRegex(
+          RuntimeError, "serving weights are corrupted"
+      ):
+        asyncio.run(coro)
+
+  def test_raiden_h2d_exception_latches_corrupted(self):
+    req = self._req()
+    asyncio.run(self.sampler.pre_weight_sync(req))
+    self.mock_engine.collective_rpc.side_effect = RuntimeError("h2d boom")
+    with self.assertRaisesRegex(RuntimeError, "h2d boom"):
+      asyncio.run(self.sampler.weight_sync(req))
+
+    self.assertTrue(self.sampler.has_uncommitted_mutation)
+    self.assertTrue(self.sampler._is_paused)
+    self._assert_all_ops_fail_fast(self._req(req_id="r2", uuid=2))
+
+  def test_raiden_h2d_cancelled_error_latches_corrupted(self):
+    req = self._req()
+    asyncio.run(self.sampler.pre_weight_sync(req))
+    self.mock_engine.collective_rpc.side_effect = asyncio.CancelledError()
+    with self.assertRaises(asyncio.CancelledError):
+      asyncio.run(self.sampler.weight_sync(req))
+
+    self.assertTrue(self.sampler.has_uncommitted_mutation)
+    self.assertTrue(self.sampler._is_paused)
+    self._assert_all_ops_fail_fast(self._req(req_id="r2", uuid=2))
+
+  def test_refresh_model_state_leaves_exception_latches_corrupted(self):
+    req = self._req()
+    asyncio.run(self.sampler.pre_weight_sync(req))
+    self.mock_engine.collective_rpc.side_effect = [
+        [{}],  # raiden_h2d
+        RuntimeError("refresh boom"),
+    ]
+    with self.assertRaisesRegex(RuntimeError, "refresh boom"):
+      asyncio.run(self.sampler.weight_sync(req))
+
+    self.assertTrue(self.sampler.has_uncommitted_mutation)
+    self._assert_all_ops_fail_fast(self._req(req_id="r2", uuid=2))
+
+  def test_post_weight_sync_finish_failure_latches_corrupted(self):
+    req = self._req()
+    asyncio.run(self.sampler.pre_weight_sync(req))
+    asyncio.run(self.sampler.weight_sync(req))
+    self.mock_engine.collective_rpc.side_effect = RuntimeError("finish boom")
+    with self.assertRaisesRegex(RuntimeError, "finish boom"):
+      asyncio.run(self.sampler.post_weight_sync(req))
+
+    self.assertTrue(self.sampler.has_uncommitted_mutation)
+    self._assert_all_ops_fail_fast(self._req(req_id="r2", uuid=2))
+
+  def test_post_weight_sync_resume_failure_latches_corrupted(self):
+    req = self._req()
+    asyncio.run(self.sampler.pre_weight_sync(req))
+    asyncio.run(self.sampler.weight_sync(req))
+    self.mock_engine.resume_generation.side_effect = RuntimeError("resume boom")
+    with self.assertRaisesRegex(RuntimeError, "resume boom"):
+      asyncio.run(self.sampler.post_weight_sync(req))
+
+    self.assertTrue(self.sampler.has_uncommitted_mutation)
+    self._assert_all_ops_fail_fast(self._req(req_id="r2", uuid=2))
+
+  def test_abort_after_weight_sync_latches_corrupted_without_resume(self):
+    req = self._req()
+    asyncio.run(self.sampler.pre_weight_sync(req))
+    asyncio.run(self.sampler.weight_sync(req))
+    self.mock_engine.collective_rpc.reset_mock()
+    self.mock_engine.resume_generation.reset_mock()
+
+    with self.assertRaisesRegex(
+        RuntimeError, "Cannot roll back uncommitted weight update"
+    ):
+      asyncio.run(self.sampler.abort_weight_sync(req))
+
+    self.mock_engine.collective_rpc.assert_not_awaited()
+    self.mock_engine.resume_generation.assert_not_awaited()
+    self.assertTrue(self.sampler._is_paused)
+    self._assert_all_ops_fail_fast(self._req(req_id="r2", uuid=2))
+
+  def test_pre_mutation_abort_rolls_back_cleanly(self):
+    req = self._req()
+    asyncio.run(self.sampler.pre_weight_sync(req))
+    self.assertTrue(asyncio.run(self.sampler.abort_weight_sync(req)))
+    self.assertFalse(self.sampler.serving_corrupted)
+    self.assertFalse(self.sampler.has_uncommitted_mutation)
+    self.assertFalse(self.sampler._is_paused)
+    self.mock_engine.collective_rpc.assert_any_call(
+        "finish_weight_update", args=(), kwargs={}
+    )
+    self.mock_engine.resume_generation.assert_awaited_once()
+
+  def test_malformed_uuid_in_weight_sync_does_not_corrupt_serving(self):
+    req = base_sampler_lib.WeightSyncRequest(
+        policy_version=1, extra_config={"req_id": "r1", "uuid": 0}
+    )
+    asyncio.run(self.sampler.pre_weight_sync(req))
+    with self.assertRaisesRegex(ValueError, "non-positive transfer uuid"):
+      asyncio.run(self.sampler.weight_sync(req))
+
+    self.assertFalse(self.sampler.serving_corrupted)
+    self.assertFalse(self.sampler.has_uncommitted_mutation)
+    self.assertTrue(asyncio.run(self.sampler.abort_weight_sync(req)))
+    self.assertFalse(self.sampler._is_paused)
+
+  def test_paused_sample_fails_fast_when_corruption_latches(self):
+    req = self._req()
+    asyncio.run(self.sampler.pre_weight_sync(req))
+
+    async def run_test():
+      sample_task = asyncio.create_task(
+          self.sampler.sample(
+              base_sampler_lib.SamplingRequest(request_id="s_wait", prompt="p")
+          )
+      )
+      await asyncio.sleep(0.02)
+      self.assertFalse(sample_task.done())
+      self.mock_engine.collective_rpc.side_effect = RuntimeError("h2d fail")
+      with self.assertRaisesRegex(RuntimeError, "h2d fail"):
+        await self.sampler.weight_sync(req)
+      with self.assertRaisesRegex(
+          RuntimeError, "serving weights are corrupted"
+      ):
+        await asyncio.wait_for(sample_task, timeout=2.0)
+
+    asyncio.run(run_test())
+
+  def test_stop_preserves_corrupted_and_blocks_restart_and_sync_entries(self):
+    req = self._req()
+    asyncio.run(self.sampler.pre_weight_sync(req))
+    self.mock_engine.collective_rpc.side_effect = RuntimeError("h2d fail")
+    with self.assertRaisesRegex(RuntimeError, "h2d fail"):
+      asyncio.run(self.sampler.weight_sync(req))
+    self.assertTrue(self.sampler.serving_corrupted)
+
+    asyncio.run(self.sampler.stop())
+    self.assertTrue(self.sampler.serving_corrupted)
+    self.assertIsNone(self.sampler._engine)
+
+    mock_llm_cls = mock.MagicMock()
+    with mock.patch(
+        "vllm.engine.async_llm_engine.AsyncLLMEngine", mock_llm_cls
+    ):
+      self._assert_all_ops_fail_fast(self._req(req_id="r2", uuid=2))
+    mock_llm_cls.from_engine_args.assert_not_called()
+    self.assertTrue(self.sampler.serving_corrupted)
+    self.assertIsNone(self.sampler._engine)
+
+
+class VllmSamplerProcessedLogprobsProbeTest(absltest.TestCase):
+  """Tests startup validation of supports_processed_logprobs."""
+
+  def setUp(self):
+    super().setUp()
+    self.mock_engine = mock.MagicMock()
+    self.mock_engine.collective_rpc = mock.AsyncMock(return_value=[True, True])
+    self.mock_engine.do_log_stats = mock.AsyncMock()
+    self.mock_engine.vllm_config = SimpleNamespace(
+        parallel_config=_parallel_config(1)
+    )
+    self.mock_engine_cls = mock.MagicMock()
+    self.mock_engine_cls.from_engine_args.return_value = self.mock_engine
+    patcher = mock.patch(
+        "vllm.engine.async_llm_engine.AsyncLLMEngine",
+        self.mock_engine_cls,
+    )
+    patcher.start()
+    self.addCleanup(patcher.stop)
+
+  def test_missing_worker_method_skips_gracefully(self):
+    for exc in (
+        Exception(
+            "Call to collective_rpc method failed: Method"
+            " 'supports_processed_logprobs' is not implemented."
+        ),
+        Exception(
+            "Call to collective_rpc method failed: Worker failed with error"
+            " \"'TPUWorker' object has no attribute"
+            " 'supports_processed_logprobs'\""
+        ),
+    ):
+      with self.subTest(exc=str(exc)):
+        self.mock_engine.collective_rpc.side_effect = exc
+        sampler = vllm_sampler.VllmSampler(
+            server_id="legacy_worker",
+            config=_config(temperature=0.7, return_logprobs=True),
+        )
+        async def _run(s: vllm_sampler.VllmSampler = sampler):
+          await s.start()
+          self.assertTrue(s._is_running)
+          await s.stop()
+
+        asyncio.run(_run())
+
+  def test_all_workers_true_passes(self):
+    self.mock_engine.collective_rpc.return_value = [True, True]
+    sampler = vllm_sampler.VllmSampler(
+        server_id="supported",
+        config=_config(temperature=0.7, return_logprobs=True),
+    )
+    async def _run():
+      await sampler.start()
+      self.mock_engine.collective_rpc.assert_awaited_once_with(
+          "supports_processed_logprobs", args=(), kwargs={}
+      )
+      self.assertTrue(sampler._is_running)
+      await sampler.stop()
+
+    asyncio.run(_run())
+
+  def test_any_worker_false_cleans_up_and_raises(self):
+    self.mock_engine.collective_rpc.return_value = [True, False]
+    sampler = vllm_sampler.VllmSampler(
+        server_id="unsupported",
+        config=_config(temperature=0.7, return_logprobs=True),
+    )
+    with self.assertRaisesRegex(
+        RuntimeError, "supports_processed_logprobs=False"
+    ):
+      asyncio.run(sampler.start())
+    self.assertFalse(sampler._is_running)
+    self.assertIsNone(sampler._engine)
+    self.assertIsNone(sampler._log_stats_task)
+
+  def test_unrelated_rpc_error_cleans_up_and_propagates(self):
+    self.mock_engine.collective_rpc.side_effect = RuntimeError("worker OOM")
+    sampler = vllm_sampler.VllmSampler(
+        server_id="rpc_err",
+        config=_config(temperature=0.7, return_logprobs=True),
+    )
+    with self.assertRaisesRegex(RuntimeError, "worker OOM"):
+      asyncio.run(sampler.start())
+    self.assertFalse(sampler._is_running)
+    self.assertIsNone(sampler._engine)
+    self.assertIsNone(sampler._log_stats_task)
+
+  def test_probe_skipped_when_not_needed_or_triggered_by_overrides(self):
+    skip_cases = (
+        (
+            "identity_sampling",
+            _config(temperature=1.0, top_p=1.0, top_k=-1, return_logprobs=True),
+        ),
+        (
+            "no_logprobs",
+            _config(temperature=0.7, return_logprobs=False, num_logprobs=1),
+        ),
+        (
+            "raw_logprobs_mode",
+            _config(
+                temperature=0.7,
+                return_logprobs=True,
+                rollout_vllm_logprobs_mode="raw_logprobs",
+            ),
+        ),
+        (
+            "sampling_kwargs_override_to_identity",
+            _config(
+                temperature=0.7,
+                top_p=0.9,
+                top_k=40,
+                return_logprobs=True,
+                rollout_vllm_sampling_kwargs={
+                    "temperature": 1.0,
+                    "top_p": 1.0,
+                    "top_k": -1,
+                },
+            ),
+        ),
+    )
+    for name, cfg in skip_cases:
+      with self.subTest(name=name):
+        self.mock_engine.collective_rpc.reset_mock()
+        sampler = vllm_sampler.VllmSampler(server_id=name, config=cfg)
+        async def _run_skip(s: vllm_sampler.VllmSampler = sampler):
+          await s.start()
+          self.mock_engine.collective_rpc.assert_not_awaited()
+          await s.stop()
+
+        asyncio.run(_run_skip())
+
+    trigger_cases = (
+        (
+            "num_logprobs_gt_1",
+            _config(
+                temperature=0.7, return_logprobs=False, num_logprobs=2
+            ),
+        ),
+        (
+            "top_p_none_defaults_to_0_95",
+            _config(
+                temperature=1.0, top_p=None, top_k=-1, return_logprobs=True
+            ),
+        ),
+        (
+            "sampling_kwargs_top_k_override",
+            _config(
+                temperature=1.0,
+                top_p=1.0,
+                top_k=None,
+                return_logprobs=True,
+                rollout_vllm_sampling_kwargs={"top_k": 50},
+            ),
+        ),
+    )
+    for name, cfg in trigger_cases:
+      with self.subTest(name=name):
+        self.mock_engine.collective_rpc.reset_mock()
+        self.mock_engine.collective_rpc.return_value = [True]
+        sampler = vllm_sampler.VllmSampler(server_id=name, config=cfg)
+        async def _run_trigger(s: vllm_sampler.VllmSampler = sampler):
+          await s.start()
+          self.mock_engine.collective_rpc.assert_awaited_once_with(
+              "supports_processed_logprobs", args=(), kwargs={}
+          )
+          await s.stop()
+
+        asyncio.run(_run_trigger())
 
 
 if __name__ == "__main__":
