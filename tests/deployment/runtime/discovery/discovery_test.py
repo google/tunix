@@ -14,12 +14,14 @@
 
 """Unit tests for gRPC peer discovery server and registration helper."""
 
+import argparse
 import threading
 from unittest import mock
 
 from absl.testing import absltest
 import grpc
 import portpicker
+from tunix.deployment.runtime import context as context_lib
 from tunix.deployment.runtime.discovery import discovery
 
 
@@ -321,7 +323,10 @@ class DiscoveryTest(absltest.TestCase):
           ),
       )
       self.assertEqual(
-          discovery.get_session(f"127.0.0.1:{port}"), server_a.session_id
+          discovery.get_session(f"127.0.0.1:{port}"),
+          discovery.SessionState(
+              session_id=server_a.session_id, worker_evicted=False
+          ),
       )
     finally:
       server_a.stop()
@@ -338,21 +343,100 @@ class DiscoveryTest(absltest.TestCase):
     try:
       self.assertNotEqual(server_b.session_id, session_a.session_id)
       self.assertEqual(
-          discovery.get_session(f"127.0.0.1:{port}"), server_b.session_id
+          discovery.get_session(f"127.0.0.1:{port}"),
+          discovery.SessionState(
+              session_id=server_b.session_id, worker_evicted=False
+          ),
       )
     finally:
       server_b.stop()
 
-  def test_get_session_returns_none_on_empty_address_and_unimplemented(self):
+  def test_real_server_get_session_reports_worker_eviction_and_rejoin(self):
+    port = portpicker.pick_unused_port()
+    evicted: set[str] = set()
+    predicate_calls: list[str] = []
+
+    def is_worker_evicted(instance_id: str) -> bool:
+      predicate_calls.append(instance_id)
+      return instance_id in evicted
+
+    server = discovery.DiscoveryServer()
+    server.start(
+        port,
+        lambda h, p, m: None,
+        is_worker_evicted=is_worker_evicted,
+    )
+    try:
+      addr = f"127.0.0.1:{port}"
+      # Empty instance_id (legacy probe) skips predicate and returns False.
+      self.assertEqual(
+          discovery.get_session(addr),
+          discovery.SessionState(
+              session_id=server.session_id, worker_evicted=False
+          ),
+      )
+      self.assertEmpty(predicate_calls)
+
+      # Live/unregistered worker (startup race) returns worker_evicted=False.
+      self.assertEqual(
+          discovery.get_session(addr, instance_id="inst-a"),
+          discovery.SessionState(
+              session_id=server.session_id, worker_evicted=False
+          ),
+      )
+
+      # Explicit eviction marks only the evicted incarnation, not a rejoined
+      # replacement with a fresh instance_id.
+      evicted.add("inst-a")
+      self.assertEqual(
+          discovery.get_session(addr, instance_id="inst-a"),
+          discovery.SessionState(
+              session_id=server.session_id, worker_evicted=True
+          ),
+      )
+      self.assertEqual(
+          discovery.get_session(addr, instance_id="inst-b"),
+          discovery.SessionState(
+              session_id=server.session_id, worker_evicted=False
+          ),
+      )
+      self.assertEqual(predicate_calls, ["inst-a", "inst-a", "inst-b"])
+    finally:
+      server.stop()
+
+  def test_real_server_get_session_defaults_not_evicted_without_callback(self):
+    port = portpicker.pick_unused_port()
+    server = discovery.DiscoveryServer()
+    server.start(port, lambda h, p, m: None)
+    try:
+      self.assertEqual(
+          discovery.get_session(f"127.0.0.1:{port}", instance_id="inst-a"),
+          discovery.SessionState(
+              session_id=server.session_id, worker_evicted=False
+          ),
+      )
+    finally:
+      server.stop()
+
+  def test_get_session_returns_none_on_empty_address_and_rpc_errors(self):
     self.assertIsNone(discovery.get_session(""))
 
-    unimplemented = grpc.RpcError()
-    unimplemented.code = lambda: grpc.StatusCode.UNIMPLEMENTED
-    unimplemented.details = lambda: "method not found"
+    errors = []
+    for code in (
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        grpc.StatusCode.UNIMPLEMENTED,
+        grpc.StatusCode.UNKNOWN,
+    ):
+      err = grpc.RpcError()
+      err.code = lambda c=code: c
+      err.details = lambda c=code: str(c)
+      errors.append(err)
+
     mock_stub = mock.MagicMock()
     mock_stub.GetSession.side_effect = [
-        unimplemented,
-        discovery.pb2.GetSessionResponse(session_id=""),
+        *errors,
+        discovery.pb2.GetSessionResponse(session_id="", worker_evicted=True),
     ]
     with (
         mock.patch.object(grpc, "insecure_channel"),
@@ -361,8 +445,46 @@ class DiscoveryTest(absltest.TestCase):
             return_value=mock_stub,
         ),
     ):
-      self.assertIsNone(discovery.get_session("10.0.0.1:1"))
-      self.assertIsNone(discovery.get_session("10.0.0.1:1"))
+      for _ in range(len(errors) + 1):
+        self.assertIsNone(
+            discovery.get_session("10.0.0.1:1", instance_id="inst-a")
+        )
+
+  def test_probe_session_returns_ok_when_address_resolver_returns_empty_or_raises(
+      self,
+  ):
+    ctx = discovery.GrpcDiscoveryContext(
+        argparse.Namespace(discovery_port=1234)
+    )
+    with mock.patch.object(
+        discovery,
+        "register",
+        return_value=discovery.DiscoverySession(
+            address="10.0.0.1:1", session_id="sess-1"
+        ),
+    ):
+      ctx._register_with_server(  # pylint: disable=protected-access
+          "10.0.0.1:1",
+          "worker-0",
+          b"meta",
+          address_resolver=lambda: "",
+      )
+
+    with mock.patch.object(discovery, "get_session") as mock_get:
+      self.assertEqual(
+          ctx.probe_session(instance_id="inst-a"),
+          context_lib.SessionProbeStatus.OK,
+      )
+      mock_get.assert_not_called()
+
+      ctx._address_resolver = mock.Mock(  # pylint: disable=protected-access
+          side_effect=RuntimeError("resolver transient error")
+      )
+      self.assertEqual(
+          ctx.probe_session(instance_id="inst-a"),
+          context_lib.SessionProbeStatus.OK,
+      )
+      mock_get.assert_not_called()
 
 
 if __name__ == "__main__":

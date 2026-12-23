@@ -578,7 +578,8 @@ def optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
 # Grace period for in-flight RPCs when a worker stops serving; matches
 # `remote_execution.serve_worker`.
 _STOP_SERVING_GRACE_S: Final[float] = 5.0
-# How often a serving worker polls discovery for an orchestrator restart.
+# How often a serving worker polls discovery for an orchestrator restart or
+# eviction of this worker.
 _SESSION_POLL_INTERVAL_S: Final[float] = 15.0
 # Hard-exit safety timeout when abort teardown hangs (e.g. a wedged model load
 # or blocked weight sync holding the worker lock).
@@ -644,38 +645,56 @@ class _AbortHardExitTimer:
         self._timer = None
 
 
+# Positive-evidence-only watchdog abort log templates keyed by probe status.
+# Any status outside this map (including `SessionProbeStatus.OK` on transient
+# discovery outages) never aborts the worker.
+_SESSION_PROBE_ABORT_MESSAGES: Final[
+    dict[context_lib.SessionProbeStatus, str]
+] = {
+    context_lib.SessionProbeStatus.WORKER_EVICTED: (
+        "%s worker %r (instance_id=%r) was evicted by the orchestrator;"
+        " aborting; the process will exit with status 1."
+    ),
+    # TODO(b/599316571): Temporary fallback -- aborting and restarting avoids
+    # stale session state across all worker states, but incurs a cold restart
+    # and recompile for `READY` workers. Switch `READY` workers to in-place
+    # reset + re-registration once `TrainerWorker.restore_checkpoint()` resets
+    # `grad_accumulator` and rollouts support `reset_for_reattach()`.
+    context_lib.SessionProbeStatus.SESSION_CHANGED: (
+        "Discovery session changed for %s worker %r (instance_id=%r);"
+        " aborting for clean restart."
+    ),
+}
+
+
 def _start_session_watchdog(
     discovery: context_lib.DiscoveryContext,
     *,
     role: NodeRole,
     worker_id_str: str,
+    instance_id: str,
     poll_interval_s: float,
     stop: threading.Event,
     stop_lock: threading.RLock,
     on_abort: Callable[[], None],
 ) -> None:
-  """Starts a daemon thread polling discovery for an orchestrator restart."""
+  """Starts a daemon thread polling discovery for restarts or eviction."""
   if poll_interval_s <= 0.0:
     return
 
   def _watch() -> None:
     while not stop.wait(poll_interval_s):
-      if not discovery.check_session_changed():
+      status = discovery.probe_session(instance_id=instance_id)
+      if status not in _SESSION_PROBE_ABORT_MESSAGES:
         continue
       with stop_lock:
         if stop.is_set():
           return
-        # TODO(b/599316571): Temporary fallback — aborting and restarting avoids
-        # stale session state across all worker states, but incurs a cold
-        # restart and recompile for `READY` workers. Switch `READY` workers to
-        # in-place reset + re-registration once
-        # `TrainerWorker.restore_checkpoint()` resets `grad_accumulator` and
-        # rollouts support `reset_for_reattach()`.
         logging.warning(
-            "Discovery session changed for %s worker %r; aborting for clean"
-            " restart.",
+            _SESSION_PROBE_ABORT_MESSAGES[status],
             role,
             worker_id_str,
+            instance_id,
         )
         on_abort()
         return
@@ -742,8 +761,8 @@ async def serve_worker(
 
   Raises:
     SystemExit: With code 1 when stopped with abort=True (or when worker stop
-      escalates a failure to an abort, or when the orchestrator discovery
-      session changes).
+      escalates a failure to an abort, when the orchestrator discovery session
+      changes, or when the orchestrator evicts this worker incarnation).
   """
   stop_event = asyncio.Event()
   watchdog_stop = threading.Event()
@@ -798,6 +817,7 @@ async def serve_worker(
         discovery_ctx,
         role=role,
         worker_id_str=worker_id_str,
+        instance_id=worker_service.instance_id,
         poll_interval_s=session_poll_interval_s,
         stop=watchdog_stop,
         stop_lock=stop_lock,

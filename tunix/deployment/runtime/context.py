@@ -15,6 +15,7 @@
 """The context API provides a platform-agnostic way for a process to interact with its runtime environment."""
 
 from collections.abc import Callable
+import enum
 import importlib
 import os
 import sys
@@ -51,15 +52,40 @@ class JaxContext:
     pass
 
 
+class SessionProbeStatus(enum.Enum):
+  """Outcome of probing the discovery server for restarts or worker eviction.
+
+  Attributes:
+    OK: Session matches and worker is not evicted, or server is transiently
+      unreachable (positive-evidence-only: never abort on transient errors).
+    SESSION_CHANGED: Discovery server returned a different session identifier
+      (orchestrator restarted).
+    WORKER_EVICTED: Discovery server explicitly reported this worker incarnation
+      as evicted or unregistered.
+  """
+
+  OK = "ok"
+  SESSION_CHANGED = "session_changed"
+  WORKER_EVICTED = "worker_evicted"
+
+
 class DiscoveryContext:
   """Abstract interface for peer discovery registration and callbacks."""
 
-  def on_register(self, callback: Callable[[str, int, bytes], None]) -> None:
+  def on_register(
+      self,
+      callback: Callable[[str, int, bytes], None],
+      *,
+      is_worker_evicted: Callable[[str], bool] | None = None,
+  ) -> None:
     """Registers a callback invoked when a peer node registers itself.
 
     Args:
       callback: A function accepting (hostname, port, metadata) from registering
         peers.
+      is_worker_evicted: Optional read-only predicate `instance_id -> bool`
+        returning True only when that worker incarnation has been explicitly
+        evicted or unregistered.
     """
     pass
 
@@ -71,13 +97,20 @@ class DiscoveryContext:
     """
     pass
 
-  def check_session_changed(self) -> bool:
-    """Returns True if the discovery server was replaced by a new incarnation.
+  def probe_session(self, *, instance_id: str = "") -> SessionProbeStatus:
+    """Probes the discovery server for a session change or worker eviction.
 
-    Returns False when the session is unchanged, the discovery server is
-    transiently unreachable, or this context does not track server sessions.
+    Args:
+      instance_id: Optional per-process incarnation identifier to check for
+        explicit eviction.
+
+    Returns:
+      `SessionProbeStatus.OK` when the session is unchanged and the worker is
+      not evicted, when the discovery server is transiently unreachable, or
+      when this context does not track server sessions.
     """
-    return False
+    del instance_id
+    return SessionProbeStatus.OK
 
 
 class IpcContext:

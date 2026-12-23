@@ -48,6 +48,14 @@ class DiscoverySession:
   session_id: str
 
 
+@dataclasses.dataclass(frozen=True)
+class SessionState:
+  """Session and worker-eviction state returned by a `GetSession` probe."""
+
+  session_id: str
+  worker_evicted: bool = False
+
+
 class RegistrationUnavailableError(RuntimeError):
   """The discovery server cannot accept a registration right now.
 
@@ -76,13 +84,20 @@ class DiscoveryServer:
     return self._server is not None
 
   def start(
-      self, port: int, callback: Callable[[str, int, bytes], None]
+      self,
+      port: int,
+      callback: Callable[[str, int, bytes], None],
+      *,
+      is_worker_evicted: Callable[[str], bool] | None = None,
   ) -> None:
     """Starts the discovery gRPC server on the given port.
 
     Args:
       port: Network port on which the gRPC discovery server listens.
       callback: Function invoked when a peer node registers via RPC.
+      is_worker_evicted: Optional read-only predicate `instance_id -> bool`
+        returning True only when that worker incarnation has been explicitly
+        evicted or unregistered.
 
     Raises:
       ValueError: If `port` is zero or invalid.
@@ -112,8 +127,16 @@ class DiscoveryServer:
       def GetSession(
           self, request: pb2.GetSessionRequest, context: grpc.ServicerContext
       ):
-        del request, context
-        return pb2.GetSessionResponse(session_id=session_id)
+        del context
+        worker_evicted = (
+            is_worker_evicted(request.instance_id)
+            if is_worker_evicted is not None and request.instance_id
+            else False
+        )
+        return pb2.GetSessionResponse(
+            session_id=session_id,
+            worker_evicted=worker_evicted,
+        )
 
     pb2_grpc.add_DiscoveryServiceServicer_to_server(_handler(), server)
 
@@ -232,27 +255,34 @@ def register(
 def get_session(
     server_address: str,
     *,
+    instance_id: str = "",
     rpc_timeout_s: float = _PROBE_RPC_TIMEOUT_S,
-) -> str | None:
-  """Returns the live discovery server's session id, or None if unavailable.
+) -> SessionState | None:
+  """Returns live discovery session and eviction state, or None if unavailable.
 
   Opens a fresh channel per call so DNS-backed addresses re-resolve after a
   server restart.
 
   Args:
     server_address: Target `host:port` of the discovery server.
+    instance_id: Optional per-process worker incarnation identifier to check for
+      explicit eviction.
     rpc_timeout_s: Per-probe gRPC deadline in seconds.
 
   Returns:
-    The live server's non-empty `session_id`, or `None` on transient gRPC
-    errors, an older server without `GetSession`, or an empty response.
+    A `SessionState` when the server returns a non-empty `session_id`, or `None`
+    on transient gRPC errors, an older server without `GetSession`, or an empty
+    session id.
   """
   if not server_address:
     return None
   with grpc.insecure_channel(server_address) as channel:
     stub = pb2_grpc.DiscoveryServiceStub(channel)
     try:
-      response = stub.GetSession(pb2.GetSessionRequest(), timeout=rpc_timeout_s)
+      response = stub.GetSession(
+          pb2.GetSessionRequest(instance_id=instance_id),
+          timeout=rpc_timeout_s,
+      )
     except grpc.RpcError as e:
       code = e.code()  # pyrefly: ignore[missing-attribute]
       if code in _TRANSIENT_PROBE_CODES:
@@ -267,7 +297,12 @@ def get_session(
             e.details(),  # pyrefly: ignore[missing-attribute]
         )
       return None
-  return response.session_id or None
+  if not response.session_id:
+    return None
+  return SessionState(
+      session_id=response.session_id,
+      worker_evicted=response.worker_evicted,
+  )
 
 
 class GrpcDiscoveryContext(context_lib.DiscoveryContext):
@@ -295,9 +330,18 @@ class GrpcDiscoveryContext(context_lib.DiscoveryContext):
       self._server.stop()
       logging.info("discovery server stopped")
 
-  def on_register(self, callback: Callable[[str, int, bytes], None]) -> None:
+  def on_register(
+      self,
+      callback: Callable[[str, int, bytes], None],
+      *,
+      is_worker_evicted: Callable[[str], bool] | None = None,
+  ) -> None:
     """Starts the discovery server on the configured port."""
-    self._server.start(self._args.discovery_port, callback)
+    self._server.start(
+        self._args.discovery_port,
+        callback,
+        is_worker_evicted=is_worker_evicted,
+    )
     logging.info(
         "discovery server started on port %s", self._args.discovery_port
     )
@@ -322,10 +366,12 @@ class GrpcDiscoveryContext(context_lib.DiscoveryContext):
     )
     logging.info("registered to discovery server at %s", self._session.address)
 
-  def check_session_changed(self) -> bool:
-    """Returns True iff a different live discovery server session responded."""
+  def probe_session(
+      self, *, instance_id: str = ""
+  ) -> context_lib.SessionProbeStatus:
+    """Probes the discovery server for a session change or worker eviction."""
     if self._session is None or not self._session.session_id:
-      return False
+      return context_lib.SessionProbeStatus.OK
     target_address = self._session.address
     if self._address_resolver is not None:
       try:
@@ -336,12 +382,15 @@ class GrpcDiscoveryContext(context_lib.DiscoveryContext):
             target_address,
             e,
         )
-        return False
+        return context_lib.SessionProbeStatus.OK
       if not resolved:
-        return False
+        return context_lib.SessionProbeStatus.OK
       target_address = resolved
-    live_session_id = get_session(target_address)
-    return (
-        live_session_id is not None
-        and live_session_id != self._session.session_id
-    )
+    state = get_session(target_address, instance_id=instance_id)
+    if state is None:
+      return context_lib.SessionProbeStatus.OK
+    if state.session_id != self._session.session_id:
+      return context_lib.SessionProbeStatus.SESSION_CHANGED
+    if state.worker_evicted:
+      return context_lib.SessionProbeStatus.WORKER_EVICTED
+    return context_lib.SessionProbeStatus.OK
