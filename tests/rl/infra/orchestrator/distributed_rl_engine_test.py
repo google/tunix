@@ -2907,6 +2907,141 @@ class DistributedRLEngineTest(absltest.TestCase):
 
     asyncio.run(_run())
 
+  def _make_apply_optimizer_payload(self) -> datatypes.RLTrainerPayload:
+    return datatypes.RLTrainerPayload(
+        prompt_ids=np.zeros((1, 2), dtype=np.int32),
+        prompt_mask=np.ones((1, 2), dtype=np.float32),
+        completion_ids=np.zeros((1, 2), dtype=np.int32),
+        completion_mask=np.ones((1, 2), dtype=np.float32),
+        advantages=np.ones((1, 2), dtype=np.float32),
+    )
+
+  def test_apply_optimizer_updates_after_completed_fwd_bwd(self):
+    """Verifies apply_optimizer invokes update when no fwd_bwd is in flight."""
+    self.mock_actor.fwd_bwd.return_value = {"mb_idx": 0}
+    self.mock_actor.update.return_value = (1, {"loss": 0.2})
+
+    async def _run():
+      fwd_res = await self.engine.train_step(
+          self._make_apply_optimizer_payload(),
+          role=datatypes.Role.ACTOR,
+          accumulate_gradients=True,
+          apply_optimizer=False,
+      )
+      opt_res = await self.engine.apply_optimizer(role=datatypes.Role.ACTOR)
+      self.assertEqual(fwd_res, {"mb_idx": 0})
+      self.assertEqual(
+          opt_res,
+          {"updated": True, "train_step": 1, "metrics": {"loss": 0.2}},
+      )
+      self.mock_actor.update.assert_called_once_with()
+      self.assertEmpty(self.engine._inflight_fwd_bwd[datatypes.Role.ACTOR])
+
+    asyncio.run(_run())
+
+  def test_apply_optimizer_drains_prior_inflight_fwd_bwd_before_update(self):
+    """Verifies apply_optimizer awaits in-flight fwd_bwd before invoking update."""
+    events: list[str] = []
+    fwd_bwd_entered = asyncio.Event()
+    release_fwd_bwd = asyncio.Event()
+
+    async def _fwd_bwd(request: datatypes.TrainRequest):
+      del request
+      events.append("fwd_bwd_start")
+      fwd_bwd_entered.set()
+      await asyncio.wait_for(release_fwd_bwd.wait(), timeout=5.0)
+      events.append("fwd_bwd_end")
+      return {"mb_idx": 0}
+
+    async def _update():
+      events.append("update")
+      return 1, {"loss": 0.1}
+
+    self.mock_actor.fwd_bwd.side_effect = _fwd_bwd
+    self.mock_actor.update.side_effect = _update
+
+    async def _run():
+      t_fwd = asyncio.create_task(
+          self.engine.train_step(
+              self._make_apply_optimizer_payload(),
+              role=datatypes.Role.ACTOR,
+              accumulate_gradients=True,
+              apply_optimizer=False,
+          )
+      )
+      await asyncio.wait_for(fwd_bwd_entered.wait(), timeout=5.0)
+      t_opt = asyncio.create_task(
+          self.engine.apply_optimizer(role=datatypes.Role.ACTOR)
+      )
+      await asyncio.sleep(0.01)
+      self.mock_actor.update.assert_not_called()
+
+      release_fwd_bwd.set()
+      fwd_res, opt_res = await asyncio.gather(t_fwd, t_opt)
+      self.assertEqual(fwd_res, {"mb_idx": 0})
+      self.assertEqual(
+          opt_res,
+          {
+              "updated": True,
+              "train_step": 1,
+              "metrics": {"loss": 0.1},
+          },
+      )
+      self.assertEmpty(self.engine._inflight_fwd_bwd[datatypes.Role.ACTOR])
+
+    asyncio.run(_run())
+    self.assertEqual(events, ["fwd_bwd_start", "fwd_bwd_end", "update"])
+
+  def test_apply_optimizer_skips_update_when_prior_fwd_bwd_fails(self):
+    """Verifies failing prior fwd_bwd aborts apply_optimizer before update."""
+    fwd_bwd_entered = asyncio.Event()
+    release_fwd_bwd = asyncio.Event()
+
+    async def _fwd_bwd(request: datatypes.TrainRequest):
+      del request
+      fwd_bwd_entered.set()
+      await asyncio.wait_for(release_fwd_bwd.wait(), timeout=5.0)
+      raise RuntimeError("fwd_bwd failed before flush")
+
+    self.mock_actor.fwd_bwd.side_effect = _fwd_bwd
+
+    async def _run():
+      t_fwd = asyncio.create_task(
+          self.engine.train_step(
+              self._make_apply_optimizer_payload(),
+              role=datatypes.Role.ACTOR,
+              accumulate_gradients=True,
+              apply_optimizer=False,
+          )
+      )
+      await asyncio.wait_for(fwd_bwd_entered.wait(), timeout=5.0)
+      t_opt = asyncio.create_task(
+          self.engine.apply_optimizer(role=datatypes.Role.ACTOR)
+      )
+      await asyncio.sleep(0.01)
+      release_fwd_bwd.set()
+      with self.assertRaisesRegex(RuntimeError, "fwd_bwd failed before flush"):
+        await t_fwd
+      with self.assertRaisesRegex(RuntimeError, "fwd_bwd failed before flush"):
+        await t_opt
+      self.mock_actor.update.assert_not_called()
+      self.assertEmpty(self.engine._inflight_fwd_bwd[datatypes.Role.ACTOR])
+
+    asyncio.run(_run())
+
+  def test_apply_optimizer_raises_without_trainer_worker(self):
+    async def _run():
+      empty_engine = distributed_rl_engine.DistributedRLEngine(
+          registry=worker_registry.WorkerRegistry()
+      )
+      with self.assertRaisesRegex(
+          ValueError, "No trainer worker registered"
+      ):
+        await empty_engine.apply_optimizer(role=datatypes.Role.ACTOR)
+      await empty_engine.close()
+
+    asyncio.run(_run())
+
   def test_fault_tolerance_metrics_reports_fleet_gauges_and_counters(self):
     async def _run():
       registry = worker_registry.WorkerRegistry()
