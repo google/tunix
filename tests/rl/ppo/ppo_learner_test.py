@@ -681,7 +681,7 @@ class PPOLearnerTest(parameterized.TestCase):
   def test_fractional_rewards_are_not_truncated(self, beta):
     scores = [0.75, -0.4]
 
-    def fractional_reward(prompts, **kargs):  # pylint: disable=unused-argument
+    def fractional_reward(prompts: list[str], **kwargs) -> jax.Array:  # pylint: disable=unused-argument
       return jnp.array(scores[: len(prompts)], dtype=jnp.float32)
 
     vocab = tc.MockVocab()
@@ -736,7 +736,7 @@ class PPOLearnerTest(parameterized.TestCase):
     last_idx = jnp.max(
         common.build_positions_from_mask(completion_mask), axis=-1
     )
-    rows = jnp.arange(len(scores))
+    rows = jnp.arange(completion_mask.shape[0])
     expected_rewards = (
         jnp.zeros(completion_mask.shape, dtype=jnp.float32)
         .at[rows, last_idx]
