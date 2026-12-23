@@ -1810,6 +1810,118 @@ class VllmSamplerTokenInputTest(absltest.TestCase):
     )
     self.assertEqual(obj.routed_experts_shape(), (40, 6))
 
+  def test_is_server_mode_and_offline_timeout_rejected(self):
+    obj = self._sampler()
+    self.assertFalse(obj.is_server_mode)
+    with self.assertRaisesRegex(ValueError, "server mode"):
+      obj(None, 4, prompt_token_ids=[[1, 2]], timeout=1.0)
+    obj.llm.generate.assert_not_called()
+
+    # Without timeout, normal offline call succeeds and does not leak timeout.
+    obj(None, 4, prompt_token_ids=[[1, 2]])
+    params = obj.llm.generate.call_args.kwargs["sampling_params"]
+    self.assertFalse(hasattr(params, "timeout"))
+
+  def _assert_server_mode_timeout_cancels_all_requests(
+      self, *, overlap_postprocessing: bool
+  ) -> None:
+    srv = self._sampler()
+    srv.config.overlap_postprocessing = overlap_postprocessing
+    srv.config.postprocessing_threads = 2
+    srv._postprocess_pool = None
+    srv._postprocess_pool_lock = threading.Lock()
+    submitted_ids: list[str] = []
+    cancelled_ids: list[str] = []
+
+    def submit_requests(requests):
+      futs = []
+      for idx, req in enumerate(requests):
+        rid = req["request_id"]
+        submitted_ids.append(rid)
+        fut = concurrent.futures.Future()
+        if idx == 0:
+          fut.set_result(self._result(rid, req["prompt"]["prompt_token_ids"]))
+        futs.append(fut)
+      return futs
+
+    srv._driver = types.SimpleNamespace(
+        llm_engine=types.SimpleNamespace(
+            model_config=types.SimpleNamespace(
+                get_diff_sampling_param=lambda: {}
+            )
+        ),
+        submit_requests=submit_requests,
+        cancel=cancelled_ids.append,
+        shutdown=mock.Mock(),
+    )
+    self.assertTrue(srv.is_server_mode)
+    try:
+      with self.assertRaises(TimeoutError):
+        srv(None, 4, prompt_token_ids=[[1, 2], [3, 4]], timeout=0.05)
+      self.assertLen(submitted_ids, 2)
+      self.assertEqual(cancelled_ids, submitted_ids)
+    finally:
+      srv.stop()
+
+  def test_server_mode_timeout_cancels_all_requests(self):
+    for overlap_postprocessing in (False, True):
+      with self.subTest(overlap_postprocessing=overlap_postprocessing):
+        self._assert_server_mode_timeout_cancels_all_requests(
+            overlap_postprocessing=overlap_postprocessing
+        )
+
+  def test_server_mode_timeout_edge_cases(self):
+    srv = self._sampler()
+    srv.config.overlap_postprocessing = False
+    submit_mock = mock.Mock(
+        side_effect=lambda reqs: [
+            self._resolved_future(
+                self._result(
+                    req["request_id"], req["prompt"]["prompt_token_ids"]
+                )
+            )
+            for req in reqs
+        ]
+    )
+    srv._driver = types.SimpleNamespace(
+        llm_engine=types.SimpleNamespace(
+            model_config=types.SimpleNamespace(
+                get_diff_sampling_param=lambda: {}
+            )
+        ),
+        submit_requests=submit_mock,
+        cancel=mock.Mock(),
+        shutdown=mock.Mock(),
+    )
+
+    for bad_timeout in (True, False, float("nan")):
+      with self.subTest(bad_timeout=bad_timeout):
+        with self.assertRaisesRegex(ValueError, "timeout"):
+          srv(None, 4, prompt_token_ids=[[1, 2]], timeout=bad_timeout)
+
+    for expired_timeout in (0.0, -1.0):
+      with self.subTest(expired_timeout=expired_timeout):
+        with self.assertRaises(TimeoutError):
+          srv(None, 4, prompt_token_ids=[[1, 2]], timeout=expired_timeout)
+    submit_mock.assert_not_called()
+
+    out = srv(None, 4, prompt_token_ids=[[1, 2]], timeout=float("inf"))
+    self.assertLen(out.text, 1)
+    submit_mock.assert_called_once()
+
+    # A future resolved with its own TimeoutError preserves that message.
+    failed_future = concurrent.futures.Future()
+    failed_future.set_exception(TimeoutError("engine RPC failed"))
+    srv._driver.submit_requests = mock.Mock(return_value=[failed_future])
+    with self.assertRaisesRegex(TimeoutError, "engine RPC failed"):
+      srv(None, 4, prompt_token_ids=[[1, 2]], timeout=5.0)
+
+  @staticmethod
+  def _resolved_future(value):
+    fut = concurrent.futures.Future()
+    fut.set_result(value)
+    return fut
+
 
 if __name__ == "__main__":
   absltest.main()

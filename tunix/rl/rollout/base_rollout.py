@@ -117,6 +117,11 @@ class BaseRollout(ABC):
   def model(self) -> Any:
     """Returns the rollout model."""
 
+  @property
+  def supports_generate_timeout(self) -> bool:
+    """Whether `generate()` enforces a `timeout` kwarg and cancels on expiry."""
+    return False
+
   def release_for_training(
       self,
       free_weights: bool = True,

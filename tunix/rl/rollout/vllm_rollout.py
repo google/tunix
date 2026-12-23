@@ -131,12 +131,18 @@ class VllmRollout(base_rollout.BaseRollout):
   def mesh(self) -> jax.sharding.Mesh:
     return self._sampler.mesh
 
+  @property
+  def supports_generate_timeout(self) -> bool:
+    """Whether `generate()` enforces a `timeout` kwarg (server mode only)."""
+    return self._sampler.is_server_mode
+
   def generate(
       self,
       prompts: list[str] | None,
       rollout_config: base_rollout.RolloutConfig,
       *,
       prompt_token_ids=None,
+      timeout: float | None = None,
       **kwargs,
   ) -> base_rollout.RolloutOutput:
     """Generates samples from the model."""
@@ -154,6 +160,7 @@ class VllmRollout(base_rollout.BaseRollout):
         pad_output=True,
         return_logprobs=rollout_config.return_logprobs,
         num_logprobs=rollout_config.num_logprobs,
+        timeout=timeout,
         **kwargs,
     )
     # The legacy last-output accessor is not a per-request identity source.

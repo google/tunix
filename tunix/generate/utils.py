@@ -16,12 +16,14 @@
 """Utility functions for sampler."""
 
 from collections import abc
+import concurrent.futures
 import functools
 import gc
 import math
 import numbers
 import re
 import threading
+import time
 from typing import (
     Any,
     Callable,
@@ -33,6 +35,7 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    TypeVar,
     Union,
 )
 import weakref
@@ -2713,3 +2716,66 @@ def merge_additional_config(
         merged['maxtext_config'] = None
     merged.update(override_items)
   return merged or None
+
+
+_FutureT = TypeVar('_FutureT')
+
+
+def resolve_timeout_deadline(timeout: float | None) -> float | None:
+  """Converts a relative `timeout` in seconds into a `time.monotonic()` deadline.
+
+  Args:
+    timeout: Maximum wait duration in seconds, or None / +inf for no deadline.
+
+  Returns:
+    A `time.monotonic()` deadline, or None if no deadline applies.
+
+  Raises:
+    ValueError: If `timeout` is a bool, not a real number, or NaN.
+    TimeoutError: If `timeout <= 0`.
+  """
+  if timeout is None:
+    return None
+  if (
+      isinstance(timeout, bool)
+      or not isinstance(timeout, (int, float))
+      or math.isnan(timeout)
+  ):
+    raise ValueError(f'timeout must be a non-NaN number, got {timeout!r}.')
+  if timeout <= 0:
+    raise TimeoutError(
+        f'Generation timed out immediately (timeout={timeout}s).'
+    )
+  if math.isinf(timeout):
+    return None
+  return time.monotonic() + timeout
+
+
+def remaining_timeout(
+    deadline: float | None,
+    timeout: float | None,
+) -> float | None:
+  """Returns positive seconds left until `deadline`, or raises `TimeoutError`."""
+  if deadline is None:
+    return None
+  remaining = deadline - time.monotonic()
+  if remaining <= 0:
+    raise TimeoutError(f'Generation timed out after {timeout}s.')
+  return remaining
+
+
+def wait_for_future_with_deadline(
+    future: concurrent.futures.Future[_FutureT],
+    deadline: float | None,
+    timeout: float | None,
+) -> _FutureT:
+  """Waits for `future` up to `deadline`, raising `TimeoutError` on expiry."""
+  if deadline is None:
+    return future.result()
+  remaining = max(0.0, deadline - time.monotonic())
+  try:
+    return future.result(timeout=remaining)
+  except TimeoutError as exc:
+    if future.done() and not future.cancelled() and future.exception() is exc:
+      raise
+    raise TimeoutError(f'Generation timed out after {timeout}s.') from exc

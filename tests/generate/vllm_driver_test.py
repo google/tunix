@@ -676,6 +676,134 @@ class VllmDriverAsyncTest(absltest.TestCase):
     with self.assertRaises(ValueError):
       driver.pause(mode="invalid")
 
+  def test_cancel_removes_queued_request_without_aborting_engine(self):
+    engine = _FakeLLMEngine(["req-0"])
+    driver = VLLMInProcessDriver(
+        llm_engine=engine,
+        submission_threshold=2,
+        submission_timeout_s=0.0,
+        poll_interval_s=0.001,
+        auto_start=True,
+    )
+    self.addCleanup(driver.shutdown)
+
+    future_0 = driver.submit_request(
+        request_id="req-0",
+        prompt={"prompt_token_ids": [1]},
+        params=object(),
+    )
+    self.assertLen(driver._submission_queue, 1)  # pylint: disable=protected-access
+    self.assertIsNotNone(driver._submission_window_start)  # pylint: disable=protected-access
+
+    driver.cancel("req-0")
+
+    self.assertTrue(future_0.cancelled())
+    self.assertEmpty(driver._submission_queue)  # pylint: disable=protected-access
+    self.assertIsNone(driver._submission_window_start)  # pylint: disable=protected-access
+    self.assertEmpty(engine.aborted_requests)
+
+  def test_cancel_preserves_work_event_when_other_queued_batch_is_ready(self):
+    engine = _FakeLLMEngine(
+        ["req-done", "req-0", "req-1", "req-2"],
+        steps_per_request={"req-done": 1, "req-0": 500},
+    )
+    driver = VLLMInProcessDriver(
+        llm_engine=engine,
+        submission_threshold=2,
+        poll_interval_s=5.0,
+        auto_start=False,
+    )
+    self.addCleanup(driver.shutdown)
+
+    # Drain req-0 into the engine (paired with req-done to meet the threshold)
+    # so cancel("req-0") hits the abort_request branch rather than returning
+    # early from _submission_queue.
+    future_0 = driver.submit_request(
+        request_id="req-0",
+        prompt={"prompt_token_ids": [0]},
+        params=object(),
+    )
+    future_done = driver.submit_request(
+        request_id="req-done",
+        prompt={"prompt_token_ids": [0]},
+        params=object(),
+    )
+    outputs = driver._step_engine()  # pylint: disable=protected-access
+    for output in outputs:
+      driver._handle_output(output)  # pylint: disable=protected-access
+    self.assertEqual(future_done.result(timeout=1.0).request_id, "req-done")
+    self.assertEmpty(driver._submission_queue)  # pylint: disable=protected-access
+    self.assertTrue(engine.has_unfinished_requests())
+
+    future_1 = driver.submit_request(
+        request_id="req-1",
+        prompt={"prompt_token_ids": [2]},
+        params=object(),
+    )
+    future_2 = driver.submit_request(
+        request_id="req-2",
+        prompt={"prompt_token_ids": [3]},
+        params=object(),
+    )
+    self.assertTrue(driver._work_event.is_set())  # pylint: disable=protected-access
+
+    driver.cancel("req-0")
+
+    self.assertTrue(future_0.cancelled())
+    self.assertIn("req-0", engine.aborted_requests)
+    self.assertFalse(engine.has_unfinished_requests())
+    self.assertTrue(driver._work_event.is_set())  # pylint: disable=protected-access
+    driver.start()
+    self.assertEqual(future_1.result(timeout=1.0).request_id, "req-1")
+    self.assertEqual(future_2.result(timeout=1.0).request_id, "req-2")
+
+  def test_cancel_drains_pause_wait_when_last_request_cancelled(self):
+    engine = _FakeLLMEngine(["req-0"], steps_per_request={"req-0": 500})
+    driver = VLLMInProcessDriver(
+        llm_engine=engine, poll_interval_s=5.0, auto_start=True
+    )
+    self.addCleanup(driver.shutdown)
+
+    future_0 = driver.submit_request(
+        request_id="req-0",
+        prompt={"prompt_token_ids": [1]},
+        params=object(),
+    )
+    self.assertTrue(engine.step_entered.wait(timeout=2.0))
+
+    pause_done = threading.Event()
+    pause_thread = threading.Thread(
+        target=lambda: (driver.pause(mode="wait"), pause_done.set())
+    )
+    pause_thread.start()
+    self._wait_until(lambda: driver._pause_mode == "wait")  # pylint: disable=protected-access
+    self.assertFalse(pause_done.is_set())
+
+    driver.cancel("req-0")
+    pause_thread.join(timeout=2.0)
+
+    self.assertTrue(pause_done.is_set())
+    self.assertTrue(future_0.cancelled())
+    self.assertIn("req-0", engine.aborted_requests)
+
+  def test_cancel_ignores_unknown_or_completed_request(self):
+    engine = _FakeLLMEngine(["req-0"])
+    driver = VLLMInProcessDriver(
+        llm_engine=engine, poll_interval_s=0.001, auto_start=True
+    )
+    self.addCleanup(driver.shutdown)
+
+    future_0 = driver.submit_request(
+        request_id="req-0",
+        prompt={"prompt_token_ids": [1]},
+        params=object(),
+    )
+    self.assertEqual(future_0.result(timeout=5.0).request_id, "req-0")
+
+    driver.cancel("req-0")
+    driver.cancel("unknown-req")
+    self.assertEmpty(engine.aborted_requests)
+
 
 if __name__ == "__main__":
   absltest.main()

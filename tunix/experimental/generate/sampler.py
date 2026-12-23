@@ -141,6 +141,11 @@ class Sampler(base_sampler.BaseSampler):
   def mesh(self) -> jax.sharding.Mesh:
     return self._engine.mesh
 
+  @property
+  def is_server_mode(self) -> bool:
+    """Whether this sampler runs requests through a background driver."""
+    return self._driver is not None
+
   def tokenize(self, input_string: str) -> list[int]:
     input_ids = self._tokenizer.encode(input_string)
     bos_tok = (
@@ -173,6 +178,8 @@ class Sampler(base_sampler.BaseSampler):
       return_logprobs: bool = False,
       prompt_token_ids: Sequence[Sequence[int] | np.ndarray] | None = None,
       route_key: int | str | None = None,
+      *,
+      timeout: float | None = None,
   ) -> base_sampler.SamplerOutput:
     """Samples a completion for each prompt, blocking until all finish.
 
@@ -191,20 +198,24 @@ class Sampler(base_sampler.BaseSampler):
       return_logits: Whether to return per-step logits.
       echo: Whether `pad_output` pads to `padded_prompt_len +
         max_generation_steps` instead of `max_generation_steps` (the generated
-        tokens themselves never include the prompt, matching `VllmSampler`
-        when `echo` is True).
+        tokens themselves never include the prompt, matching `VllmSampler` when
+        `echo` is True).
       pad_output: Whether to right-pad generated token, logit and logprob arrays
         to a uniform length.
       return_logprobs: Whether to return per-token log-probabilities.
       prompt_token_ids: Pre-tokenized prompts, used instead of `input_strings`.
-      route_key: Optional key of the requests' data parallel rank. Requests
-        with the same key run in the same rank, and so can share its prefix
-        cache.
+      route_key: Optional key of the requests' data parallel rank. Requests with
+        the same key run in the same rank, and so can share its prefix cache.
+      timeout: Optional per-call deadline in seconds (server mode only). On
+        expiry, all requests submitted by this call are cancelled in the driver
+        and `TimeoutError` is raised.
 
     Returns:
       A `SamplerOutput` with the completions in the order the prompts were
       given (and, under `multi_sampling`, grouped by prompt).
     """
+    if self._driver is None and timeout is not None:
+      raise ValueError('timeout is only supported in server mode.')
     if multi_sampling < 1:
       raise ValueError(
           f'multi_sampling must be at least 1, got {multi_sampling}.'
@@ -261,7 +272,7 @@ class Sampler(base_sampler.BaseSampler):
         )
 
     if self._driver is not None:
-      outputs = self._generate_server_mode(requests)
+      outputs = self._generate_server_mode(requests, timeout=timeout)
     else:
       outputs = self._generate_offline(requests)
 
@@ -356,19 +367,27 @@ class Sampler(base_sampler.BaseSampler):
     )
 
   def generate(
-      self, requests: Sequence[request_lib.EngineRequest]
+      self,
+      requests: Sequence[request_lib.EngineRequest],
+      *,
+      timeout: float | None = None,
   ) -> list[sampler_lib.SamplingResponse]:
     """Samples a completion for each request, blocking until all finish.
 
     Args:
       requests: The requests to sample.
+      timeout: Optional per-call deadline in seconds (server mode only). On
+        expiry, all requests submitted by this call are cancelled in the driver
+        and `TimeoutError` is raised.
 
     Returns:
       The response to each request, in order.
     """
+    if self._driver is None and timeout is not None:
+      raise ValueError('timeout is only supported in server mode.')
     requests = list(requests)
     if self._driver is not None:
-      outputs = self._generate_server_mode(requests)
+      outputs = self._generate_server_mode(requests, timeout=timeout)
     else:
       outputs = self._generate_offline(requests)
     return [self._to_sampling_response(output) for output in outputs]
@@ -422,13 +441,25 @@ class Sampler(base_sampler.BaseSampler):
       raise
 
   def _generate_server_mode(
-      self, requests: list[request_lib.EngineRequest]
+      self,
+      requests: list[request_lib.EngineRequest],
+      *,
+      timeout: float | None = None,
   ) -> list[request_lib.EngineResponse]:
     assert self._driver is not None
     if not self._driver.is_running:
       raise RuntimeError('Sampler driver loop is not running.')
+    deadline = utils.resolve_timeout_deadline(timeout)
     request_futures = self._driver.submit_requests(requests)
-    return [future.result() for future in request_futures]
+    try:
+      return [
+          utils.wait_for_future_with_deadline(future, deadline, timeout)
+          for future in request_futures
+      ]
+    except BaseException:
+      for request in requests:
+        self._driver.cancel(request.request_id)
+      raise
 
   def _generate_offline(
       self, requests: list[request_lib.EngineRequest]

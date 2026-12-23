@@ -14,7 +14,7 @@
 
 import asyncio
 from concurrent import futures
-import threading
+import time
 from unittest import mock
 
 from absl.testing import absltest
@@ -538,6 +538,14 @@ class OfflineSamplerTest(_SamplerTests):
 
   server_mode = False
 
+  def test_is_server_mode_and_timeout_rejected(self):
+    sampler = self.make_sampler()
+    self.assertFalse(sampler.is_server_mode)
+    with self.assertRaisesRegex(ValueError, 'server mode'):
+      sampler('1 2', max_generation_steps=4, timeout=1.0)
+    with self.assertRaisesRegex(ValueError, 'server mode'):
+      sampler.generate([testing_utils.make_request('0', [1, 2])], timeout=1.0)
+
   def test_failed_batch_request_aborts_earlier_requests_in_batch(self):
     sampler = self.make_sampler()
 
@@ -614,22 +622,8 @@ class ServerModeSamplerTest(_SamplerTests):
     assert sampler._driver is not None
     driver = sampler._driver
 
-    first_step_done = threading.Event()
-    resume_loop = threading.Event()
-    real_step_engine = driver._step_engine  # pylint: disable=protected-access
-    step_count = 0
-
-    def gated_step_engine():
-      nonlocal step_count
-      result = real_step_engine()
-      step_count += 1
-      if step_count == 1:
-        first_step_done.set()
-        resume_loop.wait(timeout=60.0)
-      return result
-
-    self.enterContext(
-        mock.patch.object(driver, '_step_engine', side_effect=gated_step_engine)
+    first_step_done, resume_loop = self.enterContext(
+        testing_utils.gate_driver_after_step(driver)
     )
 
     req_short = testing_utils.make_request('short', [1, 2, 3], max_tokens=2)
@@ -652,6 +646,106 @@ class ServerModeSamplerTest(_SamplerTests):
         responses[1].token_ids.tolist(),
         run_on_engine([4, 5, 6], max_tokens=4).token_ids.tolist(),
     )
+
+  def test_is_server_mode_is_true(self):
+    sampler = self.make_sampler()
+    self.assertTrue(sampler.is_server_mode)
+
+  def test_timeout_cancels_requests_and_allows_delete_cache(self):
+    sampler = self.make_sampler()
+    assert sampler._driver is not None
+    driver = sampler._driver
+
+    # Warm up JIT so step 1 completes reliably before the timeout below.
+    sampler('1 2', max_generation_steps=2)
+
+    first_step_done, resume_loop = self.enterContext(
+        testing_utils.gate_driver_after_step(driver)
+    )
+    cancel_spy = self.enterContext(
+        mock.patch.object(driver, 'cancel', wraps=driver.cancel)
+    )
+
+    # Multi-prompt in-flight call times out after step 1; both requests are
+    # cancelled in the driver so delete_cache() can run without crashing.
+    with self.assertRaises(TimeoutError):
+      sampler(['1 2 3', '4 5 6'], max_generation_steps=6, timeout=2.0)
+
+    self.assertTrue(first_step_done.is_set())
+    self.assertEqual(cancel_spy.call_count, 2)
+    self.assertFalse(sampler._engine.has_unfinished_requests())  # pylint: disable=protected-access
+
+    sampler.delete_cache()
+    resume_loop.set()
+    time.sleep(0.05)
+    self.assertTrue(driver.is_running)
+
+    sampler.reinitialize_cache()
+    output = sampler('1 2 3', max_generation_steps=4, timeout=5.0)
+    self.assertEqual(
+        output.tokens[0].tolist(),
+        run_on_engine('1 2 3', max_tokens=4).token_ids.tolist(),
+    )
+
+    # Queued (pre-engine) requests are also cancelled on generate() timeout.
+    queued_sampler = self.make_sampler(server_submission_threshold=4)
+    assert queued_sampler._driver is not None
+    reqs = [
+        testing_utils.make_request('q0', [1, 2]),
+        testing_utils.make_request('q1', [3, 4]),
+    ]
+    with self.assertRaises(TimeoutError):
+      queued_sampler.generate(reqs, timeout=0.05)
+    self.assertEmpty(queued_sampler._driver._submission_queue)  # pylint: disable=protected-access
+    self.assertEmpty(queued_sampler._driver._pending)  # pylint: disable=protected-access
+
+  def test_timeout_validation_and_edge_cases(self):
+    sampler = self.make_sampler()
+    assert sampler._driver is not None
+    submit_spy = self.enterContext(
+        mock.patch.object(
+            sampler._driver,
+            'submit_requests',
+            wraps=sampler._driver.submit_requests,
+        )
+    )
+
+    for bad_timeout in (True, False, float('nan')):
+      with self.subTest(bad_timeout=bad_timeout):
+        with self.assertRaisesRegex(ValueError, 'timeout'):
+          sampler('1 2', max_generation_steps=2, timeout=bad_timeout)
+
+    for expired_timeout in (0.0, -1.0):
+      with self.subTest(expired_timeout=expired_timeout):
+        with self.assertRaises(TimeoutError):
+          sampler('1 2', max_generation_steps=2, timeout=expired_timeout)
+    submit_spy.assert_not_called()
+
+    output = sampler('1 2', max_generation_steps=2, timeout=float('inf'))
+    self.assertEqual(
+        output.tokens[0].tolist(),
+        run_on_engine('1 2', max_tokens=2).token_ids.tolist(),
+    )
+
+  def test_delete_cache_stays_fail_fast_with_uncancelled_request(self):
+    sampler = self.make_sampler()
+    assert sampler._driver is not None
+    driver = sampler._driver
+
+    first_step_done, resume_loop = self.enterContext(
+        testing_utils.gate_driver_after_step(driver)
+    )
+
+    # Submitting directly without cancelling leaves an active request when
+    # KV caches are deleted; the driver must fail fast rather than pausing.
+    req = testing_utils.make_request('leaked', [1, 2, 3], max_tokens=6)
+    req_future = driver.submit_request(req)
+    self.assertTrue(first_step_done.wait(timeout=60.0))
+    sampler.delete_cache()
+    resume_loop.set()
+
+    with self.assertRaisesRegex(RuntimeError, 'Array has been deleted'):
+      req_future.result(timeout=60.0)
 
 
 # Only its subclasses run.

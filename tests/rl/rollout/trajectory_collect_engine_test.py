@@ -14,21 +14,25 @@
 
 import asyncio
 import contextlib
+import functools
 import threading
 import time
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.experimental.generate import testing_utils as gen_testing_utils
+from tunix.experimental.rollout import vanilla_rollout as vanilla_rollout_v2
 from tunix.perf.experimental import constants as perf_constants
 from tunix.perf.experimental import tracer as perf_tracer_v2
+from tunix.rl.agentic import utils
 from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.trajectory import router_replay_assembler
-from tunix.rl.agentic import utils
 from tunix.rl.common import packing
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import trajectory_collect_engine
@@ -809,6 +813,262 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(TimeoutError, 'sampler RPC timed out'):
       asyncio.run(self._run_collect(engine))
+
+  def test_model_call_enforces_timeout_validation(self):
+    with self.assertRaisesRegex(ValueError, 'must be a bool'):
+      trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=self.mock_model_call,
+          model_call_enforces_timeout=1,  # pyrefly: ignore[bad-argument-type]
+      )
+
+    def no_timeout_call(messages, env, max_generation_steps=None):
+      del messages, env, max_generation_steps
+      return self.mock_model_call()
+
+    def kwargs_only_call(messages, env, **kwargs):
+      del messages, env, kwargs
+      return self.mock_model_call()
+
+    def pos_only_timeout_call(messages, env, timeout=None, /):
+      del messages, env, timeout
+      return self.mock_model_call()
+
+    for bad_call in (no_timeout_call, kwargs_only_call, pos_only_timeout_call):
+      with self.subTest(bad_call=bad_call.__name__):
+        with self.assertRaisesRegex(ValueError, "explicit 'timeout'"):
+          trajectory_collect_engine.TrajectoryCollectEngine(
+              agent=self.mock_agent,
+              env=self.mock_env,
+              model_call=bad_call,
+              model_call_enforces_timeout=True,
+          )
+
+    def explicit_timeout_call(messages, env, *, timeout=None):
+      del messages, env, timeout
+      return self.mock_model_call()
+
+    @functools.wraps(explicit_timeout_call)
+    def wrapped_timeout_call(*args, **kwargs):
+      return explicit_timeout_call(*args, **kwargs)
+
+    # functools.wraps preserves the explicit `timeout` parameter signature.
+    trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=wrapped_timeout_call,
+        model_call_enforces_timeout=True,
+    )
+
+  def test_model_call_enforces_timeout_forwards_remaining_and_waits_for_thread(
+      self,
+  ):
+    seen_timeouts: list[float] = []
+    worker_exited = threading.Event()
+
+    def sync_call(*args, timeout=None, **kwargs):
+      seen_timeouts.append(timeout)
+      if self.trajectory.steps:
+        # Simulate a sampler waiting slightly past the budget to cancel in the
+        # driver before returning; without an outer asyncio.timeout, collect()
+        # waits for this thread to exit cleanly.
+        time.sleep(max(0.0, timeout) + 0.05)
+        worker_exited.set()
+        raise TimeoutError('sampler deadline expired')
+      return self.mock_model_call(*args, **kwargs)
+
+    self.mock_env.step.side_effect = [('obs1', 1.0, False, {})]
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=sync_call,
+        model_call_enforces_timeout=True,
+        timeout=2.0,
+    )
+    result_traj = asyncio.run(self._run_collect(engine))
+
+    # The executor thread must have exited before collect() returned.
+    self.assertTrue(worker_exited.is_set())
+    self.assertLen(seen_timeouts, 2)
+    self.assertGreater(seen_timeouts[0], 0.0)
+    self.assertLessEqual(seen_timeouts[0], 2.0)
+    self.assertGreater(seen_timeouts[1], 0.0)
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    self.assertLen(result_traj.steps, 1)
+    self.assertEqual(result_traj.step_idx, 0)
+    self.assertFalse(result_traj.steps[-1].done)
+
+    # First-turn timeout raises asyncio.TimeoutError instead of returning empty.
+    def first_turn_timeout(*args, timeout=None, **kwargs):
+      del args, kwargs
+      time.sleep(max(0.0, timeout or 0.0) + 0.02)
+      raise TimeoutError('turn 0 expired')
+
+    engine_turn0 = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=first_turn_timeout,
+        model_call_enforces_timeout=True,
+        timeout=0.2,
+    )
+    with self.assertRaisesRegex(
+        asyncio.TimeoutError, 'before the first model turn finished'
+    ):
+      asyncio.run(self._run_collect(engine_turn0))
+
+  def test_model_call_enforces_timeout_propagates_early_timeout_error(self):
+    def failing_call(*args, timeout=None, **kwargs):
+      del timeout
+      if self.trajectory.steps:
+        raise TimeoutError('sampler RPC timed out')
+      return self.mock_model_call(*args, **kwargs)
+
+    self.mock_env.step.side_effect = [('obs1', 1.0, False, {})]
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=failing_call,
+        model_call_enforces_timeout=True,
+        timeout=60.0,
+    )
+    with self.assertLogs(level='ERROR') as logs:
+      with self.assertRaisesRegex(TimeoutError, 'sampler RPC timed out'):
+        asyncio.run(self._run_collect(engine))
+    self.assertTrue(
+        any('before episode budget expired' in msg for msg in logs.output)
+    )
+
+  def test_model_call_enforces_timeout_charges_executor_queue_wait(self):
+    seen_timeouts: list[float] = []
+
+    def sync_call(*args, timeout=None, **kwargs):
+      seen_timeouts.append(timeout)
+      return self.mock_model_call(*args, **kwargs)
+
+    async def run_with_queue_delay():
+      loop = asyncio.get_running_loop()
+      orig_run_in_executor = loop.run_in_executor
+
+      async def delayed_run_in_executor(executor, func, *args):
+        await asyncio.sleep(0.08)
+        return await orig_run_in_executor(executor, func, *args)
+
+      self.mock_env.step.side_effect = [('obs1', 1.0, True, {})]
+      engine = trajectory_collect_engine.TrajectoryCollectEngine(
+          agent=self.mock_agent,
+          env=self.mock_env,
+          model_call=sync_call,
+          model_call_enforces_timeout=True,
+          timeout=0.3,
+      )
+      with mock.patch.object(
+          loop, 'run_in_executor', side_effect=delayed_run_in_executor
+      ):
+        await self._run_collect(engine)
+
+    asyncio.run(run_with_queue_delay())
+    self.assertLen(seen_timeouts, 1)
+    self.assertLess(seen_timeouts[0], 0.25)
+
+  def test_server_mode_vanilla_rollout_timeout_cancels_before_release_for_training(
+      self,
+  ):
+    class _FakeDevice:
+      device_kind = 'CPU'
+
+      def memory_stats(self):
+        return {
+            'bytes_limit': 200 * gen_testing_utils.BYTES_PER_PAGE,
+            'bytes_in_use': 36 * gen_testing_utils.BYTES_PER_PAGE,
+        }
+
+    self.enterContext(
+        mock.patch.object(
+            jax.sharding.Mesh,
+            'local_devices',
+            new_callable=mock.PropertyMock,
+            return_value=[_FakeDevice()],
+        )
+    )
+    rollout_config = base_rollout.RolloutConfig(
+        max_tokens_to_generate=6,
+        temperature=0.0,
+        max_prompt_length=8,
+        eos_tokens=[31],
+        rollout_vanilla_v2_server_mode=True,
+        rollout_vanilla_v2_hbm_utilization=0.5,
+        rollout_vanilla_v2_kv_cache_page_size=gen_testing_utils.PAGE_SIZE,
+        rollout_vanilla_v2_max_num_seqs=4,
+        rollout_vanilla_v2_max_num_batched_tokens=32,
+        rollout_vanilla_v2_chunked_prefill_length=32,
+    )
+    rollout = vanilla_rollout_v2.VanillaRollout(
+        gen_testing_utils.PagedSumTransformer(),
+        gen_testing_utils.WhitespaceTokenizer(),
+        rollout_config=rollout_config,
+        mesh=gen_testing_utils.mesh(),
+        max_model_len=24,
+    )
+    self.addCleanup(rollout.close)
+
+    # Warm up JIT so turn 0 finishes quickly before turn 1 hits the budget.
+    rollout.generate(['1 2 3'], rollout_config)
+
+    driver = rollout._sampler._driver  # pylint: disable=protected-access
+    assert driver is not None
+    turn_idx = 0
+    in_turn_1 = threading.Event()
+    turn1_step_gated, resume_loop = self.enterContext(
+        gen_testing_utils.gate_driver_after_step(driver, armed=in_turn_1)
+    )
+
+    worker_exited = threading.Event()
+    engine: trajectory_collect_engine.TrajectoryCollectEngine | None = None
+
+    def model_call(messages, env, max_generation_steps=None, *, timeout=None):
+      nonlocal turn_idx
+      del messages, env, max_generation_steps
+      cur_turn = turn_idx
+      turn_idx += 1
+      if cur_turn == 1:
+        in_turn_1.set()
+      try:
+        return rollout.generate(['1 2 3'], rollout_config, timeout=timeout)
+      finally:
+        if cur_turn == 0 and engine is not None:
+          # Leave a 2s budget for turn 1 so step 1 finishes reliably before the
+          # gate holds the driver loop until timeout.
+          engine._start_ts = time.perf_counter() - 58.0  # pylint: disable=protected-access
+        elif cur_turn == 1:
+          worker_exited.set()
+
+    self.mock_env.step.side_effect = [('obs1', 1.0, False, {})]
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        agent=self.mock_agent,
+        env=self.mock_env,
+        model_call=model_call,
+        model_call_enforces_timeout=True,
+        timeout=60.0,
+    )
+    result_traj = asyncio.run(self._run_collect(engine))
+
+    self.assertTrue(turn1_step_gated.is_set())
+    self.assertTrue(worker_exited.is_set())
+    self.assertEqual(result_traj.status, agent_types.TrajectoryStatus.TIMEOUT)
+    self.assertLen(result_traj.steps, 1)
+    self.assertFalse(rollout._sampler._engine.has_unfinished_requests())  # pylint: disable=protected-access
+
+    # Immediately deleting KV caches for training must not crash the driver.
+    rollout.release_for_training(free_weights=False)
+    resume_loop.set()
+    time.sleep(0.05)
+    self.assertTrue(driver.is_running)
+
+    rollout.restore_after_training()
+    out = rollout.generate(['1 2 3'], rollout_config, timeout=5.0)
+    self.assertLen(out.tokens, 1)
+    self.assertNotEmpty(out.tokens[0])
 
   def test_first_model_call_cut_by_episode_timeout_raises(self):
     async def hanging_first_call(*args, **kwargs):

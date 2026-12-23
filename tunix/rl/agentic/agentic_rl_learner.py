@@ -606,6 +606,7 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
       max_generation_steps: int | None = None,
       *,
       prompt_token_ids: np.ndarray | None = None,
+      timeout: float | None = None,
   ) -> base_rollout.RolloutOutput:
     """Calls model generation from chat messages or from recorded token ids."""
     if env:
@@ -663,6 +664,7 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
           trace_tags=tags,
           max_generation_steps=max_generation_steps,
           route_key=route_key,
+          timeout=timeout,
       )
 
     return self.rl_engine.generate(
@@ -673,12 +675,16 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
         max_generation_steps=max_generation_steps,
         prompt_token_ids=[packing.as_token_ids(prompt_token_ids)],
         route_key=route_key,
+        timeout=timeout,
     )
 
   def _build_orchestrator(self) -> rollout_orchestrator.RolloutOrchestrator:
     """Builds and configures a RolloutOrchestrator for parallel rollouts."""
     engine_kwargs = dict(
         model_call=self._model_call,
+        model_call_enforces_timeout=(
+            self.rl_engine.rollout.supports_generate_timeout
+        ),
         tokenizer=self.tokenizer,
         chat_parser=self.chat_parser,
         timeout=self.algo_config.episode_timeout,

@@ -79,6 +79,44 @@ def _first_item(items: Optional[Sequence[_T]]) -> Optional[_T]:
   return items[0]
 
 
+def _validate_model_call_timeout_support(
+    model_call: Callable[..., Any],
+    model_call_enforces_timeout: bool,
+) -> None:
+  """Validates `model_call_enforces_timeout` and `model_call`'s signature."""
+  if not isinstance(model_call_enforces_timeout, bool):
+    raise ValueError(
+        "model_call_enforces_timeout must be a bool, got"
+        f" {model_call_enforces_timeout!r}"
+    )
+  if not model_call_enforces_timeout:
+    return
+  sig = inspect.signature(model_call)
+  timeout_param = sig.parameters.get("timeout")
+  accepts_timeout = timeout_param is not None and timeout_param.kind in (
+      inspect.Parameter.POSITIONAL_OR_KEYWORD,
+      inspect.Parameter.KEYWORD_ONLY,
+  )
+  if not accepts_timeout:
+    raise ValueError(
+        "model_call_enforces_timeout=True requires model_call to accept an"
+        " explicit 'timeout' keyword argument."
+    )
+
+
+def _apply_call_deadline(
+    call_kwargs: Dict[str, Any],
+    timeout_deadline: Optional[float],
+) -> Dict[str, Any]:
+  """Adds remaining seconds until `timeout_deadline` to `call_kwargs`."""
+  if timeout_deadline is None:
+    return call_kwargs
+  remaining = timeout_deadline - time.perf_counter()
+  if remaining <= 0:
+    raise TimeoutError("Episode budget spent before model_call started.")
+  return {**call_kwargs, "timeout": remaining}
+
+
 class TrajectoryCollectEngine:
   """Asynchronous trajectory collection engine for agent-env interactions.
 
@@ -103,6 +141,7 @@ class TrajectoryCollectEngine:
       *,
       model_call: Callable[..., base_rollout.RolloutOutput],
       model_call_kwargs: Optional[Dict[str, Any]] = None,
+      model_call_enforces_timeout: bool = False,
       gamma: float = 1.0,
       max_response_length: Optional[int] = None,
       timeout: float = 600.0,
@@ -140,6 +179,12 @@ class TrajectoryCollectEngine:
           non-None `prompt_lengths` echoing the submitted prompt IDs.
         model_call_kwargs (Optional[Dict[str, Any]]): Optional kwargs to pass to
           model_call.
+        model_call_enforces_timeout (bool): When True, pass `timeout=remaining`
+          directly to `model_call` and skip the outer `asyncio.timeout`, so a
+          server-mode sampler cancels timed-out requests in its driver and
+          returns from its executor thread before `collect()` finishes. When
+          False (default), enforce the episode budget with an outer
+          `asyncio.timeout(remaining)`.
         gamma (float): Discount factor for MC reward calculation (1.0 = no
           discounting).
         max_response_length (Optional[int]): Maximum number of context tokens to
@@ -147,11 +192,12 @@ class TrajectoryCollectEngine:
         timeout (float): Maximum episode duration in seconds before timeout
           termination, counted from the end of `env.reset`. Every model call,
           including the first, is cut off, and no model call or env.step starts,
-          once it is spent; a synchronous `model_call` may still run in its
-          executor thread after its turn is cut off. If no turn was recorded
-          yet, `collect()` raises `asyncio.TimeoutError` (like `reset_timeout`);
-          otherwise it returns the trajectory as `TIMEOUT`. Time between
-          `pause_budget()` and `resume_budget()` does not count.
+          once it is spent; when `model_call_enforces_timeout=False`, a
+          synchronous `model_call` may still run in its executor thread after
+          its turn is cut off. If no turn was recorded yet, `collect()` raises
+          `asyncio.TimeoutError` (like `reset_timeout`); otherwise it returns
+          the trajectory as `TIMEOUT`. Time between `pause_budget()` and
+          `resume_budget()` does not count.
         reset_timeout (Optional[float]): Deadline in seconds for `env.reset`; if
           it passes, `collect()` raises `asyncio.TimeoutError` and closes the
           env while `env.reset` may still run in its executor thread. Defaults
@@ -193,6 +239,9 @@ class TrajectoryCollectEngine:
           `"env_reward"`, `"env_close"`), where `turn` is the step index for
           `"env_step"` or `None` otherwise.
     """
+    _validate_model_call_timeout_support(
+        model_call, model_call_enforces_timeout
+    )
     if not isinstance(store_routed_experts, bool):
       raise ValueError(
           "store_routed_experts must be a bool, got"
@@ -205,6 +254,7 @@ class TrajectoryCollectEngine:
     self.agent = agent
     self.env = env
     self.model_call = model_call
+    self._model_call_enforces_timeout = model_call_enforces_timeout
     self._env_op_span = (
         env_op_span if env_op_span is not None else _noop_env_op_span
     )
@@ -1044,6 +1094,25 @@ class TrajectoryCollectEngine:
     self._log_trajectory_clip("TIMEOUT")
     return True
 
+  async def _interact_with_enforced_timeout(
+      self, remaining: float
+  ) -> Optional[Tuple[Any, agent_types.Step]]:
+    """Runs one turn with `model_call` enforcing `remaining`, or returns None."""
+    call_start = time.perf_counter()
+    try:
+      return await self._on_model_interact(
+          timeout_deadline=call_start + remaining
+      )
+    except TimeoutError as exc:
+      if time.perf_counter() - call_start < remaining:
+        logging.exception(
+            "Caught unexpected TimeoutError inside model_call before"
+            " episode budget expired: %s",
+            exc,
+        )
+        raise
+      return None
+
   async def _one_step(self) -> bool:
     """Executes a single step and returns the Step object and Done status.
 
@@ -1065,31 +1134,45 @@ class TrajectoryCollectEngine:
     # `step_idx` is bound to `_one_step()` (starts at -1 on reset; first turn is 0)
     # rather than `len(steps)` so it is available before `update_from_model()`.
     self.agent.trajectory.step_idx += 1
-    # `_on_model_interact` commits no trajectory state across awaits (the
-    # `to_thread` router encode is pure and only applied after the await
-    # returns), so deadline expiry leaves prior steps untouched.
-    deadline = asyncio.timeout(remaining)
-    try:
-      async with deadline:
-        self._budget_deadline = deadline
-        if self._paused_since is not None:
-          deadline.reschedule(None)  # Re-armed by `resume_budget()`.
-        try:
-          action, cur_step = await self._on_model_interact()
-        finally:
-          self._budget_deadline = None
-    except asyncio.TimeoutError:
-      if not deadline.expired():
-        raise  # Raised by model_call itself, not by the episode budget.
-      # No step was recorded; as with MAX_STEPS_REACHED, the last recorded step
-      # keeps done=False (its env tokens are already in the completion).
-      self.agent.trajectory.step_idx -= 1
-      return self._end_on_spent_budget()
+    if self._model_call_enforces_timeout:
+      turn_result = await self._interact_with_enforced_timeout(remaining)
+      if turn_result is None:
+        self.agent.trajectory.step_idx -= 1
+        return self._end_on_spent_budget()
+      action, cur_step = turn_result
+    else:
+      # `_on_model_interact` commits no trajectory state across awaits (the
+      # `to_thread` router encode is pure and only applied after the await
+      # returns), so deadline expiry leaves prior steps untouched.
+      deadline = asyncio.timeout(remaining)
+      try:
+        async with deadline:
+          self._budget_deadline = deadline
+          if self._paused_since is not None:
+            deadline.reschedule(None)  # Re-armed by `resume_budget()`.
+          try:
+            action, cur_step = await self._on_model_interact()
+          finally:
+            self._budget_deadline = None
+      except asyncio.TimeoutError:
+        if not deadline.expired():
+          raise  # Raised by model_call itself, not by the episode budget.
+        # No step was recorded; as with MAX_STEPS_REACHED, the last recorded
+        # step keeps done=False (its env tokens are already in the completion).
+        self.agent.trajectory.step_idx -= 1
+        return self._end_on_spent_budget()
     self._record_agent_step(cur_step)
     try:
       return await self._on_env_interact(action, cur_step)
     finally:
       self._record_env_step(cur_step)
+
+  def _log_model_call_error(self, exc: Exception, *, is_async: bool) -> None:
+    """Logs unexpected model_call failures, skipping expected timeout expiry."""
+    if self._model_call_enforces_timeout and isinstance(exc, TimeoutError):
+      return
+    label = "async model_call" if is_async else "model_call"
+    logging.exception("Caught exception inside %s: %s", label, exc)
 
   async def _invoke_model_call(
       self,
@@ -1097,6 +1180,7 @@ class TrajectoryCollectEngine:
       *,
       max_generation_steps: Optional[int],
       call_kwargs: Dict[str, Any],
+      timeout_deadline: Optional[float] = None,
   ) -> base_rollout.RolloutOutput:
     """Invokes `self.model_call` directly (async) or via default executor."""
     model_call_fn = self.model_call
@@ -1106,26 +1190,28 @@ class TrajectoryCollectEngine:
     )
     if is_async:
       try:
+        effective_kwargs = _apply_call_deadline(call_kwargs, timeout_deadline)
         return await model_call_fn(  # pyrefly: ignore[not-async]
             chat_input,
             self.env,
             max_generation_steps=max_generation_steps,
-            **call_kwargs,
+            **effective_kwargs,
         )
       except Exception as e:
-        logging.exception("Caught exception inside async model_call: %s", e)
+        self._log_model_call_error(e, is_async=True)
         raise
 
     def _safe_model_call():
       try:
+        effective_kwargs = _apply_call_deadline(call_kwargs, timeout_deadline)
         return model_call_fn(
             chat_input,
             self.env,
             max_generation_steps=max_generation_steps,
-            **call_kwargs,
+            **effective_kwargs,
         )
       except Exception as e:
-        logging.exception("Caught exception inside model_call: %s", e)
+        self._log_model_call_error(e, is_async=False)
         raise
 
     return await asyncio.get_running_loop().run_in_executor(
@@ -1151,7 +1237,10 @@ class TrajectoryCollectEngine:
     return action, self.agent.trajectory.steps[step_idx]
 
   async def _on_tracked_model_interact(
-      self, call_kwargs: Dict[str, Any]
+      self,
+      call_kwargs: Dict[str, Any],
+      *,
+      timeout_deadline: Optional[float] = None,
   ) -> Tuple[Any, agent_types.Step]:
     """Executes one TITO-tracked turn and commits atomically via `TitoTokenStream`."""
     assert self._tito_stream is not None
@@ -1170,6 +1259,7 @@ class TrajectoryCollectEngine:
         chat_input,
         max_generation_steps=plan.max_generation_steps,
         call_kwargs=call_kwargs,
+        timeout_deadline=timeout_deadline,
     )
     logging.debug("%s model_call done", self._debug_prefix)
 
@@ -1265,7 +1355,10 @@ class TrajectoryCollectEngine:
     return action, cur_step
 
   async def _on_untracked_model_interact(
-      self, call_kwargs: Dict[str, Any]
+      self,
+      call_kwargs: Dict[str, Any],
+      *,
+      timeout_deadline: Optional[float] = None,
   ) -> Tuple[Any, agent_types.Step]:
     """Executes one non-token-tracked turn (no tokenizer or chat_parser)."""
     max_generation_steps = (
@@ -1281,6 +1374,7 @@ class TrajectoryCollectEngine:
         self.agent.chat_completions,
         max_generation_steps=max_generation_steps,
         call_kwargs=call_kwargs,
+        timeout_deadline=timeout_deadline,
     )
     logging.debug("%s model_call done", self._debug_prefix)
 
@@ -1325,6 +1419,8 @@ class TrajectoryCollectEngine:
 
   async def _on_model_interact(
       self,
+      *,
+      timeout_deadline: Optional[float] = None,
   ) -> Tuple[Any, agent_types.Step]:
     """Executes model call, updates agent, and populates model-side step fields."""
     logging.debug("%s model_call starting", self._debug_prefix)
@@ -1332,9 +1428,13 @@ class TrajectoryCollectEngine:
     self._current_prefill = None
 
     if self._tracks_tokens:
-      action, cur_step = await self._on_tracked_model_interact(call_kwargs)
+      action, cur_step = await self._on_tracked_model_interact(
+          call_kwargs, timeout_deadline=timeout_deadline
+      )
     else:
-      action, cur_step = await self._on_untracked_model_interact(call_kwargs)
+      action, cur_step = await self._on_untracked_model_interact(
+          call_kwargs, timeout_deadline=timeout_deadline
+      )
 
     logging.debug(
         "%s Agent Action:\n%s",

@@ -68,6 +68,11 @@ class VanillaRollout(base_rollout.BaseRollout):
         max_model_len=max_model_len,
     )
 
+  @property
+  def supports_generate_timeout(self) -> bool:
+    """Whether `generate()` enforces a `timeout` kwarg (server mode only)."""
+    return self._sampler.is_server_mode
+
   def generate(
       self,
       prompts: list[str] | None,
@@ -75,6 +80,7 @@ class VanillaRollout(base_rollout.BaseRollout):
       *,
       prompt_token_ids: list[Any] | None = None,
       route_key: int | str | None = None,
+      timeout: float | None = None,
       **kwargs,
   ) -> base_rollout.RolloutOutput:
     """Generates a completion for each prompt.
@@ -86,6 +92,9 @@ class VanillaRollout(base_rollout.BaseRollout):
       prompt_token_ids: The prompts as token ids, used instead of `prompts`.
       route_key: Optional key of the prompts' data parallel rank. Prompts with
         the same key run in the same rank, and so can share its prefix cache.
+      timeout: Optional per-call deadline in seconds (server mode only). On
+        expiry, pending requests are cancelled in the driver and `TimeoutError`
+        is raised.
       **kwargs: Ignored.
 
     Returns:
@@ -105,6 +114,7 @@ class VanillaRollout(base_rollout.BaseRollout):
         return_logits=rollout_config.return_logits,
         prompt_token_ids=prompt_token_ids,
         route_key=route_key,
+        timeout=timeout,
     )
     return base_rollout.RolloutOutput(
         text=output.text,

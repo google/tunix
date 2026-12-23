@@ -406,21 +406,31 @@ class AgenticRLLearnerTest(parameterized.TestCase):
 class ExactTokenContinuityConfigTest(absltest.TestCase):
 
   def test_orchestrator_wires_tokenizer_and_parser_to_collector(self):
-    obj = types.SimpleNamespace(
-        algo_config=agentic_rl_learner.AgenticRLConfig(),
-        _model_call=mock.Mock(),
-        tokenizer=mock.Mock(),
-        chat_parser=mock.Mock(),
-        rl_engine=types.SimpleNamespace(perf_v2=mock.Mock()),
-        _rollout_sync_lock=mock.Mock(),
-    )
-    with mock.patch.object(
-        agentic_rl_learner.rollout_orchestrator, "RolloutOrchestrator"
-    ) as factory:
-      agentic_rl_learner.AgenticRLLearner._build_orchestrator(obj)
-    engine_kwargs = factory.call_args.kwargs["engine_kwargs"]
-    self.assertIs(engine_kwargs["tokenizer"], obj.tokenizer)
-    self.assertIs(engine_kwargs["chat_parser"], obj.chat_parser)
+    for supports_timeout in (False, True):
+      with self.subTest(supports_timeout=supports_timeout):
+        obj = types.SimpleNamespace(
+            algo_config=agentic_rl_learner.AgenticRLConfig(),
+            _model_call=mock.Mock(),
+            tokenizer=mock.Mock(),
+            chat_parser=mock.Mock(),
+            rl_engine=types.SimpleNamespace(
+                perf_v2=mock.Mock(),
+                rollout=types.SimpleNamespace(
+                    supports_generate_timeout=supports_timeout
+                ),
+            ),
+            _rollout_sync_lock=mock.Mock(),
+        )
+        with mock.patch.object(
+            agentic_rl_learner.rollout_orchestrator, "RolloutOrchestrator"
+        ) as factory:
+          agentic_rl_learner.AgenticRLLearner._build_orchestrator(obj)
+        engine_kwargs = factory.call_args.kwargs["engine_kwargs"]
+        self.assertIs(engine_kwargs["tokenizer"], obj.tokenizer)
+        self.assertIs(engine_kwargs["chat_parser"], obj.chat_parser)
+        self.assertEqual(
+            engine_kwargs["model_call_enforces_timeout"], supports_timeout
+        )
 
   def test_learner_rejects_rollout_configs_it_cannot_honor(
       self,
@@ -519,6 +529,22 @@ class ExactTokenContinuityConfigTest(absltest.TestCase):
       agentic_rl_learner.AgenticRLLearner._model_call(obj, None)
     obj.chat_parser.parse.assert_not_called()
     obj.rl_engine.generate.assert_not_called()
+
+  def test_model_call_forwards_timeout_on_text_and_token_paths(self):
+    obj = types.SimpleNamespace(
+        chat_parser=types.SimpleNamespace(parse=mock.Mock(return_value="hi")),
+        rl_engine=types.SimpleNamespace(generate=mock.Mock()),
+        policy_version=7,
+    )
+    agentic_rl_learner.AgenticRLLearner._model_call(
+        obj, [{"role": "user", "content": "hi"}], timeout=12.5
+    )
+    self.assertEqual(obj.rl_engine.generate.call_args.kwargs["timeout"], 12.5)
+
+    agentic_rl_learner.AgenticRLLearner._model_call(
+        obj, None, prompt_token_ids=np.array([1, 2]), timeout=3.25
+    )
+    self.assertEqual(obj.rl_engine.generate.call_args.kwargs["timeout"], 3.25)
 
   def test_model_call_rejects_message_fields_that_are_not_strings(self):
     for content, error in (
