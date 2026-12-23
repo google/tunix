@@ -728,5 +728,41 @@ class SaveSafetensorsTest(absltest.TestCase):
       self.assertEqual(mock_unlink.call_count, 2)
 
 
+class BaseCheckpointShardNamesTest(absltest.TestCase):
+
+  def _checkpoint_dir(self, index: dict[str, object]) -> str:
+    """Returns a dir with one shard file and the given index JSON."""
+    ckpt = self.create_tempdir()
+    ckpt.create_file('model-00001-of-00001.safetensors')
+    ckpt.create_file('model.safetensors.index.json', json.dumps(index))
+    return ckpt.full_path
+
+  def test_lists_shards_from_index_weight_map(self):
+    ckpt = self._checkpoint_dir({
+        'weight_map': {
+            'a': 'model-00002-of-00002.safetensors',
+            'b': 'model-00001-of-00002.safetensors',
+            'c': 'model-00002-of-00002.safetensors',
+        }
+    })
+    self.assertEqual(
+        safetensors_saver._base_checkpoint_shard_names(ckpt),
+        [
+            'model-00001-of-00002.safetensors',
+            'model-00002-of-00002.safetensors',
+        ],
+    )
+
+  def test_index_without_weight_map_raises(self):
+    ckpt = self._checkpoint_dir({'metadata': {}})
+    with self.assertRaisesRegex(KeyError, 'weight_map'):
+      safetensors_saver._base_checkpoint_shard_names(ckpt)
+
+  def test_index_with_empty_weight_map_raises(self):
+    ckpt = self._checkpoint_dir({'metadata': {}, 'weight_map': {}})
+    with self.assertRaisesRegex(ValueError, "Empty 'weight_map'"):
+      safetensors_saver._base_checkpoint_shard_names(ckpt)
+
+
 if __name__ == '__main__':
   absltest.main()

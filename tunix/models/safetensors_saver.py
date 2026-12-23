@@ -48,9 +48,10 @@ def _base_checkpoint_shard_names(local_model_path: str) -> list[str]:
   index_path = os.path.join(local_model_path, 'model.safetensors.index.json')
   if os.path.isfile(index_path):
     with open(index_path) as f:
-      weight_map = json.load(f).get('weight_map') or {}
-    if weight_map:
-      return sorted(set(weight_map.values()))
+      weight_map = json.load(f)['weight_map']
+    if not weight_map:
+      raise ValueError(f"Empty 'weight_map' in {index_path}.")
+    return sorted(set(weight_map.values()))
   if os.path.isfile(os.path.join(local_model_path, 'model.safetensors')):
     return ['model.safetensors']
   shard_names = sorted(
@@ -64,16 +65,21 @@ def _base_checkpoint_shard_names(local_model_path: str) -> list[str]:
 
 
 def _lora_delta(
-    lora_a: Any,
-    lora_b: Any,
+    lora_a: nnx.Variable | jax.Array,
+    lora_b: nnx.Variable | jax.Array,
     rank: int,
     alpha: float,
     state_key: str,
     transpose_rules: dict[str, tuple[int, ...]] | None,
 ) -> jax.Array:
   """Computes the `(alpha / rank) * A @ B` delta laid out like `state_key`."""
-  lora_a_val = jnp.asarray(getattr(lora_a, 'value', lora_a))
-  lora_b_val = jnp.asarray(getattr(lora_b, 'value', lora_b))
+  # Custom layer extractors may slice a LoRAParam into a plain array.
+  lora_a_val = jnp.asarray(
+      lora_a.value if isinstance(lora_a, nnx.Variable) else lora_a
+  )
+  lora_b_val = jnp.asarray(
+      lora_b.value if isinstance(lora_b, nnx.Variable) else lora_b
+  )
 
   # Reshape 3D tensors to 2D if necessary
   if lora_a_val.ndim == 3:
