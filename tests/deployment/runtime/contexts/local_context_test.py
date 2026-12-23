@@ -51,7 +51,11 @@ class LocalContextTest(absltest.TestCase):
       ) as mock_reg:
         disc_ctx.register(b"my-metadata")
         mock_reg.assert_called_once_with(
-            "localhost:9999", "localhost", port, b"my-metadata"
+            "localhost:9999",
+            "localhost",
+            port,
+            b"my-metadata",
+            address_resolver=None,
         )
 
     self.assertFalse(disc_ctx._server.is_started())
@@ -71,6 +75,30 @@ class LocalContextTest(absltest.TestCase):
           proc_ctx.ipc.discovery, local_context.LocalDiscoveryContext
       )
       self.assertTrue(proc_ctx.ipc.discovery._server.is_started() is False)
+
+  def test_local_discovery_context_detects_restart(self):
+    orch_port = portpicker.pick_unused_port()
+    worker_args = argparse.Namespace(
+        discovery_port=portpicker.pick_unused_port(),
+        discovery_addrs=f"leader:{orch_port}",
+    )
+    orch_args = argparse.Namespace(discovery_port=orch_port, discovery_addrs="")
+    seen: list[str] = []
+
+    worker_ctx = local_context.LocalDiscoveryContext(worker_args)
+    self.assertFalse(worker_ctx.check_session_changed())
+    with local_context.LocalDiscoveryContext(orch_args) as orch_a:
+      orch_a.on_register(lambda h, p, m: seen.append("A"))
+      worker_ctx.register(b"meta")
+      self.assertEqual(seen, ["A"])
+      self.assertFalse(worker_ctx.check_session_changed())
+
+    # Server A stopped: transient outage must not report session changed.
+    self.assertFalse(worker_ctx.check_session_changed())
+
+    with local_context.LocalDiscoveryContext(orch_args) as orch_b:
+      orch_b.on_register(lambda h, p, m: seen.append("B"))
+      self.assertTrue(worker_ctx.check_session_changed())
 
 
 if __name__ == "__main__":

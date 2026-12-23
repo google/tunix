@@ -29,7 +29,7 @@ from tunix.rl.rollout import episode_runner as episode_runner_lib
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.tests.rl import test_utils
-from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 
 def _sync_req(policy_version: int = 0) -> sampler_lib.WeightSyncRequest:
@@ -1512,8 +1512,8 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
             stage_routed_experts=True,
         )
     )
-    self.assertIsInstance(res, trajectory_lib.TrajectoryError)
-    assert isinstance(res, trajectory_lib.TrajectoryError)
+    self.assertIsInstance(res, trajectory_types.TrajectoryError)
+    assert isinstance(res, trajectory_types.TrajectoryError)
     self.assertIn("produced no routed_experts", res.error_message)
     self.assertEqual(buf.used_bytes, 0)
     self.assertEqual(buf.reserved_bytes, 0)

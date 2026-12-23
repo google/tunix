@@ -13,10 +13,11 @@ import numpy as np
 import pydantic
 from tunix.rl.agentic.agents import agent_types
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 
 def to_atif_trajectory(
-    tunix_trajectory: trajectory_lib.TunixTrajectory,
+    tunix_trajectory: trajectory_types.TunixTrajectory,
 ) -> trajectory_lib.Trajectory:
   """Projects a TunixTrajectory to the base ATIF Trajectory a store returns."""
   return trajectory_lib.Trajectory(
@@ -91,8 +92,8 @@ TRAJECTORY_2: Final[trajectory_lib.Trajectory] = trajectory_lib.Trajectory(
     steps=[STEP_2_1, STEP_2_2, STEP_2_3, STEP_2_4, STEP_2_5],
 )
 
-TUNIX_ENV_STEP_0: Final[trajectory_lib.TunixEnvStep] = (
-    trajectory_lib.TunixEnvStep(
+TUNIX_ENV_STEP_0: Final[trajectory_types.TunixEnvStep] = (
+    trajectory_types.TunixEnvStep(
         step_id=0,
         timestamp=TEST_TIMESTAMP,
         source=trajectory_lib.Source.USER,
@@ -123,8 +124,8 @@ TUNIX_ENV_STEP_0: Final[trajectory_lib.TunixEnvStep] = (
     )
 )
 
-TUNIX_AGENT_STEP_1: Final[trajectory_lib.TunixAgentStep] = (
-    trajectory_lib.TunixAgentStep(
+TUNIX_AGENT_STEP_1: Final[trajectory_types.TunixAgentStep] = (
+    trajectory_types.TunixAgentStep(
         step_id=1,
         timestamp=TEST_TIMESTAMP,
         source=trajectory_lib.Source.AGENT,
@@ -179,14 +180,14 @@ TUNIX_AGENT_STEP_1: Final[trajectory_lib.TunixAgentStep] = (
     )
 )
 
-TUNIX_ENV_STEP_2: Final[trajectory_lib.TunixEnvStep] = (
+TUNIX_ENV_STEP_2: Final[trajectory_types.TunixEnvStep] = (
     TUNIX_ENV_STEP_0.model_copy(
         update={"step_id": 2, "reward": 1.0, "done": True}
     )
 )
 
-TUNIX_METADATA_1: Final[trajectory_lib.TunixTrajectoryMetadata] = (
-    trajectory_lib.TunixTrajectoryMetadata(
+TUNIX_METADATA_1: Final[trajectory_types.TunixTrajectoryMetadata] = (
+    trajectory_types.TunixTrajectoryMetadata(
         schema_version="ATIF-v1.7",
         session_id="sess_01",
         trajectory_id="t_atif",
@@ -221,8 +222,8 @@ TUNIX_METADATA_1: Final[trajectory_lib.TunixTrajectoryMetadata] = (
     )
 )
 
-TUNIX_SUBAGENT_TRAJECTORY_1: Final[trajectory_lib.TunixTrajectory] = (
-    trajectory_lib.TunixTrajectory(
+TUNIX_SUBAGENT_TRAJECTORY_1: Final[trajectory_types.TunixTrajectory] = (
+    trajectory_types.TunixTrajectory(
         **TUNIX_METADATA_1.model_dump(exclude={"trajectory_id"}),
         trajectory_id="sub_traj_1",
         steps=[TUNIX_ENV_STEP_0, TUNIX_AGENT_STEP_1],
@@ -230,16 +231,16 @@ TUNIX_SUBAGENT_TRAJECTORY_1: Final[trajectory_lib.TunixTrajectory] = (
     )
 )
 
-TUNIX_TRAJECTORY_1: Final[trajectory_lib.TunixTrajectory] = (
-    trajectory_lib.TunixTrajectory(
+TUNIX_TRAJECTORY_1: Final[trajectory_types.TunixTrajectory] = (
+    trajectory_types.TunixTrajectory(
         **TUNIX_METADATA_1.model_dump(),
         steps=[TUNIX_ENV_STEP_0, TUNIX_AGENT_STEP_1],
         subagent_trajectories=[TUNIX_SUBAGENT_TRAJECTORY_1],
     )
 )
 
-PAIRED_TUNIX_TRAJECTORY: Final[trajectory_lib.TunixTrajectory] = (
-    trajectory_lib.TunixTrajectory(
+PAIRED_TUNIX_TRAJECTORY: Final[trajectory_types.TunixTrajectory] = (
+    trajectory_types.TunixTrajectory(
         **TUNIX_METADATA_1.model_dump(exclude={"status"}),
         status="SUCCEEDED",
         steps=[TUNIX_ENV_STEP_0, TUNIX_AGENT_STEP_1, TUNIX_ENV_STEP_2],
@@ -255,38 +256,38 @@ PAIRED_ATIF_TRAJECTORY: Final[trajectory_lib.Trajectory] = to_atif_trajectory(
 # step 0 carries the prompt token IDs, each agent step's metrics report only
 # completion tokens (no prompt tokens), and the terminal environment step
 # records no tokens.
-TUNIX_ROLLOUT_TRAJECTORY: Final[trajectory_lib.TunixTrajectory] = (
-    trajectory_lib.TunixTrajectory(
+TUNIX_ROLLOUT_TRAJECTORY: Final[trajectory_types.TunixTrajectory] = (
+    trajectory_types.TunixTrajectory(
         trajectory_id="t_rollout",
         agent=trajectory_lib.Agent(name="agent_v1", version="1.0"),
         steps=[
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=0,
                 source=trajectory_lib.Source.USER,
                 message="Task prompt",
                 env_tokens=np.array([1, 2, 3, 4]),
             ),
-            trajectory_lib.TunixAgentStep(
+            trajectory_types.TunixAgentStep(
                 step_id=1,
                 source=trajectory_lib.Source.AGENT,
                 message="Agent turn 0",
                 metrics=trajectory_lib.Metrics(completion_tokens=3),
                 assistant_tokens=np.array([10, 11, 12]),
             ),
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=2,
                 source=trajectory_lib.Source.SYSTEM,
                 message="Observation 0",
                 env_tokens=np.array([20, 21]),
             ),
-            trajectory_lib.TunixAgentStep(
+            trajectory_types.TunixAgentStep(
                 step_id=3,
                 source=trajectory_lib.Source.AGENT,
                 message="Agent turn 1",
                 metrics=trajectory_lib.Metrics(completion_tokens=5),
                 assistant_tokens=np.array([30, 31, 32, 33, 34]),
             ),
-            trajectory_lib.TunixEnvStep(
+            trajectory_types.TunixEnvStep(
                 step_id=4,
                 source=trajectory_lib.Source.SYSTEM,
                 message="Observation 1",
@@ -329,7 +330,7 @@ def make_step(
 
 def make_prompt_group(
     rewards: Sequence[float | None], *, masked_out: Collection[int] = ()
-) -> list[trajectory_lib.TunixTrajectory]:
+) -> list[trajectory_types.TunixTrajectory]:
   """Factory creating the rollouts of one prompt from `PAIRED_TUNIX_TRAJECTORY`.
 
   Args:
@@ -358,8 +359,12 @@ def make_prompt_group(
 # 1, 0 and 0, then one that the overlong filter masked out. The valid rewards
 # have a mean of 0.429 and a sample standard deviation of 0.535, so the `grpo`
 # advantage is 1.07 for a reward of 1 and -0.802 for a reward of 0.
-TUNIX_PROMPT_GROUP: Final[tuple[trajectory_lib.TunixTrajectory, ...]] = tuple(
-    make_prompt_group([1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], masked_out={7})
+TUNIX_PROMPT_GROUP: Final[tuple[trajectory_types.TunixTrajectory, ...]] = (
+    tuple(
+        make_prompt_group(
+            [1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], masked_out={7}
+        )
+    )
 )
 
 
@@ -393,16 +398,20 @@ class TrajectoryTestCase(parameterized.TestCase):
 
   def assertTrajectoryEqual(
       self,
-      actual: trajectory_lib.Trajectory | trajectory_lib.TunixTrajectory,
-      expected: trajectory_lib.Trajectory | trajectory_lib.TunixTrajectory,
+      actual: trajectory_lib.Trajectory | trajectory_types.TunixTrajectory,
+      expected: (
+          trajectory_lib.Trajectory | trajectory_types.TunixTrajectory
+      ),
       msg: str | None = None,
   ) -> None:
     """Asserts that two Trajectory instances (ATIF or Tunix) are equal."""
     self.assertIsInstance(
-        actual, (trajectory_lib.Trajectory, trajectory_lib.TunixTrajectory)
+        actual,
+        (trajectory_lib.Trajectory, trajectory_types.TunixTrajectory),
     )
     self.assertIsInstance(
-        expected, (trajectory_lib.Trajectory, trajectory_lib.TunixTrajectory)
+        expected,
+        (trajectory_lib.Trajectory, trajectory_types.TunixTrajectory),
     )
     self.assertEqual(actual.model_dump(), expected.model_dump(), msg=msg)
 

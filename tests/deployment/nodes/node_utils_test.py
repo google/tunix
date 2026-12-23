@@ -14,8 +14,10 @@
 
 """Unit tests for the helpers shared by the distributed RL node mains."""
 
+import argparse
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+import contextlib
 import dataclasses
 import itertools
 import json
@@ -26,15 +28,18 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 from typing import Literal
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+import portpicker
 import transformers
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
+from tunix.deployment.runtime.contexts import local_context
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_setup
 from tunix.rl.infra.worker import abstract_worker
@@ -706,6 +711,8 @@ class _StubWorker(abstract_worker.Worker):
     super().set_on_stop(callback)
 
   def initialize(self) -> datatypes.Response:
+    self.state = datatypes.WorkerState.INITIALIZING
+    self.state = datatypes.WorkerState.READY
     return datatypes.Response()
 
   def compile(self, dummy_data: object) -> datatypes.Response:
@@ -742,18 +749,23 @@ class ServeWorkerTest(absltest.TestCase):
     super().setUp()
     self.context = mock.MagicMock()
     self.context.allocated_chips.return_value = None
+    self.context.ipc.discovery.check_session_changed.return_value = False
     self.worker = _StubWorker()
     self.server = mock.MagicMock(
         spec=remote_execution.GrpcRemoteExecutionServer
     )
     self.server.start_serving_async = mock.AsyncMock()
     self.server.stop_serving = mock.AsyncMock()
-    self.mock_server_cls = self.enter_context(
-        mock.patch.object(
-            remote_execution,
-            "GrpcRemoteExecutionServer",
-            return_value=self.server,
-        )
+    self._server_patcher = mock.patch.object(
+        remote_execution,
+        "GrpcRemoteExecutionServer",
+        return_value=self.server,
+    )
+    self.mock_server_cls = self._server_patcher.start()
+    self.addCleanup(self._server_patcher.stop)
+    # Guard the test runner against accidental real `os._exit(1)` calls.
+    self.mock_hard_exit = self.enter_context(
+        mock.patch.object(node_utils, "_hard_exit")
     )
 
   def test_registers_allocated_chips_when_present(self):
@@ -826,7 +838,14 @@ class ServeWorkerTest(absltest.TestCase):
 
     asyncio.run(_run())
 
-  def _serve_until_remote_stop(self, *, abort: bool, calls: list[str]) -> None:
+  def _serve_until_remote_stop(
+      self,
+      *,
+      abort: bool,
+      calls: list[str],
+      drain_fn: Callable[[], Awaitable[None] | None] | None = None,
+      abort_hard_exit_s: float = node_utils._ABORT_HARD_EXIT_S,  # pylint: disable=protected-access
+  ) -> None:
     """Runs `serve_worker` and invokes `worker.stop(abort=...)` off-thread."""
     registered = asyncio.Event()
     self.context.ipc.discovery.register.side_effect = (
@@ -841,6 +860,9 @@ class ServeWorkerTest(absltest.TestCase):
     self.server.stop_serving.side_effect = lambda **_: calls.append(
         "stop_serving"
     )
+    resolved_drain = (
+        (lambda: calls.append("drain")) if drain_fn is None else drain_fn
+    )
 
     async def _run() -> None:
       loop = asyncio.get_running_loop()
@@ -853,8 +875,9 @@ class ServeWorkerTest(absltest.TestCase):
                 worker_id_str="rollout-0",
                 port=20001,
                 config_sha256="config-sha",
-                drain_fn=lambda: calls.append("drain"),
+                drain_fn=resolved_drain,
                 close_fn=lambda: calls.append("close"),
+                abort_hard_exit_s=abort_hard_exit_s,
             )
         )
         await registered.wait()
@@ -1158,6 +1181,415 @@ class ServeWorkerTest(absltest.TestCase):
     drain.assert_not_called()
     self.server.stop_serving.assert_not_called()
     close.assert_not_called()
+
+  def test_abort_hard_exit_fires_when_teardown_hangs(self):
+    hard_exit_fired = threading.Event()
+    calls: list[str] = []
+
+    def _wedged_drain() -> None:
+      hard_exit_fired.wait(timeout=5.0)
+
+    with mock.patch.object(
+        node_utils,
+        "_hard_exit",
+        side_effect=lambda _code: hard_exit_fired.set(),
+    ) as mock_hard_exit:
+      with self.assertRaises(SystemExit) as cm:
+        self._serve_until_remote_stop(
+            abort=True,
+            calls=calls,
+            drain_fn=_wedged_drain,
+            abort_hard_exit_s=0.05,
+        )
+    self.assertEqual(cm.exception.code, 1)
+    self.assertTrue(hard_exit_fired.is_set())
+    mock_hard_exit.assert_called_once_with(1)
+
+  def test_abort_hard_exit_not_armed_on_clean_stop(self):
+    calls: list[str] = []
+    with mock.patch.object(node_utils, "_hard_exit") as mock_hard_exit:
+      # Normal stop (abort=False) does not arm the timer even when drain exceeds
+      # `abort_hard_exit_s`.
+      self._serve_until_remote_stop(
+          abort=False,
+          calls=calls,
+          drain_fn=lambda: time.sleep(0.05),
+          abort_hard_exit_s=0.01,
+      )
+      mock_hard_exit.assert_not_called()
+
+  def test_abort_hard_exit_cancelled_on_fast_abort(self):
+    calls: list[str] = []
+    with mock.patch.object(
+        node_utils._AbortHardExitTimer,  # pylint: disable=protected-access
+        "cancel",
+        autospec=True,
+        side_effect=node_utils._AbortHardExitTimer.cancel,  # pylint: disable=protected-access
+    ) as spy_cancel:
+      with self.assertRaises(SystemExit) as cm:
+        self._serve_until_remote_stop(
+            abort=True,
+            calls=calls,
+            abort_hard_exit_s=60.0,
+        )
+    self.assertEqual(cm.exception.code, 1)
+    spy_cancel.assert_called_once()
+    self.mock_hard_exit.assert_not_called()
+
+  def test_abort_hard_exit_timer_edge_cases(self):
+    # Disabled when delay_s <= 0.
+    disabled = node_utils._AbortHardExitTimer("trainer-0", delay_s=0.0)  # pylint: disable=protected-access
+    disabled.arm()
+    self.assertIsNone(disabled._timer)  # pylint: disable=protected-access
+    disabled.cancel()
+    self.mock_hard_exit.assert_not_called()
+
+    # Double-arm is idempotent (second arm does not leak an uncancelled timer).
+    timer = node_utils._AbortHardExitTimer("trainer-0", delay_s=60.0)  # pylint: disable=protected-access
+    timer.arm()
+    first_timer = timer._timer  # pylint: disable=protected-access
+    timer.arm()
+    self.assertIs(timer._timer, first_timer)  # pylint: disable=protected-access
+    timer.cancel()
+    # Late arm after cancel is a no-op.
+    timer.arm()
+    self.assertIsNone(timer._timer)  # pylint: disable=protected-access
+    self.mock_hard_exit.assert_not_called()
+
+    # `arm_on_request` arms only for `stop(abort=True)`, never for clean stops
+    # or unrelated methods carrying an `abort=True` kwarg.
+    req_timer = node_utils._AbortHardExitTimer("trainer-0", delay_s=60.0)  # pylint: disable=protected-access
+    for req in (
+        remote_execution.ExecutionRequest(method_name="stop"),
+        remote_execution.ExecutionRequest(
+            method_name="stop", kwargs={"abort": False}
+        ),
+        remote_execution.ExecutionRequest(
+            method_name="initialize", kwargs={"abort": True}
+        ),
+    ):
+      req_timer.arm_on_request(req)
+      self.assertIsNone(req_timer._timer)  # pylint: disable=protected-access
+    req_timer.arm_on_request(
+        remote_execution.ExecutionRequest(
+            method_name="stop", kwargs={"abort": True}
+        )
+    )
+    self.assertIsNotNone(req_timer._timer)  # pylint: disable=protected-access
+    req_timer.cancel()
+
+  def test_abort_hard_exit_fires_on_real_grpc_stop_while_initialize_wedged(
+      self,
+  ):
+    self._server_patcher.stop()
+    port = portpicker.pick_unused_port()
+    init_started = threading.Event()
+    release_init = threading.Event()
+    stop_entered = threading.Event()
+    hard_exit_fired = threading.Event()
+
+    class _WedgedInitWorker(_StubWorker):
+
+      @abstract_worker.offload_to_thread
+      def initialize(self) -> datatypes.Response:
+        init_started.set()
+        release_init.wait(timeout=30.0)
+        return datatypes.Response()
+
+      @abstract_worker.offload_to_thread
+      def stop(self, *, abort: bool = False) -> datatypes.Response:
+        stop_entered.set()
+        return super().stop(abort=abort)
+
+    worker = _WedgedInitWorker()
+    registered = asyncio.Event()
+    self.context.ipc.discovery.register.side_effect = (
+        lambda **_: registered.set()
+    )
+
+    with mock.patch.object(
+        node_utils,
+        "_hard_exit",
+        side_effect=lambda _code: hard_exit_fired.set(),
+    ) as mock_hard_exit:
+
+      async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        with mock.patch.object(loop, "add_signal_handler"):
+          serve_task = asyncio.create_task(
+              node_utils.serve_worker(
+                  worker,
+                  process_context=self.context,
+                  role="trainer",
+                  worker_id_str="trainer-0",
+                  port=port,
+                  config_sha256="config-sha",
+                  abort_hard_exit_s=0.05,
+              )
+          )
+          handle: remote_execution.GrpcRemoteActorHandle | None = None
+          rpc_tasks: list[asyncio.Task[object]] = []
+          try:
+            await asyncio.wait_for(registered.wait(), timeout=5.0)
+            handle = remote_execution.GrpcRemoteActorHandle(
+                f"grpc://localhost:{port}", enable_bulk_transport=False
+            )
+            rpc_tasks.append(asyncio.create_task(handle.asubmit("initialize")))
+            self.assertTrue(await asyncio.to_thread(init_started.wait, 5.0))
+            # `stop(abort=True)` queues behind the wedged `initialize()` on
+            # `_sync_executor`, yet the pre-dispatch hook still arms hard-exit.
+            rpc_tasks.append(
+                asyncio.create_task(handle.asubmit("stop", abort=True))
+            )
+            self.assertTrue(await asyncio.to_thread(hard_exit_fired.wait, 5.0))
+            # Hard-exit must fire while `initialize()` is still wedged, before
+            # `stop()` has even entered `_sync_executor`.
+            self.assertFalse(stop_entered.is_set())
+            release_init.set()
+            await asyncio.wait_for(serve_task, timeout=5.0)
+          finally:
+            release_init.set()
+            for task in rpc_tasks:
+              if not task.done():
+                task.cancel()
+            if rpc_tasks:
+              await asyncio.gather(*rpc_tasks, return_exceptions=True)
+            if handle is not None:
+              await handle.close()
+            if not serve_task.done():
+              serve_task.cancel()
+              with contextlib.suppress(asyncio.CancelledError, SystemExit):
+                await serve_task
+
+      with self.assertRaises(SystemExit) as cm:
+        asyncio.run(_run())
+    self.assertEqual(cm.exception.code, 1)
+    mock_hard_exit.assert_called_once_with(1)
+
+  def test_watchdog_aborts_on_discovery_session_change(self):
+    calls: list[str] = []
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
+    self.context.ipc.discovery.check_session_changed.side_effect = [
+        False,
+        True,
+    ]
+    worker = _StubWorker()
+    worker.initialize()
+
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+      with mock.patch.object(loop, "add_signal_handler"):
+        await node_utils.serve_worker(
+            worker,
+            process_context=self.context,
+            role="trainer",
+            worker_id_str="trainer-0",
+            port=20000,
+            config_sha256="config-sha",
+            drain_fn=lambda: calls.append("drain"),
+            close_fn=lambda: calls.append("close"),
+            session_poll_interval_s=0.01,
+        )
+
+    with self.assertRaises(SystemExit) as cm:
+      asyncio.run(_run())
+    self.assertEqual(cm.exception.code, 1)
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+
+  def test_watchdog_clean_stop_wins_over_in_flight_probe(self):
+    probe_started = threading.Event()
+    release_probe = threading.Event()
+    self.addCleanup(release_probe.set)
+    watchdog_threads: list[threading.Thread] = []
+
+    def _slow_probe() -> bool:
+      watchdog_threads.append(threading.current_thread())
+      probe_started.set()
+      release_probe.wait(timeout=5.0)
+      return True
+
+    self.context.ipc.discovery.check_session_changed.side_effect = _slow_probe
+
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+      with mock.patch.object(loop, "add_signal_handler"):
+        serve_task = asyncio.create_task(
+            node_utils.serve_worker(
+                self.worker,
+                process_context=self.context,
+                role="trainer",
+                worker_id_str="trainer-0",
+                port=20000,
+                config_sha256="config-sha",
+                session_poll_interval_s=0.01,
+            )
+        )
+        self.assertTrue(await asyncio.to_thread(probe_started.wait, 5.0))
+        self.worker.stop(abort=False)
+        release_probe.set()
+        # Join synchronously before `serve_task` resumes so any unguarded
+        # watchdog abort would deterministically mutate `aborted` before exit.
+        watchdog_threads[0].join(timeout=5.0)
+        self.assertFalse(watchdog_threads[0].is_alive())
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+    # Must exit cleanly without raising SystemExit(1).
+    with mock.patch.object(node_utils, "_hard_exit") as mock_hard_exit:
+      asyncio.run(_run())
+    mock_hard_exit.assert_not_called()
+
+  def test_watchdog_stopped_when_serve_worker_cancelled(self):
+    probe_started = threading.Event()
+    release_probe = threading.Event()
+    self.addCleanup(release_probe.set)
+    watchdog_threads: list[threading.Thread] = []
+    watchdog_stopped_before_drain: list[bool] = []
+
+    def _slow_probe() -> bool:
+      watchdog_threads.append(threading.current_thread())
+      probe_started.set()
+      release_probe.wait(timeout=5.0)
+      return True
+
+    def _drain() -> None:
+      release_probe.set()
+      watchdog_threads[0].join(timeout=5.0)
+      watchdog_stopped_before_drain.append(not watchdog_threads[0].is_alive())
+
+    self.context.ipc.discovery.check_session_changed.side_effect = _slow_probe
+
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+      with mock.patch.object(loop, "add_signal_handler"):
+        serve_task = asyncio.create_task(
+            node_utils.serve_worker(
+                self.worker,
+                process_context=self.context,
+                role="trainer",
+                worker_id_str="trainer-0",
+                port=20000,
+                config_sha256="config-sha",
+                drain_fn=_drain,
+                session_poll_interval_s=0.01,
+            )
+        )
+        self.assertTrue(await asyncio.to_thread(probe_started.wait, 5.0))
+        serve_task.cancel()
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+    # Cancelling `serve_worker` bypasses `_on_stop`, so the inner `finally`
+    # must set `watchdog_stop` before teardown; otherwise the in-flight probe
+    # would abort and turn cancellation into `SystemExit(1)`.
+    with mock.patch.object(node_utils, "_hard_exit") as mock_hard_exit:
+      asyncio.run(_run())
+    self.assertEqual(watchdog_stopped_before_drain, [True])
+    mock_hard_exit.assert_not_called()
+
+  def test_watchdog_disabled_when_poll_interval_non_positive(self):
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+      with mock.patch.object(loop, "add_signal_handler"):
+        serve_task = asyncio.create_task(
+            node_utils.serve_worker(
+                self.worker,
+                process_context=self.context,
+                role="trainer",
+                worker_id_str="trainer-0",
+                port=20000,
+                config_sha256="config-sha",
+                session_poll_interval_s=0.0,
+            )
+        )
+        await asyncio.sleep(0.05)
+        self.worker.stop(abort=False)
+        await asyncio.wait_for(serve_task, timeout=5.0)
+
+    asyncio.run(_run())
+    self.context.ipc.discovery.check_session_changed.assert_not_called()
+
+  def test_watchdog_runs_while_event_loop_is_blocked(self):
+    hard_exit_fired = threading.Event()
+    self.context.ipc.discovery.check_session_changed.return_value = True
+
+    with mock.patch.object(
+        node_utils,
+        "_hard_exit",
+        side_effect=lambda _code: hard_exit_fired.set(),
+    ) as mock_hard_exit:
+
+      async def _run() -> None:
+        loop = asyncio.get_running_loop()
+
+        def _block_after_register(**_) -> None:
+          # Simulate a synchronous RPC handler (such as
+          # `RolloutWorker.initialize`) blocking the event loop after
+          # registration until the daemon watchdog + hard-exit timer fire.
+          loop.call_soon(lambda: hard_exit_fired.wait(timeout=5.0))
+
+        self.context.ipc.discovery.register.side_effect = _block_after_register
+        with mock.patch.object(loop, "add_signal_handler"):
+          await node_utils.serve_worker(
+              self.worker,
+              process_context=self.context,
+              role="rollout",
+              worker_id_str="rollout-0",
+              port=20001,
+              config_sha256="config-sha",
+              session_poll_interval_s=0.01,
+              abort_hard_exit_s=0.05,
+          )
+
+      with self.assertRaises(SystemExit) as cm:
+        asyncio.run(_run())
+    self.assertEqual(cm.exception.code, 1)
+    self.assertTrue(hard_exit_fired.is_set())
+    mock_hard_exit.assert_called_once_with(1)
+
+  def test_e2e_hard_killed_orchestrator_restart_recovers_worker(self):
+    self._server_patcher.stop()
+    orch_port = portpicker.pick_unused_port()
+    worker_port = portpicker.pick_unused_port()
+    orch_args = argparse.Namespace(discovery_port=orch_port, discovery_addrs="")
+    worker_args = argparse.Namespace(
+        discovery_port=worker_port, discovery_addrs=f"orch:{orch_port}"
+    )
+    registered_a = threading.Event()
+    worker = _StubWorker()
+    worker.initialize()
+
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+      with (
+          local_context.LocalProcessContext(worker_args) as worker_ctx,
+          mock.patch.object(loop, "add_signal_handler"),
+      ):
+        serve_task = asyncio.create_task(
+            node_utils.serve_worker(
+                worker,
+                process_context=worker_ctx,
+                role="rollout",
+                worker_id_str="rollout-0",
+                port=worker_port,
+                config_sha256="config-sha",
+                session_poll_interval_s=0.02,
+            )
+        )
+        with local_context.LocalDiscoveryContext(orch_args) as orch_a:
+          orch_a.on_register(lambda h, p, m: registered_a.set())
+          self.assertTrue(
+              await asyncio.to_thread(registered_a.wait, 5.0),
+              "Worker failed to register with orchestrator A.",
+          )
+        # Orchestrator A died without calling `stop()` on the worker.
+        with local_context.LocalDiscoveryContext(orch_args) as orch_b:
+          orch_b.on_register(lambda h, p, m: None)
+          await asyncio.wait_for(serve_task, timeout=5.0)
+
+    with self.assertRaises(SystemExit) as cm:
+      asyncio.run(_run())
+    self.assertEqual(cm.exception.code, 1)
 
 
 class LoadHfTokenizerTest(absltest.TestCase):

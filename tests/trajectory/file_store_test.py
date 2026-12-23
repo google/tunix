@@ -25,6 +25,7 @@ from tunix.trajectory import store
 from tunix.trajectory import store_testing
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 
 # How long a file read in the parallel read tests waits for the reads that
 # should run at the same time as it.
@@ -882,7 +883,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies strict=False clips at a corrupt .json step file without mutating disk."""
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="corrupt_json_traj",
         session_id="sess_corrupt_json",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
@@ -902,7 +903,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     trajs = self.file_s.get_trajectories(["corrupt_json_traj"], strict=False)
 
     traj = trajs["corrupt_json_traj"]
-    self.assertIsInstance(traj, trajectory_lib.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
     self.assertEqual([s.step_id for s in traj.steps], [0])
     self.assertEqual([s.message for s in traj.steps], ["step 1"])
     self.assertIsNone(traj.status)
@@ -919,7 +920,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies strict=False salvages valid lines from corrupt or empty .jsonl chunks."""
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="corrupt_chunk_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -965,7 +966,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a corrupt step_XXXXXX.json revision evicts the stale chunk step."""
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="corrupt_revision_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -998,7 +999,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a revision file gone after listing evicts its chunk step."""
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="missing_revision_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1048,7 +1049,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a last step file gone after listing clears the outcome."""
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="missing_tail_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1095,7 +1096,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a step file cut inside a UTF-8 character is a corrupt step."""
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="torn_json_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1133,7 +1134,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies strict=False keeps chunk lines before a torn UTF-8 character."""
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="torn_chunk_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1354,7 +1355,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
   @parameterized.named_parameters(
       (
           "agent_step",
-          trajectory_lib.TunixAgentStep(
+          trajectory_types.TunixAgentStep(
               step_id=0,
               source=trajectory_lib.Source.AGENT,
               message="agent turn",
@@ -1363,7 +1364,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       ),
       (
           "env_step",
-          trajectory_lib.TunixEnvStep(
+          trajectory_types.TunixEnvStep(
               step_id=0,
               source=trajectory_lib.Source.USER,
               message="env turn",
@@ -1390,13 +1391,13 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
   def test_tunix_step_sequence_writes_distinct_offset_files(self) -> None:
     """Verifies a mixed Tunix step sequence maps each step_id to step_id + 1."""
     steps = [
-        trajectory_lib.TunixEnvStep(
+        trajectory_types.TunixEnvStep(
             step_id=0, source=trajectory_lib.Source.USER, message="prompt"
         ),
-        trajectory_lib.TunixAgentStep(
+        trajectory_types.TunixAgentStep(
             step_id=1, source=trajectory_lib.Source.AGENT, message="answer"
         ),
-        trajectory_lib.TunixEnvStep(
+        trajectory_types.TunixEnvStep(
             step_id=4, source=trajectory_lib.Source.USER, message="feedback"
         ),
     ]
@@ -1419,7 +1420,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
   def test_writes_compact_json_files(self) -> None:
     """Verifies metadata and step files hold compact, unindented JSON."""
-    step = trajectory_lib.TunixAgentStep(
+    step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory_lib.Source.AGENT,
         message="agent turn",

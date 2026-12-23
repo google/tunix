@@ -17,6 +17,9 @@
 import contextlib
 import io
 import json
+import os
+import socket
+from unittest import mock
 import warnings
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -74,24 +77,40 @@ def _write_run(
 
 class ParseArgsTest(absltest.TestCase):
 
-  def test_defaults_to_an_empty_in_memory_store(self) -> None:
+  def test_defaults_to_the_file_store(self) -> None:
     config = _parse_cmd()
-    self.assertIsInstance(
-        config.store, run_explorer.InMemoryTrajectoryStoreConfig
-    )
+    self.assertIsInstance(config.store, run_explorer.FileTrajectoryStoreConfig)
     self.assertFalse(config.json)
     self.assertIsInstance(config.cmd, ping.PingCommand)
+
+  def test_help_lists_the_flags_that_select_a_run(self) -> None:
+    stdout = io.StringIO()
+    with (
+        self.assertRaises(SystemExit) as cm,
+        contextlib.redirect_stdout(stdout),
+    ):
+      _parse_cmd("--help")
+    self.assertEqual(cm.exception.code, 0)
+    self.assertIn("--root_dir", stdout.getvalue())
+    self.assertIn("--run_id", stdout.getvalue())
 
   def test_json_flag(self) -> None:
     config = _parse_cmd("--json")
     self.assertTrue(config.json)
 
   def test_file_store_flags(self) -> None:
-    config = _parse_cmd("--store file --root_dir /tmp/trajectories --run_id r")
-    self.assertIsInstance(config.store, run_explorer.FileTrajectoryStoreConfig)
-    assert isinstance(config.store, run_explorer.FileTrajectoryStoreConfig)
-    self.assertEqual(config.store.root_dir, "/tmp/trajectories")
-    self.assertEqual(config.store.run_id, "r")
+    for raw_cmd in (
+        "--store file --root_dir /tmp/trajectories --run_id r",
+        "--root_dir /tmp/trajectories --run_id r",
+    ):
+      with self.subTest(raw_cmd=raw_cmd):
+        config = _parse_cmd(raw_cmd)
+        self.assertIsInstance(
+            config.store, run_explorer.FileTrajectoryStoreConfig
+        )
+        assert isinstance(config.store, run_explorer.FileTrajectoryStoreConfig)
+        self.assertEqual(config.store.root_dir, "/tmp/trajectories")
+        self.assertEqual(config.store.run_id, "r")
 
   def test_subcommand_ping(self) -> None:
     config = _parse_cmd("ping")
@@ -218,13 +237,55 @@ class GetReaderTest(absltest.TestCase):
           _parse_cmd("--store file --root_dir /tmp/trajectories")
       )
 
+  def test_file_store_opens_a_run_relative_to_the_bazel_working_directory(
+      self,
+  ) -> None:
+    # `bazel run` starts the program in its runfiles directory, and passes the
+    # directory it was called from in BUILD_WORKING_DIRECTORY.
+    workspace = self.create_tempdir().full_path
+    (epath.Path(workspace) / "runs" / "my_run").mkdir(parents=True)
+
+    with mock.patch.dict(os.environ, {"BUILD_WORKING_DIRECTORY": workspace}):
+      reader = run_explorer.get_reader(
+          _parse_cmd("--store file --root_dir runs --run_id my_run")
+      )
+    self.addCleanup(reader.close)
+
+    self.assertIsInstance(reader, file_store.FileTrajectoryStore)
+    assert isinstance(reader, file_store.FileTrajectoryStore)
+    self.assertEqual(reader.root_dir, epath.Path(workspace) / "runs" / "my_run")
+
+  def test_file_store_still_requires_a_root_dir_under_bazel_run(self) -> None:
+    with mock.patch.dict(os.environ, {"BUILD_WORKING_DIRECTORY": "/workspace"}):
+      with self.assertRaisesRegex(ValueError, "root_dir"):
+        run_explorer.get_reader(_parse_cmd("--store file --run_id my_run"))
+
+  def test_file_store_keeps_an_absolute_root_dir_or_a_url_under_bazel_run(
+      self,
+  ) -> None:
+    for root_dir in ("/data/runs", "gs://bucket/runs"):
+      with self.subTest(root_dir=root_dir):
+        config = _parse_cmd(f"--store file --root_dir {root_dir}")
+        with mock.patch.dict(
+            os.environ, {"BUILD_WORKING_DIRECTORY": "/workspace"}
+        ):
+          store_config = config.store.build_store_config()
+        self.assertEqual(store_config["root_dir"], root_dir)
+
+  def test_file_store_keeps_a_relative_root_dir_outside_bazel_run(self) -> None:
+    config = _parse_cmd("--store file --root_dir runs")
+    with mock.patch.dict(os.environ):
+      os.environ.pop("BUILD_WORKING_DIRECTORY", None)
+      store_config = config.store.build_store_config()
+    self.assertEqual(store_config["root_dir"], "runs")
+
 
 class RunCliTest(absltest.TestCase):
 
   def test_ping_succeeds_with_json_output(self) -> None:
     stdout = io.StringIO()
     with contextlib.redirect_stdout(stdout):
-      exit_code = run_explorer.run_cli(["--json", "ping"])
+      exit_code = run_explorer.run_cli(["--store", "memory", "--json", "ping"])
 
     self.assertEqual(exit_code, 0)
     self.assertEqual(
@@ -233,17 +294,22 @@ class RunCliTest(absltest.TestCase):
     )
 
   def test_missing_store_flag_exits_as_a_usage_error(self) -> None:
-    stdout = io.StringIO()
-    stderr = io.StringIO()
-    with (
-        contextlib.redirect_stdout(stdout),
-        contextlib.redirect_stderr(stderr),
-    ):
-      exit_code = run_explorer.run_cli(["--store", "file", "--json", "ping"])
+    # The file store is the default backend, and needs a root directory.
+    for argv in (["--store", "file", "--json", "ping"], ["summary"], []):
+      with self.subTest(argv=argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+          exit_code = run_explorer.run_cli(argv)
 
-    self.assertEqual(exit_code, 2)
-    self.assertEmpty(stdout.getvalue())
-    self.assertIn("trajectory-explore: error:", stderr.getvalue())
+        self.assertEqual(exit_code, 2)
+        self.assertEmpty(stdout.getvalue())
+        self.assertRegex(
+            stderr.getvalue(), "trajectory-explore: error: .*'root_dir'"
+        )
 
   def test_schema_diagnostics_reach_the_subcommand(self) -> None:
     # A Tunix trajectory read back from a file store must still be a Tunix
@@ -421,6 +487,17 @@ class DamagedRunTest(parameterized.TestCase):
           ["find", "--where", "status=SUCCEEDED"],
           "Matched: 2 of 3 trajectories\n",
       ),
+      (
+          "show",
+          ["show", "--trajectory_id", "traj_p1_g2"],
+          "Status: -\nReward: -\n",
+      ),
+      # The damaged rollout is not valid without its status and reward.
+      (
+          "show_group",
+          ["show", "--trajectory_id", "traj_p1_g0", "--show_group"],
+          ", valid 2/3)\n",
+      ),
   )
   def test_a_truncated_step_file_is_read_around(
       self, args: list[str], expected: str
@@ -437,15 +514,294 @@ class DamagedRunTest(parameterized.TestCase):
         " read only in part: traj_p1_g2\n",
     )
 
+  @parameterized.named_parameters(
+      ("summary", ["summary"]),
+      ("find", ["find"]),
+      ("show", ["show", "--trajectory_id", "traj_p1_g2"]),
+      (
+          "show_group",
+          ["show", "--trajectory_id", "traj_p1_g0", "--show_group"],
+      ),
+  )
+  def test_truncated_metadata_exits_1_with_a_one_line_error(
+      self, args: list[str]
+  ) -> None:
+    self.metadata_path.write_text('{"trajectory_id":"traj_p1_g2","age')
 
-class MainTest(absltest.TestCase):
+    exit_code, stdout, stderr = self._run_cli(*args)
+
+    self.assertEqual(exit_code, 1)
+    self.assertEmpty(stdout)
+    self.assertRegex(
+        stderr,
+        r"\Atrajectory-explore: error: unreadable TrajectoryMetadata in the"
+        r" store: Invalid JSON: .*\n\Z",
+    )
+
+  def test_the_error_names_the_field_that_cannot_be_read(self) -> None:
+    metadata = json.loads(self.metadata_path.read_text())
+    metadata["agent"]["name"] = 5
+    self.metadata_path.write_text(json.dumps(metadata))
+
+    exit_code, stdout, stderr = self._run_cli("summary")
+
+    self.assertEqual(exit_code, 1)
+    self.assertEmpty(stdout)
+    self.assertEqual(
+        stderr,
+        "trajectory-explore: error: unreadable TrajectoryMetadata in the store:"
+        " agent.name: Input should be a valid string\n",
+    )
+
+
+class MainTest(parameterized.TestCase):
 
   def test_main_exits_with_the_subcommand_exit_code(self) -> None:
     with (
         self.assertRaises(SystemExit) as cm,
         contextlib.redirect_stdout(io.StringIO()),
     ):
-      run_explorer.main(["trajectory-explore", "--json", "ping"], diagnostics=())
+      run_explorer.main(
+          ["trajectory-explore", "--store", "memory", "--json", "ping"],
+          diagnostics=(),
+      )
+    self.assertEqual(cm.exception.code, 0)
+
+  @parameterized.named_parameters(
+      ("while_printing", 1),
+      ("at_the_final_flush", -1),
+  )
+  def test_main_exits_quietly_when_the_reader_of_stdout_is_gone(
+      self, buffering: int
+  ) -> None:
+    # As in `trajectory-explore ... | head`, once `head` has read enough.
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    stdout = os.fdopen(write_fd, "w", buffering=buffering)
+    self.addCleanup(stdout.close)
+    stderr = io.StringIO()
+
+    with (
+        warnings.catch_warnings(),
+        self.assertRaises(SystemExit) as cm,
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+      warnings.simplefilter("ignore", DeprecationWarning)
+      run_explorer.main(
+          ["trajectory-explore", "--store", "memory", "--json", "ping"],
+          diagnostics=(),
+      )
+
+    self.assertEqual(cm.exception.code, 0)
+    self.assertEmpty(stderr.getvalue())
+    stdout.close()
+
+  def test_main_exits_quietly_when_a_stdout_socket_peer_is_gone(self) -> None:
+    # A closed socket peer reports POLLHUP (not POLLERR) on Linux, as a closed
+    # pipe does on macOS/BSD.
+    reader_sock, writer_sock = socket.socketpair()
+    reader_sock.close()
+    stdout = os.fdopen(writer_sock.detach(), "w", buffering=1)
+    self.addCleanup(stdout.close)
+    stderr = io.StringIO()
+
+    with (
+        warnings.catch_warnings(),
+        self.assertRaises(SystemExit) as cm,
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+      warnings.simplefilter("ignore", DeprecationWarning)
+      run_explorer.main(
+          ["trajectory-explore", "--store", "memory", "--json", "ping"],
+          diagnostics=(),
+      )
+
+    self.assertEqual(cm.exception.code, 0)
+    self.assertEmpty(stderr.getvalue())
+    stdout.close()
+
+  def test_main_exits_quietly_when_help_stdout_pipe_is_gone(self) -> None:
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    stdout = os.fdopen(write_fd, "w", buffering=-1)
+    self.addCleanup(stdout.close)
+    stderr = io.StringIO()
+
+    with (
+        warnings.catch_warnings(),
+        self.assertRaises(SystemExit) as cm,
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+      warnings.simplefilter("ignore", DeprecationWarning)
+      run_explorer.main(["trajectory-explore", "--help"], diagnostics=())
+
+    self.assertEqual(cm.exception.code, 0)
+    self.assertEmpty(stderr.getvalue())
+    stdout.close()
+
+  def test_main_keeps_nonzero_system_exit_code_from_parser(self) -> None:
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    stdout = os.fdopen(write_fd, "w", buffering=-1)
+    self.addCleanup(stdout.close)
+    stderr = io.StringIO()
+
+    with (
+        warnings.catch_warnings(),
+        self.assertRaises(SystemExit) as cm,
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+      warnings.simplefilter("ignore", DeprecationWarning)
+      run_explorer.main(["trajectory-explore", "--bogus_flag"], diagnostics=())
+
+    self.assertEqual(cm.exception.code, 2)
+    self.assertIn("--bogus_flag", stderr.getvalue())
+    stdout.close()
+
+  def test_main_keeps_nonzero_exit_code_when_stdout_breaks_at_final_flush(
+      self,
+  ) -> None:
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    stdout = os.fdopen(write_fd, "w", buffering=-1)
+    self.addCleanup(stdout.close)
+    stderr = io.StringIO()
+
+    def _partial_then_fail(*args: object, **kwargs: object) -> int:
+      del args, kwargs
+      print("partial output")
+      return 1
+
+    with (
+        self.assertRaises(SystemExit) as cm,
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+        mock.patch.object(
+            run_explorer,
+            "run_cli",
+            autospec=True,
+            side_effect=_partial_then_fail,
+        ),
+    ):
+      run_explorer.main(
+          ["trajectory-explore", "--store", "memory", "ping"],
+          diagnostics=(),
+      )
+
+    self.assertEqual(cm.exception.code, 1)
+    self.assertEmpty(stderr.getvalue())
+    stdout.close()
+
+  def test_main_does_not_mask_broken_pipe_from_stderr(self) -> None:
+    open_read_fd, open_write_fd = os.pipe()
+    self.addCleanup(os.close, open_read_fd)
+    open_stdout = os.fdopen(open_write_fd, "w", buffering=1)
+    self.addCleanup(open_stdout.close)
+
+    def _close_broken(stream: io.TextIOBase) -> None:
+      try:
+        stream.close()
+      except BrokenPipeError:
+        pass
+
+    for stdout_name, stdout in (
+        ("open_pipe_stdout", open_stdout),
+        ("stringio_stdout", io.StringIO()),
+    ):
+      for error_name, argv in (
+          ("missing_root_dir", ["trajectory-explore", "summary"]),
+          ("unknown_flag", ["trajectory-explore", "--bogus_flag"]),
+      ):
+        with self.subTest(stdout=stdout_name, error=error_name):
+          err_read_fd, err_write_fd = os.pipe()
+          os.close(err_read_fd)
+          broken_stderr = os.fdopen(err_write_fd, "w", buffering=1)
+          self.addCleanup(_close_broken, broken_stderr)
+          with (
+              warnings.catch_warnings(),
+              self.assertRaises(BrokenPipeError),
+              contextlib.redirect_stdout(stdout),
+              contextlib.redirect_stderr(broken_stderr),
+          ):
+            warnings.simplefilter("ignore", DeprecationWarning)
+            run_explorer.main(argv, diagnostics=())
+
+  @parameterized.named_parameters(
+      ("missing_root_dir", ["trajectory-explore", "summary"], 0),
+      ("unknown_flag", ["trajectory-explore", "--bogus_flag"], 2),
+  )
+  def test_main_exits_quietly_when_stderr_shares_the_closed_stdout_pipe(
+      self, argv: list[str], expected_exit_code: int
+  ) -> None:
+    # As in `trajectory-explore ... 2>&1 | true`.
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    stdout = os.fdopen(write_fd, "w", buffering=1)
+    self.addCleanup(stdout.close)
+    stderr = os.fdopen(os.dup(write_fd), "w", buffering=1)
+    self.addCleanup(stderr.close)
+
+    with (
+        warnings.catch_warnings(),
+        self.assertRaises(SystemExit) as cm,
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+      warnings.simplefilter("ignore", DeprecationWarning)
+      run_explorer.main(argv, diagnostics=())
+
+    self.assertEqual(cm.exception.code, expected_exit_code)
+    stderr.close()
+    stdout.close()
+
+  def test_main_keeps_a_healthy_stderr_when_the_reader_of_stdout_is_gone(
+      self,
+  ) -> None:
+    out_read_fd, out_write_fd = os.pipe()
+    os.close(out_read_fd)
+    stdout = os.fdopen(out_write_fd, "w", buffering=1)
+    self.addCleanup(stdout.close)
+    err_read_fd, err_write_fd = os.pipe()
+    self.addCleanup(os.close, err_read_fd)
+    stderr = os.fdopen(err_write_fd, "w", buffering=1)
+    self.addCleanup(stderr.close)
+
+    with (
+        warnings.catch_warnings(),
+        self.assertRaises(SystemExit) as cm,
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+      warnings.simplefilter("ignore", DeprecationWarning)
+      run_explorer.main(
+          ["trajectory-explore", "--store", "memory", "--json", "ping"],
+          diagnostics=(),
+      )
+
+    self.assertEqual(cm.exception.code, 0)
+    print("warning", file=stderr)
+    stderr.close()
+    self.assertEqual(os.read(err_read_fd, 100), b"warning\n")
+
+  def test_main_handles_broken_pipe_on_stdout_without_fileno(self) -> None:
+    class _BrokenFlushStringIO(io.StringIO):
+
+      def flush(self) -> None:
+        raise BrokenPipeError
+
+    with (
+        self.assertRaises(SystemExit) as cm,
+        contextlib.redirect_stdout(_BrokenFlushStringIO()),
+        contextlib.redirect_stderr(io.StringIO()),
+    ):
+      run_explorer.main(
+          ["trajectory-explore", "--store", "memory", "--json", "ping"],
+          diagnostics=(),
+      )
     self.assertEqual(cm.exception.code, 0)
 
 

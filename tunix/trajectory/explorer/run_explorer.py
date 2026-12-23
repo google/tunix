@@ -25,11 +25,15 @@ no CLI dependencies.
 from collections.abc import Sequence
 import dataclasses
 import functools
+import io
+import os
+import select
 import sys
-from typing import Any
+from typing import Any, TextIO
 from absl import app
 from absl import flags
 from etils import epath
+import pydantic
 import simple_parsing
 from tunix.trajectory import store
 from tunix.trajectory.explorer import commands
@@ -66,15 +70,37 @@ class FileTrajectoryStoreConfig:
     Raises:
       ValueError: If the target run directory does not exist.
     """
-    if self.root_dir and self.run_id:
-      run_path = epath.Path(self.root_dir) / self.run_id
+    root_dir = _resolve_root_dir(self.root_dir)
+    if root_dir and self.run_id:
+      run_path = epath.Path(root_dir) / self.run_id
       if not run_path.exists():
         raise ValueError(f"Run directory does not exist: {run_path}")
     return {
         "backend": "file",
-        "root_dir": self.root_dir,
+        "root_dir": root_dir,
         "run_id": self.run_id,
     }
+
+
+def _resolve_root_dir(root_dir: str) -> str:
+  """Returns `root_dir` as seen from where the user called the CLI.
+
+  `bazel run` starts the program in its runfiles directory, and passes the
+  directory it was called from in `BUILD_WORKING_DIRECTORY`: a relative local
+  path is relative to that directory. Anything else is returned as it is.
+
+  Args:
+    root_dir: The `--root_dir` flag.
+  """
+  working_directory = os.environ.get("BUILD_WORKING_DIRECTORY")
+  if (
+      not working_directory
+      or not root_dir
+      or "://" in root_dir
+      or os.path.isabs(root_dir)
+  ):
+    return root_dir
+  return os.path.join(working_directory, root_dir)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -95,12 +121,14 @@ StoreConfig = FileTrajectoryStoreConfig | InMemoryTrajectoryStoreConfig
 class ExplorerConfig:
   """Global flags and subcommand selection."""
 
+  # The in-memory store of a CLI process is always empty, so it is not the
+  # default: a call that forgot the run flags would look like an empty run.
   store: StoreConfig = simple_parsing.subgroups(
       {
           "file": FileTrajectoryStoreConfig,
           "memory": InMemoryTrajectoryStoreConfig,
       },
-      default="memory",
+      default="file",
       help="Trajectory Store backend to read from.",
   )
   json: bool = simple_parsing.field(
@@ -173,8 +201,9 @@ def run_cli(
     diagnostics: Schema diagnostics for the subcommand to compute and render.
 
   Returns:
-    Process exit code: 0 on success, 2 for a bad combination of flags, and
-    whatever the subcommand returns otherwise.
+    Process exit code: 0 on success, 1 if the store holds a record that cannot
+    be read, 2 for a bad combination of flags, and whatever the subcommand
+    returns otherwise.
   """
   config = parse_args(argv)
   try:
@@ -188,6 +217,20 @@ def run_cli(
     return config.cmd.execute(
         reader, output_json=config.json, diagnostics=diagnostics
     )
+  except pydantic.ValidationError as error:
+    # A record that no read of the store can recover, such as truncated
+    # metadata: the subcommands already read around what the store tolerates.
+    first_error = error.errors()[0]
+    reason = first_error["msg"]
+    if first_error["loc"]:
+      # Where in the record, such as `agent.name`.
+      reason = f"{'.'.join(map(str, first_error['loc']))}: {reason}"
+    print(
+        f"{_PROGRAM_NAME}: error: unreadable {error.title} in the store:"
+        f" {reason}",
+        file=sys.stderr,
+    )
+    return 1
   finally:
     reader.close()
 
@@ -198,6 +241,48 @@ def _flags_parser(argv: Sequence[str]) -> Sequence[str]:
   return argv
 
 
+def _fileno(stream: TextIO) -> int | None:
+  """Returns `stream`'s OS file descriptor, or None if it has none."""
+  try:
+    return stream.fileno()
+  except (AttributeError, io.UnsupportedOperation, ValueError):
+    return None
+
+
+def _is_broken_pipe_fd(fd: int) -> bool:
+  """Returns whether `fd` reports a closed peer (`POLLERR` or `POLLHUP`)."""
+  try:
+    poller = select.poll()
+  except AttributeError:
+    return True
+  poller.register(fd, select.POLLOUT)
+  return any(
+      event & (select.POLLERR | select.POLLHUP) for _, event in poller.poll(0)
+  )
+
+
+def _stdout_reader_is_gone() -> bool:
+  """Returns whether the reader of stdout has stopped reading."""
+  stdout_fd = _fileno(sys.stdout)
+  return stdout_fd is not None and _is_broken_pipe_fd(stdout_fd)
+
+
+def _redirect_broken_pipes_to_devnull() -> None:
+  """Redirects stdout and stderr to `os.devnull` if their reader is gone.
+
+  This keeps exit quiet, even when stderr shares the pipe of stdout (`2>&1`).
+  Where `select.poll` is missing, as on Windows, both are redirected.
+  """
+  for stream in (sys.stdout, sys.stderr):
+    fd = _fileno(stream)
+    if fd is not None and _is_broken_pipe_fd(fd):
+      devnull = os.open(os.devnull, os.O_WRONLY)
+      try:
+        os.dup2(devnull, fd)
+      finally:
+        os.close(devnull)
+
+
 def main(
     argv: Sequence[str],
     *,
@@ -205,11 +290,36 @@ def main(
 ) -> None:
   """Main entry point when executed via absl.app.run.
 
+  Exits quietly, with code 0 (or the subcommand's exit code if it already
+  returned), if the reader of stdout stops reading, as `head` does once it has
+  read enough.
+
   Args:
     argv: Command-line arguments passed by absl.app.run.
     diagnostics: Schema diagnostics for the subcommand to compute and render.
   """
-  sys.exit(run_cli(argv[1:], diagnostics=diagnostics))
+  exit_code: int | str | None = 0
+  try:
+    exit_code = run_cli(argv[1:], diagnostics=diagnostics)
+  except SystemExit as exc:
+    exit_code = exc.code
+  except BrokenPipeError:
+    if not _stdout_reader_is_gone():
+      raise
+    _redirect_broken_pipes_to_devnull()
+    sys.exit(exit_code)
+  try:
+    sys.stdout.flush()
+  except BrokenPipeError:
+    _redirect_broken_pipes_to_devnull()
+    sys.exit(exit_code)
+  try:
+    sys.stderr.flush()
+  except BrokenPipeError:
+    if not _stdout_reader_is_gone():
+      raise
+    _redirect_broken_pipes_to_devnull()
+  sys.exit(exit_code)
 
 
 def launch_cli(

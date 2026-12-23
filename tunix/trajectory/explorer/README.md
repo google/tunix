@@ -92,8 +92,9 @@ tokens, plus `prompt_id`, `group_index`, `valid`, `logp_mean`, `logp_min` and
 tool calls and observations, and finally the sequence of tool calls.
 
 -   `--trajectory_id` takes one or more IDs, separated by spaces or commas.
--   `--max_chars` (default 200) cuts long texts to that many characters; `0`
-    shows them in full.
+-   `--max_chars` (default 200) cuts long texts to that many characters, on one
+    line; `0` shows them in full, with the line breaks of messages, reasoning
+    and observations.
 -   `--show_group` ends each header with the statistics of the trajectory's
     group (for a Tunix rollout, its recorded trainer advantage or a `grpo`
     preview over the prompt group's stored rewards, plus the prompt group's
@@ -168,16 +169,18 @@ Command   | JSON output
 `show`    | `trajectory`, `stats` (and `group` with `--show_group`), or a list for several.
 `find`    | `num_matched`, `num_total_trajectories`, and the matching `trajectories` records.
 
-Missing values are `null` in `stats`, `run` and the records. The fields specific
-to Tunix rollouts start with `tunix__` in the records, and are under
-`schema_stats.tunix` in `stats` and `run`.
+Missing values are `null` in `stats`, `run` and the records. `trajectory` leaves
+out the fields that the store does not hold, and has `null` for a number that is
+not finite, such as a `NaN` reward. The fields specific to Tunix rollouts start
+with `tunix__` in the records, and are under `schema_stats.tunix` in `stats` and
+`run`.
 
 ## Exit codes
 
 Code | Meaning
 ---- | -------
 `0`  | Success.
-`1`  | A trajectory passed to `show` does not exist.
+`1`  | A trajectory passed to `show` does not exist, or the store holds data that cannot be read.
 `2`  | Invalid flags or conditions.
 
 Errors and warnings go to stderr.

@@ -41,6 +41,7 @@ from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.trajectory import store as trajectory_store_lib
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 if TYPE_CHECKING:
   from opentelemetry import _logs as otel_logs_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
@@ -84,7 +85,7 @@ class RolloutConfig(base_rollout.RolloutConfig):
 
 
 TrajectoryOrError = Union[
-    trajectory_lib.Trajectory, trajectory_lib.TrajectoryError
+    trajectory_lib.Trajectory, trajectory_types.TrajectoryError
 ]
 
 WorkerState = datatypes.WorkerState
@@ -111,6 +112,7 @@ class RolloutWorker(abstract_worker.Worker):
       jax_cache_config: Optional[gcs_cache.JaxCacheConfig] = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
       otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
+      vllm_stats_reader: otel_metrics.VllmPrometheusStatsReader | None = None,
   ):
     """Initializes the RolloutWorker.
 
@@ -132,6 +134,9 @@ class RolloutWorker(abstract_worker.Worker):
         testing; defaults to the global MeterProvider when None.
       otel_logger_provider: Optional OpenTelemetry LoggerProvider override for
         testing; defaults to the global LoggerProvider when None.
+      vllm_stats_reader: Optional `VllmPrometheusStatsReader` override for
+        testing; defaults to `RolloutWorkerOtelMetrics`'s default reader when
+        None.
     """
     super().__init__()
     self.worker_id = worker_id
@@ -197,6 +202,7 @@ class RolloutWorker(abstract_worker.Worker):
         worker_id=worker_id,
         inflight_phase_counts_fn=self.manager.inflight_phase_counts,
         meter_provider=otel_meter_provider,
+        vllm_stats_reader=vllm_stats_reader,
     )
 
   @property
@@ -406,7 +412,7 @@ class RolloutWorker(abstract_worker.Worker):
       prompt_tokens: np.ndarray | None = None,
   ) -> datatypes.RolloutResponse:
     """Converts internal Trajectory or TrajectoryError to wire-safe RolloutResponse."""
-    if isinstance(item, trajectory_lib.TrajectoryError):
+    if isinstance(item, trajectory_types.TrajectoryError):
       metadata = dict(item.metadata or {})
       metadata["prompt_id"] = item.prompt_id
       self._stamp_worker_lineage(metadata)

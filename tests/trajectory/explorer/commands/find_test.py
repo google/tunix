@@ -24,8 +24,8 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
 from tunix.trajectory import store
-from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 from tunix.trajectory.explorer.commands import find
 from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.commands import testing
@@ -39,7 +39,7 @@ _ALL_IDS = ["t1", "t2", "t3", "t4"]
 
 def _rollout(
     trajectory_id: str, **update: Any
-) -> trajectory_lib.TunixTrajectory:
+) -> trajectory_types.TunixTrajectory:
   """Returns the paired Tunix fixture with another ID and `update` applied."""
   return trajectory_testing.PAIRED_TUNIX_TRAJECTORY.model_copy(
       update={"trajectory_id": trajectory_id, **update}
@@ -166,6 +166,21 @@ class FindTest(parameterized.TestCase):
         ],
         [("t1", 1.0, "p_1"), ("t2", 0.0, "p_1")],
     )
+
+  # NaN is also how pandas marks a missing value; inf is not.
+  @parameterized.named_parameters(
+      ("nan", float("nan")),
+      ("inf", float("inf")),
+  )
+  def test_json_has_null_for_a_non_finite_reward(self, reward: float) -> None:
+    self.reader = testing.TrackingReader(
+        testing.create_store(trajectories=[_rollout("t1", total_reward=reward)])
+    )
+
+    data = testing.parse_standard_json(self._find(output_json=True))
+
+    self.assertEqual(data["num_matched"], 1)
+    self.assertIsNone(data["trajectories"][0]["total_reward"])
 
   @parameterized.parameters(
       ([],),

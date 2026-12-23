@@ -27,6 +27,7 @@ from tunix.trajectory import store_testing
 from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 
 _POSTGRES_URL = "postgresql+psycopg2://user@host/db"
 
@@ -282,7 +283,9 @@ class SqlStoreWriterTest(parameterized.TestCase):
     metadata = trajectory_testing.METADATA_1.model_copy(
         update={
             "extra": {
-                trajectory_lib.TUNIX_EXTENSIONS_KEY: {"status": "  SUCCEEDED  "}
+                trajectory_types.TUNIX_EXTENSIONS_KEY: {
+                    "status": "  SUCCEEDED  "
+                }
             }
         }
     )
@@ -482,12 +485,12 @@ class SqlStoreWriterTest(parameterized.TestCase):
       self,
   ) -> None:
     writer = self._create_writer()
-    original = trajectory_lib.TunixTrajectoryMetadata(
+    original = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_up",
         agent=trajectory_testing.METADATA_1.agent,
         status="RUNNING",
     )
-    updated = trajectory_lib.TunixTrajectoryMetadata(
+    updated = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_up",
         agent=trajectory_testing.METADATA_1.agent,
         status="SUCCEEDED",
@@ -537,7 +540,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
     writer = self._create_writer()
     writer.enqueue_write(
         run_id="preserve_run",
-        metadata=trajectory_lib.TunixTrajectoryMetadata(
+        metadata=trajectory_types.TunixTrajectoryMetadata(
             trajectory_id="traj_preserve",
             agent=trajectory_testing.METADATA_1.agent,
             status="SUCCEEDED",
@@ -600,7 +603,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
       self,
   ) -> None:
     writer = self._create_writer()
-    running_metadata = trajectory_lib.TunixTrajectoryMetadata(
+    running_metadata = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id=trajectory_testing.TRAJECTORY_ID_2,
         agent=trajectory_testing.METADATA_2.agent,
         status="RUNNING",
@@ -712,7 +715,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
       self,
   ) -> None:
     writer = self._create_writer(max_cached_trajectories=0)
-    metadata = trajectory_lib.TunixTrajectoryMetadata(
+    metadata = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_sql_where",
         agent=trajectory_testing.METADATA_1.agent,
         status="RUNNING",
@@ -1061,7 +1064,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
   @parameterized.named_parameters(
       (
           "preserves_db_status_when_batch_omits_status",
-          trajectory_lib.TunixTrajectoryMetadata(
+          trajectory_types.TunixTrajectoryMetadata(
               trajectory_id="traj_status",
               agent=trajectory_testing.METADATA_1.agent,
               status="SUCCEEDED",
@@ -1082,13 +1085,13 @@ class SqlStoreWriterTest(parameterized.TestCase):
       (
           "overrides_earlier_batch_status_with_latest_stated_status",
           None,
-          trajectory_lib.TunixTrajectoryMetadata(
+          trajectory_types.TunixTrajectoryMetadata(
               trajectory_id="traj_status",
               agent=trajectory_testing.METADATA_1.agent,
               status="RUNNING",
               notes="v1 running",
           ),
-          trajectory_lib.TunixTrajectoryMetadata(
+          trajectory_types.TunixTrajectoryMetadata(
               trajectory_id="traj_status",
               agent=trajectory_testing.METADATA_1.agent,
               status="FAILED",
@@ -1100,7 +1103,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
       (
           "preserves_earlier_batch_status_when_trailing_task_omits_status",
           None,
-          trajectory_lib.TunixTrajectoryMetadata(
+          trajectory_types.TunixTrajectoryMetadata(
               trajectory_id="traj_status",
               agent=trajectory_testing.METADATA_1.agent,
               status="RUNNING",
@@ -2250,7 +2253,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
       self,
   ) -> None:
     store_inst = self._create_store(run_id="corrupt_step_sql_run")
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="sql_corrupt_traj",
         session_id="sess_sql_corrupt",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
@@ -2280,7 +2283,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     traj = store_inst.get_trajectories(["sql_corrupt_traj"], strict=False)[
         "sql_corrupt_traj"
     ]
-    self.assertIsInstance(traj, trajectory_lib.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
     self.assertEqual([s.step_id for s in traj.steps], [0])
     self.assertEqual([s.message for s in traj.steps], ["sql step 1"])
     self.assertIsNone(traj.status)
@@ -2296,7 +2299,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
       self,
   ) -> None:
     store_inst = self._create_store(run_id="corrupt_json_sql_run")
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="sql_corrupt_json_traj",
         session_id="sess_sql_corrupt_json",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
@@ -2416,7 +2419,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
       self,
   ) -> None:
     store_inst = self._create_store(run_id="nonfinite_floats_run")
-    meta = trajectory_lib.TunixTrajectoryMetadata(
+    meta = trajectory_types.TunixTrajectoryMetadata(
         trajectory_id="traj_nonfinite",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         total_reward=float("nan"),
@@ -2427,7 +2430,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
             "finite": 1.25,
         },
     )
-    agent_step = trajectory_lib.TunixAgentStep(
+    agent_step = trajectory_types.TunixAgentStep(
         step_id=0,
         source=trajectory_lib.Source.AGENT,
         message="assistant reply",
@@ -2439,7 +2442,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
         ),
         extra={"step_inf": float("inf")},
     )
-    env_step = trajectory_lib.TunixEnvStep(
+    env_step = trajectory_types.TunixEnvStep(
         step_id=1,
         source=trajectory_lib.Source.USER,
         message="env obs",
@@ -2510,7 +2513,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     recovered = store_inst.get_trajectories(["traj_nonfinite"], strict=True)[
         "traj_nonfinite"
     ]
-    self.assertIsInstance(recovered, trajectory_lib.TunixTrajectory)
+    self.assertIsInstance(recovered, trajectory_types.TunixTrajectory)
     self.assertIsNotNone(recovered.total_reward)
     self.assertTrue(math.isnan(recovered.total_reward))
     self.assertEqual(recovered.gamma, float("inf"))
@@ -2520,7 +2523,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     )
     self.assertEqual(len(recovered.steps), 2)
     recovered_agent = recovered.steps[0]
-    self.assertIsInstance(recovered_agent, trajectory_lib.TunixAgentStep)
+    self.assertIsInstance(recovered_agent, trajectory_types.TunixAgentStep)
     self.assertIsNotNone(recovered_agent.logprobs)
     self.assertEqual(recovered_agent.logprobs[0], -0.5)
     self.assertEqual(recovered_agent.logprobs[1], float("-inf"))
@@ -2533,7 +2536,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(recovered_agent.metrics.extra, {"metric_nan": None})
     self.assertEqual(recovered_agent.extra, {"step_inf": None})
     recovered_env = recovered.steps[1]
-    self.assertIsInstance(recovered_env, trajectory_lib.TunixEnvStep)
+    self.assertIsInstance(recovered_env, trajectory_types.TunixEnvStep)
     self.assertIsNotNone(recovered_env.reward)
     self.assertTrue(math.isnan(recovered_env.reward))
 

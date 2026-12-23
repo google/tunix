@@ -653,7 +653,7 @@ class ModelRunner:
     device_indices_arr = self._to_device(
         np.array(padded_device_idxs, dtype=np.int32)
     )
-    device_slices = _get_device_slices(device_pages, device_indices_arr)
+    device_slices = _get_device_slices(device_pages, device_indices_arr)  # pyrefly: ignore[bad-argument-type]
     host_slices = jax.device_get(device_slices)
 
     for k, host_slice in host_slices.items():

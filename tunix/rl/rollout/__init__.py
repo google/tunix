@@ -36,7 +36,7 @@ if TYPE_CHECKING:
   from tunix.rl.rollout.vanilla_sampler import VanillaSampler
   from tunix.rl.rollout.vllm_sampler import VllmSampler
   from tunix.trajectory.trajectory import Trajectory
-  from tunix.trajectory.trajectory import TrajectoryError
+  from tunix.trajectory.trajectory_types import TrajectoryError
   # pylint: enable=g-importing-member, g-import-not-at-top
 
 _LAZY_EXPORTS: Final[Mapping[str, tuple[str, str]]] = {
@@ -58,7 +58,7 @@ _LAZY_EXPORTS: Final[Mapping[str, tuple[str, str]]] = {
     "VllmSampler": ("tunix.rl.rollout.vllm_sampler", "VllmSampler"),
     "Trajectory": ("tunix.trajectory.trajectory", "Trajectory"),
     "TrajectoryError": (
-        "tunix.trajectory.trajectory",
+        "tunix.trajectory.trajectory_types",
         "TrajectoryError",
     ),
 }

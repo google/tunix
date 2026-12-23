@@ -18,9 +18,9 @@
 # move under OPD; Qwen3-0.6B from Qwen3-8B at learning rate 5e-6 is a pair that
 # OPD measurably improves.
 #
-# Layered on top of `deployment/launch/base_dist_config.yaml`. Set the teacher with
-# `opd_config.teacher_url=...` on the command line (see README.md). Later
-# `section.key=value` overrides win.
+# Layered on top of `deployment/launch/base_dist_config.yaml`. Set the teacher
+# with `opd_config.teacher_urls.default=...` on the command line (see
+# README.md). Later `section.key=value` overrides win.
 
 model_config:
   model_name: "Qwen3-0.6B"
@@ -135,7 +135,7 @@ opd_config:
   teacher_engine: "vllm"
   teacher_tokenizer_path: "Qwen/Qwen3-8B"
   timeout_seconds: 120.0
-  # Concurrent teacher scoring requests across in-flight groups.
+  # Concurrent scoring requests per teacher, across in-flight groups.
   max_concurrency: 8
 
 env_class_path: "gsm8kenv"

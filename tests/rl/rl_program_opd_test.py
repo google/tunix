@@ -63,12 +63,13 @@ def _grpo(**options):
   })
 
 
-def _group(rewards=(0.0, 0.0), prompt_id="p0"):
+def _group(rewards=(0.0, 0.0), prompt_id="p0", metadata=None):
   """Two responses; the first has a non-assistant (tool) token."""
   return [
       datatypes.TrajectoryItem(
           prompt_id=prompt_id,
           group_index=index,
+          metadata=metadata,
           traj={
               "prompt_tokens": np.array([1, 2], dtype=np.int32),
               "conversation_tokens": np.array(tokens, dtype=np.int32),
@@ -162,7 +163,7 @@ class OPDProgramTest(_ProgramTestCase):
     scorer = _GroupTeacher()
     program = self._program(
         opd_config=_OPD(coefficient=0.5, task_reward_coefficient=0.25),
-        teacher_scorer=scorer,
+        teacher_scorers={"default": scorer},
     )
     scored = await self._critique(program, _group((3.0, 9.0)))
     self.assertEqual(scored.rewards, baseline.rewards)
@@ -184,7 +185,9 @@ class OPDProgramTest(_ProgramTestCase):
   async def test_teacher_failure_drops_group_and_closes_scored_queue(self):
     program = self._program(
         opd_config=_OPD(),
-        teacher_scorer=mock.AsyncMock(side_effect=RuntimeError("offline")),
+        teacher_scorers={
+            "default": mock.AsyncMock(side_effect=RuntimeError("offline"))
+        },
     )
     await self._enqueue(program, _group())
     with mock.patch.object(
@@ -233,7 +236,7 @@ class OPDProgramTest(_ProgramTestCase):
         ),
         batch_size=2,
         opd_config=_OPD(),
-        teacher_scorer=_barrier_teacher,
+        teacher_scorers={"default": _barrier_teacher},
     )
     program.engine = mock.create_autospec(
         rl_engine_interface.AbstractRLEngine, instance=True
@@ -283,7 +286,7 @@ class OPDProgramTest(_ProgramTestCase):
         ),
         batch_size=2,
         opd_config=_OPD(),
-        teacher_scorer=_failing_second_teacher,
+        teacher_scorers={"default": _failing_second_teacher},
     )
     program.engine = mock.create_autospec(
         rl_engine_interface.AbstractRLEngine, instance=True
@@ -302,6 +305,77 @@ class OPDProgramTest(_ProgramTestCase):
     self.assertEqual(dropped.call_count, 2)
     self.assertIsNone(await program.scored_q.get())
 
+  async def test_groups_are_scored_by_the_teacher_their_record_names(self):
+    default, math, code = _GroupTeacher(), _GroupTeacher(), _GroupTeacher()
+    program = self._program(
+        opd_config=_OPD(),
+        teacher_scorers={"default": default, "math": math, "code": code},
+    )
+    items = []
+    for token, name in ((3, "math"), (4, "code"), (5, None)):
+      group = _group(
+          prompt_id=f"p{token}",
+          metadata=None if name is None else {"opd_teacher": name},
+      )
+      for item in group:
+        item.traj["prompt_tokens"] = np.array([1, token], dtype=np.int32)
+      items.extend(group)
+    await self._enqueue(program, items)
+    await program.critique_stage()
+    self.assertEqual(
+        [
+            [int(c[0].prompt_ids[-1]) for c in s.calls]
+            for s in (math, code, default)
+        ],
+        [[3], [4], [5]],
+    )
+    # Named teachers also work with no `"default"` teacher.
+    solo = _GroupTeacher()
+    await self._critique(
+        self._program(opd_config=_OPD(), teacher_scorers={"math": solo}),
+        _group(metadata={"opd_teacher": "math"}),
+    )
+    self.assertLen(solo.calls, 1)
+
+  @parameterized.named_parameters(
+      ("unknown_name", {"opd_teacher": "physics"}, True, "'physics'"),
+      ("unnamed_without_default", None, False, "'p0' names no teacher"),
+  )
+  async def test_unroutable_group_is_dropped_and_fails_the_stage(
+      self, metadata, has_default, message
+  ):
+    default, math = _GroupTeacher(), _GroupTeacher()
+    program = self._program(
+        opd_config=_OPD(),
+        teacher_scorers=(
+            {"default": default, "math": math}
+            if has_default
+            else {"math": math}
+        ),
+    )
+    await self._enqueue(program, _group(metadata=metadata))
+    with mock.patch.object(
+        program,
+        "_on_scored_group_dropped",
+        wraps=program._on_scored_group_dropped,
+    ) as dropped:
+      with self.assertRaisesRegex(ValueError, message):
+        await program.critique_stage()
+    dropped.assert_called_once()
+    self.assertIsNone(await program.scored_q.get())
+    self.assertEmpty(default.calls + math.calls)
+
+  async def test_zero_coefficient_routes_to_no_teacher(self):
+    default, math = _GroupTeacher(), _GroupTeacher()
+    program = self._program(
+        opd_config=_OPD(coefficient=0.0, task_reward_coefficient=1.0),
+        teacher_scorers={"default": default, "math": math},
+    )
+    await self._critique(
+        program, _group((3.0, 9.0), metadata={"opd_teacher": "physics"})
+    )
+    self.assertEmpty(default.calls + math.calls)
+
   @parameterized.named_parameters(
       ("prompt", {"prompt_tokens": np.arange(4, dtype=np.int32)}),
       (
@@ -317,7 +391,9 @@ class OPDProgramTest(_ProgramTestCase):
     # The padded assembler of `_program` truncates at 3 prompt and 4 response
     # tokens; its `batch_config` sets no prompt budget.
     scorer = _GroupTeacher()
-    program = self._program(opd_config=_OPD(), teacher_scorer=scorer)
+    program = self._program(
+        opd_config=_OPD(), teacher_scorers={"default": scorer}
+    )
     group = _group()
     group[0].traj.update(overlong)
     scored = await self._critique(program, group)
@@ -352,7 +428,7 @@ class OPDProgramTest(_ProgramTestCase):
             max_response_length=4,
         ),
         opd_config=_OPD(),
-        teacher_scorer=scorer,
+        teacher_scorers={"default": scorer},
     )
     group = _group()
     group[0].traj["prompt_tokens"] = np.arange(4, dtype=np.int32)
@@ -387,7 +463,7 @@ class OPDProgramTest(_ProgramTestCase):
     with self.assertRaisesRegex(ValueError, message):
       self._program(**{
           "opd_config": _OPD(),
-          "teacher_scorer": _GroupTeacher(),
+          "teacher_scorers": {"default": _GroupTeacher()},
           **overrides,
       })
 
@@ -396,7 +472,9 @@ class OPDProgramTest(_ProgramTestCase):
     # trained payload and the actor re-scoring request must keep the masked
     # tool token and the real zero IDs in context while excluding padding.
     program = self._program(
-        _grpo(beta=0.04), opd_config=_OPD(), teacher_scorer=_GroupTeacher()
+        _grpo(beta=0.04),
+        opd_config=_OPD(),
+        teacher_scorers={"default": _GroupTeacher()},
     )
     program.max_steps = 1
     group = _group()
@@ -763,7 +841,7 @@ class OPDTrainingTest(_ProgramTestCase):
           batch_size=1,
           precompile_trainer=precompile,
           opd_config=_OPD(),
-          teacher_scorer=scorer.score,
+          teacher_scorers={"default": scorer.score},
       )
       cpu_engine.bring_up(program.trainer_setup())
       try:

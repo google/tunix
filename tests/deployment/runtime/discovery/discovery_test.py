@@ -76,14 +76,46 @@ class DiscoveryTest(absltest.TestCase):
     unavailable_error.code = lambda: grpc.StatusCode.UNAVAILABLE
     unavailable_error.details = lambda: "unavailable"
 
-    mock_stub.Register.side_effect = [unavailable_error, None]
+    mock_stub.Register.side_effect = [
+        unavailable_error,
+        discovery.pb2.RegisterResponse(session_id="sess-1"),
+    ]
 
     with mock.patch(
         "tunix.deployment.runtime.discovery.discovery_service_pb2_grpc.DiscoveryServiceStub",
         return_value=mock_stub,
     ):
-      discovery.register("localhost:9999", "node-0", 1234, b"meta")
+      session = discovery.register("localhost:9999", "node-0", 1234, b"meta")
 
+    self.assertEqual(
+        session,
+        discovery.DiscoverySession(
+            address="localhost:9999", session_id="sess-1"
+        ),
+    )
+    self.assertEqual(mock_stub.Register.call_count, 2)
+    mock_sleep.assert_called_once()
+
+  @mock.patch.object(grpc, "insecure_channel")
+  @mock.patch("time.sleep")
+  def test_register_retry_on_deadline_exceeded(self, mock_sleep, mock_channel):
+    del mock_channel
+    mock_stub = mock.MagicMock()
+    deadline_error = grpc.RpcError()
+    deadline_error.code = lambda: grpc.StatusCode.DEADLINE_EXCEEDED
+    deadline_error.details = lambda: "deadline exceeded"
+    mock_stub.Register.side_effect = [
+        deadline_error,
+        discovery.pb2.RegisterResponse(session_id="sess-deadline"),
+    ]
+
+    with mock.patch(
+        "tunix.deployment.runtime.discovery.discovery_service_pb2_grpc.DiscoveryServiceStub",
+        return_value=mock_stub,
+    ):
+      session = discovery.register("localhost:9999", "node-0", 1234, b"meta")
+
+    self.assertEqual(session.session_id, "sess-deadline")
     self.assertEqual(mock_stub.Register.call_count, 2)
     mock_sleep.assert_called_once()
 
@@ -112,6 +144,9 @@ class DiscoveryTest(absltest.TestCase):
     stale_stub = mock.MagicMock()
     stale_stub.Register.side_effect = unavailable_error
     new_stub = mock.MagicMock()
+    new_stub.Register.return_value = discovery.pb2.RegisterResponse(
+        session_id="sess-moved"
+    )
     channels = {}
 
     def make_channel(address):
@@ -127,13 +162,20 @@ class DiscoveryTest(absltest.TestCase):
         "tunix.deployment.runtime.discovery.discovery_service_pb2_grpc.DiscoveryServiceStub",
         side_effect=make_stub,
     ):
-      discovery.register(
+      session = discovery.register(
           "10.0.0.1:1",
           "node-0",
           1234,
           b"meta",
           address_resolver=lambda: "10.0.0.2:1",
       )
+
+    self.assertEqual(
+        session,
+        discovery.DiscoverySession(
+            address="10.0.0.2:1", session_id="sess-moved"
+        ),
+    )
 
     self.assertEqual(
         [c.args[0] for c in mock_channel.call_args_list],
@@ -154,7 +196,10 @@ class DiscoveryTest(absltest.TestCase):
     stale_stub = mock.MagicMock()
     stale_stub.Register.side_effect = unavailable_error
     new_stub = mock.MagicMock()
-    new_stub.Register.side_effect = [unavailable_error, None]
+    new_stub.Register.side_effect = [
+        unavailable_error,
+        discovery.pb2.RegisterResponse(session_id="sess-2"),
+    ]
     channels = {}
 
     def make_channel(address):
@@ -193,10 +238,13 @@ class DiscoveryTest(absltest.TestCase):
     unavailable_error = grpc.RpcError()
     unavailable_error.code = lambda: grpc.StatusCode.UNAVAILABLE
     unavailable_error.details = lambda: "unavailable"
-    mock_stub.Register.side_effect = [unavailable_error, None]
-
     def failing_resolver():
       raise RuntimeError("BNS lookup failed")
+
+    mock_stub.Register.side_effect = [
+        unavailable_error,
+        discovery.pb2.RegisterResponse(session_id="sess-3"),
+    ]
 
     with mock.patch(
         "tunix.deployment.runtime.discovery.discovery_service_pb2_grpc.DiscoveryServiceStub",
@@ -254,6 +302,67 @@ class DiscoveryTest(absltest.TestCase):
           discovery.pb2.RegisterRequest(hostname="h", port=1), context
       )
     context.abort.assert_not_called()
+
+  def test_real_server_get_session_changes_across_restart(self):
+    port = portpicker.pick_unused_port()
+    received: list[tuple[str, int, bytes]] = []
+
+    server_a = discovery.DiscoveryServer()
+    server_a.start(port, lambda h, p, m: received.append((h, p, m)))
+    try:
+      self.assertTrue(server_a.session_id)
+      session_a = discovery.register(
+          f"127.0.0.1:{port}", "worker-a", 1111, b"meta-a"
+      )
+      self.assertEqual(
+          session_a,
+          discovery.DiscoverySession(
+              address=f"127.0.0.1:{port}", session_id=server_a.session_id
+          ),
+      )
+      self.assertEqual(
+          discovery.get_session(f"127.0.0.1:{port}"), server_a.session_id
+      )
+    finally:
+      server_a.stop()
+
+    self.assertEqual(server_a.session_id, "")
+    # While the server is down, probing returns None (no false positive).
+    self.assertIsNone(
+        discovery.get_session(f"127.0.0.1:{port}", rpc_timeout_s=0.5)
+    )
+
+    # Restart on the same port mints a new session_id.
+    server_b = discovery.DiscoveryServer()
+    server_b.start(port, lambda h, p, m: received.append((h, p, m)))
+    try:
+      self.assertNotEqual(server_b.session_id, session_a.session_id)
+      self.assertEqual(
+          discovery.get_session(f"127.0.0.1:{port}"), server_b.session_id
+      )
+    finally:
+      server_b.stop()
+
+  def test_get_session_returns_none_on_empty_address_and_unimplemented(self):
+    self.assertIsNone(discovery.get_session(""))
+
+    unimplemented = grpc.RpcError()
+    unimplemented.code = lambda: grpc.StatusCode.UNIMPLEMENTED
+    unimplemented.details = lambda: "method not found"
+    mock_stub = mock.MagicMock()
+    mock_stub.GetSession.side_effect = [
+        unimplemented,
+        discovery.pb2.GetSessionResponse(session_id=""),
+    ]
+    with (
+        mock.patch.object(grpc, "insecure_channel"),
+        mock.patch(
+            "tunix.deployment.runtime.discovery.discovery_service_pb2_grpc.DiscoveryServiceStub",
+            return_value=mock_stub,
+        ),
+    ):
+      self.assertIsNone(discovery.get_session("10.0.0.1:1"))
+      self.assertIsNone(discovery.get_session("10.0.0.1:1"))
 
 
 if __name__ == "__main__":

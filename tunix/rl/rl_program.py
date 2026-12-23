@@ -319,10 +319,11 @@ def _generation_metrics(
 _NUM_SLOWEST_ROLLOUTS_LOGGED = 3
 
 # Trajectory metadata that `score_group` does not forward to reward functions:
-# keys it already passes explicitly, plus orchestration plumbing that the engine
-# and rollout workers attach to every trajectory (lineage telemetry, environment
+# keys it already passes explicitly, orchestration plumbing that the engine and
+# rollout workers attach to every trajectory (lineage telemetry, environment
 # construction config, MoE routing replay arrays, and the group size, which
-# reward functions can read from `algo_config.num_generations`).
+# reward functions can read from `algo_config.num_generations`), and the OPD
+# teacher a dataset record names, which only routes the teacher scoring.
 _NON_REWARD_METADATA_KEYS: frozenset[str] = frozenset({
     "prompts",
     "completions",
@@ -332,6 +333,7 @@ _NON_REWARD_METADATA_KEYS: frozenset[str] = frozenset({
     "env_config",
     "routed_experts",
     "num_generations",
+    on_policy.TEACHER_METADATA_KEY,
 })
 
 
@@ -680,6 +682,11 @@ class StandardRLProgram(RLProgram):
   than `max_response_length`). When worker fault tolerance is enabled, any
   staged refs whose rollout worker was evicted or restarted before fetch are
   masked in place (`completion_mask=0`, `advantages=0`, `routed_experts=None`).
+
+  When `opd_config` is set (on-policy distillation), `teacher_scorers` maps
+  teacher names to scorers: records select one with `metadata["opd_teacher"]`,
+  and records without it use `"default"`. Naming a teacher that it lacks fails
+  the run.
   """
 
   def __init__(
@@ -716,7 +723,7 @@ class StandardRLProgram(RLProgram):
       otel_logger_provider: "otel_logs_types.LoggerProvider | None" = None,
       otel_meter_provider: "otel_api_types.MeterProvider | None" = None,
       opd_config: on_policy.OnPolicyDistillationConfig | None = None,
-      teacher_scorer: teacher.TeacherScorer | None = None,
+      teacher_scorers: Mapping[str, teacher.TeacherScorer] | None = None,
   ):
     super().__init__()
     self.engine: rl_engine_interface.AbstractRLEngine | None = None
@@ -809,9 +816,11 @@ class StandardRLProgram(RLProgram):
           f"mini_batch_size={self.mini_batch_size}."
       )
     self.opd_config = opd_config
-    self.teacher_scorer = teacher_scorer
-    if opd_config is None and teacher_scorer is not None:
-      raise ValueError("teacher_scorer requires an OPD configuration.")
+    self.teacher_scorers: Mapping[str, teacher.TeacherScorer] = (
+        {} if teacher_scorers is None else dict(teacher_scorers)
+    )
+    if opd_config is None and self.teacher_scorers:
+      raise ValueError("teacher_scorers requires an OPD configuration.")
     if opd_config is not None:
       resolved_mode = mode if isinstance(mode, Mode) else Mode(mode)
       if resolved_mode != Mode.TRAIN:
@@ -822,7 +831,7 @@ class StandardRLProgram(RLProgram):
           opd_config,
           algo_config=self.algo_config,
           rollout_temperature=rollout_temperature,
-          teacher_scorer=teacher_scorer,
+          teacher_scorers=self.teacher_scorers,
           sync_weights=sync_weights,
           max_staleness=max_staleness,
           batch_size=self.full_batch_size,
@@ -1568,10 +1577,15 @@ class StandardRLProgram(RLProgram):
     if isinstance(self.assembler, batch_assembly.PaddedBatchAssembler):
       max_prompt_length = self.assembler.max_prompt_length
       max_response_length = self.assembler.max_response_length
+    teacher_scorer = None
+    if self.opd_config.coefficient > 0:
+      teacher_scorer = on_policy.resolve_teacher_scorer(
+          scored_group.items, self.teacher_scorers
+      )
     updated, metrics = await on_policy.score_and_apply_opd(
         scored_group.payloads,
         opd_config=self.opd_config,
-        teacher_scorer=self.teacher_scorer,
+        teacher_scorer=teacher_scorer,
         max_prompt_length=max_prompt_length,
         max_response_length=max_response_length,
     )

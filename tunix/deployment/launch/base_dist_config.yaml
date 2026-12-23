@@ -363,18 +363,22 @@ opd_config:
   # `teacher_engines.SUPPORTED_TEACHER_ENGINES`): currently "vllm" (vLLM's
   # OpenAI-compatible `/v1/completions`).
   teacher_engine: "vllm"
-  # Base URL (or `/v1` / `/v1/completions` endpoint URL) of the teacher server,
-  # without credentials, query strings, or fragments, and the tokenizer of the
-  # checkpoint it serves (local path or Hugging Face id), which must assign the
-  # student's token IDs and is loaded without `trust_remote_code`. Both are
-  # required when `coefficient > 0`; `run_mode: eval` needs no URL.
-  teacher_url: ""
+  # Teacher servers (`name -> URL`, names match `[A-Za-z0-9_-]+`). Each URL is
+  # a base URL (or `/v1` / `/v1/completions` endpoint URL) without credentials,
+  # query strings, or fragments. Records select a teacher with
+  # `metadata: {opd_teacher: <name>}`; records without it use `"default"`. All
+  # teachers share `teacher_tokenizer_path` (local path or Hugging Face id,
+  # matching the student's token IDs, loaded without `trust_remote_code`),
+  # `timeout_seconds`, and per-teacher `max_concurrency`. With `coefficient > 0`
+  # the tokenizer and at least one URL are required; `run_mode: eval` needs no
+  # URL.
+  teacher_urls: {}
   teacher_tokenizer_path: ""
   # Socket timeout of a teacher scoring request. Timeouts, connection errors,
   # and HTTP 429/5xx responses are retried with backoff a few times before the
   # run fails (see `TeacherScorerClient`).
   timeout_seconds: 60.0
-  # Concurrent teacher scoring requests across in-flight groups.
+  # Concurrent scoring requests per teacher, across in-flight groups.
   max_concurrency: 8
 
 ######################## Distributed RL Extensions ########################

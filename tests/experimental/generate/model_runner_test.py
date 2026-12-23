@@ -1716,7 +1716,7 @@ class TwoStageTopKTest(parameterized.TestCase):
         )
     )(sharded_logits)
     np.testing.assert_array_equal(got_toks, ref_toks)
-    np.testing.assert_allclose(got_logp, ref_logp, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(got_logp, ref_logp, rtol=1e-5, atol=1e-5)  # pyrefly: ignore[no-matching-overload]
 
   def test_unconstrained_sample_with_tp_matches_reference(self):
     mesh = jax.sharding.Mesh(

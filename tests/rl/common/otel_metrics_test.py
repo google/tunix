@@ -217,7 +217,7 @@ class ProviderObservableRegistryTest(absltest.TestCase):
     self.assertIsNone(provider_ref())
 
 
-class FaultToleranceOtelMetricsTest(absltest.TestCase):
+class ClusterOtelMetricsFaultToleranceTest(absltest.TestCase):
 
   def setUp(self):
     super().setUp()
@@ -226,8 +226,9 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
     self.addCleanup(self.provider.shutdown)
 
   def test_emitter_matches_registry_specs_one_to_one(self):
-    emitter = otel_metrics.FaultToleranceOtelMetrics(
-        otel_testing.full_ft_snapshot, meter_provider=self.provider
+    emitter = otel_metrics.ClusterOtelMetrics(
+        ft_metrics_fn=otel_testing.full_ft_snapshot,
+        meter_provider=self.provider,
     )
     self.addCleanup(emitter.close)
 
@@ -249,8 +250,8 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
         "ft/rollout/task_retries_total": 5.0,
         "ft/rollout/stale_responses_total": 6.0,
     })
-    emitter = otel_metrics.FaultToleranceOtelMetrics(
-        lambda: snapshot, meter_provider=self.provider
+    emitter = otel_metrics.ClusterOtelMetrics(
+        ft_metrics_fn=lambda: snapshot, meter_provider=self.provider
     )
     self.addCleanup(emitter.close)
 
@@ -283,16 +284,16 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
     )
 
   def test_second_instance_on_same_provider_emits_after_first_closes(self):
-    first = otel_metrics.FaultToleranceOtelMetrics(
-        lambda: otel_testing.full_ft_snapshot(
+    first = otel_metrics.ClusterOtelMetrics(
+        ft_metrics_fn=lambda: otel_testing.full_ft_snapshot(
             **{"ft/fleet/rollout_active_ratio": 0.5}
         ),
         meter_provider=self.provider,
     )
     first.close()
 
-    second = otel_metrics.FaultToleranceOtelMetrics(
-        lambda: otel_testing.full_ft_snapshot(
+    second = otel_metrics.ClusterOtelMetrics(
+        ft_metrics_fn=lambda: otel_testing.full_ft_snapshot(
             **{"ft/fleet/rollout_active_ratio": 0.75}
         ),
         meter_provider=self.provider,
@@ -307,7 +308,7 @@ class FaultToleranceOtelMetricsTest(absltest.TestCase):
   def test_noop_when_opentelemetry_is_unavailable(self):
     metrics_fn = mock.MagicMock(return_value=otel_testing.full_ft_snapshot())
     with mock.patch.object(otel_metrics, "otel_api", None):
-      emitter = otel_metrics.FaultToleranceOtelMetrics(metrics_fn)
+      emitter = otel_metrics.ClusterOtelMetrics(ft_metrics_fn=metrics_fn)
       emitter.close()
     metrics_fn.assert_not_called()
 
@@ -1130,7 +1131,7 @@ class ClusterOtelMetricsTest(absltest.TestCase):
 
   def test_emitted_cluster_metrics_have_one_to_one_registry_parity(self):
     observer = otel_metrics.ClusterOtelMetrics(
-        lambda: [(("actor",), "active", 8)],
+        worker_chips_fn=lambda: [(("actor",), "active", 8)],
         meter_provider=self.provider,
     )
     self.addCleanup(observer.close)
@@ -1152,7 +1153,7 @@ class ClusterOtelMetricsTest(absltest.TestCase):
         (("rollout",), "active", None),
     ]
     observer = otel_metrics.ClusterOtelMetrics(
-        lambda: list(workers), meter_provider=self.provider
+        worker_chips_fn=lambda: list(workers), meter_provider=self.provider
     )
     self.addCleanup(observer.close)
 
@@ -1200,12 +1201,14 @@ class ClusterOtelMetricsTest(absltest.TestCase):
 
   def test_shared_provider_replaces_closed_observer_with_next_cluster(self):
     observer_a = otel_metrics.ClusterOtelMetrics(
-        lambda: [(("rollout",), "active", 4)], meter_provider=self.provider
+        worker_chips_fn=lambda: [(("rollout",), "active", 4)],
+        meter_provider=self.provider,
     )
     observer_a.close()
 
     observer_b = otel_metrics.ClusterOtelMetrics(
-        lambda: [(("rollout",), "active", 8)], meter_provider=self.provider
+        worker_chips_fn=lambda: [(("rollout",), "active", 8)],
+        meter_provider=self.provider,
     )
     self.addCleanup(observer_b.close)
 
@@ -1215,9 +1218,78 @@ class ClusterOtelMetricsTest(absltest.TestCase):
   def test_cluster_noop_when_opentelemetry_is_unavailable(self):
     worker_chips_fn = mock.MagicMock(return_value=[(("rollout",), "active", 8)])
     with mock.patch.object(otel_metrics, "otel_api", None):
-      emitter = otel_metrics.ClusterOtelMetrics(worker_chips_fn)
+      emitter = otel_metrics.ClusterOtelMetrics(worker_chips_fn=worker_chips_fn)
       emitter.close()
     worker_chips_fn.assert_not_called()
+
+  def test_unified_cluster_ft_and_chips_validation_and_shared_provider(self):
+    with self.assertRaisesRegex(ValueError, "at least one"):
+      otel_metrics.ClusterOtelMetrics(meter_provider=self.provider)
+
+    # Combined instance emits both FT and chip series and clears all on close().
+    unified = otel_metrics.ClusterOtelMetrics(
+        ft_metrics_fn=lambda: otel_testing.full_ft_snapshot(
+            **{"ft/fleet/rollout_active_ratio": 0.5}
+        ),
+        worker_chips_fn=lambda: [(("rollout",), "active", 4)],
+        meter_provider=self.provider,
+    )
+    self.addCleanup(unified.close)
+    _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
+    self.assertEqual(
+        points[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name], [({}, 0.5)]
+    )
+    self.assertEqual(_by_role_status(points)[("rollout", "active")], 4.0)
+    unified.close()
+    self.assertEmpty(
+        otel_testing.collect_metric_kinds_and_points(self.reader)[1]
+    )
+
+    # Partial emitters sharing a fresh MeterProvider both emit cleanly in either
+    # registration order because register_specs wires every cluster spec on the
+    # first registration (not only the first emitter's callbacks).
+    def _make_ft(
+        provider: sdk_metrics.MeterProvider,
+    ) -> otel_metrics.ClusterOtelMetrics:
+      return otel_metrics.ClusterOtelMetrics(
+          ft_metrics_fn=lambda: otel_testing.full_ft_snapshot(
+              **{"ft/fleet/rollout_active_ratio": 0.75}
+          ),
+          meter_provider=provider,
+      )
+
+    def _make_chips(
+        provider: sdk_metrics.MeterProvider,
+    ) -> otel_metrics.ClusterOtelMetrics:
+      return otel_metrics.ClusterOtelMetrics(
+          worker_chips_fn=lambda: [(("trainer",), "active", 8)],
+          meter_provider=provider,
+      )
+
+    for order, first_factory, second_factory in (
+        ("ft_first", _make_ft, _make_chips),
+        ("chips_first", _make_chips, _make_ft),
+    ):
+      with self.subTest(order=order):
+        fresh_reader = sdk_export.InMemoryMetricReader()
+        fresh_provider = sdk_metrics.MeterProvider(
+            metric_readers=[fresh_reader]
+        )
+        self.addCleanup(fresh_provider.shutdown)
+        first = first_factory(fresh_provider)
+        second = second_factory(fresh_provider)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        _, shared_points = otel_testing.collect_metric_kinds_and_points(
+            fresh_reader
+        )
+        self.assertEqual(
+            shared_points[otel_registry.FT_FLEET_ACTIVE_RATIO_SPEC.name],
+            [({}, 0.75)],
+        )
+        self.assertEqual(
+            _by_role_status(shared_points)[("trainer", "active")], 8.0
+        )
 
 
 if __name__ == "__main__":

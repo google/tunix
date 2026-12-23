@@ -47,6 +47,7 @@ from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import file_store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 
 
 class RolloutWorkerTest(parameterized.TestCase):
@@ -200,7 +201,7 @@ class RolloutWorkerTest(parameterized.TestCase):
         tracking_id="traj_p1_3",
         parent_tracking_ids=["p1"],
     )
-    err = trajectory_lib.TrajectoryError(
+    err = trajectory_types.TrajectoryError(
         trajectory_id="err_traj_1",
         prompt_id="p1",
         error_message="episode failed",
@@ -756,7 +757,7 @@ class RolloutWorkerTrajectoryStoreTest(absltest.TestCase):
     )
     self.assertIs(
         worker.trajectory_store.bound_metadata_cls,
-        trajectory_lib.TunixTrajectoryMetadata,
+        trajectory_types.TunixTrajectoryMetadata,
     )
     worker.stop()
 
@@ -1180,7 +1181,7 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
 
   def test_emits_clipped_error_and_single_count_with_on_complete(self):
     # 1. TrajectoryError without lineage uses task_name="" and status="ERROR".
-    err = trajectory_lib.TrajectoryError(
+    err = trajectory_types.TrajectoryError(
         trajectory_id="err_1",
         prompt_id="p_err",
         error_message="boom",
@@ -1707,6 +1708,78 @@ class RolloutWorkerOTelMetricsTest(absltest.TestCase):
             {"worker_id": "rollout_otel_0", "phase": "paused"},
         ],
     )
+
+  def test_forwards_vllm_stats_reader_to_otel_metrics_and_detaches_on_stop(
+      self,
+  ):
+    samples = (
+        types.SimpleNamespace(
+            name="vllm:num_requests_running", value=2.0, labels={}
+        ),
+        types.SimpleNamespace(
+            name="vllm:num_requests_waiting", value=3.0, labels={}
+        ),
+        types.SimpleNamespace(
+            name="vllm:kv_cache_usage_perc", value=0.45, labels={}
+        ),
+        types.SimpleNamespace(
+            name="vllm:generation_tokens_total", value=120.0, labels={}
+        ),
+    )
+
+    class _FakeRegistry:
+      """Minimal `CollectorRegistry` stand-in avoiding optional OSS CI dep."""
+
+      def restricted_registry(self, names):
+        wanted = frozenset(names)
+        matched = tuple(s for s in samples if s.name in wanted)
+        return types.SimpleNamespace(
+            collect=lambda: (types.SimpleNamespace(samples=matched),)
+        )
+
+    prom_registry = _FakeRegistry()
+
+    worker_reader = sdk_metrics_export.InMemoryMetricReader()
+    worker_provider = sdk_metrics.MeterProvider(metric_readers=[worker_reader])
+    self.addCleanup(worker_provider.shutdown)
+
+    worker = rollout_worker.RolloutWorker(
+        config=rollout_worker.RolloutConfig(),
+        worker_id="rollout_vllm_di_0",
+        sampler=self.sampler,
+        env_name="mock_env",
+        agent_name="mock_agent",
+        tokenizer=mocks.MockTokenizer(),
+        chat_parser=mocks.MockChatParser(),
+        otel_meter_provider=worker_provider,
+        vllm_stats_reader=otel_metrics.VllmPrometheusStatsReader(
+            registry=prom_registry
+        ),
+    )
+    self.addCleanup(worker.stop)
+
+    metrics = otel_testing.collect_metrics(worker_reader)
+    vllm_reqs = {
+        attrs["state"]: val
+        for val, _, attrs in metrics["tunix.worker.vllm.requests"]
+    }
+    self.assertEqual(vllm_reqs, {"running": 2, "waiting": 3})
+    self.assertEqual(
+        metrics["tunix.worker.kv_cache_usage_ratio"],
+        [(0.45, None, {"worker_id": "rollout_vllm_di_0"})],
+    )
+    self.assertEqual(
+        metrics["tunix.worker.decode_tokens.total"],
+        [(120, None, {"worker_id": "rollout_vllm_di_0"})],
+    )
+
+    # Stopping the worker unregisters its observable vLLM and inflight metrics.
+    worker.stop()
+    post_stop = otel_testing.collect_metrics(worker_reader)
+    self.assertNotIn("tunix.worker.vllm.requests", post_stop)
+    self.assertNotIn("tunix.worker.kv_cache_usage_ratio", post_stop)
+    self.assertNotIn("tunix.worker.decode_tokens.total", post_stop)
+    self.assertNotIn("tunix.worker.requests_inflight", post_stop)
 
   def test_emits_rollout_worker_otel_events_without_mutating_lineage(self):
     exporter = sdk_logs_export.InMemoryLogRecordExporter()

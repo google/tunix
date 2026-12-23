@@ -224,48 +224,53 @@ def build_opd(
     hp: resolve_config.DistHyperParameters,
     student_tokenizer: node_utils.HfTokenizer,
 ) -> tuple[
-    on_policy.OnPolicyDistillationConfig | None, teacher.TeacherScorer | None
+    on_policy.OnPolicyDistillationConfig | None,
+    dict[str, teacher.TeacherScorer],
 ]:
-  """Builds `StandardRLProgram`'s OPD objective and teacher scorer.
-
-  Only the teacher's tokenizer files are loaded here, without running code
-  shipped with the checkpoint; the teacher model runs in the external server at
-  `opd_config.teacher_url`, which the `opd_config.teacher_engine` scorer calls.
+  """Builds `StandardRLProgram`'s OPD objective and teacher scorers.
 
   Args:
     hp: Resolved distributed RL configuration.
     student_tokenizer: The student tokenizer (`node_utils.load_hf_tokenizer`).
 
   Returns:
-    `(opd_config, teacher_scorer)`: both None when `opd_config.enabled` is
-    false; no scorer when the coefficient is 0, which contacts no teacher.
+    `(opd_config, teacher_scorers)`. Scorers are omitted when OPD is disabled
+    or `coefficient == 0`.
   """
   opd = hp.config_mapping("opd_config")
   if not opd["enabled"]:
-    return None, None
+    return None, {}
   config = on_policy.OnPolicyDistillationConfig(
       coefficient=float(opd["coefficient"]),
       task_reward_coefficient=float(opd["task_reward_coefficient"]),
   )
   if config.coefficient == 0:
-    return config, None
-  scorer = teacher.TeacherScorerClient(
-      str(opd["teacher_url"]),
-      codec=teacher_engines.get_codec(str(opd["teacher_engine"])),
-      student_tokenizer=student_tokenizer,
-      teacher_tokenizer=node_utils.load_hf_tokenizer_from_path(
-          str(opd["teacher_tokenizer_path"])
-      ),
-      timeout_seconds=float(opd["timeout_seconds"]),
-      max_concurrency=int(opd["max_concurrency"]),
+    return config, {}
+  codec = teacher_engines.get_codec(str(opd["teacher_engine"]))
+  teacher_tokenizer = node_utils.load_hf_tokenizer_from_path(
+      str(opd["teacher_tokenizer_path"])
   )
-  logging.info(
-      "OPD teacher=%s (%s), %s.",
-      scorer.teacher_url,
-      opd["teacher_engine"],
-      config,
-  )
-  return config, scorer.score
+
+  def build_scorer(name: str, teacher_url: str) -> teacher.TeacherScorer:
+    client = teacher.TeacherScorerClient(
+        teacher_url,
+        codec=codec,
+        student_tokenizer=student_tokenizer,
+        teacher_tokenizer=teacher_tokenizer,
+        timeout_seconds=float(opd["timeout_seconds"]),
+        max_concurrency=int(opd["max_concurrency"]),
+    )
+    logging.info(
+        "OPD teacher %s=%s (%s).", name, client.teacher_url, codec.name
+    )
+    return client.score
+
+  logging.info("OPD %s.", config)
+  scorers = {
+      str(name): build_scorer(str(name), str(teacher_url))
+      for name, teacher_url in opd["teacher_urls"].items()
+  }
+  return config, scorers
 
 
 def _trajectory_log_dir(hp: resolve_config.DistHyperParameters) -> str | None:
@@ -766,7 +771,7 @@ def build_program(
     trajectory_store: trajectory_store_lib.TrajectoryStore | None,
     metrics_logging_options: metrics_logger_lib.MetricsLoggerOptions | None,
     opd_config: on_policy.OnPolicyDistillationConfig | None = None,
-    teacher_scorer: teacher.TeacherScorer | None = None,
+    teacher_scorers: Mapping[str, teacher.TeacherScorer] | None = None,
     on_prompt_finished: Callable[[int], None] | None = None,
 ) -> rl_program.StandardRLProgram:
   """Builds the `StandardRLProgram` from the configuration.
@@ -784,7 +789,8 @@ def build_program(
     metrics_logging_options: Metrics logging (see
       `build_metrics_logging_options`), or None to log no metrics.
     opd_config: On-policy distillation objective (see `build_opd`), or None.
-    teacher_scorer: The OPD teacher scorer (see `build_opd`), or None.
+    teacher_scorers: OPD teacher scorers by name (see `build_opd`), or None.
+      `"default"` scores prompts that name no teacher.
     on_prompt_finished: Optional callback invoked with a prompt's 0-based
       dataset index when its lifecycle completes (skipped, filtered, or scored).
 
@@ -819,7 +825,7 @@ def build_program(
             hp.config_mapping("dist_training_config")["precompile_trainer"]
         ),
         opd_config=opd_config,
-        teacher_scorer=teacher_scorer,
+        teacher_scorers=teacher_scorers,
         on_prompt_finished=on_prompt_finished,
     )
 
@@ -1039,7 +1045,7 @@ def main(
     prompt_items_context = load_prompt_items_context(hp)
     tokenizer = node_utils.load_hf_tokenizer(hp)
     pad_id, eos_id = node_utils.pad_and_eos_ids(tokenizer)
-    opd_config, teacher_scorer = build_opd(hp, tokenizer)
+    opd_config, teacher_scorers = build_opd(hp, tokenizer)
 
     cluster = create_cluster(hp, weight_sync_timeouts=weight_sync_timeouts)
     stop_workers_on_exit = bool(
@@ -1079,7 +1085,7 @@ def main(
               trajectory_store=cluster.trajectory_store,
               metrics_logging_options=metrics_logging_options,
               opd_config=opd_config,
-              teacher_scorer=teacher_scorer,
+              teacher_scorers=teacher_scorers,
               on_prompt_finished=on_prompt_finished,
           )
         result = run_program(

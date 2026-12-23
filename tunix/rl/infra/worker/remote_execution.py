@@ -119,6 +119,27 @@ class RemoteCallError(RuntimeError):
   """Raised when a remote worker method raises an application exception."""
 
 
+def _method_not_found_message(method_name: str) -> str:
+  return f"Method '{method_name}' not found on bound instance."
+
+
+def is_missing_method_error(exc: BaseException, method_name: str) -> bool:
+  """Returns whether `exc` reports that the bound instance lacks `method_name`.
+
+  Missing-method responses never carry a remote traceback, whereas errors
+  raised inside an existing method always append `Remote traceback:`, so the
+  whole message is matched exactly.
+
+  Args:
+    exc: Exception raised by `ActorHandle.submit` or `ActorHandle.asubmit`.
+    method_name: Worker RPC name that was invoked.
+  """
+  return isinstance(exc, RemoteCallError) and str(exc) == (
+      "RemoteExecutionError [AttributeError]:"
+      f" {_method_not_found_message(method_name)}"
+  )
+
+
 def is_transport_error(
     exc: BaseException,
     *,
@@ -156,6 +177,16 @@ def is_transport_error(
   ):
     return True
   return GrpcRemoteActorHandle._is_retryable_transport_error(exc, None)  # pylint: disable=protected-access
+
+
+def is_timeout_error(exc: BaseException) -> bool:
+  """Returns whether `exc` is a local timeout or gRPC `DEADLINE_EXCEEDED`."""
+  return isinstance(exc, TimeoutError) or (
+      _grpc_lib is not None
+      and _grpc_aio_lib is not None
+      and isinstance(exc, _grpc_aio_lib.AioRpcError)
+      and exc.code() == _grpc_lib.StatusCode.DEADLINE_EXCEEDED
+  )
 
 
 def _running_loop() -> Optional["asyncio.AbstractEventLoop"]:
@@ -437,6 +468,38 @@ class RemoteExecutionServer(abc.ABC):
     self._sync_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
     self._sync_executor_lock = threading.Lock()
     self._stopped: bool = False
+    self._before_execute: Optional[Callable[[ExecutionRequest], None]] = None
+
+  def set_before_execute(
+      self, callback: Optional[Callable[[ExecutionRequest], None]]
+  ) -> None:
+    """Registers an observer hook invoked before RPC method dispatch.
+
+    For async execution (`execute_request`, including gRPC `Execute` and
+    `DispatchTask`), the hook runs synchronously on the server's event loop
+    before thread-pool offloading or worker locks. For synchronous execution
+    (`execute_sync_request`, e.g. `InProcessActorHandle.submit`), it runs on
+    the caller's thread right before invoking the method. Exceptions raised by
+    the hook are logged and swallowed so an observer failure never drops the
+    RPC. Pass `None` to unregister.
+
+    Args:
+      callback: Observer called with the resolved `ExecutionRequest`, or `None`.
+    """
+    self._before_execute = callback
+
+  def _notify_before_execute(self, request: ExecutionRequest) -> None:
+    """Invokes the registered pre-dispatch hook, logging and swallowing errors."""
+    callback = self._before_execute
+    if callback is None:
+      return
+    try:
+      callback(request)
+    except Exception:  # pylint: disable=broad-exception-caught
+      logging.exception(
+          "[RemoteExecutionServer] before_execute hook failed for method %r.",
+          request.method_name,
+      )
 
   def _get_sync_executor(self) -> concurrent.futures.ThreadPoolExecutor:
     with self._sync_executor_lock:
@@ -590,7 +653,7 @@ class RemoteExecutionServer(abc.ABC):
     method = getattr(self._instance, target_name, None)
     if method is None or not callable(method):
       return ExecutionResponse(
-          error_message=f"Method '{target_name}' not found on bound instance.",
+          error_message=_method_not_found_message(target_name),
           error_type="AttributeError",
           request_id=request.request_id,
       )
@@ -603,6 +666,8 @@ class RemoteExecutionServer(abc.ABC):
           error_type="RuntimeError",
           request_id=request.request_id,
       )
+
+    self._notify_before_execute(request)
 
     try:
       result = method(*request.args, **request.kwargs)
@@ -652,10 +717,12 @@ class RemoteExecutionServer(abc.ABC):
     method = getattr(self._instance, target_name, None)
     if method is None or not callable(method):
       return ExecutionResponse(
-          error_message=f"Method '{target_name}' not found on bound instance.",
+          error_message=_method_not_found_message(target_name),
           error_type="AttributeError",
           request_id=request.request_id,
       )
+
+    self._notify_before_execute(request)
 
     try:
       result = await self._invoke_method(method, request.args, request.kwargs)

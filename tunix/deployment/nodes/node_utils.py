@@ -33,6 +33,7 @@ import pathlib
 import pickle
 import signal
 import sys
+import threading
 from typing import Final, Literal, ParamSpec, TypeAlias, TypeVar, TypedDict, cast
 
 import jax
@@ -577,6 +578,117 @@ def optional_bool(mapping: Mapping[str, object], key: str) -> bool | None:
 # Grace period for in-flight RPCs when a worker stops serving; matches
 # `remote_execution.serve_worker`.
 _STOP_SERVING_GRACE_S: Final[float] = 5.0
+# How often a serving worker polls discovery for an orchestrator restart.
+_SESSION_POLL_INTERVAL_S: Final[float] = 15.0
+# Hard-exit safety timeout when abort teardown hangs (e.g. a wedged model load
+# or blocked weight sync holding the worker lock).
+_ABORT_HARD_EXIT_S: Final[float] = 60.0
+
+
+def _hard_exit(code: int) -> None:
+  """Terminates the process immediately without joining non-daemon threads."""
+  os._exit(code)
+
+
+class _AbortHardExitTimer:
+  """One-shot daemon `os._exit(1)` timer preventing hung abort teardown."""
+
+  def __init__(self, label: str, delay_s: float) -> None:
+    self._label = label
+    self._delay_s = delay_s
+    self._lock = threading.Lock()
+    self._timer: threading.Timer | None = None
+    self._cancelled = False
+
+  def arm(self) -> None:
+    if self._delay_s <= 0.0:
+      return
+    with self._lock:
+      if self._cancelled or self._timer is not None:
+        return
+      timer = threading.Timer(self._delay_s, self._fire)
+      timer.daemon = True
+      self._timer = timer
+      timer.start()
+
+  def _fire(self) -> None:
+    with self._lock:
+      if self._cancelled:
+        return
+      logging.error(
+          "Hard-exiting %s after %.2fs to avoid abort shutdown deadlock.",
+          self._label,
+          self._delay_s,
+      )
+      _hard_exit(1)
+
+  def arm_on_request(self, request: remote_execution.ExecutionRequest) -> None:
+    """Arms the timer when a `stop(abort=True)` RPC arrives on the event loop.
+
+    Protects workers whose `initialize()` / `stop()` are `@offload_to_thread`
+    (trainer, inference, TorchTitan) even when `_sync_executor` or a worker lock
+    is wedged. Inline event-loop calls (e.g. `RolloutWorker.initialize`) still
+    block `grpc.aio` from reading `stop(abort=True)` until offloaded.
+
+    Args:
+      request: Resolved incoming RPC execution request.
+    """
+    if request.method_name == "stop" and request.kwargs.get("abort"):
+      self.arm()
+
+  def cancel(self) -> None:
+    with self._lock:
+      self._cancelled = True
+      if self._timer is not None:
+        self._timer.cancel()
+        self._timer = None
+
+
+def _start_session_watchdog(
+    discovery: context_lib.DiscoveryContext,
+    *,
+    role: NodeRole,
+    worker_id_str: str,
+    poll_interval_s: float,
+    stop: threading.Event,
+    stop_lock: threading.RLock,
+    on_abort: Callable[[], None],
+) -> None:
+  """Starts a daemon thread polling discovery for an orchestrator restart."""
+  if poll_interval_s <= 0.0:
+    return
+
+  def _watch() -> None:
+    while not stop.wait(poll_interval_s):
+      if not discovery.check_session_changed():
+        continue
+      with stop_lock:
+        if stop.is_set():
+          return
+        # TODO(b/599316571): Temporary fallback — aborting and restarting avoids
+        # stale session state across all worker states, but incurs a cold
+        # restart and recompile for `READY` workers. Switch `READY` workers to
+        # in-place reset + re-registration once
+        # `TrainerWorker.restore_checkpoint()` resets `grad_accumulator` and
+        # rollouts support `reset_for_reattach()`.
+        logging.warning(
+            "Discovery session changed for %s worker %r; aborting for clean"
+            " restart.",
+            role,
+            worker_id_str,
+        )
+        on_abort()
+        return
+
+  # Run on a dedicated daemon thread rather than the asyncio event loop so
+  # synchronous RPC handlers (such as `RolloutWorker.initialize`) cannot starve
+  # session probing.
+  thread = threading.Thread(
+      target=_watch,
+      name=f"discovery-watchdog-{worker_id_str}",
+      daemon=True,
+  )
+  thread.start()
 
 
 async def serve_worker(
@@ -590,6 +702,8 @@ async def serve_worker(
     extra_metadata: Mapping[str, object] | None = None,
     drain_fn: Callable[[], Awaitable[None] | None] | None = None,
     close_fn: Callable[[], None] | None = None,
+    session_poll_interval_s: float = _SESSION_POLL_INTERVAL_S,
+    abort_hard_exit_s: float = _ABORT_HARD_EXIT_S,
 ) -> None:
   """Starts the gRPC server, registers with discovery, and drains on stop.
 
@@ -618,28 +732,45 @@ async def serve_worker(
     close_fn: Optional sync callback run last, after `stop_serving` has
       cancelled the queued RPCs and waited for the running one, and after
       `drain_fn`, e.g. to release resources those RPCs use. Runs even if
-      `stop_serving` or `drain_fn` fails. Its own failure propagates, unless
-      the worker was stopped with an abort: it is then logged and the process
-      exits 1.
+      `stop_serving` or `drain_fn` fails. Its own failure propagates, unless the
+      worker was stopped with an abort: it is then logged and the process exits
+      1.
+    session_poll_interval_s: Seconds between discovery session watchdog polls;
+      `<= 0` disables the watchdog.
+    abort_hard_exit_s: Daemon hard-exit safety timer in seconds during abort
+      teardown; `<= 0` disables the timer.
 
   Raises:
     SystemExit: With code 1 when stopped with abort=True (or when worker stop
-      escalates a failure to an abort).
+      escalates a failure to an abort, or when the orchestrator discovery
+      session changes).
   """
   stop_event = asyncio.Event()
+  watchdog_stop = threading.Event()
+  stop_lock = threading.RLock()
   loop = asyncio.get_running_loop()
   aborted: list[bool] = []
+  hard_exit_timer = _AbortHardExitTimer(
+      f"{role} worker {worker_id_str!r}", abort_hard_exit_s
+  )
 
   def _on_stop(abort: bool = False) -> None:
-    aborted.append(bool(abort))
-    loop.call_soon_threadsafe(stop_event.set)
+    with stop_lock:
+      watchdog_stop.set()
+      if abort:
+        hard_exit_timer.arm()
+      aborted.append(bool(abort))
+    with contextlib.suppress(RuntimeError):
+      loop.call_soon_threadsafe(stop_event.set)
 
   worker_service.set_on_stop(_on_stop)
   try:
     server = remote_execution.GrpcRemoteExecutionServer(worker_service)
+    server.set_before_execute(hard_exit_timer.arm_on_request)
     await server.start_serving_async(port)
   except BaseException:
     worker_service.set_on_stop(None)
+    hard_exit_timer.cancel()
     raise
   logging.info("Serving %s worker on port %d.", role, port)
   # Everything after `start_serving_async` is inside the `try`, so the server is
@@ -659,19 +790,31 @@ async def serve_worker(
       metadata[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = allocated_chips
     assert process_context.ipc is not None
     assert process_context.ipc.discovery is not None
-    process_context.ipc.discovery.register(metadata=pickle.dumps(metadata))
+    discovery_ctx = process_context.ipc.discovery
+    discovery_ctx.register(metadata=pickle.dumps(metadata))
     logging.info("%s worker is registered.", role.capitalize())
 
+    _start_session_watchdog(
+        discovery_ctx,
+        role=role,
+        worker_id_str=worker_id_str,
+        poll_interval_s=session_poll_interval_s,
+        stop=watchdog_stop,
+        stop_lock=stop_lock,
+        on_abort=functools.partial(_on_stop, True),
+    )
     installed_signals: list[signal.Signals] = []
     try:
       for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
-          loop.add_signal_handler(sig, stop_event.set)
+          loop.add_signal_handler(sig, _on_stop)
           installed_signals.append(sig)
 
       with contextlib.suppress(asyncio.CancelledError):
         await stop_event.wait()
     finally:
+      with stop_lock:
+        watchdog_stop.set()
       # Restore the default handlers, so a second SIGINT/SIGTERM can still
       # interrupt a teardown that hangs (e.g. a blocked `close_fn`).
       for sig in installed_signals:
@@ -710,7 +853,9 @@ async def serve_worker(
           raise
         logging.exception("Failed to close %s worker cleanly.", role)
       finally:
+        server.set_before_execute(None)
         worker_service.set_on_stop(None)
+        hard_exit_timer.cancel()
   if any(aborted):
     raise SystemExit(1)
 

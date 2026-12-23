@@ -340,6 +340,8 @@ class TeacherHttpTest(parameterized.TestCase, unittest.IsolatedAsyncioTestCase):
     self.assertNotIn("\n", str(cm.exception))
     self.assertNotIn("\x1b", str(cm.exception))
     self.assertNotIn("e" * 512, str(cm.exception))
+    # The error names the teacher: several teachers can score at once.
+    self.assertIn(f"(teacher {self.base_url}/score)", str(cm.exception))
     self.assertLen(self.server.requests, 1)
 
   @parameterized.named_parameters(

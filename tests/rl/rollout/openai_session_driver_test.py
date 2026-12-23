@@ -71,7 +71,7 @@ from tunix.tests.rl import openai_chat_testing  # pylint: disable=g-import-not-a
 from tunix.tests.rl import test_utils  # pylint: disable=g-import-not-at-top
 from tunix.trajectory import converter as converter_lib  # pylint: disable=g-import-not-at-top
 from tunix.trajectory import in_memory_store  # pylint: disable=g-import-not-at-top
-from tunix.trajectory import trajectory as trajectory_lib  # pylint: disable=g-import-not-at-top
+from tunix.trajectory import trajectory_types  # pylint: disable=g-import-not-at-top
 
 _ExitReason = session_runner.RunnerExitReason
 _TermReason = openai_wire.SessionTerminalReason
@@ -418,7 +418,7 @@ async def _run_session(
     **driver_kwargs: Any,
 ) -> tuple[
     openai_session_driver.OpenAISessionDriver,
-    agent_types.TrajectoryItem | trajectory_lib.TrajectoryError,
+    agent_types.TrajectoryItem | trajectory_types.TrajectoryError,
 ]:
   cfg = srv_cfg or _rl_cfg()
   async with _running_server(
@@ -689,7 +689,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
         ]
       sampler = _ScriptedRLSampler(tok, replies, topk=2, moe_shape=(2, 2))
       store = in_memory_store.InMemoryTrajectoryStore[
-          trajectory_lib.TunixTrajectoryMetadata
+          trajectory_types.TunixTrajectoryMetadata
       ]()
 
       async def _agent(ep: _Endpoint, client: _Client) -> _Outcome:
@@ -1144,7 +1144,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
             [(out[0][0], "ok"), (out[1][0], out[1][1]["error"]["code"])],
             [(200, "ok"), (422, expected_code)],
         )
-        self.assertIsInstance(err, trajectory_lib.TrajectoryError)
+        self.assertIsInstance(err, trajectory_types.TrajectoryError)
 
     asyncio.run(_run())
 
@@ -1194,7 +1194,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
               (400, "template_stripping_error"),
           ],
       )
-      self.assertIsInstance(res, trajectory_lib.TrajectoryError)
+      self.assertIsInstance(res, trajectory_types.TrajectoryError)
 
     asyncio.run(_run())
 
@@ -1522,8 +1522,8 @@ class OpenAISessionDriverTest(parameterized.TestCase):
           ),
           request=req,
       )
-      self.assertIsInstance(err, trajectory_lib.TrajectoryError)
-      assert isinstance(err, trajectory_lib.TrajectoryError)
+      self.assertIsInstance(err, trajectory_types.TrajectoryError)
+      assert isinstance(err, trajectory_types.TrajectoryError)
       self.assertEqual(err.error_type, expected_err_type)
       self.assertEqual(err.trajectory_id, req.traj_id)
       self.assertEqual(err.metadata["session_diagnostics"], {"phase": "test"})
@@ -1574,7 +1574,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
             (out1[0][0], out1[0][1]["error"]["code"]),
             (400, "prompt_too_long"),
         )
-        self.assertIsInstance(e1, trajectory_lib.TrajectoryError)
+        self.assertIsInstance(e1, trajectory_types.TrajectoryError)
 
       out2: list[tuple[int, dict[str, Any]]] = []
       _, e2 = await _run_session(
@@ -1592,8 +1592,8 @@ class OpenAISessionDriverTest(parameterized.TestCase):
           (out2[0][0], out2[0][1]["error"]["code"]),
           (400, "context_limit_reached"),
       )
-      self.assertIsInstance(e2, trajectory_lib.TrajectoryError)
-      assert isinstance(e2, trajectory_lib.TrajectoryError)
+      self.assertIsInstance(e2, trajectory_types.TrajectoryError)
+      assert isinstance(e2, trajectory_types.TrajectoryError)
       self.assertEqual(e2.error_type, "EmptySessionError")
 
       # Client `stop` strings are ignored in RL_SESSION (server-authoritative
@@ -1622,8 +1622,8 @@ class OpenAISessionDriverTest(parameterized.TestCase):
           renderer=renderer,
           runner=_FnRunner(_boom, with_client=False),
       )
-      self.assertIsInstance(e4, trajectory_lib.TrajectoryError)
-      assert isinstance(e4, trajectory_lib.TrajectoryError)
+      self.assertIsInstance(e4, trajectory_types.TrajectoryError)
+      assert isinstance(e4, trajectory_types.TrajectoryError)
       self.assertEqual(e4.error_type, "RuntimeError")
       self.assertIn("runner exploded", e4.error_message)
       self.assertIn(d4.session_id, sampler.released_routes)
@@ -1637,7 +1637,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
       tok, renderer = _make_renderer("qwen3", preserve_reasoning=True)
       cfg = _rl_cfg(preserve_reasoning_on_stripping_template=True)
       store = in_memory_store.InMemoryTrajectoryStore[
-          trajectory_lib.TunixTrajectoryMetadata
+          trajectory_types.TunixTrajectoryMetadata
       ]()
 
       # 1. Late on_fatal_error after end_generation() is ignored.
@@ -1690,8 +1690,8 @@ class OpenAISessionDriverTest(parameterized.TestCase):
           srv_cfg=cfg,
       )
       self.assertEqual(crash_422_codes, [200, 422])
-      self.assertIsInstance(e2, trajectory_lib.TrajectoryError)
-      assert isinstance(e2, trajectory_lib.TrajectoryError)
+      self.assertIsInstance(e2, trajectory_types.TrajectoryError)
+      assert isinstance(e2, trajectory_types.TrajectoryError)
       self.assertEqual(e2.error_type, "SessionFatalError")
       self.assertIn("History prefix diverged", e2.error_message)
 
@@ -1717,8 +1717,8 @@ class OpenAISessionDriverTest(parameterized.TestCase):
             request=req,
             trajectory_store=store,
         )
-        self.assertIsInstance(err, trajectory_lib.TrajectoryError)
-        assert isinstance(err, trajectory_lib.TrajectoryError)
+        self.assertIsInstance(err, trajectory_types.TrajectoryError)
+        assert isinstance(err, trajectory_types.TrajectoryError)
         self.assertEqual(err.error_type, expected_type)
         self.assertTrue(d.is_done)
         self.assertEqual(
@@ -1929,8 +1929,8 @@ class OpenAISessionDriverTest(parameterized.TestCase):
               prompt="hi", prompt_id="p_r3bad", stage_routed_experts=True
           ),
       )
-      self.assertIsInstance(err, trajectory_lib.TrajectoryError)
-      assert isinstance(err, trajectory_lib.TrajectoryError)
+      self.assertIsInstance(err, trajectory_types.TrajectoryError)
+      assert isinstance(err, trajectory_types.TrajectoryError)
       self.assertEqual(err.error_type, "ValueError")
       self.assertIn("routed_experts len", err.error_message)
 
@@ -1961,8 +1961,8 @@ class OpenAISessionDriverTest(parameterized.TestCase):
                 prompt="hi", prompt_id="p_bad_s", stage_routed_experts=True
             ),
         )
-        self.assertIsInstance(err_bad, trajectory_lib.TrajectoryError)
-        assert isinstance(err_bad, trajectory_lib.TrajectoryError)
+        self.assertIsInstance(err_bad, trajectory_types.TrajectoryError)
+        assert isinstance(err_bad, trajectory_types.TrajectoryError)
         self.assertIn(expected_msg, err_bad.error_message)
 
       class _FailingStore:
@@ -2010,7 +2010,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
     async def _run() -> None:
       tok, renderer = _make_renderer("qwen3")
       store = in_memory_store.InMemoryTrajectoryStore[
-          trajectory_lib.TunixTrajectoryMetadata
+          trajectory_types.TunixTrajectoryMetadata
       ]()
 
       # 1. Normal episode_timeout_s -> seals/unregisters AND releases idle
@@ -2153,7 +2153,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
             srv_cfg=_rl_cfg(teardown_timeout_s=0.04),
             roll_cfg=_roll_cfg(episode_timeout=0.05),
         )
-        self.assertIsInstance(err3, trajectory_lib.TrajectoryError)
+        self.assertIsInstance(err3, trajectory_types.TrajectoryError)
         await asyncio.wait_for(late_done.wait(), timeout=5.0)
         await asyncio.sleep(0.05)
         self.assertEmpty(loop_errors)
@@ -2172,7 +2172,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
     async def _run() -> None:
       tok, renderer = _make_renderer("qwen3")
       store = in_memory_store.InMemoryTrajectoryStore[
-          trajectory_lib.TunixTrajectoryMetadata
+          trajectory_types.TunixTrajectoryMetadata
       ]()
 
       async with _running_server(_rl_cfg(), renderer=renderer) as srv:
@@ -2291,7 +2291,7 @@ class OpenAISessionDriverTest(parameterized.TestCase):
         gen_ended += 1
 
       store = in_memory_store.InMemoryTrajectoryStore[
-          trajectory_lib.TunixTrajectoryMetadata
+          trajectory_types.TunixTrajectoryMetadata
       ]()
       req1 = datatypes.RolloutRequest(
           prompt="u0", prompt_id="p_regfail", stage_routed_experts=True
@@ -2351,8 +2351,8 @@ class OpenAISessionDriverTest(parameterized.TestCase):
           request=req2,
           trajectory_store=store,
       )
-      self.assertIsInstance(err2, trajectory_lib.TrajectoryError)
-      assert isinstance(err2, trajectory_lib.TrajectoryError)
+      self.assertIsInstance(err2, trajectory_types.TrajectoryError)
+      assert isinstance(err2, trajectory_types.TrajectoryError)
       self.assertEqual(err2.error_type, "ValueError")
       self.assertIn("top-k", err2.error_message)
       self.assertTrue(d2.is_done)

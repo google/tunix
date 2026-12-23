@@ -1054,7 +1054,7 @@ class VanillaSampler(
 
     if self.config.beam_size is not None:
       updated_args = beam_search_lib.finalize_beam_search_state(
-          sampling_state.beam_search_sampling_state,
+          sampling_state.beam_search_sampling_state,  # pyrefly: ignore[bad-argument-type]
           sampling_state.token_buffer,
           sampling_state.logits_buffer,
           sampling_state.logprobs_buffer,
@@ -1140,11 +1140,11 @@ class VanillaSampler(
         )
         out_tokens.append(token_buffer[start_idx:end_idx])
         if return_logits:
-          out_logits.append(logits_buffers[i][start_idx:end_idx])
+          out_logits.append(logits_buffers[i][start_idx:end_idx])  # pyrefly: ignore[unsupported-operation]
         if return_logprobs:
           # Extract logprobs for the generated tokens
           out_logprobs.append(
-              final_logprobs_buffer[i][start_idx:end_idx].tolist()
+              final_logprobs_buffer[i][start_idx:end_idx].tolist()  # pyrefly: ignore[unsupported-operation]
           )
 
       decoded_outputs = [

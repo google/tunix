@@ -33,7 +33,7 @@ environment, agent) comes from `../math_gsm8k`.
 
     ```bash
     bash tunix/examples/rl/opd/launcher.sh \
-      opd_config.teacher_url=http://teacher-host:8000
+      opd_config.teacher_urls.default=http://teacher-host:8000
     ```
 
 Change settings in `opd_gsm8k.yaml` or with `section.key=value` arguments;
@@ -45,7 +45,7 @@ GRPO, set `opd_config.task_reward_coefficient` above 0.
 `k8s_launcher.sh` runs the same recipe on GKE TPU v5p with one single-host
 `2x2x1` slice each for the teacher, the trainer, and the rollout. Deploy the
 teacher in the run's namespace first (`k8s_teacher.yaml` defines the Service
-`opd-teacher`, the launcher's default `opd_config.teacher_url`), wait until the
+`opd-teacher`, the launcher's `opd_config.teacher_urls.default`), wait until the
 `opd-teacher` pod is Ready, then start the run:
 
 ```bash

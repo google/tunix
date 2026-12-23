@@ -28,6 +28,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
 import portpicker
+from tunix.rl.common import datatypes
 from tunix.rl.common import packing
 from tunix.rl.infra.worker import network as network_lib
 from tunix.rl.infra.worker import remote_execution as remote_lib
@@ -414,6 +415,65 @@ class RemoteExecutionTest(parameterized.TestCase):
         await server.stop_serving()
 
     asyncio.run(_run_test())
+
+  def test_target_metadata_dataclass_round_trips_over_grpc(self):
+    async def _run_test():
+      engine = StubWorkerEngine("grpc_target_metadata_worker")
+      async with running_grpc_server(engine) as (_, handle):
+        for payload in (
+            datatypes.WeightSyncTargetMetadata(state=None),
+            datatypes.WeightSyncTargetMetadata(
+                state={
+                    "w": datatypes.WeightSyncParamSpec(
+                        shape=(2, 2), dtype="bfloat16"
+                    )
+                }
+            ),
+        ):
+          restored = await handle.asubmit("echo", payload=payload)
+          self.assertEqual(restored, payload)
+
+    asyncio.run(_run_test())
+
+  def test_is_missing_method_error_matches_only_absent_methods(self):
+    class _Worker:
+
+      def broken(self):
+        raise AttributeError("'NoneType' object has no attribute 'shape'")
+
+    handle = remote_lib.InProcessActorHandle(
+        remote_lib.InProcessRemoteExecutionServer(_Worker())
+    )
+    with self.assertRaises(remote_lib.RemoteCallError) as missing:
+      asyncio.run(handle.asubmit("absent"))
+    self.assertTrue(
+        remote_lib.is_missing_method_error(missing.exception, "absent")
+    )
+    self.assertFalse(
+        remote_lib.is_missing_method_error(missing.exception, "broken")
+    )
+
+    with self.assertRaises(remote_lib.RemoteCallError) as broken:
+      asyncio.run(handle.asubmit("broken"))
+    self.assertFalse(
+        remote_lib.is_missing_method_error(broken.exception, "broken")
+    )
+    self.assertFalse(
+        remote_lib.is_missing_method_error(AttributeError("absent"), "absent")
+    )
+    self.assertFalse(
+        remote_lib.is_missing_method_error(
+            RuntimeError(str(missing.exception)), "absent"
+        )
+    )
+    self.assertFalse(
+        remote_lib.is_missing_method_error(
+            remote_lib.RemoteCallError(
+                f"{missing.exception}\nRemote traceback:\nAttributeError"
+            ),
+            "absent",
+        )
+    )
 
   def test_server_side_queue_and_polling_in_process(self):
     async def _run():
@@ -4849,6 +4909,27 @@ class RemoteExecutionTest(parameterized.TestCase):
       self.assertTrue(
           remote_lib.is_transport_error(remote_lib.ClosedActorError("closed"))
       )
+      self.assertTrue(remote_lib.is_timeout_error(TimeoutError("deadline")))
+      self.assertFalse(remote_lib.is_timeout_error(ConnectionResetError("rst")))
+      if (
+          remote_lib._grpc_lib is not None
+          and remote_lib._grpc_aio_lib is not None
+      ):
+        deadline_err = remote_lib._grpc_aio_lib.AioRpcError(
+            remote_lib._grpc_lib.StatusCode.DEADLINE_EXCEEDED,
+            initial_metadata=remote_lib._grpc_aio_lib.Metadata(),
+            trailing_metadata=remote_lib._grpc_aio_lib.Metadata(),
+            details="deadline",
+        )
+        unavail_err = remote_lib._grpc_aio_lib.AioRpcError(
+            remote_lib._grpc_lib.StatusCode.UNAVAILABLE,
+            initial_metadata=remote_lib._grpc_aio_lib.Metadata(),
+            trailing_metadata=remote_lib._grpc_aio_lib.Metadata(),
+            details="unavailable",
+        )
+        self.assertTrue(remote_lib.is_timeout_error(deadline_err))
+        self.assertTrue(remote_lib.is_transport_error(deadline_err))
+        self.assertFalse(remote_lib.is_timeout_error(unavail_err))
 
       handle = remote_lib.RemoteActorHandle("grpc://127.0.0.1:9999")
       self.assertFalse(handle.is_closed)
@@ -4970,6 +5051,112 @@ class RemoteExecutionTest(parameterized.TestCase):
             await h_reopen.asubmit("get_status")
 
     asyncio.run(_run())
+
+  def test_set_before_execute_runs_for_execute_dispatch_and_swallows_errors(
+      self,
+  ):
+    """Verifies set_before_execute covers Execute, DispatchTask, and fails open."""
+    events: list[tuple[str, str, dict[str, Any]]] = []
+
+    class _EchoEngine:
+
+      @remote_lib.offload_to_thread
+      def echo(self, value: str, *, flag: bool = False) -> str:
+        events.append(("run", value, {"flag": flag}))
+        return f"{value}:{flag}"
+
+    async def _run():
+      async with running_grpc_server(_EchoEngine()) as (server, handle):
+        server.set_before_execute(
+            lambda req: events.append(
+                ("hook", req.method_name, dict(req.kwargs))
+            )
+        )
+        # 1. Execute path: hook runs before offloaded method execution.
+        self.assertEqual(
+            await handle.asubmit("echo", "exec", flag=True), "exec:True"
+        )
+        # 2. DispatchTask path: hook also runs before offloaded dispatch.
+        req_id = await handle.dispatch_task("req-1", "echo", "disp", flag=False)
+        self.assertEqual(req_id, "req-1")
+        resp = await handle.poll_responses(timeout_s=5.0)
+        self.assertIsNotNone(resp)
+        assert resp is not None
+        self.assertEqual(resp.unwrap(), "disp:False")
+
+        # 3. A raising hook is logged and swallowed; the RPC still succeeds.
+        def _failing_hook(req: remote_lib.ExecutionRequest) -> None:
+          events.append(("fail_hook", req.method_name, dict(req.kwargs)))
+          raise RuntimeError("observer failed")
+
+        server.set_before_execute(_failing_hook)
+        self.assertEqual(
+            await handle.asubmit("echo", "after_err", flag=True),
+            "after_err:True",
+        )
+
+        # 4. Passing None unregisters the hook.
+        server.set_before_execute(None)
+        self.assertEqual(
+            await handle.asubmit("echo", "unhooked", flag=False),
+            "unhooked:False",
+        )
+
+    asyncio.run(_run())
+    self.assertEqual(
+        events,
+        [
+            ("hook", "echo", {"flag": True}),
+            ("run", "exec", {"flag": True}),
+            ("hook", "echo", {"flag": False}),
+            ("run", "disp", {"flag": False}),
+            ("fail_hook", "echo", {"flag": True}),
+            ("run", "after_err", {"flag": True}),
+            ("run", "unhooked", {"flag": False}),
+        ],
+    )
+
+    # 5. Synchronous in-process path (`execute_sync_request` / `submit`): runs
+    # on caller thread before the method and still returns if the hook raises.
+    sync_events: list[tuple[str, str, dict[str, Any]]] = []
+
+    class _SyncEchoEngine:
+
+      def echo(self, value: str, *, flag: bool = False) -> str:
+        sync_events.append(("run", value, {"flag": flag}))
+        return f"{value}:{flag}"
+
+    in_proc_server = remote_lib.InProcessRemoteExecutionServer(
+        _SyncEchoEngine()
+    )
+    in_proc_handle = remote_lib.InProcessActorHandle(in_proc_server)
+    in_proc_server.set_before_execute(
+        lambda req: sync_events.append(
+            ("hook", req.method_name, dict(req.kwargs))
+        )
+    )
+    self.assertEqual(
+        in_proc_handle.submit("echo", "sync", flag=True), "sync:True"
+    )
+
+    def _failing_sync_hook(req: remote_lib.ExecutionRequest) -> None:
+      sync_events.append(("fail_hook", req.method_name, dict(req.kwargs)))
+      raise RuntimeError("sync observer failed")
+
+    in_proc_server.set_before_execute(_failing_sync_hook)
+    self.assertEqual(
+        in_proc_handle.submit("echo", "sync_after_err", flag=False),
+        "sync_after_err:False",
+    )
+    self.assertEqual(
+        sync_events,
+        [
+            ("hook", "echo", {"flag": True}),
+            ("run", "sync", {"flag": True}),
+            ("fail_hook", "echo", {"flag": False}),
+            ("run", "sync_after_err", {"flag": False}),
+        ],
+    )
 
 
 if __name__ == "__main__":

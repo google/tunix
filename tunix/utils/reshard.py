@@ -17,9 +17,11 @@
 import collections
 from concurrent import futures
 import functools
+import hashlib
 # Keep this import for google internal usage.
 import math  # pylint: disable=unused-import
 import os
+import struct
 import threading
 import time
 from typing import Any, Callable, Sequence, TypedDict
@@ -29,7 +31,6 @@ import jax
 import jaxtyping
 from flax import nnx
 import numpy as np
-from tunix.utils import env_utils
 from tunix.utils import sharding_utils
 
 
@@ -150,11 +151,33 @@ def _get_reshard_fn_jax_device_put(
     donate: bool,
     cache_resharding_plans: bool = False,  # pylint: disable=unused-argument
     use_experimental_pre_reshard: bool = False,  # pylint: disable=unused-argument
-):
-  return functools.partial(
-      jax.device_put,
-      donate=donate,
-  )
+    pre_reshard_barrier: bool = True,
+) -> Callable[[Any, Any], Any]:
+  """Returns a `jax.device_put` reshard fn with multi-controller support."""
+  device_put = functools.partial(jax.device_put, donate=donate)
+  if jax.process_count() <= 1:
+    return device_put
+
+  def reshard_fn(x: Any, sharding: Any) -> Any:
+    leaves, treedef = jax.tree.flatten(x)
+    try:
+      targets = treedef.flatten_up_to(sharding)
+    except (TypeError, ValueError):
+      return device_put(x, sharding)
+    if not any(_mc_transfers(leaf, s) for leaf, s in zip(leaves, targets)):
+      return device_put(x, sharding)
+    if pre_reshard_barrier:
+      _multicontroller_pre_reshard_barrier()
+    if not _MC_STATE['logged']:
+      _MC_STATE['logged'] = True
+      logging.info(
+          'Multi-controller reshard on %d processes: transferring'
+          ' cross-process leaves.',
+          jax.process_count(),
+      )
+    return _multicontroller_reshard(x, sharding, donate=donate)
+
+  return reshard_fn
 
 
 # Multi-controller (jax.distributed, no Pathways) weight publish, e.g. from the
@@ -168,7 +191,8 @@ _MC_STATE: _MultiControllerState = {'barrier_done': False, 'logged': False}
 # Source bytes that one jitted transfer gathers (see `_mc_chunks`). Every
 # device of the source mesh holds a replica of a chunk until it is placed.
 _MC_CHUNK_BYTES = 2 * 2**30
-# Bound of each cache of jitted transfers (`_mc_gather_fn`, `_mc_slice_fn`).
+# Bound of each multi-controller cache (`_mc_gather_fn`, `_mc_slice_fn`,
+# `_make_host_grouped_mesh`).
 _MC_CACHE_SIZE = 64
 
 
@@ -210,32 +234,151 @@ def _mc_transfers(x: Any, sharding: Any) -> bool:
   )
 
 
-def _use_multicontroller_reshard(
-    source: jaxtyping.PyTree, target: jaxtyping.PyTree
-) -> bool:
-  """Whether resharding `source` onto `target` needs the multi-controller path.
+@functools.lru_cache(maxsize=_MC_CACHE_SIZE)
+def _make_host_grouped_mesh(
+    global_ids_flat: tuple[int, ...],
+    global_shape: tuple[int, ...],
+    local_axis_names: tuple[str, ...],
+) -> jax.sharding.Mesh:
+  """Builds a global all-`Auto` `(host, *local_shape)` mesh from device IDs."""
+  dev_by_id = {d.id: d for d in jax.devices()}
+  global_devices = np.asarray(
+      [dev_by_id[i] for i in global_ids_flat], dtype=object
+  ).reshape(global_shape)
+  host_axis = '_mc_host'
+  while host_axis in local_axis_names:
+    host_axis = '_' + host_axis
+  return jax.sharding.Mesh(global_devices, (host_axis, *local_axis_names))
 
-  True in a job of several JAX processes without Pathways when a source leaf
-  spans processes and `jax.device_put` cannot move it (see `_mc_transfers`),
-  e.g. a trainer weight published to a host-local rollout engine. In the
-  symmetric layouts it serves (every process publishes the same leaves onto
-  its own devices) every process decides alike, so all join the same
-  collectives.
+
+def _is_auto(sharding: jax.sharding.Sharding) -> bool:
+  """Whether `sharding` is a `NamedSharding` over an all-`Auto` mesh."""
+  return isinstance(sharding, jax.sharding.NamedSharding) and all(
+      t == jax.sharding.AxisType.Auto for t in sharding.mesh.axis_types
+  )
+
+
+def _mc_layout_digest(sharding: jax.sharding.NamedSharding) -> tuple[int, int]:
+  """Returns two signed int32 words digesting the host-local sharding layout."""
+  sig = repr((
+      sharding.mesh.devices.shape,
+      sharding.mesh.axis_names,
+      sharding.spec.partitions,
+      sharding.memory_kind,
+      sharding.mesh.devices.size,
+  )).encode()
+  return struct.unpack('<2i', hashlib.blake2b(sig, digest_size=8).digest())
+
+
+def _mc_partition_moved(
+    moved: Sequence[int],
+    leaves: Sequence[jax.Array],
+    targets: Sequence[jax.sharding.Sharding],
+) -> tuple[list[tuple[int, jax.sharding.NamedSharding]], list[int]]:
+  """Splits cross-process leaves into direct `(host, *local)` and fallback.
+
+  One fixed-shape all-gather of `[eligible, digest_lo, digest_hi, *local_ids]`
+  per leaf, with the device IDs zero-padded to `jax.local_device_count()`
+  (equal on every process), both agrees on the layout and builds the global
+  mesh.
 
   Args:
-    source: The pytree to reshard.
-    target: The target sharding of each leaf of `source`.
+    moved: Indices of the leaves that `_mc_transfers` moves.
+    leaves: The source leaves.
+    targets: The target sharding of each leaf.
+
+  Returns:
+    `(index, global sharding)` per direct leaf, and the fallback indices.
   """
-  if jax.process_count() <= 1:
-    return False
-  leaves, treedef = jax.tree.flatten(source)
-  try:
-    targets = treedef.flatten_up_to(target)
-  except (TypeError, ValueError):
-    return False  # The reshard function raises on the mismatch.
-  if not any(_mc_transfers(x, s) for x, s in zip(leaves, targets)):
-    return False
-  return not env_utils.is_pathways_initialized()
+  if not moved:
+    return [], []
+  from jax.experimental import multihost_utils  # pylint: disable=g-import-not-at-top
+
+  rows = np.zeros((len(moved), 3 + jax.local_device_count()), dtype=np.int32)
+  eligible_targets: list[jax.sharding.NamedSharding | None] = []
+  for k, i in enumerate(moved):
+    x = leaves[i]
+    sharding = targets[i]
+    # Only all-`Auto` source and target meshes go direct: a cross-device-order
+    # `jax.device_put` rebuilds the mesh as `Auto`, which rejects Explicit-only
+    # `reduced`/`unreduced` specs. Weights are not expected to carry them, and
+    # Explicit meshes stay correct via the fallback.
+    if (
+        sharding.is_fully_addressable
+        and isinstance(sharding, jax.sharding.NamedSharding)
+        and _is_auto(sharding)
+        and _is_auto(x.sharding)
+        and sharding.memory_kind == x.sharding.memory_kind
+        and set(sharding.addressable_devices)
+        == set(x.sharding.addressable_devices)
+        and sharding.mesh.devices.size * jax.process_count()
+        == len(x.sharding.device_set)
+    ):
+      ids = [int(d.id) for d in sharding.mesh.devices.flat]
+      rows[k, :3] = (1, *_mc_layout_digest(sharding))
+      rows[k, 3 : 3 + len(ids)] = ids
+      eligible_targets.append(sharding)
+    else:
+      eligible_targets.append(None)
+
+  with jax.transfer_guard('allow'):
+    gathered = np.asarray(multihost_utils.process_allgather(rows))
+  num_procs = gathered.shape[0]
+
+  direct: list[tuple[int, jax.sharding.NamedSharding]] = []
+  fallback: list[int] = []
+  for k, i in enumerate(moved):
+    sharding = eligible_targets[k]
+    if (
+        sharding is None
+        or not np.all(gathered[:, k, 0] == 1)
+        or not np.all(gathered[:, k, 1:3] == gathered[0, k, 1:3])
+    ):
+      fallback.append(i)
+      continue
+    n_local = sharding.mesh.devices.size
+    global_ids_flat = tuple(
+        int(dev_id) for dev_id in gathered[:, k, 3 : 3 + n_local].reshape(-1)
+    )
+    gmesh = _make_host_grouped_mesh(
+        global_ids_flat,
+        (num_procs, *sharding.mesh.devices.shape),
+        sharding.mesh.axis_names,
+    )
+    direct.append((
+        i,
+        jax.sharding.NamedSharding(
+            gmesh, sharding.spec, memory_kind=sharding.memory_kind
+        ),
+    ))
+  return direct, fallback
+
+
+def _mc_unwrap_local(
+    y: jax.Array, dst: jax.sharding.Sharding
+) -> jax.Array:
+  """Re-wraps a global `(host, *local)` array onto host-local `dst` zero-copy."""
+  by_dev = {s.device: s.data for s in y.addressable_shards}
+  return jax.make_array_from_single_device_arrays(
+      y.shape, dst, [by_dev[d] for d in dst.addressable_devices]
+  )
+
+
+def _mc_release_chunk(
+    chunk_leaves: Sequence[jax.Array],
+    remaining_uses: collections.Counter[int],
+    outs: Sequence[Any],
+) -> None:
+  """Decrements remaining uses for `chunk_leaves` and frees exhausted ones."""
+  freed: dict[int, jax.Array] = {}
+  for x in chunk_leaves:
+    remaining_uses[id(x)] -= 1
+    if remaining_uses[id(x)] == 0:
+      freed[id(x)] = x
+  if freed:
+    delete_unaliased(
+        list(freed.values()), keep=[y for y in outs if y is not None]
+    )
 
 
 def _multicontroller_pre_reshard_barrier() -> None:
@@ -317,6 +460,17 @@ def _mc_slice_fn(
   return jax.jit(lambda *leaves: leaves, out_shardings=sharding)
 
 
+def _mc_source_mesh(x: jax.Array) -> jax.sharding.Mesh:
+  """Returns the concrete `Mesh` of a multi-controller source leaf."""
+  if not isinstance(x.sharding, jax.sharding.NamedSharding) or not isinstance(
+      x.sharding.mesh, jax.sharding.Mesh
+  ):
+    raise TypeError(
+        f'Expected concrete NamedSharding source leaf, got {x.sharding!r}.'
+    )
+  return x.sharding.mesh
+
+
 def _mc_chunks(leaves: Sequence[jax.Array], max_bytes: int) -> list[list[int]]:
   """Groups leaf indices by source mesh, then into runs of `max_bytes` at most.
 
@@ -331,9 +485,7 @@ def _mc_chunks(leaves: Sequence[jax.Array], max_bytes: int) -> list[list[int]]:
   """
   by_mesh: dict[jax.sharding.Mesh, list[int]] = {}
   for i, x in enumerate(leaves):
-    assert isinstance(x.sharding, jax.sharding.NamedSharding)
-    assert isinstance(x.sharding.mesh, jax.sharding.Mesh)
-    by_mesh.setdefault(x.sharding.mesh, []).append(i)
+    by_mesh.setdefault(_mc_source_mesh(x), []).append(i)
   chunks = []
   for indices in by_mesh.values():
     chunk, chunk_bytes = [], 0
@@ -431,6 +583,7 @@ def _mc_device_put_others(
     leaves: Sequence[Any],
     targets: Sequence[Any],
     uses: collections.Counter[int],
+    remaining_uses: collections.Counter[int],
     *,
     donate: bool,
 ) -> tuple[list[Any], list[int]]:
@@ -441,6 +594,8 @@ def _mc_device_put_others(
     targets: The target sharding of each leaf.
     uses: How many leaves each source array (by id) is; only an array that is
       one leaf is donated here.
+    remaining_uses: Remaining unread leaf uses per source array (by id);
+      decremented here for shared `jax.Array` inputs once their copies finish.
     donate: Whether the source leaves may be freed.
 
   Returns:
@@ -449,12 +604,84 @@ def _mc_device_put_others(
   """
   outs: list[Any] = [None] * len(leaves)
   moved = []
+  shared_xs: list[jax.Array] = []
+  shared_ys: list[Any] = []
   for i, (x, sharding) in enumerate(zip(leaves, targets)):
     if _mc_transfers(x, sharding):
       moved.append(i)
     else:
       outs[i] = jax.device_put(x, sharding, donate=donate and uses[id(x)] == 1)
+      if donate and uses[id(x)] > 1 and isinstance(x, jax.Array):
+        shared_xs.append(x)
+        shared_ys.append(outs[i])
+  if shared_xs:
+    jax.block_until_ready(shared_ys)
+    _mc_release_chunk(shared_xs, remaining_uses, outs)
   return outs, moved
+
+
+def _mc_run_direct(
+    direct: Sequence[tuple[int, jax.sharding.NamedSharding]],
+    leaves: Sequence[jax.Array],
+    targets: Sequence[jax.sharding.Sharding],
+    outs: list[Any],
+    remaining_uses: collections.Counter[int],
+    *,
+    donate: bool,
+) -> None:
+  """Transfers symmetric host-local leaves via direct global `jax.device_put`."""
+  if not direct:
+    return
+  if not donate:
+    xs = [leaves[i] for i, _ in direct]
+    gshds = [gshd for _, gshd in direct]
+    ys = jax.device_put(xs, gshds, donate=False)
+    for (i, _), y in zip(direct, ys):
+      outs[i] = _mc_unwrap_local(y, targets[i])
+    return
+  direct_leaves = [leaves[i] for i, _ in direct]
+  for chunk in _mc_chunks(direct_leaves, _MC_CHUNK_BYTES):
+    ch_xs = [leaves[direct[j][0]] for j in chunk]
+    ch_gshds = [direct[j][1] for j in chunk]
+    ch_ys = jax.device_put(ch_xs, ch_gshds, donate=False)
+    placed = [
+        _mc_unwrap_local(y, targets[direct[j][0]])
+        for j, y in zip(chunk, ch_ys)
+    ]
+    del ch_ys
+    for j, y in zip(chunk, placed):
+      outs[direct[j][0]] = y
+    jax.block_until_ready(placed)
+    _mc_release_chunk(ch_xs, remaining_uses, outs)
+
+
+def _mc_run_fallback(
+    fallback: Sequence[int],
+    leaves: Sequence[jax.Array],
+    targets: Sequence[jax.sharding.Sharding],
+    outs: list[Any],
+    remaining_uses: collections.Counter[int],
+    *,
+    donate: bool,
+) -> None:
+  """Transfers remaining cross-process leaves via chunked gather + slice."""
+  if not fallback:
+    return
+  chunks = [
+      [fallback[j] for j in chunk]
+      for chunk in _mc_chunks([leaves[i] for i in fallback], _MC_CHUNK_BYTES)
+  ]
+  for k, chunk in enumerate(chunks):
+    chunk_leaves = [leaves[i] for i in chunk]
+    reps = _mc_gather_fn(_mc_source_mesh(chunk_leaves[0]))(*chunk_leaves)
+    placed = _mc_place(reps, [targets[i] for i in chunk])
+    del reps  # The placed leaves keep the replica buffers they use.
+    for i, y in zip(chunk, placed):
+      outs[i] = y
+    if donate or k + 1 < len(chunks):
+      jax.block_until_ready(placed)
+    if donate:
+      _mc_release_chunk(chunk_leaves, remaining_uses, outs)
 
 
 def _multicontroller_reshard(
@@ -464,20 +691,13 @@ def _multicontroller_reshard(
 
   Colocated multi-controller layout: a trainer array is sharded over the
   devices of every process, while each process's in-process engine holds its
-  copy on that process's devices only. `jax.device_put` cannot move such a
-  leaf (see `_mc_transfers`); it moves every other leaf. The leaves that span
-  processes are grouped into chunks of `_MC_CHUNK_BYTES` per source mesh.
-  Every process runs one jitted identity per chunk whose outputs are
-  replicated over the source mesh, so XLA emits and overlaps the chunk's
-  all-gathers; then each process places its replicas on its targets without
-  moving data between processes (`_mc_place`). The values are bit-exact; only
-  the transport changes.
-
-  A chunk is waited for only before the next chunk is gathered, so at most one
-  chunk is replicated at a time. With `donate`, a source array is deleted once
-  every chunk that reads it is placed, unless `jax.device_put` also moves it
-  or a placed leaf shares its buffers (a replicated target can reuse the
-  buffers of an already replicated source leaf).
+  copy on that process's devices only. Symmetric host-local `NamedSharding`
+  targets transfer directly onto a global `(host, *local_mesh)` mesh via
+  `jax.device_put` and unwrap zero-copy (`_mc_run_direct`), avoiding full
+  replica materialization. Asymmetric, sub-slice, or non-`NamedSharding`
+  cross-process targets fall back to chunked all-gather + local placement
+  (`_mc_run_fallback`). Donation accounting (`remaining_uses`) spans all paths
+  so shared/tied weights are freed only after every consumer finishes.
 
   Args:
     source: The pytree to reshard.
@@ -491,75 +711,18 @@ def _multicontroller_reshard(
   targets = treedef.flatten_up_to(target)
   # A tree may hold an array twice; it is freed only once nothing reads it.
   uses = collections.Counter(id(x) for x in leaves)
-  outs, moved = _mc_device_put_others(leaves, targets, uses, donate=donate)
-  chunks = [
-      [moved[j] for j in chunk]
-      for chunk in _mc_chunks([leaves[i] for i in moved], _MC_CHUNK_BYTES)
-  ]
-  # The chunk after which each source array may be freed: the last one that
-  # reads it, if only chunks read it.
-  free_after = {
-      id(leaves[i]): k for k, chunk in enumerate(chunks) for i in chunk
-  }
-  moved_uses = collections.Counter(id(leaves[i]) for i in moved)
-  for k, chunk in enumerate(chunks):
-    chunk_leaves = [leaves[i] for i in chunk]
-    first_sharding = chunk_leaves[0].sharding
-    assert isinstance(first_sharding, jax.sharding.NamedSharding)
-    reps = _mc_gather_fn(first_sharding.mesh)(*chunk_leaves)
-    placed = _mc_place(reps, [targets[i] for i in chunk])
-    del reps  # The placed leaves keep the replica buffers they use.
-    for i, y in zip(chunk, placed):
-      outs[i] = y
-    if donate or k + 1 < len(chunks):
-      jax.block_until_ready(placed)
-    if donate:
-      freed = {
-          id(x): x
-          for x in chunk_leaves
-          if free_after[id(x)] == k and moved_uses[id(x)] == uses[id(x)]
-      }
-      # Every leaf placed so far, not only this chunk's: a replicated target
-      # of an earlier chunk may alias a source array this chunk frees.
-      delete_unaliased(
-          list(freed.values()), keep=[y for y in outs if y is not None]
-      )
+  remaining_uses = collections.Counter(uses)
+  outs, moved = _mc_device_put_others(
+      leaves, targets, uses, remaining_uses, donate=donate
+  )
+  direct, fallback = _mc_partition_moved(moved, leaves, targets)
+  _mc_run_direct(
+      direct, leaves, targets, outs, remaining_uses, donate=donate
+  )
+  _mc_run_fallback(
+      fallback, leaves, targets, outs, remaining_uses, donate=donate
+  )
   return jax.tree.unflatten(treedef, outs)
-
-
-def _get_reshard_fn_multicontroller(
-    *,
-    cache_resharding_plans: bool,
-    donate: bool,
-    use_experimental_pre_reshard: bool,
-    pre_reshard_barrier: bool = True,
-) -> Callable[[Any, Any], Any]:
-  """Returns the multi-controller reshard function (`_multicontroller_reshard`).
-
-  `_get_reshard_fn` picks it when `_use_multicontroller_reshard` holds.
-
-  Args:
-    cache_resharding_plans: Ignored; the jitted transfers are always cached.
-    donate: Whether the source leaves may be freed.
-    use_experimental_pre_reshard: Ignored.
-    pre_reshard_barrier: Whether to run `_multicontroller_pre_reshard_barrier`
-      first, until it succeeded once.
-  """
-  del cache_resharding_plans, use_experimental_pre_reshard
-
-  def reshard_fn(x: Any, sharding: Any) -> Any:
-    if pre_reshard_barrier:
-      _multicontroller_pre_reshard_barrier()
-    if not _MC_STATE['logged']:
-      _MC_STATE['logged'] = True
-      logging.info(
-          'Multi-controller reshard on %d processes: leaves that span'
-          ' processes move with batched all-gathers.',
-          jax.process_count(),
-      )
-    return _multicontroller_reshard(x, sharding, donate=donate)
-
-  return reshard_fn
 
 
 def _get_reshard_fn(
@@ -567,38 +730,18 @@ def _get_reshard_fn(
     donate: bool,
     use_experimental_pre_reshard: bool,
     get_reshard_fns: list[Callable[..., Any]],
-    *,
-    source: jaxtyping.PyTree = None,
-    target: jaxtyping.PyTree = None,
-    pre_reshard_barrier: bool = True,
 ):
   """Returns a reshard function.
-
-  A multi-controller job that moves leaves spanning processes onto devices
-  `jax.device_put` cannot reach (see `_use_multicontroller_reshard`) uses the
-  multi-controller transfer; otherwise the first supported function of
-  `get_reshard_fns` is used.
 
   Args:
     cache_resharding_plans: Whether to cache resharding plans.
     donate: Whether to donate the input buffer.
     use_experimental_pre_reshard: Whether to use experimental pre-reshard.
     get_reshard_fns: A list of reshard functions to try to use.
-    source: The pytree to reshard, if known.
-    target: The target sharding of each leaf of `source`.
-    pre_reshard_barrier: Whether the multi-controller transfer synchronizes all
-      processes before its first publish.
 
   Returns:
     A reshard function.
   """
-  if source is not None and _use_multicontroller_reshard(source, target):
-    return _get_reshard_fn_multicontroller(
-        cache_resharding_plans=cache_resharding_plans,
-        donate=donate,
-        use_experimental_pre_reshard=use_experimental_pre_reshard,
-        pre_reshard_barrier=pre_reshard_barrier,
-    )
   for get_reshard_fn in get_reshard_fns:
     try:
       reshard_fn = get_reshard_fn(
@@ -687,11 +830,11 @@ def reshard_pytree(
       get_reshard_fns=[
           #
           _get_reshard_fn_pathwaysutils,
-          _get_reshard_fn_jax_device_put,
+          functools.partial(
+              _get_reshard_fn_jax_device_put,
+              pre_reshard_barrier=pre_reshard_barrier,
+          ),
       ],
-      source=unwrapped_tree,
-      target=dst_shardings,
-      pre_reshard_barrier=pre_reshard_barrier,
   )
 
   resharded_tree = reshard_fn(

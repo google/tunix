@@ -22,9 +22,10 @@ nor the old student participates in autodiff.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import math
+from typing import Final
 
 from absl import logging
 import numpy as np
@@ -36,6 +37,11 @@ from tunix.rl.distillation import teacher
 _Metrics = dict[
     str, tuple[np.ndarray | float, Callable[[np.ndarray], float | np.number]]
 ]
+
+# Key of a dataset record's `metadata` that names the teacher of its prompt
+# group; a record without it is scored by `DEFAULT_TEACHER_NAME`.
+TEACHER_METADATA_KEY: Final[str] = "opd_teacher"
+DEFAULT_TEACHER_NAME: Final[str] = "default"
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -141,6 +147,61 @@ def token_mean(values: np.ndarray) -> float:
   return float(total / max(count, 1.0))
 
 
+def resolve_teacher_scorer(
+    group: Sequence[datatypes.TrajectoryItem],
+    scorers: Mapping[str, teacher.TeacherScorer],
+) -> teacher.TeacherScorer | None:
+  """Returns the scorer of the teacher that a prompt group names.
+
+  Args:
+    group: The rollouts of one prompt group.
+    scorers: Teacher scorers by name; `"default"` scores a group that names no
+      teacher.
+
+  Returns:
+    The group's scorer, or None when the group has no valid rollout to score.
+
+  Raises:
+    ValueError: If `metadata["opd_teacher"]` is not a non-empty string, the
+      valid rollouts disagree on it, or the teacher is not in `scorers`.
+  """
+  names: set[str | None] = set()
+  for item in group:
+    if not item.is_valid:
+      continue
+    if TEACHER_METADATA_KEY not in item.metadata:
+      names.add(None)
+      continue
+    value = item.metadata[TEACHER_METADATA_KEY]
+    if not isinstance(value, str) or not value:
+      raise ValueError(
+          f"Prompt {item.prompt_id!r}: metadata[{TEACHER_METADATA_KEY!r}]"
+          f" must be a non-empty string, got {value!r}."
+      )
+    names.add(value)
+  if len(names) > 1:
+    got = ", ".join(sorted(repr(n) for n in names))
+    raise ValueError(
+        f"Prompt {group[0].prompt_id!r}: rollouts disagree on"
+        f" metadata[{TEACHER_METADATA_KEY!r}]: {got}."
+    )
+  if not names:
+    return None
+  tagged = names.pop()
+  name = DEFAULT_TEACHER_NAME if tagged is None else tagged
+  if name not in scorers:
+    reason = (
+        "names no teacher and 'default' is not configured"
+        if tagged is None
+        else f"names teacher {name!r}, which is not configured"
+    )
+    raise ValueError(
+        f"Prompt {group[0].prompt_id!r} {reason}; configured:"
+        f" {sorted(scorers)}."
+    )
+  return scorers[name]
+
+
 def unmet_opd_requirements(
     opd_config: OnPolicyDistillationConfig,
     *,
@@ -203,7 +264,7 @@ def validate_opd_program(
     *,
     algo_config: algorithm_config.AlgorithmConfig,
     rollout_temperature: float,
-    teacher_scorer: teacher.TeacherScorer | None,
+    teacher_scorers: Mapping[str, teacher.TeacherScorer],
     sync_weights: bool,
     max_staleness: int,
     batch_size: int,
@@ -220,7 +281,8 @@ def validate_opd_program(
     opd_config: The OPD objective.
     algo_config: The program's algorithm configuration.
     rollout_temperature: The temperature the rollout workers sample at.
-    teacher_scorer: The teacher scorer, or None.
+    teacher_scorers: Teacher scorers by name (`"default"` scores prompts that
+      name no teacher). A positive coefficient needs at least one.
     sync_weights: Whether the program syncs rollout weights every step.
     max_staleness: The program's maximum policy lag.
     batch_size: Prompt groups per rollout batch.
@@ -246,7 +308,7 @@ def validate_opd_program(
       batch_size=batch_size,
       mini_batch_size=mini_batch_size,
       drop_zero_variance_groups=algo_config.drop_zero_variance_groups,
-      has_teacher_scorer=teacher_scorer is not None,
+      has_teacher_scorer=bool(teacher_scorers),
       sync_weights=sync_weights,
   )
   if unmet:

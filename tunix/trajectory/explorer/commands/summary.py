@@ -90,10 +90,13 @@ class SummaryCommand(base.BaseCommand):
     )
     if output_json:
       print(
-          json.dumps({
-              "run": run_stats.to_json_dict(),
-              "trajectories": run_stats.to_json_records(),
-          })
+          json.dumps(
+              {
+                  "run": run_stats.to_json_dict(),
+                  "trajectories": run_stats.to_json_records(),
+              },
+              allow_nan=False,
+          )
       )
     elif total_count == 0:
       print("No trajectories found.")

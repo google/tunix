@@ -15,8 +15,7 @@
 """Local execution distributed runtime context implementations."""
 
 import argparse
-import logging
-from typing import Any, Callable
+from typing import Any
 
 from tunix.deployment.runtime import context
 from tunix.deployment.runtime.discovery import discovery
@@ -36,43 +35,8 @@ def resolve_discovery_address(discovery_address: str) -> str:
   return f"localhost:{discovery_port}"
 
 
-class LocalDiscoveryContext(context.DiscoveryContext):
+class LocalDiscoveryContext(discovery.GrpcDiscoveryContext):
   """Discovery context for local single-machine execution."""
-
-  def __init__(self, args: argparse.Namespace) -> None:
-    """Initializes the local discovery context.
-
-    Args:
-      args: Parsed command-line arguments containing discovery options.
-    """
-    self._args = args
-    self._server = discovery.DiscoveryServer()
-
-  def __enter__(self) -> "LocalDiscoveryContext":
-    """Enters the discovery context manager scope."""
-    return self
-
-  def __exit__(
-      self,
-      exc_type: Any | None,
-      exc: Any | None,
-      tb: Any | None,
-  ) -> None:
-    """Stops the local discovery server if started."""
-    if self._server.is_started():
-      self._server.stop()
-      logging.info("discovery server stopped")
-
-  def on_register(self, callback: Callable[[str, int, bytes], None]) -> None:
-    """Starts the local discovery server on the configured port.
-
-    Args:
-      callback: Invoked when a peer registers with this server.
-    """
-    self._server.start(self._args.discovery_port, callback)
-    logging.info(
-        "discovery server started on port %s", self._args.discovery_port
-    )
 
   def register(self, metadata: bytes) -> None:
     """Registers this process with the local discovery server.
@@ -81,14 +45,7 @@ class LocalDiscoveryContext(context.DiscoveryContext):
       metadata: Serialized metadata describing this worker.
     """
     server_address = resolve_discovery_address(self._args.discovery_addrs)
-
-    hostname = "localhost"
-
-    logging.info("register to discovery server at %s", server_address)
-    discovery.register(
-        server_address, hostname, self._args.discovery_port, metadata
-    )
-    logging.info("registered to discovery server at %s", server_address)
+    self._register_with_server(server_address, "localhost", metadata)
 
 
 class LocalIpcContext(context.IpcContext):

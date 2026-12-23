@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import stats
 from tunix.trajectory.explorer.diagnostics import tunix_diagnostics
@@ -38,14 +39,14 @@ _NO_SAMPLE_GROUPS: dict[str, schema_diagnostics.JsonValue] = {
 
 def _rollout(
     prompt_id: str | None, reward: float | None, **update: Any
-) -> trajectory_lib.TunixTrajectory:
+) -> trajectory_types.TunixTrajectory:
   """Returns a rollout of `prompt_id`, valid unless `update` says otherwise."""
   return _VALID_TRAJECTORY.model_copy(
       update={"prompt_id": prompt_id, "total_reward": reward, **update}
   )
 
 
-def _agent_steps(count: int) -> list[trajectory_lib.TunixAgentStep]:
+def _agent_steps(count: int) -> list[trajectory_types.TunixAgentStep]:
   """Returns `count` agent steps, each training on 2 tokens."""
   return [
       trajectory_testing.TUNIX_AGENT_STEP_1.model_copy(update={"step_id": i})
@@ -55,7 +56,7 @@ def _agent_steps(count: int) -> list[trajectory_lib.TunixAgentStep]:
 
 def _agent_step(
     masks: list[int] | None, logprobs: list[float] | None
-) -> trajectory_lib.TunixAgentStep:
+) -> trajectory_types.TunixAgentStep:
   """Returns an agent step with the given `assistant_masks` and `logprobs`."""
   return trajectory_testing.TUNIX_AGENT_STEP_1.model_copy(
       update={"assistant_masks": masks, "logprobs": logprobs}
@@ -75,7 +76,7 @@ _PROMPT_GROUP = trajectory_testing.TUNIX_PROMPT_GROUP
 
 
 def _group_summary(
-    group: Sequence[trajectory_lib.TunixTrajectory],
+    group: Sequence[trajectory_types.TunixTrajectory],
     row: int,
     metrics: trajectory_lib.TrajectoryMetrics | None = None,
 ) -> Any:
@@ -218,7 +219,7 @@ class TunixDiagnosticsTest(parameterized.TestCase):
       ),
   )
   def test_metadata_columns_match_the_full_trajectory(
-      self, trajectory: trajectory_lib.TunixTrajectory
+      self, trajectory: trajectory_types.TunixTrajectory
   ) -> None:
     diagnostics = (self.diagnostics,)
     columns = list(stats.metadata_column_dtypes(diagnostics))
@@ -396,6 +397,22 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         },
     )
 
+  def test_run_zero_mask_counts_only_rollouts_with_agent_steps(self) -> None:
+    task_step = trajectory_testing.TUNIX_ENV_STEP_0
+    logprobs = _run_summary(
+        _rollout("p", 1.0),
+        # Every mask of its agent step is 0 (finished and still running).
+        _rollout("p", 0.0, steps=[_agent_step([0, 0], [0.0, 0.0])]),
+        _rollout(
+            "r", None, status="RUNNING", steps=[_agent_step([0, 0], None)]
+        ),
+        # No agent step: one failed before its first turn, one is still on it.
+        _rollout("q", None, status="FAILED", steps=[task_step]),
+        _rollout("q", None, status="RUNNING", steps=[task_step]),
+    )["logprobs"]
+
+    self.assertEqual(logprobs["num_zero_mask"], 2)
+
   def test_run_without_logprobs_has_no_logprob_summary(self) -> None:
     run_summary = _run_summary(
         _rollout("p", 1.0, steps=[_agent_step([1, 1], None)])
@@ -481,7 +498,7 @@ class TunixDiagnosticsTest(parameterized.TestCase):
       ),
   )
   def test_no_regimes_without_a_complete_group_of_2_rollouts(
-      self, rollouts: list[trajectory_lib.TunixTrajectory]
+      self, rollouts: list[trajectory_types.TunixTrajectory]
   ) -> None:
     run_summary = _run_summary(*rollouts)
 
@@ -508,7 +525,7 @@ class TunixDiagnosticsTest(parameterized.TestCase):
   def test_sample_groups_list_the_most_telling_groups(self) -> None:
     # Contrastive groups whose rewards spread more as the name grows; the
     # rewards of c0 and c1 spread equally.
-    contrastive: list[trajectory_lib.TunixTrajectory] = []
+    contrastive: list[trajectory_types.TunixTrajectory] = []
     for prompt_id, reward in (
         ("c0", 1.0),
         ("c1", 1.0),

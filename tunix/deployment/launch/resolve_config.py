@@ -143,6 +143,10 @@ _RETIRED_KEYS: Final[Mapping[str, str]] = types.MappingProxyType({
     "vllm_config.data_parallel_size": (
         "it is the 'fsdp' axis of rollout_model_config.mesh, so remove it"
     ),
+    "opd_config.teacher_url": (
+        "replaced by opd_config.teacher_urls; set"
+        " opd_config.teacher_urls.default for a single teacher"
+    ),
     "cluster_config.registry_module": "moved to registry_module",
     **{
         f"cluster_config.{role}_main": (
@@ -2019,23 +2023,43 @@ def _validate_dist_invariants(
       )
 
 
+_TEACHER_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _validate_teacher_urls(opd: Mapping[str, object]) -> dict[str, str]:
+  """Validates `opd_config.teacher_urls` (even when OPD is off)."""
+  raw_urls = opd["teacher_urls"]
+  if not isinstance(raw_urls, Mapping):
+    raise TypeError(
+        "opd_config.teacher_urls must be a mapping, got"
+        f" {type(raw_urls).__name__}."
+    )
+  urls: dict[str, str] = {}
+  for name, url in raw_urls.items():
+    if not isinstance(name, str) or not _TEACHER_NAME_RE.fullmatch(name):
+      # Do not echo keys: a URL in key position could carry credentials.
+      raise ValueError(
+          "opd_config.teacher_urls has an invalid teacher name; names must use"
+          " letters, digits, '_' and '-' (no dots)."
+      )
+    key = f"opd_config.teacher_urls.{name}"
+    if not isinstance(url, str):
+      hint = " (no dots in names)" if isinstance(url, Mapping) else ""
+      raise TypeError(
+          f"{key} must be a URL string, got {type(url).__name__}{hint}."
+      )
+    try:
+      teacher.validate_teacher_url(url)
+    except ValueError as exc:
+      raise ValueError(f"Invalid {key}: {exc}") from exc
+    urls[name] = url
+  return urls
+
+
 def _validate_opd_config(hp: cli_config.HyperParameters) -> None:
   """Checks the cross-section and range settings that OPD requires."""
   opd = hp.config_mapping("opd_config")
-  teacher_url = opd["teacher_url"]
-  if not isinstance(teacher_url, str):
-    raise TypeError(
-        "opd_config.teacher_url must be a string, got"
-        f" {type(teacher_url).__name__}."
-    )
-  has_teacher_url = bool(teacher_url.strip())
-  if has_teacher_url:
-    # Checked even when OPD is off: every node logs the resolved config, so a
-    # URL with credentials, query strings, or fragments must not get that far.
-    try:
-      teacher.validate_teacher_url(teacher_url)
-    except ValueError as exc:
-      raise ValueError(f"Invalid opd_config.teacher_url: {exc}") from exc
+  teacher_urls = _validate_teacher_urls(opd)
   teacher_tokenizer_path = opd["teacher_tokenizer_path"]
   if not isinstance(teacher_tokenizer_path, str):
     raise TypeError(
@@ -2137,8 +2161,8 @@ def _validate_opd_config(hp: cli_config.HyperParameters) -> None:
         # An evaluation run turns OPD off (`_resolve_eval_run`) and contacts no
         # teacher, so it does not need the URL that a recipe leaves to the
         # command line.
-        "a non-empty opd_config.teacher_url": (
-            has_teacher_url or hp.config["run_mode"] == "eval"
+        "a non-empty opd_config.teacher_urls": (
+            bool(teacher_urls) or hp.config["run_mode"] == "eval"
         ),
         "a non-empty opd_config.teacher_tokenizer_path": bool(
             teacher_tokenizer_path.strip()
@@ -3196,7 +3220,7 @@ def _finalize_eval_config(hp: cli_config.HyperParameters) -> None:
   (`mode: none` with `eval_config.checkpoint_step`, or `mode: raiden` with
   `maxtext_config.load_parameters_path`) and defers random-weight checks to
   `_resolve_eval_run`, and where `_validate_opd_config` does not ask for
-  `opd_config.teacher_url`.
+  `opd_config.teacher_urls`.
 
   Args:
     hp: Loaded configuration; updated in place.

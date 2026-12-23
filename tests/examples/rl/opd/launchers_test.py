@@ -24,7 +24,7 @@ from tunix.deployment.launch import launcher_testing
 import yaml
 
 _SCRIPT = "opd/launcher.sh"
-_TEACHER = "opd_config.teacher_url=http://teacher:8000"
+_TEACHER = "opd_config.teacher_urls.default=http://teacher:8000"
 _GSM8K = "tunix.examples.rl.math_gsm8k.gsm8k"
 _K8S_SCRIPT = "opd/k8s_launcher.sh"
 _K8S_IMAGE = "cluster_config.k8s.tunix_image=test-image"
@@ -63,7 +63,7 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
         (opd["coefficient"], opd["task_reward_coefficient"]), (1.0, 0.0)
     )
     self.assertEqual(opd["teacher_engine"], "vllm")
-    self.assertEqual(opd["teacher_url"], "http://teacher:8000")
+    self.assertEqual(opd["teacher_urls"], {"default": "http://teacher:8000"})
     self.assertEqual(opd["teacher_tokenizer_path"], "Qwen/Qwen3-8B")
     self.assertEqual(config["weight_sync_config"]["mode"], "raiden")
 
@@ -82,10 +82,10 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
         ),
         (1.0, 0.5),
     )
-    # Omitting teacher_url fails config validation.
+    # Omitting teacher_urls fails config validation.
     failed = self.run_launcher(_SCRIPT)
     self.assertNotEqual(failed.returncode, 0)
-    self.assertIn("teacher_url", failed.stderr)
+    self.assertIn("teacher_urls", failed.stderr)
 
   def test_local_eval_disables_opd_and_skips_the_trainer(self):
     run = self.dry_run(_SCRIPT, "run_mode=eval")
@@ -118,14 +118,18 @@ class LaunchersTest(launcher_testing.LauncherTestCase):
         self.dry_run(
             _K8S_SCRIPT,
             _K8S_IMAGE,
-            "opd_config.teacher_url=http://custom:8001",
+            "opd_config.teacher_urls.default=http://custom:8001",
         )
         .resolve()
         .config
     )
-    self.assertEqual(custom["opd_config"]["teacher_url"], "http://custom:8001")
+    self.assertEqual(
+        custom["opd_config"]["teacher_urls"]["default"], "http://custom:8001"
+    )
 
-    url = urllib.parse.urlsplit(config["opd_config"]["teacher_url"])
+    url = urllib.parse.urlsplit(
+        config["opd_config"]["teacher_urls"]["default"]
+    )
     manifest = pathlib.Path(self.base_dir, "opd", "k8s_teacher.yaml")
     service, jobset = (
         doc for doc in yaml.safe_load_all(manifest.read_text()) if doc

@@ -499,16 +499,17 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   async def pause(self, **kwargs: Any) -> None:
     """Pauses request intake and drains or freezes active batch iterations during weight updates."""
     del kwargs
-    if self._is_paused:
-      return
     self._is_paused = True
     if self.config.partial_rollout and self._engine is not None:
       logger.info(
           "Pausing VllmSampler generation in-place (mode='keep',"
           " clear_cache=False)..."
       )
-      await self._engine.pause_generation(mode="keep", clear_cache=False)
+      # Mark before awaiting so a mid-pause cancellation followed by a retried
+      # pre_weight_sync still re-issues pause and resumes generation on
+      # post/abort.
       self._paused_generation = True
+      await self._engine.pause_generation(mode="keep", clear_cache=False)
     else:
       # TODO(tunix-dev): Without partial_rollout this neither drains nor
       # freezes the engine; RolloutManager drains in-flight trajectories before
@@ -1085,10 +1086,15 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
       # `AsyncLLMEngine.start_weight_update()` takes no arguments, so it
       # can't forward `free_kv_cache` to the worker -- go through
       # collective_rpc directly instead of the engine-level wrapper.
+      # Close any half-open update session left by a cancelled attempt first,
+      # and mark `_kv_cache_freed` before awaiting so abort/retry always cleans
+      # up via idempotent `finish_weight_update()`.
+      if self._kv_cache_freed:
+        await self._call_worker_method("finish_weight_update")
+      self._kv_cache_freed = True
       await self._call_worker_method(
           "start_weight_update", free_kv_cache=use_free_kv
       )
-      self._kv_cache_freed = True
 
       self._tracker.complete(sync_request, "prepared")
       return True

@@ -23,6 +23,7 @@ from absl.testing import parameterized
 import numpy as np
 import pandas as pd
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 
 _AGENT = trajectory_lib.Agent(name="a", version="1.0")
@@ -117,12 +118,14 @@ class DefinitionTest(parameterized.TestCase):
 
   def test_a_trajectory_class_can_be_the_schema(self) -> None:
     class TunixTrajectoryDiagnostics(
-        schema_diagnostics.SchemaDiagnostics[trajectory_lib.TunixTrajectory]
+        schema_diagnostics.SchemaDiagnostics[
+            trajectory_types.TunixTrajectory
+        ]
     ):
       COLUMN_DTYPES = {"prompt_id": "string"}
 
     self.assertIs(
-        TunixTrajectoryDiagnostics.SCHEMA, trajectory_lib.TunixTrajectory
+        TunixTrajectoryDiagnostics.SCHEMA, trajectory_types.TunixTrajectory
     )
     self.assertEqual(TunixTrajectoryDiagnostics.NAMESPACE, "tunix")
 

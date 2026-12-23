@@ -115,6 +115,7 @@ class K8sContextTest(absltest.TestCase):
               "myjobset-worker-0-1.myjobset",
               port,
               b"pod-meta",
+              address_resolver=None,
           )
 
   def test_k8s_discovery_context_register_lws(self):
@@ -138,6 +139,7 @@ class K8sContextTest(absltest.TestCase):
               "lws-leader-host",
               port,
               b"pod-meta",
+              address_resolver=None,
           )
 
   def test_k8s_process_context(self):
@@ -150,6 +152,37 @@ class K8sContextTest(absltest.TestCase):
       self.assertIs(entered, proc_ctx)
       self.assertIsInstance(proc_ctx.jax, k8s_context.K8sJaxContext)
       self.assertIsInstance(proc_ctx.ipc, k8s_context.K8sIpcContext)
+
+  def test_k8s_discovery_context_detects_restart(self):
+    orch_port = portpicker.pick_unused_port()
+    envs = {"LWS_LEADER_ADDRESS": "lws-leader-host"}
+    worker_args = argparse.Namespace(
+        discovery_port=portpicker.pick_unused_port(),
+        discovery_addrs=f"door:{orch_port}",
+    )
+    orch_args = argparse.Namespace(discovery_port=orch_port, discovery_addrs="")
+    seen: list[str] = []
+    with (
+        mock.patch.dict(os.environ, envs, clear=True),
+        mock.patch.object(
+            k8s_context,
+            "resolve_discovery_address",
+            return_value=f"127.0.0.1:{orch_port}",
+        ),
+    ):
+      worker_ctx = k8s_context.K8sDiscoveryContext(worker_args)
+      self.assertFalse(worker_ctx.check_session_changed())
+      with k8s_context.K8sDiscoveryContext(orch_args) as orch_a:
+        orch_a.on_register(lambda h, p, m: seen.append("A"))
+        worker_ctx.register(b"meta")
+        self.assertEqual(seen, ["A"])
+        self.assertFalse(worker_ctx.check_session_changed())
+
+      self.assertFalse(worker_ctx.check_session_changed())
+
+      with k8s_context.K8sDiscoveryContext(orch_args) as orch_b:
+        orch_b.on_register(lambda h, p, m: seen.append("B"))
+        self.assertTrue(worker_ctx.check_session_changed())
 
 
 if __name__ == "__main__":

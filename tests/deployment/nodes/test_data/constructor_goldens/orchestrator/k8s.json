@@ -177,7 +177,7 @@
           "rollout_returns_routed_experts": false,
           "rollout_temperature": 1.0,
           "sync_weights": true,
-          "teacher_scorer": null,
+          "teacher_scorers": {},
           "trajectory_log_dir": null,
           "trajectory_store": "<tunix.rl.infra.orchestrator.orchestrator.ClusterOrchestrator().trajectory_store>"
         }

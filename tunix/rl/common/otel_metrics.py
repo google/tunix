@@ -50,7 +50,6 @@ _CHIP_ROLE_ALIASES: Mapping[str, str] = {
 # `(roles, status_value, allocated_chips)` reading for one registered worker.
 WorkerChipReading = tuple[Collection[str], str, int | None]
 
-_FT_METER_NAME = "tunix.fault_tolerance"
 _WEIGHT_SYNC_METER_NAME = "tunix.weight_sync"
 _WEIGHT_SYNC_VALID_MODES: frozenset[str] = frozenset(
     otel_registry.WEIGHT_SYNC_MODES
@@ -347,66 +346,16 @@ def _create_observable(
     )
 
 
-class FaultToleranceOtelMetrics:
-  """Exports live fault-tolerance fleet gauges and event counters via OTel.
-
-  Construct after `otel_setup.setup_metrics()` so the per-`MeterProvider` weak
-  registry keys on the SDK `MeterProvider` rather than the pre-setup proxy.
-  Each instrument's observable callback invokes `metrics_fn()` independently on
-  each `collect()` cycle (matching `RolloutWorkerOtelMetrics`); a state
-  transition occurring in the microseconds between callbacks can therefore
-  appear across adjacent instruments on a single scrape point and self-corrects
-  on the next tick (`FaultToleranceManager.metrics()` already reads its backing
-  components under separate locks). Observations carry no per-instance label
-  and assume at most one live `ClusterOrchestrator` per `MeterProvider`
-  (matching production's single orchestrator per process). Calling `close()`
-  detaches this instance immediately during `ClusterOrchestrator.shutdown()`.
-  """
-
-  _REGISTRY: ProviderObservableRegistry[FaultToleranceOtelMetrics] = (
-      ProviderObservableRegistry()
-  )
-
-  def __init__(
-      self,
-      metrics_fn: Callable[[], Mapping[str, float]],
-      *,
-      meter_provider: otel_api_types.MeterProvider | None = None,
-  ) -> None:
-    self._metrics_fn = metrics_fn
-    provider, meter = _resolve_meter(_FT_METER_NAME, meter_provider)
-    self._provider = provider
-    if provider is None or meter is None:
-      return
-    emit_fn = FaultToleranceOtelMetrics._emit_entries
-    emitters = (
-        (spec, functools.partial(emit_fn, entries=entries))
-        for spec, entries in _FT_INSTRUMENT_BINDINGS
-    )
-    self._REGISTRY.register_specs(provider, meter, self, emitters)
-
-  def _emit_entries(
-      self,
-      observation_cls: type[otel_api_types.Observation],
-      *,
-      entries: tuple[tuple[str, Mapping[str, str] | None], ...],
-  ) -> Iterable[otel_api_types.Observation]:
-    snapshot = self._metrics_fn()
-    for key, attrs in entries:
-      yield observation_cls(float(snapshot[key]), attributes=attrs)
-
-  def close(self) -> None:
-    """Detaches this emitter from future OpenTelemetry scrapes."""
-    self._REGISTRY.discard(self._provider, self)
-
-
 class ClusterOtelMetrics:
-  """Exports live `tunix.cluster.allocated_chips` readings via OpenTelemetry.
+  """Exports cluster-level fault-tolerance and allocated-chip observables.
 
   Construct after `otel_setup.setup_metrics()` so the per-`MeterProvider` weak
   registry keys on the SDK `MeterProvider` rather than the pre-setup proxy.
-  Assumes at most one live `ClusterOrchestrator` per `MeterProvider`; calling
-  `close()` detaches this instance immediately during
+  Each fault-tolerance instrument callback invokes `ft_metrics_fn()`
+  independently on each `collect()` cycle (matching `RolloutWorkerOtelMetrics`).
+  Observations assume at most one live `ClusterOrchestrator` per
+  `MeterProvider` (matching production's single orchestrator per process);
+  calling `close()` detaches this instance immediately during
   `ClusterOrchestrator.shutdown()`.
   """
 
@@ -416,10 +365,17 @@ class ClusterOtelMetrics:
 
   def __init__(
       self,
-      worker_chips_fn: Callable[[], Iterable[WorkerChipReading]],
       *,
+      ft_metrics_fn: Callable[[], Mapping[str, float]] | None = None,
+      worker_chips_fn: Callable[[], Iterable[WorkerChipReading]] | None = None,
       meter_provider: otel_api_types.MeterProvider | None = None,
   ) -> None:
+    if ft_metrics_fn is None and worker_chips_fn is None:
+      raise ValueError(
+          "ClusterOtelMetrics requires at least one of `ft_metrics_fn` or"
+          " `worker_chips_fn`."
+      )
+    self._ft_metrics_fn = ft_metrics_fn
     self._worker_chips_fn = worker_chips_fn
     self._observed_roles_lock = threading.Lock()
     self._observed_roles: set[str] = set()
@@ -427,17 +383,39 @@ class ClusterOtelMetrics:
     self._provider = provider
     if provider is None or meter is None:
       return
+    ft_emitters = (
+        (
+            spec,
+            functools.partial(
+                ClusterOtelMetrics._emit_ft_entries, entries=entries
+            ),
+        )
+        for spec, entries in _FT_INSTRUMENT_BINDINGS
+    )
+    chip_emitter = (
+        otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC,
+        ClusterOtelMetrics._emit_chip_counts,
+    )
+    # Register every cluster observable spec on the first provider binding so
+    # later emitters on the same provider (including partial callbacks) work.
     self._REGISTRY.register_specs(
         provider,
         meter,
         self,
-        (
-            (
-                otel_registry.CLUSTER_ALLOCATED_CHIPS_SPEC,
-                ClusterOtelMetrics._emit_chip_counts,
-            ),
-        ),
+        (*ft_emitters, chip_emitter),
     )
+
+  def _emit_ft_entries(
+      self,
+      observation_cls: type[otel_api_types.Observation],
+      *,
+      entries: tuple[tuple[str, Mapping[str, str] | None], ...],
+  ) -> Iterable[otel_api_types.Observation]:
+    if self._ft_metrics_fn is None:
+      return
+    snapshot = self._ft_metrics_fn()
+    for key, attrs in entries:
+      yield observation_cls(float(snapshot[key]), attributes=attrs)
 
   def _aggregate_locked(
       self, workers: Iterable[WorkerChipReading]
@@ -466,6 +444,8 @@ class ClusterOtelMetrics:
   def _emit_chip_counts(
       self, observation_cls: type[otel_api_types.Observation]
   ) -> Iterable[otel_api_types.Observation]:
+    if self._worker_chips_fn is None:
+      return
     workers = self._worker_chips_fn()
     with self._observed_roles_lock:
       counts = self._aggregate_locked(workers)
@@ -473,7 +453,7 @@ class ClusterOtelMetrics:
       yield observation_cls(chips, attributes={"role": role, "status": status})
 
   def close(self) -> None:
-    """Detaches this emitter from future `tunix.cluster.allocated_chips` polls."""
+    """Detaches this emitter from future OpenTelemetry scrapes."""
     self._REGISTRY.discard(self._provider, self)
 
 

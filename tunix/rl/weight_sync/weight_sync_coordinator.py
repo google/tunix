@@ -167,6 +167,13 @@ if TYPE_CHECKING:
 
 _SOURCE_RELEASE_MAX_ATTEMPTS = 3
 _SOURCE_RELEASE_RETRY_BACKOFF_S = 0.05
+# Bounded retries for fast transient transport blips on idempotent pre-transfer
+# destination RPCs (1 initial + 2 retries, 0.5s then 1.0s backoff, within a
+# 5.0s per-destination elapsed budget so slow keepalive/connect failures on a
+# dead peer are not multiplied) before evicting an active replica.
+_PRE_TRANSFER_MAX_RETRIES = 2
+_PRE_TRANSFER_RETRY_BACKOFF_S = 0.5
+_PRE_TRANSFER_RETRY_BUDGET_S = 5.0
 _PHASE_EVENT_NAMES: dict[str, str] = {
     "pre_weight_sync": "pre",
     "weight_sync": "install",
@@ -423,6 +430,66 @@ def validate_align_replicate_max_bytes(
   return value
 
 
+async def _sleep_before_pre_transfer_retry(
+    worker_id: str,
+    handle: remote_execution.ActorHandle,
+    method_name: str,
+    attempt: int,
+    started_s: float,
+    exc: BaseException,
+) -> bool:
+  """Sleeps with backoff and returns True if `exc` should be retried."""
+  # Skip timeouts, permanently closed handles, and slow transport failures
+  # (e.g. keepalive/connect UNAVAILABLE) that exceed the retry budget.
+  if (
+      attempt >= _PRE_TRANSFER_MAX_RETRIES
+      or isinstance(exc, remote_execution.ClosedActorError)
+      or remote_execution.is_timeout_error(exc)
+      or handle.is_closed
+      or not remote_execution.is_transport_error(exc, handle=handle)
+  ):
+    return False
+  delay_s = _PRE_TRANSFER_RETRY_BACKOFF_S * (2**attempt)
+  elapsed_s = asyncio.get_running_loop().time() - started_s
+  if elapsed_s + delay_s > _PRE_TRANSFER_RETRY_BUDGET_S:
+    return False
+  logging.warning(
+      "%s on %s failed with transient transport error (attempt %d/%d),"
+      " retrying in %.2fs: %r",
+      method_name,
+      worker_id,
+      attempt + 1,
+      _PRE_TRANSFER_MAX_RETRIES + 1,
+      delay_s,
+      exc,
+  )
+  await asyncio.sleep(delay_s)
+  return not handle.is_closed
+
+
+async def _call_dest_with_retry(
+    target: _Target,
+    method_name: str,
+    timeout: float,
+    kwargs: Mapping[str, Any],
+) -> Any:
+  """Invokes one pre-transfer destination RPC with bounded retries."""
+  info, handle = target
+  started_s = asyncio.get_running_loop().time()
+  attempt = 0
+  while True:
+    try:
+      return await asyncio.wait_for(
+          handle.asubmit(method_name, **kwargs), timeout
+      )
+    except Exception as exc:  # pylint: disable=broad-except
+      if not await _sleep_before_pre_transfer_retry(
+          info.worker_id, handle, method_name, attempt, started_s, exc
+      ):
+        raise
+      attempt += 1
+
+
 def _is_missing_rpc_error(exc: BaseException, method_name: str) -> bool:
   """Returns True when an actor RPC failed because `method_name` is absent."""
   msg = str(exc)
@@ -434,10 +501,7 @@ def _is_missing_rpc_error(exc: BaseException, method_name: str) -> bool:
         or f'Method "{method_name}" not found' in msg
     )
   if isinstance(exc, remote_execution.RemoteCallError):
-    return msg.startswith(
-        f"RemoteExecutionError [AttributeError]: Method '{method_name}'"
-        " not found"
-    )
+    return remote_execution.is_missing_method_error(exc, method_name)
   return False
 
 
@@ -1466,7 +1530,13 @@ class WeightSyncCoordinator:
       on_destination_failed: Optional `(handle, reason, allow_active) -> bool`
         callback to evict failing pre-transfer destinations in-place (continues
         iff all failures are accepted and >= 1 survivor remains). `allow_active`
-        is True only for transport errors and delta-stale resets.
+        is True only for transport errors and delta-stale resets. Fast transient
+        transport errors on pre-transfer destination RPCs are retried up to
+        `_PRE_TRANSFER_MAX_RETRIES` times with exponential backoff within
+        `_PRE_TRANSFER_RETRY_BUDGET_S` before invoking this callback (timeouts,
+        slow failures exceeding the budget, closed handles, caller
+        cancellations, application errors, and post-transfer RPCs are never
+        retried).
     """
     if not isinstance(auto_h2d, bool):
       raise TypeError(f"auto_h2d must be a bool, got {auto_h2d!r}")
@@ -1663,8 +1733,8 @@ class WeightSyncCoordinator:
     """Invokes `method_name` across `targets`, partitioning ok vs failed."""
     results = await asyncio.gather(
         *(
-            asyncio.wait_for(h.asubmit(method_name, **kwargs), timeout)
-            for _, h in targets
+            _call_dest_with_retry(target, method_name, timeout, kwargs)
+            for target in targets
         ),
         return_exceptions=True,
     )
@@ -1843,8 +1913,8 @@ class WeightSyncCoordinator:
       method_name: str,
       request: datatypes.WeightSyncRequest,
       timeout: float,
-  ) -> tuple[Any, Optional[BaseException]]:
-    """Runs one phase method on one destination, returning `(value, error)`.
+  ) -> tuple[Any, Optional[BaseException], Optional[str]]:
+    """Runs one phase RPC on one destination, returning `(value, error, phase)`.
 
     ANY failure -- timeout, connection reset, transport error -- is reconciled
     against the worker's own round report before being declared real: an RPC
@@ -1858,9 +1928,10 @@ class WeightSyncCoordinator:
       timeout: Per-RPC timeout in seconds.
 
     Returns:
-      Tuple `(value, error)` where `error` is `None` on success or reconciled
-      lost-reply completion (with `value=None` when reconciled), and `error`
-      holds the raised exception on failure.
+      Tuple `(value, error, observed_phase)` where `error` is `None` on success
+      or reconciled lost-reply completion (with `value=None` when reconciled),
+      `error` holds the raised exception on failure, and `observed_phase` is the
+      worker's reconciled phase for this round when queried (or `None`).
     """
     wid, handle = destination
     accepts = _PHASE_ACCEPTS.get(method_name)
@@ -1880,29 +1951,34 @@ class WeightSyncCoordinator:
         value = await asyncio.wait_for(
             handle.asubmit(method_name, request), timeout
         )
-        return value, None
+        return value, None, None
       except asyncio.CancelledError as e:
         if not remote_execution.is_transport_error(e, handle=handle):
           raise
         phase_done["ok"] = False
-        return None, remote_execution.ClosedActorError(f"{method_name}: {e}")
+        return (
+            None,
+            remote_execution.ClosedActorError(f"{method_name}: {e}"),
+            None,
+        )
       except (KeyboardInterrupt, SystemExit):
         raise  # interpreter shutdown is not a phase failure to reconcile
       except BaseException as e:  # pylint: disable=broad-except
+        observed_phase: Optional[str] = None
         if accepts is not None:
-          phase = await self._worker_phase(destination, request)
-          if phase is not None and phase in accepts:
+          observed_phase = await self._worker_phase(destination, request)
+          if observed_phase is not None and observed_phase in accepts:
             logging.info(
                 "%s on %s failed (%r) but the worker reports phase %s for this"
                 " round; treating as success",
                 method_name,
                 wid,
                 e,
-                phase,
+                observed_phase,
             )
-            return None, None
+            return None, None, observed_phase
         phase_done["ok"] = False
-        return None, e
+        return None, e, observed_phase
 
   async def _call_phase(
       self,
@@ -1912,10 +1988,42 @@ class WeightSyncCoordinator:
       timeout: float,
   ) -> Optional[BaseException]:
     """Runs one phase method on one destination. Returns its failure, if any."""
-    _, error = await self._call_phase_with_value(
+    _, error, _ = await self._call_phase_with_value(
         destination, method_name, request, timeout
     )
     return error
+
+  async def _call_phase_with_retry(
+      self,
+      destination: _Participant,
+      method_name: str,
+      request: datatypes.WeightSyncRequest,
+      timeout: float,
+  ) -> tuple[Any, Optional[BaseException], Optional[str]]:
+    """Runs one pre-transfer phase RPC with bounded retries after reconcile."""
+    wid, handle = destination
+    started_s = asyncio.get_running_loop().time()
+    attempt = 0
+    while True:
+      value, error, observed_phase = await self._call_phase_with_value(
+          destination, method_name, request, timeout
+      )
+      # Narrows `error` to BaseException and skips error checks on OK.
+      # NOMUTANTS(SBR): equivalent; is_transport_error(None) is False.
+      if error is None:
+        return value, None, observed_phase
+      # Never retry an already-aborted round (re-calling pre_weight_sync would
+      # turn a transport failure into a non-evictable RemoteCallError or a
+      # silent no-op on a bare tracker). Same-round "idle" still retries per
+      # WorkerRoundTracker.
+      if (
+          observed_phase == "aborted"
+          or not await _sleep_before_pre_transfer_retry(
+              wid, handle, method_name, attempt, started_s, error
+          )
+      ):
+        return value, error, observed_phase
+      attempt += 1
 
   async def _phase_results(
       self,
@@ -1923,14 +2031,21 @@ class WeightSyncCoordinator:
       method_name: str,
       request: datatypes.WeightSyncRequest,
       timeout: float,
+      *,
+      retry_transient: bool = False,
   ) -> list[tuple[_Participant, Any, Optional[BaseException]]]:
-    outcomes = await asyncio.gather(*[
-        self._call_phase_with_value(d, method_name, request, timeout)
-        for d in destinations
-    ])
+    """Runs `method_name` across `destinations`, optionally retrying blips."""
+    runner = (
+        self._call_phase_with_retry
+        if retry_transient
+        else self._call_phase_with_value
+    )
+    outcomes = await asyncio.gather(
+        *[runner(d, method_name, request, timeout) for d in destinations]
+    )
     return [
         (destination, value, error)
-        for destination, (value, error) in zip(destinations, outcomes)
+        for destination, (value, error, _) in zip(destinations, outcomes)
     ]
 
   async def _phase_values_and_failures(
@@ -2339,6 +2454,7 @@ class WeightSyncCoordinator:
       final_error: str = "",
   ) -> None:
     """Records final phase reports for destinations not yet reported."""
+    to_probe: list[_Participant] = []
     for destination in destinations:
       wid, handle = destination
       if wid in ctx.worker_reports:
@@ -2346,7 +2462,7 @@ class WeightSyncCoordinator:
       if not ctx.quiesce_attempted:
         # Before `pre_weight_sync`, no destination has opened `(req_id, uuid)`
         # in its round tracker, so polling `get_weight_sync_status` would
-        # always return None after burning serial status RPCs.
+        # always return None after burning status RPCs.
         ctx.worker_reports[wid] = WorkerRoundReport(
             worker_id=wid,
             phase="unknown",
@@ -2355,16 +2471,21 @@ class WeightSyncCoordinator:
             handle=handle,
         )
         continue
-      phase = await self._worker_phase(destination, request)
-      ctx.worker_reports[wid] = WorkerRoundReport(
-          worker_id=wid,
-          phase=phase or "unknown",
-          error=final_error if phase is None else "",
-          needs_restart=(
-              ctx.state is RoundState.UNKNOWN_TRANSFER_STATE or phase is None
-          ),
-          handle=handle,
+      to_probe.append(destination)
+    if to_probe:
+      phases = await asyncio.gather(
+          *[self._worker_phase(d, request) for d in to_probe]
       )
+      for (wid, handle), phase in zip(to_probe, phases):
+        ctx.worker_reports[wid] = WorkerRoundReport(
+            worker_id=wid,
+            phase=phase or "unknown",
+            error=final_error if phase is None else "",
+            needs_restart=(
+                ctx.state is RoundState.UNKNOWN_TRANSFER_STATE or phase is None
+            ),
+            handle=handle,
+        )
 
   def _record_round_metrics(
       self,
@@ -2427,6 +2548,7 @@ class WeightSyncCoordinator:
           "pre_weight_sync",
           prepared_request,
           self._timeouts.pre,
+          retry_transient=allow_eviction,
       )
     failed = [
         (t, err)
@@ -3083,8 +3205,11 @@ class WeightSyncCoordinator:
             recovered_ws: list[_Participant] = []
             abortable: list[_Participant] = []
             unknown_ws: list[_Participant] = []
-            for destination in ctx.destinations:
-              phase = await self._worker_phase(destination, prepared_request)
+            phases = await asyncio.gather(*[
+                self._worker_phase(d, prepared_request)
+                for d in ctx.destinations
+            ])
+            for destination, phase in zip(ctx.destinations, phases):
               if phase == "committed":
                 committed_ws.append(destination)
               elif phase == "aborted":
@@ -3376,8 +3501,10 @@ class WeightSyncCoordinator:
     retryable: list[_Participant] = []
     rolled_back: list[_Participant] = []
     unknown: list[_Participant] = []
-    for destination, error in failed_posts:
-      phase = await self._worker_phase(destination, request)
+    phases = await asyncio.gather(
+        *[self._worker_phase(d, request) for d, _ in failed_posts]
+    )
+    for (destination, error), phase in zip(failed_posts, phases):
       wid, handle = destination
       if phase == "committed":
         # The RPC failed but the worker finished publishing between
@@ -3426,50 +3553,56 @@ class WeightSyncCoordinator:
           request=request,
           timeout=self._timeouts.post,
       )
-      for destination, _, error in retry_results:
-        if error is not None:
-          wid, handle = destination
-          # Classify by the worker's CURRENT report, not the pre-retry one:
-          # the same late-completion and out-of-band-abort races apply here,
-          # and so does the unknown rule -- a worker that was h2d_done before
-          # the retry but cannot confirm it now might have published in
-          # between. Only a POSITIVELY confirmed h2d_done is an abort
-          # candidate; unknown is never aborted, here or anywhere.
-          phase = await self._worker_phase(destination, request)
-          if phase == "committed":
-            continue
-          if phase == "aborted":
-            rolled_back.append(destination)
-            failures.append(
-                f"{wid}: post_weight_sync retry: {error!r} (worker aborted)"
-            )
-            worker_reports[wid] = WorkerRoundReport(
-                worker_id=wid, phase="aborted", error=repr(error), handle=handle
-            )
-            continue
-          if phase == "h2d_done":
-            still_failed.append(destination)
-            failures.append(f"{wid}: post_weight_sync retry: {error!r}")
-            worker_reports[wid] = WorkerRoundReport(
-                worker_id=wid,
-                phase="h2d_done",
-                error=repr(error),
-                needs_restart=True,
-                handle=handle,
-            )
-            continue
-          unknown.append(destination)
+      failed_retries = [
+          (destination, error)
+          for destination, _, error in retry_results
+          if error is not None
+      ]
+      retry_phases = await asyncio.gather(
+          *[self._worker_phase(d, request) for d, _ in failed_retries]
+      )
+      for (destination, error), phase in zip(failed_retries, retry_phases):
+        wid, handle = destination
+        # Classify by the worker's CURRENT report, not the pre-retry one:
+        # the same late-completion and out-of-band-abort races apply here,
+        # and so does the unknown rule -- a worker that was h2d_done before
+        # the retry but cannot confirm it now might have published in
+        # between. Only a POSITIVELY confirmed h2d_done is an abort
+        # candidate; unknown is never aborted, here or anywhere.
+        if phase == "committed":
+          continue
+        if phase == "aborted":
+          rolled_back.append(destination)
           failures.append(
-              f"{wid}: post_weight_sync retry: {error!r} (state unknown"
-              " after retry)"
+              f"{wid}: post_weight_sync retry: {error!r} (worker aborted)"
           )
           worker_reports[wid] = WorkerRoundReport(
+              worker_id=wid, phase="aborted", error=repr(error), handle=handle
+          )
+          continue
+        if phase == "h2d_done":
+          still_failed.append(destination)
+          failures.append(f"{wid}: post_weight_sync retry: {error!r}")
+          worker_reports[wid] = WorkerRoundReport(
               worker_id=wid,
-              phase=phase or "unknown",
+              phase="h2d_done",
               error=repr(error),
               needs_restart=True,
               handle=handle,
           )
+          continue
+        unknown.append(destination)
+        failures.append(
+            f"{wid}: post_weight_sync retry: {error!r} (state unknown"
+            " after retry)"
+        )
+        worker_reports[wid] = WorkerRoundReport(
+            worker_id=wid,
+            phase=phase or "unknown",
+            error=repr(error),
+            needs_restart=True,
+            handle=handle,
+        )
 
     if not unknown and not still_failed and not rolled_back:
       return RoundState.COMMITTED

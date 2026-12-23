@@ -1152,6 +1152,12 @@ class LoadPromptItemsContextTest(absltest.TestCase):
       orchestrator.load_prompt_items_context(_config(f"data_module={name}"))
 
 
+def _vocab_tokenizer() -> mock.Mock:
+  tokenizer = mock.Mock()
+  tokenizer.get_vocab.return_value = {"a": 0, "b": 1}
+  return tokenizer
+
+
 class BuildOPDTest(absltest.TestCase):
 
   def test_disabled_or_zero_coefficient_builds_no_teacher(self):
@@ -1159,6 +1165,8 @@ class BuildOPDTest(absltest.TestCase):
         "opd_config.enabled=true",
         "opd_config.coefficient=0.0",
         "opd_config.task_reward_coefficient=1.0",
+        "opd_config.teacher_urls.default=http://teacher:8000",
+        "opd_config.teacher_urls.math=http://math:8000",
     )
     with mock.patch.object(
         teacher, "TeacherScorerClient", autospec=True
@@ -1167,33 +1175,28 @@ class BuildOPDTest(absltest.TestCase):
       task_only = orchestrator.build_opd(
           _config(*zero_coefficient), mock.Mock()
       )
-    self.assertEqual(disabled, (None, None))
+    self.assertEqual(disabled, (None, {}))
     self.assertEqual(
         task_only,
         (
             on_policy.OnPolicyDistillationConfig(
                 coefficient=0.0, task_reward_coefficient=1.0
             ),
-            None,
+            {},
         ),
     )
     scorer_cls.assert_not_called()
 
   def test_builds_teacher_scorer_for_configured_engine(self):
-    def _mock_tokenizer():
-      tok = mock.Mock()
-      tok.get_vocab.return_value = {"a": 0, "b": 1}
-      return tok
-
-    student_tokenizer = _mock_tokenizer()
-    teacher_tokenizer = _mock_tokenizer()
+    student_tokenizer = _vocab_tokenizer()
+    teacher_tokenizer = _vocab_tokenizer()
     hp = _config(
         "weight_sync_config.mode=raiden",
         "opd_config.enabled=true",
         "opd_config.coefficient=0.5",
         "opd_config.task_reward_coefficient=0.25",
         "opd_config.teacher_engine=vllm",
-        "opd_config.teacher_url=http://teacher:8000",
+        "opd_config.teacher_urls.default=http://teacher:8000",
         "opd_config.teacher_tokenizer_path=/models/teacher",
     )
     with mock.patch.object(
@@ -1202,18 +1205,50 @@ class BuildOPDTest(absltest.TestCase):
         autospec=True,
         return_value=teacher_tokenizer,
     ):
-      opd_cfg, scorer_fn = orchestrator.build_opd(hp, student_tokenizer)
+      opd_cfg, scorers = orchestrator.build_opd(hp, student_tokenizer)
     self.assertEqual(
         opd_cfg,
         on_policy.OnPolicyDistillationConfig(
             coefficient=0.5, task_reward_coefficient=0.25
         ),
     )
+    self.assertEqual(list(scorers), ["default"])
+    scorer_fn = scorers["default"]
     assert isinstance(scorer_fn, types.MethodType)
     scorer = scorer_fn.__self__
     self.assertIsInstance(scorer, teacher.TeacherScorerClient)
     self.assertIs(scorer.codec, teacher_engines.get_codec("vllm"))
     self.assertEqual(scorer.teacher_url, "http://teacher:8000/v1/completions")
+
+  def test_builds_multiple_teacher_scorers_on_one_teacher_tokenizer(self):
+    hp = _config(
+        "weight_sync_config.mode=raiden",
+        "opd_config.enabled=true",
+        "opd_config.teacher_tokenizer_path=/models/teacher",
+        "opd_config.teacher_urls.math=http://math:8000",
+        "opd_config.teacher_urls.code=http://code:8000/v1",
+    )
+    with mock.patch.object(
+        node_utils,
+        "load_hf_tokenizer_from_path",
+        autospec=True,
+        return_value=_vocab_tokenizer(),
+    ) as load_tok:
+      _, scorers = orchestrator.build_opd(hp, _vocab_tokenizer())
+    load_tok.assert_called_once_with("/models/teacher")
+    urls = {
+        name: fn.__self__.teacher_url
+        for name, fn in scorers.items()
+        if isinstance(fn, types.MethodType)
+        and isinstance(fn.__self__, teacher.TeacherScorerClient)
+    }
+    self.assertEqual(
+        urls,
+        {
+            "math": "http://math:8000/v1/completions",
+            "code": "http://code:8000/v1/completions",
+        },
+    )
 
 
 _MAXTEXT_VLLM_RAIDEN_OVERRIDES = (
@@ -2124,7 +2159,8 @@ rl_training_config:
         "opd_config.enabled=true",
         "opd_config.coefficient=0.5",
         "opd_config.task_reward_coefficient=1.0",
-        "opd_config.teacher_url=http://teacher:8000",
+        "opd_config.teacher_urls.default=http://teacher:8000",
+        "opd_config.teacher_urls.math=http://math:8000",
         "opd_config.teacher_tokenizer_path=/models/teacher",
         "opd_config.timeout_seconds=12.5",
         "opd_config.max_concurrency=3",
@@ -2132,8 +2168,7 @@ rl_training_config:
     sha = resolve_config.config_fingerprint(resolve_config.initialize(argv))
     cluster = _FakeCluster()
     student_tokenizer = _FakeTokenizer(pad_token_id=3, eos_token_id=7)
-    scorer = mock.Mock()
-    scorer.teacher_url = "http://teacher:8000/v1/completions"
+    default_scorer, math_scorer = mock.Mock(), mock.Mock()
     call_order = []
     real_build_opd = orchestrator.build_opd
 
@@ -2157,7 +2192,7 @@ rl_training_config:
             teacher,
             "TeacherScorerClient",
             autospec=True,
-            return_value=scorer,
+            side_effect=[default_scorer, math_scorer],
         ) as scorer_cls,
         mock.patch.object(
             orchestrator, "build_opd", side_effect=tracked_build_opd
@@ -2175,18 +2210,28 @@ rl_training_config:
       )
     self.assertEqual(call_order, ["build_opd", "create_cluster"])
     load_teacher_tokenizer.assert_called_once_with("/models/teacher")
-    scorer_cls.assert_called_once_with(
-        "http://teacher:8000",
+    # Every teacher shares the engine, the tokenizers, and the request limits.
+    shared = dict(
         codec=teacher_engines.get_codec("vllm"),
         student_tokenizer=student_tokenizer,
         teacher_tokenizer=load_teacher_tokenizer.return_value,
         timeout_seconds=12.5,
         max_concurrency=3,
     )
+    self.assertEqual(
+        scorer_cls.call_args_list,
+        [
+            mock.call("http://teacher:8000", **shared),
+            mock.call("http://math:8000", **shared),
+        ],
+    )
     assert len(cluster.programs) == 1
     program = cluster.programs[0]
     assert isinstance(program, rl_program.StandardRLProgram)
-    self.assertIs(program.teacher_scorer, scorer.score)
+    self.assertEqual(
+        program.teacher_scorers,
+        {"default": default_scorer.score, "math": math_scorer.score},
+    )
     self.assertEqual(
         program.opd_config,
         on_policy.OnPolicyDistillationConfig(

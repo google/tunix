@@ -91,6 +91,12 @@ def _grpo(**kwargs):
   })
 
 
+def _item(metadata=None, *, is_valid=True):
+  return datatypes.TrajectoryItem(
+      prompt_id="p0", metadata=metadata, is_valid=is_valid
+  )
+
+
 class _Teacher:
 
   def __init__(self, scores):
@@ -523,7 +529,7 @@ class OnPolicyTest(parameterized.TestCase):
           {"batch_size": 4, "mini_batch_size": 2},
           "mini_batch_size",
       ),
-      ("no_teacher", {"teacher_scorer": None}, "teacher_scorer"),
+      ("no_teacher", {"teacher_scorers": {}}, "teacher_scorer"),
       ("no_sync", {"sync_weights": False}, "sync_weights=True"),
       (
           "drop_zero_var",
@@ -535,18 +541,23 @@ class OnPolicyTest(parameterized.TestCase):
     base = dict(
         algo_config=_grpo(),
         rollout_temperature=1.0,
-        teacher_scorer=_Teacher([]),
+        teacher_scorers={"default": _Teacher([])},
         sync_weights=True,
         max_staleness=0,
         batch_size=2,
         mini_batch_size=2,
     )
     on_policy.validate_opd_program(_OPD(coefficient=1.0), **base)
+    # Named teachers without `"default"` also meet the teacher requirement.
+    on_policy.validate_opd_program(
+        _OPD(coefficient=1.0),
+        **{**base, "teacher_scorers": {"math": _Teacher([])}},
+    )
     on_policy.validate_opd_program(
         _OPD(coefficient=0.0),
         **{
             **base,
-            "teacher_scorer": None,
+            "teacher_scorers": {},
             "sync_weights": False,
             "algo_config": _grpo(drop_zero_variance_groups=True),
         },
@@ -555,6 +566,45 @@ class OnPolicyTest(parameterized.TestCase):
       on_policy.validate_opd_program(
           _OPD(coefficient=1.0), **{**base, **overrides}
       )
+
+  def test_resolve_teacher_scorer(self):
+    default, math, code = _Teacher([]), _Teacher([]), _Teacher([])
+    scorers = {"default": default, "math": math, "code": code}
+    no_default = {"math": math, "code": code}
+    resolve = on_policy.resolve_teacher_scorer
+    self.assertIs(resolve([_item({"a": 1})], scorers), default)
+    # A group without valid rollouts has nothing to score.
+    self.assertIsNone(
+        resolve([_item({"opd_teacher": "physics"}, is_valid=False)], scorers)
+    )
+    self.assertIs(
+        resolve(
+            [
+                _item({"opd_teacher": "math"}),
+                _item({"opd_teacher": 3}, is_valid=False),
+            ],
+            scorers,
+        ),
+        math,
+    )
+    self.assertIs(resolve([_item({"opd_teacher": "code"})], no_default), code)
+    for group, pattern in (
+        (
+            [_item({"opd_teacher": "math"}), _item({"opd_teacher": "code"})],
+            "'code', 'math'",
+        ),
+        ([_item({"opd_teacher": "math"}), _item({})], "'math', None"),
+        ([_item({"opd_teacher": 3})], "non-empty string"),
+        ([_item({"opd_teacher": ""})], "non-empty string"),
+        (
+            [_item({"opd_teacher": "physics"})],
+            r"'physics'.*\['default', 'math'\]",
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, pattern):
+        resolve(group, {"default": default, "math": math})
+    with self.assertRaisesRegex(ValueError, "'p0' names no teacher"):
+      resolve([_item({})], no_default)
 
 
 if __name__ == "__main__":

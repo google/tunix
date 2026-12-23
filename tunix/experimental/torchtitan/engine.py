@@ -632,6 +632,7 @@ class TorchTitanEngine:
         isinstance(lm_head, TitanLinear)
         and lm_head.bias is None
         and type(lm_head).forward is TitanLinear.forward
+        and type(lm_head)._linear is TitanLinear._linear
         and lm_head.num_linears == 1
         and (not self._is_sharded or "SimpleFSDP" in type(lm_head).__name__)
     )

@@ -100,7 +100,7 @@ validated before the run starts, and every one that is not met is reported:
 *   **With a teacher** (`coefficient` above 0): Raiden weight sync
     (`weight_sync_config.mode: raiden`),
     `agentic_grpo_config.drop_zero_variance_groups: false`,
-    `opd_config.teacher_url`, and `opd_config.teacher_tokenizer_path`.
+    `opd_config.teacher_urls`, and `opd_config.teacher_tokenizer_path`.
 *   **Tokenizers**: the student and teacher tokenizers must assign the same
     token IDs. The orchestrator compares the two vocabularies at startup.
 *   **Length budgets**: prompts should fit `rollout_config.max_prompt_length`;
@@ -127,12 +127,15 @@ holds the defaults:
 *   `teacher_engine` (`"vllm"`): engine that serves the teacher. `vllm`, which
     uses vLLM's OpenAI-compatible `/v1/completions` endpoint, is the only engine
     today.
-*   `teacher_url` (`""`): HTTP(S) base URL of the teacher server, or its `/v1`
-    or `/v1/completions` URL, without credentials, query string, or fragment.
+*   `teacher_urls` (`{}`): mapping from teacher name (`[A-Za-z0-9_-]+`) to
+    HTTP(S) base URL (or `/v1` / `/v1/completions` URL), without credentials,
+    query string, or fragment. `"default"` scores records without
+    `metadata["opd_teacher"]` (see [Multiple Teachers](#multiple-teachers)).
 *   `teacher_tokenizer_path` (`""`): tokenizer of the checkpoint the teacher
     serves, as a local path or a Hugging Face id.
 *   `timeout_seconds` (`60.0`): socket timeout of a scoring request.
-*   `max_concurrency` (`8`): number of scoring requests in flight at once.
+*   `max_concurrency` (`8`): number of scoring requests in flight at once, per
+    teacher.
 
 The `opd` example sets:
 
@@ -147,7 +150,7 @@ opd_config:
   max_concurrency: 8
 ```
 
-and takes `opd_config.teacher_url` on the command line.
+and takes `opd_config.teacher_urls.default` on the command line.
 
 ### Teacher Server
 
@@ -172,6 +175,35 @@ A different serving engine needs a `TeacherCodec` (endpoint path, request
 encoding, and response decoding) registered in
 [`teacher_engines.py`](https://github.com/google/tunix/blob/main/tunix/rl/distillation/teacher_engines.py).
 
+### Multiple Teachers
+
+To distill from multiple teachers, map names (`[A-Za-z0-9_-]+`) to URLs in
+`opd_config.teacher_urls` and tag records with `metadata["opd_teacher"]`:
+
+```yaml
+opd_config:
+  enabled: true
+  teacher_tokenizer_path: "Qwen/Qwen3-8B"
+  teacher_urls:
+    default: "http://general-teacher:8000"  # optional fallback for untagged records
+    math: "http://math-teacher:8000"
+    code: "http://code-teacher:8000"
+```
+
+```python
+{"prompt": question, "metadata": {"answer": answer, "opd_teacher": "math"}}
+```
+
+A record that names a teacher that is not configured fails the run, and so does
+an untagged record when no `default` is configured. All teachers share
+`teacher_engine`, `teacher_tokenizer_path` (loaded once), `timeout_seconds`, and
+per-teacher `max_concurrency`.
+
+Every in-flight scoring request holds a thread of the orchestrator's default
+thread pool (`min(32, CPU count + 4)` threads in Python), which the program's
+other background work also uses. Keep `max_concurrency` times the number of
+teachers below that size.
+
 ### Running the Example
 
 The
@@ -181,7 +213,7 @@ host. With the teacher serving at `teacher-host:8000`:
 
 ```bash
 bash tunix/examples/rl/opd/launcher.sh \
-  opd_config.teacher_url=http://teacher-host:8000
+  opd_config.teacher_urls.default=http://teacher-host:8000
 ```
 
 Set `opd_config.task_reward_coefficient` above 0 for a hybrid OPD + GRPO run, or

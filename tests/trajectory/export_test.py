@@ -25,6 +25,7 @@ from tunix.trajectory import file_store
 from tunix.trajectory import in_memory_store
 from tunix.trajectory import sql_store
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 _AGENT = trajectory_lib.Agent(name="agent", version="1.0")
 
@@ -344,12 +345,12 @@ class ExportTrajectoriesDfTest(parameterized.TestCase):
 
   def test_flattens_metadata_subclass_fields(self) -> None:
     trajectory_store = in_memory_store.InMemoryTrajectoryStore[
-        trajectory_lib.TunixTrajectoryMetadata
+        trajectory_types.TunixTrajectoryMetadata
     ]()
     self._populate(
         trajectory_store,
         metadata=[
-            trajectory_lib.TunixTrajectoryMetadata(
+            trajectory_types.TunixTrajectoryMetadata(
                 trajectory_id="t1",
                 agent=_AGENT,
                 status="SUCCEEDED",

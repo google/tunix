@@ -606,7 +606,7 @@ class Sampler:
       )
       out_tokens.append(token_buffer[start_idx:total_sampling_steps])
       if return_logits:
-        logits_buffer = sampling_state.logits_buffer[i]
+        logits_buffer = sampling_state.logits_buffer[i]  # pyrefly: ignore[unsupported-operation]
         out_logits.append(logits_buffer[start_idx:total_sampling_steps])
 
     decoded_outputs = [

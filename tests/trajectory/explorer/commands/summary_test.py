@@ -26,6 +26,7 @@ from absl.testing import absltest
 from tunix.trajectory import store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types
 from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.commands import summary
 from tunix.trajectory.explorer.commands import testing
@@ -42,7 +43,7 @@ _TUNIX_DIAGNOSTICS = (tunix_diagnostics.TunixDiagnostics(),)
 
 def _rollout(
     trajectory_id: str, prompt_id: str | None
-) -> trajectory_lib.TunixTrajectory:
+) -> trajectory_types.TunixTrajectory:
   """Returns a succeeded Tunix rollout of `prompt_id`."""
   return _SUCCEEDED_TRAJECTORY.model_copy(
       update={"trajectory_id": trajectory_id, "prompt_id": prompt_id}
@@ -337,6 +338,31 @@ class SummaryTest(absltest.TestCase):
     self.assertEqual(data["trajectories"][0]["total_reward"], 1 / 3)
     self.assertEqual(data["run"]["mean_reward"], 1 / 3)
 
+  def test_json_output_has_null_for_a_non_finite_reward(self) -> None:
+    # NaN is also how pandas marks a missing value; inf is not.
+    for reward in (float("nan"), float("inf")):
+      with self.subTest(reward=reward):
+        # The last rollout of a prompt group of 3, so that the group
+        # statistics are computed too.
+        mem_store = testing.create_store(
+            trajectories=trajectory_testing.make_prompt_group(
+                [1.0, 0.0, reward]
+            )
+        )
+        exit_code, out = testing.execute_command(
+            self.cmd,
+            mem_store,
+            output_json=True,
+            diagnostics=_TUNIX_DIAGNOSTICS,
+        )
+        self.assertEqual(exit_code, 0)
+        data = testing.parse_standard_json(out)
+        self.assertIsNone(data["trajectories"][2]["total_reward"])
+        self.assertEqual(data["run"]["mean_reward"], 0.5)
+        self.assertIsNotNone(
+            data["run"]["schema_stats"]["tunix"]["prompt_groups"]["regimes"]
+        )
+
   def test_json_output_with_schema_diagnostics(self) -> None:
     mem_store = testing.create_store(
         trajectories=[_SUCCEEDED_TRAJECTORY, _ROLLOUT_TRAJECTORY]
@@ -421,7 +447,7 @@ class SummaryTest(absltest.TestCase):
   def test_schema_columns_show_dash_in_rows_of_other_schemas(self) -> None:
     class PromptDiagnostics(
         schema_diagnostics.SchemaDiagnostics[
-            trajectory_lib.TunixTrajectoryMetadata
+            trajectory_types.TunixTrajectoryMetadata
         ]
     ):
       COLUMN_DTYPES = {"prompt_id": "string"}
@@ -456,7 +482,7 @@ class SummaryTest(absltest.TestCase):
   def test_hidden_schema_columns_are_only_in_json(self) -> None:
     class HidingDiagnostics(
         schema_diagnostics.SchemaDiagnostics[
-            trajectory_lib.TunixTrajectoryMetadata
+            trajectory_types.TunixTrajectoryMetadata
         ]
     ):
       COLUMN_DTYPES = {"masked_out": "boolean", "prompt_id": "string"}

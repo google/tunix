@@ -304,12 +304,13 @@ class FaultToleranceConfig:
         surviving workers (`ACTIVE` eviction is scoped to transport errors and
         delta-stale resets, keeping application and local validation errors
         fail-fast, while `PENDING_WEIGHT_SYNC` newcomers evict on any
-        pre-transfer failure). Pre-transfer RPCs are single-shot, so a single
-        transient gRPC `UNAVAILABLE` blip evicts that `ACTIVE` replica
-        permanently (see `live_evicted_workers`). Failures at or after
+        pre-transfer failure). Pre-transfer destination RPCs retry fast
+        transient transport errors in place with bounded exponential backoff
+        within a short per-destination elapsed budget (timeouts, slow failures,
+        and closed handles are not retried) before evicting an unreachable
+        replica (see `live_evicted_workers`). Failures at or after
         `handler.transfer()` stay fail-closed and abort the program.
-        TODO(b/577214994): Add bounded pre-transfer RPC retries for transient
-        transport errors and extend recovery to mid-transfer failures once
+        TODO(b/577214994): Extend recovery to mid-transfer failures once
         transport drain / fencing is available.
       sampler_errors: Detects worker failures only via transport errors (e.g.
         process exit or unreachability). If the worker process stays up, a hung
@@ -565,6 +566,25 @@ class WeightSyncParamSpec:
 WeightSyncTargetState: TypeAlias = Mapping[
     Any, "WeightSyncParamSpec | WeightSyncTargetState"
 ]
+
+
+@dataclasses.dataclass(frozen=True)
+class WeightSyncTargetMetadata:
+  """Target metadata relayed from rollout to trainer before weight sync.
+
+  Wraps the rollout target state so trainer-side conversion inputs can grow
+  without another `AbstractTrainer` protocol change: the HF-mapping manifest
+  and bind-ordered destination parameter keys come next, followed by rollout
+  mesh/sharding metadata. Rollout workers currently expose these individually
+  (e.g. `get_target_state()`); a symmetric `get_target_metadata()` RPC is
+  planned once rollout workers converge on this type.
+
+  Attributes:
+    state: Wire-safe target-state shape/dtype tree, or `None` for rollout
+      engines without a target state (e.g. out-of-process vLLM).
+  """
+
+  state: WeightSyncTargetState | None = None
 
 
 @dataclasses.dataclass(kw_only=True)
