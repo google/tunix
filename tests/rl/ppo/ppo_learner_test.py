@@ -23,9 +23,12 @@ from grain import python as grain
 import jax
 from jax.interpreters import pxla
 import jax.numpy as jnp
+import numpy as np
 import optax
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import utils
+from tunix.rl.algo import algo_core
+from tunix.rl.common import train_common as common
 from tunix.rl.ppo import ppo_learner as ppo_lib
 # from tunix.rl.infra.queue import data_queue as queue_lib
 from tunix.rl.rollout import base_rollout
@@ -669,6 +672,95 @@ class PPOLearnerTest(parameterized.TestCase):
     self.assertEqual(
         rollout_worker_logps_fn_call_at_step,
         expected_rollout_worker_logps_fn_call_at_step,
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='without_kl', beta=0.0),
+      dict(testcase_name='with_kl', beta=0.04),
+  )
+  def test_fractional_rewards_are_not_truncated(self, beta):
+    scores = [0.75, -0.4]
+
+    def fractional_reward(prompts, **kargs):  # pylint: disable=unused-argument
+      return jnp.array(scores[: len(prompts)], dtype=jnp.float32)
+
+    vocab = tc.MockVocab()
+    model = tc.ToyTransformer(
+        config=tc.ModelConfig(vocab_size=vocab.GetPieceSize()), rngs=nnx.Rngs(0)
+    )
+    ref_model = tc.ToyTransformer(
+        config=tc.ModelConfig(vocab_size=vocab.GetPieceSize()), rngs=nnx.Rngs(0)
+    )
+    mesh = pxla.thread_resources.env.physical_mesh
+    cluster_config = rl_engine_lib.ClusterConfig(
+        role_to_mesh={
+            rl_engine_lib.Role.ACTOR: mesh,
+            rl_engine_lib.Role.CRITIC: mesh,
+            rl_engine_lib.Role.REFERENCE: mesh,
+            rl_engine_lib.Role.ROLLOUT: mesh,
+        },
+        rollout_engine='vanilla',
+        offload_to_cpu=False,
+        training_config=rl_engine_lib.RLTrainingConfig(
+            actor_optimizer=optax.sgd(1e-3),
+            critic_optimizer=optax.sgd(1e-3),
+            eval_every_n_steps=2,
+            max_steps=1,
+        ),
+        rollout_config=base_rollout.RolloutConfig(
+            max_tokens_to_generate=10,
+            max_prompt_length=256,
+            kv_cache_size=1024,
+        ),
+    )
+    rl_engine = rl_engine_lib.RLEngine(
+        actor=model,
+        critic=utils.create_critic_model(model),
+        reference=ref_model,
+        tokenizer=vocab,
+        cluster_config=cluster_config,
+    )
+    ppo_learner = ppo_lib.PPOLearner(
+        rl_engine=rl_engine,
+        reward_fns=fractional_reward,
+        algo_config=ppo_lib.PPOConfig(num_iterations=1, beta=beta),
+    )
+
+    train_example = ppo_learner._generate_and_compute_advantage(
+        {'prompts': ['input string', 'hello world'], 'answer': ['a', 'b']}
+    )
+
+    # Rebuild the token-level rewards in float32 (score at the last completion
+    # position, minus `beta` * KL) and run the same GAE on them.
+    completion_mask = jnp.asarray(train_example.completion_mask)
+    last_idx = jnp.max(
+        common.build_positions_from_mask(completion_mask), axis=-1
+    )
+    rows = jnp.arange(len(scores))
+    expected_rewards = (
+        jnp.zeros(completion_mask.shape, dtype=jnp.float32)
+        .at[rows, last_idx]
+        .add(jnp.asarray(scores, dtype=jnp.float32))
+    )
+    if beta:
+      kl = common.compute_kl_divergence(
+          train_example.old_per_token_logps,
+          train_example.ref_per_token_logps,
+          method=ppo_learner.algo_config.kl_method,
+      )
+      expected_rewards = expected_rewards - beta * kl * completion_mask
+    _, expected_returns = algo_core.compute_gae_advantages(
+        expected_rewards,
+        train_example.old_values,
+        completion_mask,
+        ppo_learner.algo_config.gamma,
+        ppo_learner.algo_config.gae_lambda,
+    )
+    np.testing.assert_allclose(
+        np.asarray(train_example.returns),
+        np.asarray(expected_returns),
+        rtol=1e-5,
+        atol=1e-5,
     )
 
   def test_rejects_host_local_rollout(self):
