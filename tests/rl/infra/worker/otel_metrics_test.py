@@ -26,6 +26,7 @@ from opentelemetry.sdk.metrics import export as sdk_metrics_export
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_registry
 from tunix.rl.infra.worker import otel_metrics
+from tunix.sft import flops_spec
 from tunix.tests.rl import otel_testing
 
 
@@ -1064,6 +1065,60 @@ class RolloutWorkerOtelMetricsTest(absltest.TestCase):
     self.assertEqual(
         reader.read_memory_bytes_per_chip(),
         {"read": 2.5e12, "write": 5.0e10},
+    )
+
+  def test_trainer_otel_flops_and_peak_tflops_sec_emitter_parity(self):
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+    now = [100.0]
+    metrics_obj = otel_metrics.TrainerWorkerOtelMetrics(
+        worker_id="trainer_0",
+        meter_provider=provider,
+        idle_clock=lambda: now[0],
+    )
+    self.addCleanup(lambda: metrics_obj.close(wait=True))
+
+    metrics_obj.configure_mfu(
+        flops_model=flops_spec.ModelFlopsSpec(
+            fwd_bwd_tflops_per_token=3.0, fwd_only_tflops_per_token=1.0
+        ),
+        peak_bf16_tflops=1000.0,
+    )
+    metrics_obj.reset_idle()
+
+    now[0] = 104.0
+    with metrics_obj.track_rpc(phase="fwd_bwd"):
+      now[0] = 110.0
+    metrics_obj.record_batch_flops(
+        valid_tokens=1000, num_sequences=1, op="fwd_bwd"
+    )
+    metrics_obj.record_batch_flops(
+        valid_tokens=500, num_sequences=1, op="per_token_logps"
+    )
+    with metrics_obj.track_rpc(
+        phase="fwd_bwd", token_counts=(10, 2), weight_sync_direction="send"
+    ):
+      pass
+
+    collected = otel_testing.collect_metrics(reader)
+    expected_trainer_names = {
+        spec.name for spec in otel_registry.specs_by_role()["trainer"]
+    }
+    self.assertEqual(set(collected), expected_trainer_names)
+    self.assertCountEqual(
+        collected["tunix.trainer.flops.total"],
+        [
+            (3000.0, None, {"worker_id": "trainer_0", "op": "fwd_bwd"}),
+            (500.0, None, {"worker_id": "trainer_0", "op": "per_token_logps"}),
+        ],
+    )
+    self.assertCountEqual(
+        collected["tunix.trainer.peak_tflops_sec"],
+        [
+            (10000.0, None, {"worker_id": "trainer_0", "scope": "wall"}),
+            (6000.0, None, {"worker_id": "trainer_0", "scope": "active"}),
+        ],
     )
 
 

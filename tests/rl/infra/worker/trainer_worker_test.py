@@ -54,6 +54,7 @@ from tunix.rl.infra.worker import otel_metrics
 from tunix.rl.infra.worker import trainer_worker
 from tunix.rl.train import abstract_trainer
 from tunix.rl.train import peft_trainer_v2
+from tunix.sft import flops_spec
 from tunix.sft import utils as sft_utils
 from tunix.tests.rl import otel_testing
 from tunix.tests import test_common as tc
@@ -1690,6 +1691,191 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
         ],
     )
 
+  def test_packed_payload_token_mask_flops_and_peak_wiring(self):
+    @dataclasses.dataclass(frozen=True)
+    class _ExternalSpec:
+      fwd_bwd_tflops_per_token: float
+      fwd_only_tflops_per_token: float
+      attn_fwd_tflops_per_token_sq: float = 0.0
+      local_attn_fwd_tflops_per_token_sq: float = 0.0
+      sliding_window_size: int | None = None
+
+    class _FlopsFakeTrainer(FakeTrainer):
+
+      def __init__(self, spec_fn=None):
+        super().__init__()
+        self._spec_fn = spec_fn
+
+      def flops_spec(self):
+        if self._spec_fn is not None:
+          return self._spec_fn()
+        return _ExternalSpec(
+            fwd_bwd_tflops_per_token=6000.0 / 1e12,
+            fwd_only_tflops_per_token=2000.0 / 1e12,
+            attn_fwd_tflops_per_token_sq=128.0 / 1e12,
+        )
+
+    def _make_trainer():
+      return _FlopsFakeTrainer()
+
+    clock_t = [10.0]
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+    fake_tpu = mock.Mock(device_kind="TPU v6e", coords=(0, 0, 0), slice_index=0)
+    with mock.patch.object(jax, "devices", return_value=[fake_tpu]):
+      worker = trainer_worker.TrainerWorker(
+          trainer_factory=_make_trainer,
+          worker_id="trainer_packed_flops",
+          otel_meter_provider=provider,
+          idle_clock=lambda: clock_t[0],
+          allocated_chips=4,
+      )
+      self.addCleanup(worker.stop)
+      worker.initialize()
+
+    # 2 packed rows with 3 active segments and 9 valid tokens (`num_sequences=3`
+    # overrides static `num_segments=65` bucket bound).
+    seg_ids = np.array([[1, 1, 1, 2, 2, 0], [1, 1, 1, 1, 0, 0]], dtype=np.int32)
+    clock_t[0] = 12.0
+    worker.fwd_bwd(
+        datatypes.TrainRequest(
+            request_id="req-packed",
+            payload=datatypes.RLTrainerPayload(
+                prompt_ids=np.array(
+                    [[1, 2, 3, 4, 5, 0], [6, 7, 8, 9, 0, 0]], dtype=np.int32
+                ),
+                prompt_mask=np.ones((2, 6), dtype=np.float32),
+                completion_ids=np.zeros((2, 6), dtype=np.int32),
+                completion_mask=np.zeros((2, 6), dtype=np.float32),
+                advantages=np.zeros((2, 6), dtype=np.float32),
+                segment_ids=seg_ids,
+                num_segments=65,
+                metadata={
+                    "valid_tokens": 9,
+                    "capacity_tokens": 12,
+                    "num_sequences": 3,
+                },
+            ),
+        )
+    )
+    # Packed `per_token_logps` counts non-zero `segment_ids` (incl. pad_id=0).
+    clock_t[0] = 15.0
+    worker.per_token_logps(
+        datatypes.LogprobsRequest(
+            prompt_tokens=np.array([[0, 2, 3], [6, 7, 8]], dtype=np.int32),
+            completion_tokens=np.array([[4, 5, 0], [9, 0, 0]], dtype=np.int32),
+            temperature=1.0,
+            pad_id=0,
+            eos_id=1,
+            segment_ids=seg_ids,
+            segment_positions=np.zeros_like(seg_ids),
+        )
+    )
+    # `token_mask` counts valid tokens (4, 1 active row) and ignores filler row
+    # + all-False masks.
+    worker.per_token_logps(
+        datatypes.LogprobsRequest(
+            prompt_tokens=np.array([[0, 2], [0, 0]], dtype=np.int32),
+            completion_tokens=np.array([[3, 4], [0, 0]], dtype=np.int32),
+            temperature=1.0,
+            pad_id=0,
+            eos_id=0,
+            token_mask=np.array(
+                [[True, True, True, True], [False, False, False, False]],
+                dtype=np.bool_,
+            ),
+        )
+    )
+    worker.per_token_logps(
+        datatypes.LogprobsRequest(
+            prompt_tokens=np.array([[1, 2]], dtype=np.int32),
+            completion_tokens=np.array([[3, 4]], dtype=np.int32),
+            temperature=1.0,
+            pad_id=0,
+            eos_id=1,
+            token_mask=np.zeros((1, 4), dtype=np.bool_),
+        )
+    )
+    metrics = otel_testing.collect_metrics(reader)
+    flops_by_op = {
+        attrs["op"]: val
+        for val, _, attrs in metrics["tunix.trainer.flops.total"]
+    }
+    expected_packed_fwd = 9.0 * (2000.0 + 128.0 * 3.0) / 1e12
+    expected_mask_fwd = 4.0 * (2000.0 + 128.0 * 4.0) / 1e12
+    self.assertAlmostEqual(
+        flops_by_op["fwd_bwd"], 3.0 * expected_packed_fwd, places=15
+    )
+    self.assertAlmostEqual(
+        flops_by_op["per_token_logps"],
+        expected_packed_fwd + expected_mask_fwd,
+        places=15,
+    )
+    peak_by_scope = {
+        attrs["scope"]: val
+        for val, _, attrs in metrics["tunix.trainer.peak_tflops_sec"]
+    }
+    self.assertAlmostEqual(
+        peak_by_scope["wall"], 4.0 * 918.0 * 5.0, places=5
+    )
+
+    # MFU auto-configuration must fail open if `flops_spec()` raises.
+    def _boom():
+      raise RuntimeError("unsupported custom model")
+
+    fail_open_worker = trainer_worker.TrainerWorker(
+        trainer_factory=lambda: _FlopsFakeTrainer(spec_fn=_boom),
+        worker_id="trainer_mfu_fail_open",
+        otel_meter_provider=provider,
+    )
+    self.addCleanup(fail_open_worker.stop)
+    resp = fail_open_worker.initialize()
+    self.assertTrue(resp.metadata["initialized"])
+    self.assertEqual(fail_open_worker.state, datatypes.WorkerState.READY)
+
+  def test_no_flops_spec_skips_both_flops_and_peak_tflops_on_tpu(self):
+    self.assertNotIsInstance(FakeTrainer(), flops_spec.SupportsFlopsSpec)
+
+    clock_t = [10.0]
+    reader = sdk_metrics_export.InMemoryMetricReader()
+    provider = sdk_metrics.MeterProvider(metric_readers=[reader])
+    self.addCleanup(provider.shutdown)
+    fake_tpu = mock.Mock(device_kind="TPU v6e", coords=(0, 0, 0), slice_index=0)
+    with mock.patch.object(jax, "devices", return_value=[fake_tpu]):
+      worker = trainer_worker.TrainerWorker(
+          trainer_factory=FakeTrainer,
+          worker_id="trainer_no_flops_spec_tpu",
+          otel_meter_provider=provider,
+          idle_clock=lambda: clock_t[0],
+          allocated_chips=4,
+      )
+      self.addCleanup(worker.stop)
+      resp = worker.initialize()
+      self.assertTrue(resp.metadata["initialized"])
+
+    clock_t[0] = 15.0
+    worker.fwd_bwd(
+        datatypes.TrainRequest(
+            request_id="req-no-model",
+            payload=datatypes.RLTrainerPayload(
+                prompt_ids=np.array([[1, 2]], dtype=np.int32),
+                prompt_mask=np.ones((1, 2), dtype=np.float32),
+                completion_ids=np.array([[3, 4]], dtype=np.int32),
+                completion_mask=np.ones((1, 2), dtype=np.float32),
+                advantages=np.array([1.0], dtype=np.float32),
+                metadata={
+                    "valid_tokens": 4,
+                    "capacity_tokens": 4,
+                    "num_sequences": 1,
+                },
+            ),
+        )
+    )
+    metrics = otel_testing.collect_metrics(reader)
+    self.assertNotIn("tunix.trainer.flops.total", metrics)
+    self.assertNotIn("tunix.trainer.peak_tflops_sec", metrics)
+
   def test_token_metadata_validation_and_failed_fwd_bwd_edge_cases(self):
     # 1. Multi-turn RLTrainerPayload with loss-masked observation tokens
     # (`completion_mask == 0` on turn 1 observation): BatchAssembler stamps
@@ -1796,6 +1982,26 @@ class TrainerWorkerOTelMetricsTest(parameterized.TestCase):
           TypeError,
       ),
       ("non_mapping_metadata", None, TypeError),
+      (
+          "bool_num_sequences",
+          {"valid_tokens": 3, "capacity_tokens": 4, "num_sequences": True},
+          TypeError,
+      ),
+      (
+          "str_num_sequences",
+          {"valid_tokens": 3, "capacity_tokens": 4, "num_sequences": "2"},
+          TypeError,
+      ),
+      (
+          "zero_num_sequences",
+          {"valid_tokens": 3, "capacity_tokens": 4, "num_sequences": 0},
+          ValueError,
+      ),
+      (
+          "negative_num_sequences",
+          {"valid_tokens": 3, "capacity_tokens": 4, "num_sequences": -1},
+          ValueError,
+      ),
   )
   def test_extract_payload_tokens_validation_edge_cases(
       self, bad_payload_metadata, expected_exc

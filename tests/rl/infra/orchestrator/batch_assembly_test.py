@@ -1322,6 +1322,7 @@ class PaddingStatsTest(absltest.TestCase):
         {
             "valid_tokens": 16,
             "capacity_tokens": 40,
+            "num_sequences": 6,
         },
     )
 

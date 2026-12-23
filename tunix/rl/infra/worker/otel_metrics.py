@@ -38,6 +38,7 @@ from tunix.rl.common import lineage
 from tunix.rl.common import otel_metrics as common_otel_metrics
 from tunix.rl.common import otel_registry
 from tunix.rl.infra.worker import device_idle_tracker
+from tunix.sft import flops_spec
 
 if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
@@ -227,6 +228,27 @@ def extract_payload_tokens(
   return valid_tokens, capacity_tokens - valid_tokens
 
 
+def extract_payload_num_sequences(payload: datatypes.TrainerPayload) -> int:
+  """Returns O(1) active sequence count for a trainer microbatch payload."""
+  if not isinstance(payload, datatypes.RLTrainerPayload):
+    return 1
+  raw = payload.metadata.get(datatypes.NUM_SEQUENCES_METADATA_KEY)
+  if raw is not None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+      raise TypeError(f"num_sequences must be an int (not bool), got {raw!r}.")
+    nseq = int(raw)
+    if nseq <= 0:
+      raise ValueError(f"num_sequences must be > 0, got {nseq}.")
+    return nseq
+  if (
+      hasattr(payload.prompt_ids, "shape")
+      and payload.prompt_ids.shape
+      and payload.prompt_ids.shape[0] > 0
+  ):
+    return int(payload.prompt_ids.shape[0])
+  return 1
+
+
 _IDLE_WARMUP_PHASE, _IDLE_STEADY_PHASE = otel_registry.TRAINER_IDLE_PHASES
 
 
@@ -272,6 +294,11 @@ class TrainerWorkerOtelMetrics:
     self._weight_sync_duration = self._meter.from_spec(
         otel_registry.TRAINER_WEIGHT_SYNC_DURATION_SPEC
     )
+    self._flops_total = self._meter.from_spec(
+        otel_registry.TRAINER_FLOPS_TOTAL_SPEC
+    )
+    self._flops_model: flops_spec.ModelFlopsSpec | None = None
+    self._peak_bf16_tflops: float | None = None
     self._idle_registry.register_specs(
         self._meter.provider,
         self._meter.meter,
@@ -285,7 +312,94 @@ class TrainerWorkerOtelMetrics:
                 otel_registry.TRAINER_IDLE_TOTAL_SPEC,
                 TrainerWorkerOtelMetrics._emit_idle_total,
             ),
+            (
+                otel_registry.TRAINER_PEAK_TFLOPS_SEC_SPEC,
+                TrainerWorkerOtelMetrics._emit_peak_tflops_sec,
+            ),
         ),
+    )
+
+  def configure_mfu(
+      self,
+      *,
+      flops_model: flops_spec.ModelFlopsSpec | None = None,
+      peak_bf16_tflops: float | None = None,
+  ) -> None:
+    """Sets model FLOPs spec and aggregate hardware peak bf16 TFLOP/s."""
+    if peak_bf16_tflops is not None and (
+        not math.isfinite(peak_bf16_tflops) or peak_bf16_tflops <= 0.0
+    ):
+      raise ValueError(
+          f"peak_bf16_tflops must be > 0, got {peak_bf16_tflops!r}."
+      )
+    self._flops_model = flops_model
+    self._peak_bf16_tflops = peak_bf16_tflops
+
+  def record_batch_flops(
+      self,
+      *,
+      valid_tokens: int,
+      num_sequences: int,
+      op: otel_registry.TrainerFlopsOp,
+  ) -> None:
+    """Records useful TFLOPs for a microbatch when a FLOPs model is set."""
+    if self._flops_model is None:
+      return
+    tflops = self._flops_model.tflops_for_batch(
+        valid_tokens=valid_tokens,
+        num_sequences=num_sequences,
+        fwd_only=(op == "per_token_logps"),
+    )
+    if math.isfinite(tflops) and tflops > 0.0:
+      self._flops_total.add(float(tflops), op=op)
+
+  def record_logps_flops(
+      self,
+      prompt: np.ndarray,
+      completion: np.ndarray,
+      seg_ids: np.ndarray | None,
+      *,
+      token_mask: np.ndarray | None = None,
+      pad_id: int,
+  ) -> None:
+    """Records `per_token_logps` FLOPs, honoring `segment_ids` and `token_mask`."""
+    if self._flops_model is None:
+      return
+    if seg_ids is not None:
+      seg = np.atleast_2d(np.asarray(seg_ids))
+      valid = int(np.count_nonzero(seg > 0))
+      nseq = max(
+          1, sum(int(np.unique(r[r > 0]).size) for r in seg if np.any(r > 0))
+      )
+    elif token_mask is not None:
+      valid = int(np.count_nonzero(token_mask))
+      nseq = max(1, int(np.count_nonzero(np.any(token_mask, axis=1))))
+    else:
+      valid = int(
+          np.count_nonzero(prompt != pad_id)
+          + np.count_nonzero(completion != pad_id)
+      )
+      nseq = int(prompt.shape[0])
+    self.record_batch_flops(
+        valid_tokens=valid, num_sequences=nseq, op="per_token_logps"
+    )
+
+  def _emit_peak_tflops_sec(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative peak bf16 TFLOP capacity by `wall` and `active`."""
+    peak = self._peak_bf16_tflops
+    elapsed = self._idle_tracker.elapsed_sec() if peak is not None else None
+    if peak is None or elapsed is None:
+      return
+    wall_s, active_s = elapsed
+    yield observation_cls(
+        wall_s * peak,
+        attributes={"worker_id": self._worker_id, "scope": "wall"},
+    )
+    yield observation_cls(
+        active_s * peak,
+        attributes={"worker_id": self._worker_id, "scope": "active"},
     )
 
   def _emit_idle_current(

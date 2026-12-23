@@ -203,12 +203,32 @@ _DERIVED_RATIO_CHARTS_BY_ROLE: Mapping[
             denominator_fn="rate",
             denominator_agg="sum",
         ),
+        RatioChart(
+            title="tunix.trainer.mfu (wall)",
+            metric=otel_registry.TRAINER_FLOPS_TOTAL_SPEC.name,
+            denominator_metric=otel_registry.TRAINER_PEAK_TFLOPS_SEC_SPEC.name,
+            y_label="MFU (ratio)",
+            denominator_fn="rate",
+            denominator_agg="sum",
+            denominator_matchers=(("scope", "wall"),),
+        ),
+        RatioChart(
+            title="tunix.trainer.mfu (active)",
+            metric=otel_registry.TRAINER_FLOPS_TOTAL_SPEC.name,
+            denominator_metric=otel_registry.TRAINER_PEAK_TFLOPS_SEC_SPEC.name,
+            y_label="MFU (ratio)",
+            denominator_fn="rate",
+            denominator_agg="sum",
+            denominator_matchers=(("scope", "active"),),
+        ),
     ),
 }
 
 
 def charts_from_spec(spec: otel_registry.InstrumentSpec) -> tuple[Chart, ...]:
   """Builds one or more `Chart` definitions automatically from `spec`."""
+  if not spec.show_on_dashboard:
+    return ()
   aggs = spec.effective_aggregations
   group_by = tuple(_metric_label(field) for field in spec.group_by)
   charts: list[Chart] = []
@@ -250,7 +270,8 @@ def charts_by_role(
           and derived.denominator_metric in present_metrics
       ):
         role_charts.append(derived)
-    sections.append((otel_registry.role_title(role), tuple(role_charts)))
+    if role_charts:
+      sections.append((otel_registry.role_title(role), tuple(role_charts)))
   return tuple(sections)
 
 
