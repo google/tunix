@@ -168,6 +168,7 @@ _ALLOWED_TRANSITIONS: dict[WorkerState, set[WorkerState]] = {
     },
     WorkerState.SYNCING: {
         WorkerState.READY,
+        WorkerState.DRAINING,
         WorkerState.STOPPED,
         WorkerState.ERROR,
     },
