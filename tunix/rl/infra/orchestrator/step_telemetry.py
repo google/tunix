@@ -40,9 +40,10 @@ class StepTimes:
   trainer answers `train_step` once its programs are dispatched (JAX runs them
   asynchronously), so device time lands in whichever later call first blocks
   on the trainer's results: with `PeftTrainerV2`, `TrainerWorker.update` at the
-  end of `train_step(..., apply_optimizer=True)` (it flushes and reads the
-  step's losses and gradient norm), counted in `policy_training_time`, or the
-  actor logprob pass of a standalone sampler
+  end of `train_step(..., apply_optimizer=True)` or the end-of-dataset
+  `apply_optimizer` call (it flushes and reads the step's losses and gradient
+  norm), counted in `policy_training_time`, or the actor logprob pass of a
+  standalone sampler
   agreement check. Training that runs while the stage waits for scored groups
   or packs is hidden behind that waiting and packing, and `save_checkpoint`
   and `sync_weights` absorb training only when nothing before them blocked.
@@ -58,7 +59,8 @@ class StepTimes:
     exposed_generation_time: Waiting for scored rollout groups.
     policy_training_time: Union of (possibly overlapping) microbatch
       `train_step` intervals, each instant counted once (including `update` and
-      metric flush on the final microbatch).
+      metric flush on the final microbatch or end-of-dataset `apply_optimizer`
+      call).
     reference_logps_time: Reference-model logprob passes for the KL penalty.
     sampler_agreement_time: `StandardRLProgram`'s standalone sampler-agreement
       pass, which computes trainer logprobs to compare with the sampler's.

@@ -932,6 +932,41 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
         worker, "per_token_logps", items=items, **kwargs
     )
 
+  async def _drain_and_apply_optimizer(
+      self,
+      worker: remote_execution.ActorHandle,
+      role: datatypes.Role,
+      prior_fwd_bwd: tuple[asyncio.Future[None], ...],
+  ) -> tuple[int, Any]:
+    """Waits for prior `fwd_bwd` futures and applies accumulated gradients."""
+    inflight_set = self._inflight_fwd_bwd[role]
+    try:
+      for prior in prior_fwd_bwd:
+        await asyncio.shield(prior)
+    finally:
+      inflight_set.difference_update(prior_fwd_bwd)
+    return await self._invoke_worker(worker, "update")
+
+  async def apply_optimizer(
+      self,
+      role: datatypes.Role = datatypes.Role.ACTOR,
+  ) -> dict[str, Any]:
+    """Flushes already-accumulated gradients on the trainer worker for `role`."""
+    worker = self._role_handle(role)
+    if worker is None:
+      raise ValueError(f"No trainer worker registered for role {role}")
+    role_name = role.value if isinstance(role, datatypes.Role) else str(role)
+    logging.info("Applying accumulated gradients on %s worker...", role_name)
+    prior_fwd_bwd = tuple(self._inflight_fwd_bwd[role])
+    train_step, metrics = await self._drain_and_apply_optimizer(
+        worker, role, prior_fwd_bwd
+    )
+    return {
+        "updated": True,
+        "train_step": train_step,
+        "metrics": metrics,
+    }
+
   async def train_step(
       self,
       payload: datatypes.RLTrainerPayload,
@@ -988,12 +1023,9 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
       inflight_set.discard(fwd_bwd_done)
     if not apply_optimizer:
       return fwd_bwd_result
-    try:
-      for prior in prior_fwd_bwd:
-        await asyncio.shield(prior)
-    finally:
-      inflight_set.difference_update(prior_fwd_bwd)
-    train_step, metrics = await self._invoke_worker(worker, "update")
+    train_step, metrics = await self._drain_and_apply_optimizer(
+        worker, role, prior_fwd_bwd
+    )
     return {
         "fwd_bwd": fwd_bwd_result,
         "updated": True,

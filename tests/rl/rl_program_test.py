@@ -297,6 +297,9 @@ class RLProgramTest(parameterized.TestCase):
     )
     self.mock_engine.dispatch_rollouts = mock.AsyncMock()
     self.mock_engine.train_step = mock.AsyncMock(return_value="step_done")
+    self.mock_engine.apply_optimizer = mock.AsyncMock(
+        return_value={"updated": True, "train_step": 1, "metrics": None}
+    )
     self.mock_engine.save_checkpoint = mock.AsyncMock(
         return_value={"checkpoint_saved": True}
     )
@@ -4034,6 +4037,7 @@ class RLProgramTest(parameterized.TestCase):
               "apply_optimizer"
           ]
       )
+      self.mock_engine.apply_optimizer.assert_not_called()
       # Checkpoint is executed on the flushed batch; metrics come from
       # train_step.
       self.mock_engine.get_metrics.assert_not_called()
@@ -4103,6 +4107,7 @@ class RLProgramTest(parameterized.TestCase):
       self.assertTrue(
           self.mock_engine.train_step.call_args.kwargs["apply_optimizer"]
       )
+      self.mock_engine.apply_optimizer.assert_not_called()
       self.mock_engine.save_checkpoint.assert_called_once()
       checkpoint_metadata = self.mock_engine.save_checkpoint.call_args.kwargs[
           "metadata"
@@ -4111,6 +4116,365 @@ class RLProgramTest(parameterized.TestCase):
       self.assertEqual(checkpoint_metadata["global_step"], 1)
       self.assertEqual(checkpoint_metadata["num_rollouts"], 2)
       self.assertEqual(checkpoint_metadata["num_microbatches"], 1)
+
+    asyncio.run(_run())
+
+  def _make_exhaustion_program(
+      self,
+      assembler: batch_assembly.BatchAssembler[datatypes.RLTrainerPayload],
+      *,
+      num_generations: int,
+      mini_batch_size: int,
+      batch_size: int,
+      max_steps: int = 1,
+      sync_weights: bool = False,
+  ) -> rl_program.StandardRLProgram:
+    self.algo_config.num_generations = num_generations
+    self.batch_config.mini_batch_size = mini_batch_size
+    program = rl_program.StandardRLProgram(
+        dataset=[],
+        max_steps=max_steps,
+        algo_config=self.algo_config,
+        rollout_temperature=0.9,
+        rollout_returns_routed_experts=False,
+        batch_config=self.batch_config,
+        batch_size=batch_size,
+        reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+        assembler=assembler,
+        sync_weights=sync_weights,
+    )
+    program.engine = self.mock_engine
+    return program
+
+  async def _enqueue_exhaustion_groups(
+      self,
+      program: rl_program.StandardRLProgram,
+      *,
+      num_groups: int,
+      num_generations: int,
+      rollout_ready_mono: float | None = None,
+  ) -> None:
+    for group_idx in range(num_groups):
+      payloads = tuple(
+          datatypes.RLTrainerPayload(
+              prompt_ids=np.array([1, 2], dtype=np.int32),
+              prompt_mask=np.array([1.0, 1.0], dtype=np.float32),
+              completion_ids=np.array([3, 4], dtype=np.int32),
+              completion_mask=np.array([1.0, 1.0], dtype=np.float32),
+              advantages=np.array([1.0, 1.0], dtype=np.float32),
+          )
+          for _ in range(num_generations)
+      )
+      items = tuple(
+          datatypes.TrajectoryItem(
+              group_index=g_idx,
+              prompt_id=f"prompt_{group_idx}",
+              start_step=0,
+              traj=_scored_traj(),
+          )
+          for g_idx in range(num_generations)
+      )
+      await program.scored_q.put(
+          rl_program.ScoredGroup(
+              payloads=payloads,
+              items=items,
+              rewards=(1.0,) * num_generations,
+              rollout_ready_mono=rollout_ready_mono,
+          )
+      )
+    await program.scored_q.close()
+
+  def _train_step_apply_flags(self) -> list[bool]:
+    return [
+        call.kwargs["apply_optimizer"]
+        for call in self.mock_engine.train_step.call_args_list
+    ]
+
+  def test_train_stage_mid_step_dataset_exhaustion_exact_microbatch_padded(
+      self,
+  ):
+    async def _run():
+      padded_assembler = batch_assembly.PaddedBatchAssembler(
+          batch_size=4,
+          max_prompt_length=4,
+          max_response_length=4,
+          pad_id=0,
+          num_generations=2,
+          mini_batch_size=4,
+      )
+      self.mock_engine.train_step.side_effect = [
+          "queued",
+          {
+              "updated": True,
+              "train_step": 1,
+              "metrics": datatypes.MetricsBuffer(
+                  id=1,
+                  scalar_metrics={"loss": 0.5},
+                  microbatch_data_waits=[0.01, 0.02],
+              ),
+          },
+          "queued",
+      ]
+      clock = [100.0]
+
+      async def _apply_opt(*, role):
+        del role
+        clock[0] += 0.25
+        return {
+            "updated": True,
+            "train_step": 2,
+            "metrics": datatypes.MetricsBuffer(
+                id=2,
+                scalar_metrics={"loss": 0.25},
+                microbatch_data_waits=[0.03],
+            ),
+        }
+
+      self.mock_engine.apply_optimizer.side_effect = _apply_opt
+      self.mock_engine.sync_weights.side_effect = [1, 2]
+
+      program = self._make_exhaustion_program(
+          padded_assembler,
+          num_generations=2,
+          mini_batch_size=4,
+          batch_size=4,
+          max_steps=2,
+          sync_weights=True,
+      )
+      logged: dict[tuple[str, int], float] = {}
+      orig_log = program._log_metric
+
+      def _capture_log(name, value, step, **kwargs):
+        logged[(name, step)] = value
+        orig_log(name, value, step, **kwargs)
+
+      self.enterContext(
+          mock.patch.object(program, "_log_metric", side_effect=_capture_log)
+      )
+
+      # 6 prompts x 2 gens = 12 rollouts: Step 0 trains 4 prompts ([F, T]);
+      # Step 1 trains 2 prompts = 1 exact microbatch ([F]) with empty buffer.
+      await self._enqueue_exhaustion_groups(
+          program, num_groups=6, num_generations=2, rollout_ready_mono=99.98
+      )
+      with mock.patch.object(
+          rl_program.time, "monotonic", side_effect=lambda: clock[0]
+      ):
+        await program.train_stage()
+
+      self.assertEqual(self._train_step_apply_flags(), [False, True, False])
+      self.mock_engine.apply_optimizer.assert_called_once_with(
+          role=datatypes.Role.ACTOR
+      )
+      self.assertEqual(self.mock_engine.save_checkpoint.call_count, 2)
+      step1_ckpt = self.mock_engine.save_checkpoint.call_args_list[1].kwargs[
+          "metadata"
+      ]
+      self.assertEqual(step1_ckpt["step"], 2)
+      self.assertEqual(step1_ckpt["global_step"], 2)
+      self.assertEqual(step1_ckpt["num_rollouts"], 4)
+      self.assertEqual(step1_ckpt["num_microbatches"], 1)
+      self.assertEqual(self.mock_engine.sync_weights.call_count, 2)
+      self.assertEqual(program.step, 2)
+      self.assertEqual(program.last_step_result.num_rollouts, 4)
+      self.assertEqual(program.last_step_result.num_microbatches, 1)
+      self.assertEqual(program.last_step_result.train_result["train_step"], 2)
+      self.assertAlmostEqual(logged[("loss", 1)], 0.25)
+      self.assertAlmostEqual(logged[("perf/policy_training_time", 1)], 0.25)
+      self.assertAlmostEqual(logged[("perf/trainer_data_wait_time", 1)], 0.03)
+      self.assertAlmostEqual(
+          logged[("perf/trainer_data_wait_data_plane", 1)], 0.02
+      )
+      self.assertAlmostEqual(
+          logged[("perf/trainer_data_wait_rollout", 1)], 0.01
+      )
+
+    asyncio.run(_run())
+
+  def test_train_stage_mid_step_dataset_exhaustion_exact_chunk_sequence_packed(
+      self,
+  ):
+    async def _run():
+      packed_assembler = batch_assembly.SequencePackedBatchAssembler(
+          batch_size=1,
+          num_generations=2,
+          mini_batch_size=4,
+          max_packed_len=8,
+      )
+      self.mock_engine.train_step.return_value = "queued"
+      self.mock_engine.apply_optimizer.return_value = {
+          "updated": True,
+          "train_step": 1,
+          "metrics": datatypes.MetricsBuffer(
+              id=1,
+              scalar_metrics={"loss": 0.4},
+              microbatch_data_waits=[0.01, 0.02],
+          ),
+      }
+      program = self._make_exhaustion_program(
+          packed_assembler,
+          num_generations=2,
+          mini_batch_size=4,
+          batch_size=4,
+      )
+      # Each group has 2 x 4 = 8 tokens == max_packed_len=8, so both chunks
+      # emit early with is_final_batch=False and leave _buffer empty.
+      await self._enqueue_exhaustion_groups(
+          program, num_groups=2, num_generations=2
+      )
+      await program.train_stage()
+
+      self.assertEqual(self._train_step_apply_flags(), [False, False])
+      self.mock_engine.apply_optimizer.assert_called_once_with(
+          role=datatypes.Role.ACTOR
+      )
+      self.mock_engine.save_checkpoint.assert_called_once()
+      ckpt_meta = self.mock_engine.save_checkpoint.call_args.kwargs["metadata"]
+      self.assertEqual(ckpt_meta["step"], 1)
+      self.assertEqual(ckpt_meta["num_rollouts"], 4)
+      self.assertEqual(ckpt_meta["num_microbatches"], 2)
+
+    asyncio.run(_run())
+
+  def test_train_stage_mid_step_dataset_exhaustion_multi_minibatch_exact_microbatch(
+      self,
+  ):
+    async def _run():
+      padded_assembler = batch_assembly.PaddedBatchAssembler(
+          batch_size=1,
+          max_prompt_length=4,
+          max_response_length=4,
+          pad_id=0,
+          num_generations=1,
+          mini_batch_size=2,
+      )
+      self.mock_engine.train_step.side_effect = [
+          "queued",
+          {
+              "updated": True,
+              "train_step": 1,
+              "metrics": datatypes.MetricsBuffer(
+                  id=1,
+                  scalar_metrics={"loss": 0.5},
+                  microbatch_data_waits=[0.01, 0.02],
+              ),
+          },
+          "queued",
+      ]
+      self.mock_engine.apply_optimizer.return_value = {
+          "updated": True,
+          "train_step": 2,
+          "metrics": datatypes.MetricsBuffer(
+              id=2,
+              scalar_metrics={"loss": 0.3},
+              microbatch_data_waits=[0.03],
+          ),
+      }
+      program = self._make_exhaustion_program(
+          padded_assembler,
+          num_generations=1,
+          mini_batch_size=2,
+          batch_size=4,
+      )
+      logged: dict[tuple[str, int], float] = {}
+      orig_log = program._log_metric
+
+      def _capture_log(name, value, step, **kwargs):
+        logged[(name, step)] = value
+        orig_log(name, value, step, **kwargs)
+
+      self.enterContext(
+          mock.patch.object(program, "_log_metric", side_effect=_capture_log)
+      )
+      # Minibatch 0 (prompts 0, 1) -> [False, True].
+      # Minibatch 1 (prompt 2) -> [False], then EOF flushes via apply_optimizer
+      # before saving checkpoint at optimizer step 2.
+      await self._enqueue_exhaustion_groups(
+          program, num_groups=3, num_generations=1
+      )
+      await program.train_stage()
+
+      self.assertEqual(self._train_step_apply_flags(), [False, True, False])
+      self.mock_engine.apply_optimizer.assert_called_once_with(
+          role=datatypes.Role.ACTOR
+      )
+      self.mock_engine.save_checkpoint.assert_called_once()
+      ckpt_meta = self.mock_engine.save_checkpoint.call_args.kwargs["metadata"]
+      self.assertEqual(ckpt_meta["step"], 2)
+      self.assertEqual(ckpt_meta["global_step"], 1)
+      self.assertEqual(ckpt_meta["num_rollouts"], 3)
+      self.assertEqual(ckpt_meta["num_microbatches"], 3)
+      self.assertAlmostEqual(logged[("loss", 0)], 0.3)
+      self.assertAlmostEqual(logged[("perf/trainer_data_wait_time", 0)], 0.06)
+
+    asyncio.run(_run())
+
+  def test_train_stage_mid_step_dataset_exhaustion_flush_failure_skips_checkpoint(
+      self,
+  ):
+    async def _run():
+      padded_assembler = batch_assembly.PaddedBatchAssembler(
+          batch_size=4,
+          max_prompt_length=4,
+          max_response_length=4,
+          pad_id=0,
+          num_generations=2,
+          mini_batch_size=4,
+      )
+      self.mock_engine.train_step.return_value = "queued"
+      self.mock_engine.apply_optimizer.side_effect = RuntimeError(
+          "flush failed"
+      )
+      program = self._make_exhaustion_program(
+          padded_assembler,
+          num_generations=2,
+          mini_batch_size=4,
+          batch_size=4,
+          sync_weights=True,
+      )
+      await self._enqueue_exhaustion_groups(
+          program, num_groups=2, num_generations=2
+      )
+      with self.assertRaisesRegex(RuntimeError, "flush failed"):
+        await program.train_stage()
+
+      self.mock_engine.apply_optimizer.assert_called_once_with(
+          role=datatypes.Role.ACTOR
+      )
+      self.mock_engine.save_checkpoint.assert_not_called()
+      self.mock_engine.sync_weights.assert_not_called()
+
+    asyncio.run(_run())
+
+  def test_train_stage_mid_step_dataset_exhaustion_exact_plus_partial_no_double_update(
+      self,
+  ):
+    async def _run():
+      padded_assembler = batch_assembly.PaddedBatchAssembler(
+          batch_size=4,
+          max_prompt_length=4,
+          max_response_length=4,
+          pad_id=0,
+          num_generations=2,
+          mini_batch_size=4,
+      )
+      program = self._make_exhaustion_program(
+          padded_assembler,
+          num_generations=2,
+          mini_batch_size=4,
+          batch_size=4,
+      )
+      # 3 prompts x 2 gens = 6 rollouts: prompts 0-1 emit full mb0 ([False]);
+      # prompt 2 stays buffered and flush() emits mb1 ([True]), so
+      # apply_optimizer must NOT fire a second update.
+      await self._enqueue_exhaustion_groups(
+          program, num_groups=3, num_generations=2
+      )
+      await program.train_stage()
+
+      self.assertEqual(self._train_step_apply_flags(), [False, True])
+      self.mock_engine.apply_optimizer.assert_not_called()
+      self.mock_engine.save_checkpoint.assert_called_once()
 
     asyncio.run(_run())
 
@@ -11362,6 +11726,11 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
     )
     self.mock_engine.train_step.return_value = {
         "updated": True,
+        "metrics": {"loss": 0.1},
+    }
+    self.mock_engine.apply_optimizer.return_value = {
+        "updated": True,
+        "train_step": 1,
         "metrics": {"loss": 0.1},
     }
     self.mock_engine.get_metrics.return_value = {"loss": 0.1}
