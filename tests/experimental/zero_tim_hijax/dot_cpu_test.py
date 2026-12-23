@@ -98,7 +98,8 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
     orig_matmul = canon_dot.pallas_matmul.matmul
 
     def interpret_matmul(lhs, rhs, **kwargs):
-      calls.append((lhs.shape, rhs.shape, lhs.dtype, kwargs))
+      calls.append((lhs.shape, rhs.shape, lhs.dtype, dict(kwargs)))
+      kwargs.pop('interpret', None)
       return orig_matmul(lhs, rhs, interpret=True, **kwargs)
 
     with (
@@ -143,20 +144,18 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
           jnp.bfloat16,
           num_blocks=1,
       )
-      # 5. N=640: uses default BN=256 directly.
+      # 5. N=640: autotuned_matmul heuristic selects exact block_n=640.
       x_640 = jnp.asarray(rng.standard_normal((8, 256)) * 0.1, jnp.bfloat16)
       w_640 = jnp.asarray(rng.standard_normal((256, 640)) * 0.1, jnp.bfloat16)
       out_640 = canon_dot._local_dot(x_640, w_640, jnp.bfloat16, num_blocks=1)
       # 6. Pin `align_target` branches:
       #    - Unaligned K=1536, num_blocks=8 (group_size=192): widens via K -> block_k=512.
-      #    - Aligned K=768, num_blocks=2 (group_size=384): stays at block_k=128
-      #      (must not widen via K=768 -> 256 and leave the aligned path).
+      #    - Aligned K=1536, num_blocks=2 (group_size=768): stays at block_k=256
+      #      (must not widen via K=1536 -> 512 and leave the aligned path).
       x_1536 = jnp.asarray(rng.standard_normal((8, 1536)) * 0.1, jnp.bfloat16)
       w_1536 = jnp.asarray(rng.standard_normal((1536, 256)) * 0.1, jnp.bfloat16)
       _ = canon_dot._local_dot(x_1536, w_1536, jnp.bfloat16, num_blocks=8)
-      x_768 = jnp.asarray(rng.standard_normal((8, 768)) * 0.1, jnp.bfloat16)
-      w_768 = jnp.asarray(rng.standard_normal((768, 256)) * 0.1, jnp.bfloat16)
-      _ = canon_dot._local_dot(x_768, w_768, jnp.bfloat16, num_blocks=2)
+      _ = canon_dot._local_dot(x_1536, w_1536, jnp.bfloat16, num_blocks=2)
 
     np.testing.assert_allclose(
         np.asarray(out_nt, np.float32),
@@ -221,7 +220,7 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
     self.assertEqual(calls[1][:2], ((8, 192), (192, 512)))
     self.assertEqual(
         {k: calls[1][3][k] for k in ('block_m', 'block_n', 'block_k', 'dot_k', 'k_groups', 'rhs_transposed')},
-        dict(block_m=8, block_n=256, block_k=128, dot_k=128, k_groups=2, rhs_transposed=False),
+        dict(block_m=8, block_n=512, block_k=256, dot_k=256, k_groups=2, rhs_transposed=False),
     )
     self.assertEqual(calls[2][:2], ((8, 256), (256, 256)))
     self.assertFalse(calls[2][3]['rhs_transposed'])
@@ -229,11 +228,11 @@ class CanonDotKernelCpuTest(parameterized.TestCase):
     self.assertEqual(calls[3][3]['block_k'], 512)
     self.assertEqual(calls[4][2], jnp.dtype(jnp.float32))
     self.assertEqual(calls[5][3]['block_k'], 1024)
-    self.assertEqual(calls[6][3]['block_n'], 256)
+    self.assertEqual(calls[6][3]['block_n'], 640)
     self.assertEqual(calls[7][3]['block_k'], 512)
     self.assertEqual(calls[7][3]['dot_k'], 256)
-    self.assertEqual(calls[8][3]['block_k'], 128)
-    self.assertEqual(calls[8][3]['dot_k'], 128)
+    self.assertEqual(calls[8][3]['block_k'], 256)
+    self.assertEqual(calls[8][3]['dot_k'], 256)
 
 
 class CanonDotReduceCpuTest(absltest.TestCase):
