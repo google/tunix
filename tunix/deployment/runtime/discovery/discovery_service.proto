@@ -42,19 +42,28 @@ message RegisterResponse {
 }
 
 // Request message sent by a registered worker to query the discovery server's
-// current session identifier without mutating registration state.
-message GetSessionRequest {}
+// current session identifier and optional eviction state without mutating
+// registration state.
+message GetSessionRequest {
+  // Optional per-process worker incarnation identifier (`Worker.instance_id`).
+  // Empty when querying only the server's session identifier.
+  string instance_id = 1;
+}
 
 // Response returned by `GetSession`.
 message GetSessionResponse {
   // Unique identifier for this discovery server incarnation.
   string session_id = 1;
+  // True when the queried worker incarnation has been explicitly evicted or
+  // unregistered by the orchestrator; false when live, unknown, or not queried.
+  bool worker_evicted = 2;
 }
 
 // Discovery service used by distributed workers to register their coordinates.
 service DiscoveryService {
   // Registers a worker node with the discovery service.
   rpc Register(RegisterRequest) returns (RegisterResponse);
-  // Returns the discovery server's current session identifier.
+  // Returns the discovery server's current session identifier and optional
+  // worker eviction state.
   rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
 }

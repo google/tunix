@@ -1167,6 +1167,183 @@ class WorkerRegistryTest(absltest.TestCase):
         datatypes.ALLOCATED_CHIPS_METADATA_KEY, info_default.resources
     )
 
+  def test_is_evicted_startup_race_and_empty_instance_id(self):
+    registry = worker_registry.WorkerRegistry()
+    # Unknown or empty instance IDs (not yet in WorkerRegistry) never look
+    # evicted.
+    self.assertFalse(registry.is_evicted(""))
+    self.assertFalse(registry.is_evicted("inst-a"))
+
+  def test_is_evicted_tracks_unregister_and_unregister_handle(self):
+    registry = worker_registry.WorkerRegistry()
+    h0 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h1 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_empty = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "r0", [datatypes.Role.ROLLOUT], h0, instance_id="inst-0"
+    )
+    registry.register_handle(
+        "r1", [datatypes.Role.ROLLOUT], h1, instance_id="inst-1"
+    )
+    registry.register_handle("r-empty", [datatypes.Role.ROLLOUT], h_empty)
+
+    self.assertFalse(registry.is_evicted("inst-0"))
+
+    # Failed unregister (unknown id or filtered status) does not mark evicted.
+    with self.assertRaises(KeyError):
+      registry.unregister("missing")
+    self.assertIsNone(
+        registry.unregister_handle(
+            h1, allowed_statuses=(worker_registry.AdmissionStatus.ACTIVE,)
+        )
+    )
+    self.assertFalse(registry.is_evicted("inst-1"))
+
+    # Explicit unregister marks only that incarnation, leaving unknown
+    # incarnations and other workers unaffected.
+    registry.unregister("r0")
+    self.assertTrue(registry.is_evicted("inst-0"))
+    self.assertFalse(registry.is_evicted("inst-new"))
+    self.assertFalse(registry.is_evicted("inst-1"))
+
+    # Explicit unregister_handle marks evicted too.
+    self.assertEqual(registry.unregister_handle(h1), "r1")
+    self.assertTrue(registry.is_evicted("inst-1"))
+
+    # Empty instance_id must never be recorded as an eviction tombstone across
+    # unregister_handle, unregister, or override displacement. Because
+    # is_evicted() checks the stored set directly, assertFalse proves "" was
+    # never inserted.
+    self.assertEqual(registry.unregister_handle(h_empty), "r-empty")
+    self.assertFalse(registry.is_evicted(""))
+
+    h_empty_unreg = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "r-empty-unreg", [datatypes.Role.ROLLOUT], h_empty_unreg
+    )
+    registry.unregister("r-empty-unreg")
+    self.assertFalse(registry.is_evicted(""))
+
+    h_empty_displaced = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_replacement = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "r-empty-override", [datatypes.Role.ROLLOUT], h_empty_displaced
+    )
+    registry.register_handle(
+        "r-empty-override",
+        [datatypes.Role.ROLLOUT],
+        h_replacement,
+        instance_id="inst-replacement",
+        override=True,
+    )
+    self.assertFalse(registry.is_evicted(""))
+    self.assertFalse(registry.is_evicted("inst-replacement"))
+
+  def test_is_evicted_same_worker_id_rejoin_preserves_old_and_clears_new(self):
+    registry = worker_registry.WorkerRegistry()
+    h_old = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_new = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "rollout-0",
+        [datatypes.Role.ROLLOUT],
+        h_old,
+        instance_id="inst-old",
+        resources={"address": "hostA:5001"},
+    )
+    self.assertEqual(registry.unregister_handle(h_old), "rollout-0")
+    self.assertTrue(registry.is_evicted("inst-old"))
+    # Even before the replacement registers, its fresh instance_id is safe.
+    self.assertFalse(registry.is_evicted("inst-new"))
+
+    # Rejoin under the same worker_id with a new instance_id keeps the old
+    # zombie marked evicted while the replacement stays live.
+    registry.register_handle(
+        "rollout-0",
+        [datatypes.Role.ROLLOUT],
+        h_new,
+        instance_id="inst-new",
+        resources={"address": "hostB:5001"},
+    )
+    self.assertTrue(registry.is_evicted("inst-old"))
+    self.assertFalse(registry.is_evicted("inst-new"))
+
+  def test_is_evicted_clears_tombstone_when_same_instance_id_reregisters(self):
+    registry = worker_registry.WorkerRegistry()
+    h1 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h2 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "rollout-0", [datatypes.Role.ROLLOUT], h1, instance_id="inst-a"
+    )
+    self.assertEqual(registry.unregister_handle(h1), "rollout-0")
+    self.assertTrue(registry.is_evicted("inst-a"))
+
+    # If a `Register` retry with the same `instance_id` re-admits the worker
+    # after an eviction, its stale tombstone must be cleared so it does not
+    # self-exit.
+    registry.register_handle(
+        "rollout-0", [datatypes.Role.ROLLOUT], h2, instance_id="inst-a"
+    )
+    self.assertFalse(registry.is_evicted("inst-a"))
+
+  @mock.patch.object(
+      remote_execution.ActorHandle, "from_address", autospec=True
+  )
+  def test_is_evicted_records_displaced_instance_on_override(
+      self, mock_from_address
+  ):
+    registry = worker_registry.WorkerRegistry()
+    h_a = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_b = mock.MagicMock(spec=remote_execution.ActorHandle)
+    probe = mock.MagicMock(spec=remote_execution.ActorHandle)
+    probe.submit.side_effect = ConnectionError("partitioned")
+    mock_from_address.side_effect = [h_a, h_b, probe]
+
+    meta_a = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 5001,
+        "worker_id": "rollout-0",
+        "instance_id": "inst-a",
+    })
+    meta_b = pickle.dumps({
+        "service_type": "rollout",
+        "service_port": 6001,
+        "worker_id": "rollout-0",
+        "instance_id": "inst-b",
+    })
+    registry.register_from_hostname("hostA", 0, meta_a)
+    registry.register_from_hostname("hostB", 0, meta_b)
+
+    self.assertTrue(registry.is_evicted("inst-a"))
+    self.assertFalse(registry.is_evicted("inst-b"))
+
+    # Re-inserting the same instance_id with override=True must not mark it
+    # evicted.
+    registry.register_handle(
+        "rollout-0",
+        [datatypes.Role.ROLLOUT],
+        h_b,
+        instance_id="inst-b",
+        override=True,
+    )
+    self.assertFalse(registry.is_evicted("inst-b"))
+
+  def test_close_does_not_mark_surviving_workers_evicted(self):
+    registry = worker_registry.WorkerRegistry()
+    h_evicted = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h_surviving = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "r0", [datatypes.Role.ROLLOUT], h_evicted, instance_id="inst-0"
+    )
+    registry.register_handle(
+        "r1", [datatypes.Role.ROLLOUT], h_surviving, instance_id="inst-1"
+    )
+    self.assertEqual(registry.unregister_handle(h_evicted), "r0")
+
+    registry.close()
+
+    self.assertTrue(registry.is_evicted("inst-0"))
+    self.assertFalse(registry.is_evicted("inst-1"))
+
 
 if __name__ == "__main__":
   absltest.main()
