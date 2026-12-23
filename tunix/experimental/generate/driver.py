@@ -257,7 +257,8 @@ class VanillaInProcessDriver:
     """Syncs new weights into the model the engine samples from.
 
     The update takes the engine lock, so it lands between steps rather than
-    underneath one.
+    underneath one. If KV caches were deleted, they are reallocated and the
+    loop resumes.
 
     Args:
       updated_weights: The new weights, either all of the model's parameters
@@ -266,17 +267,25 @@ class VanillaInProcessDriver:
     """
     with self._engine_lock:
       self._engine.update_params(updated_weights, filter_types)
+      self._work_event.set()
 
   def reset_kv_caches(self) -> None:
     """Discards the engine's KV between steps, for after the weights change.
 
-    In-flight requests re-prefill, as they do after `update_params`.
+    In-flight requests re-prefill, as they do after `update_params`. If KV
+    caches were deleted, they are reallocated and the loop resumes.
     """
     with self._engine_lock:
       self._engine.reset_kv_caches()
+      self._work_event.set()
 
   def delete_kv_caches(self) -> None:
-    """Deletes the engine's physical device KV page buffers between steps."""
+    """Deletes the engine's physical device KV page buffers between steps.
+
+    While device KV buffers are deleted, the background loop stays running but
+    pauses without stepping the engine until `reset_kv_caches` or
+    `update_params` reallocates them.
+    """
     with self._engine_lock:
       outputs = self._engine.delete_kv_caches()
       with self._queue_lock:
@@ -333,6 +342,8 @@ class VanillaInProcessDriver:
       raise
 
   def _has_work_locked(self) -> bool:
+    if self._engine.kv_caches_deleted:
+      return False
     return (
         self._submission_queue_ready_locked()
         or self._engine.has_unfinished_requests()
@@ -354,6 +365,10 @@ class VanillaInProcessDriver:
   ) -> list[tuple[RequestFuture, request_lib.EngineResponse]]:
     """Runs one engine step, returning each finished request's future."""
     with self._engine_lock:
+      # Re-check under `_engine_lock`: `delete_kv_caches()` can run in the
+      # window after `_wait_for_work()` releases the lock.
+      if self._engine.kv_caches_deleted:
+        return []
       with self._queue_lock:
         self._drain_submission_queue_locked()
       if not self._engine.has_unfinished_requests():

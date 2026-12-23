@@ -14,6 +14,7 @@
 
 import threading
 import time
+from unittest import mock
 
 from absl.testing import absltest
 from flax import nnx
@@ -27,9 +28,10 @@ _TIMEOUT_S = 60.0
 
 def run_on_engine(
     *requests: request_lib.EngineRequest,
+    transformer: nnx.Module | None = None,
 ) -> dict[str, request_lib.EngineResponse]:
   """Returns the outputs a fresh engine produces for `requests`."""
-  engine = testing_utils.make_engine()
+  engine = testing_utils.make_engine(transformer)
   for request in requests:
     engine.add_request(request)
   outputs = {}
@@ -37,6 +39,16 @@ def run_on_engine(
     for output in engine.step():
       outputs[output.request_id] = output
   return outputs
+
+
+def assert_output_equal(
+    test: absltest.TestCase,
+    actual: request_lib.EngineResponse,
+    expected: request_lib.EngineResponse,
+):
+  test.assertEqual(actual.request_id, expected.request_id)
+  test.assertEqual(actual.token_ids.tolist(), expected.token_ids.tolist())
+  test.assertEqual(actual.finish_reason, expected.finish_reason)
 
 
 class VanillaInProcessDriverTest(absltest.TestCase):
@@ -49,15 +61,6 @@ class VanillaInProcessDriverTest(absltest.TestCase):
     driver = driver_lib.VanillaInProcessDriver(self.engine, **kwargs)
     self.addCleanup(driver.shutdown)
     return driver
-
-  def assert_output_equal(
-      self,
-      actual: request_lib.EngineResponse,
-      expected: request_lib.EngineResponse,
-  ):
-    self.assertEqual(actual.request_id, expected.request_id)
-    self.assertEqual(actual.token_ids.tolist(), expected.token_ids.tolist())
-    self.assertEqual(actual.finish_reason, expected.finish_reason)
 
   def test_non_positive_poll_interval_raises(self):
     with self.assertRaisesRegex(ValueError, 'poll_interval_s'):
@@ -73,7 +76,7 @@ class VanillaInProcessDriverTest(absltest.TestCase):
 
     output = driver.submit_request(request).result(timeout=_TIMEOUT_S)
 
-    self.assert_output_equal(output, run_on_engine(request)['0'])
+    assert_output_equal(self, output, run_on_engine(request)['0'])
 
   def test_submit_requests_returns_futures_in_order(self):
     driver = self.make_driver()
@@ -91,7 +94,7 @@ class VanillaInProcessDriverTest(absltest.TestCase):
 
     expected = run_on_engine(*requests)
     for output, request in zip(outputs, requests):
-      self.assert_output_equal(output, expected[request.request_id])
+      assert_output_equal(self, output, expected[request.request_id])
 
   def test_requests_submitted_before_start_resolve_once_started(self):
     driver = self.make_driver()
@@ -342,6 +345,314 @@ class UpdateParamsTest(absltest.TestCase):
 
     self.assertTrue(future.done())
     self.assertEqual(future.result(timeout=_TIMEOUT_S).request_id, '0')
+
+  def test_delete_kv_caches_pauses_running_loop_until_reset(self):
+    driver = driver_lib.VanillaInProcessDriver(
+        testing_utils.make_engine(), poll_interval_s=0.005
+    )
+    self.addCleanup(driver.shutdown)
+    first_req = testing_utils.make_request('first', [1, 2, 3], max_tokens=1)
+    second_req = testing_utils.make_request('second', [1, 2, 3], max_tokens=6)
+    first = driver.submit_request(first_req)
+    second = driver.submit_request(second_req)
+
+    first_done = threading.Event()
+    proceed = threading.Event()
+    self.addCleanup(proceed.set)
+
+    def on_first_done(_):
+      first_done.set()
+      proceed.wait(timeout=_TIMEOUT_S)
+
+    first.add_done_callback(on_first_done)
+    driver.start()
+    self.assertTrue(first_done.wait(timeout=_TIMEOUT_S))
+    self.assertTrue(driver.engine.has_unfinished_requests())
+
+    driver.delete_kv_caches()
+    self.assertTrue(driver.engine.kv_caches_deleted)
+
+    step_calls_while_deleted = 0
+    real_step_engine = driver._step_engine  # pylint: disable=protected-access
+
+    def counting_step_engine():
+      nonlocal step_calls_while_deleted
+      if driver.engine.kv_caches_deleted:
+        step_calls_while_deleted += 1
+      return real_step_engine()
+
+    with mock.patch.object(
+        driver, '_step_engine', side_effect=counting_step_engine
+    ):
+      proceed.set()
+      # Let the background loop poll multiple times while KV caches are deleted.
+      time.sleep(0.05)
+      self.assertTrue(driver.is_running)
+      self.assertEqual(step_calls_while_deleted, 0)
+      self.assertFalse(second.done())
+      self.assertTrue(driver.engine.has_unfinished_requests())
+
+      driver.reset_kv_caches()
+      self.assertFalse(driver.engine.kv_caches_deleted)
+      assert_output_equal(
+          self,
+          second.result(timeout=_TIMEOUT_S),
+          run_on_engine(second_req)['second'],
+      )
+
+  def test_step_engine_is_noop_while_kv_caches_deleted(self):
+    driver = driver_lib.VanillaInProcessDriver(testing_utils.make_engine())
+    self.addCleanup(driver.shutdown)
+    active_req = testing_utils.make_request('active', [1, 2, 3], max_tokens=4)
+    queued_req = testing_utils.make_request('queued', [4, 5], max_tokens=2)
+    active_future = driver.submit_request(active_req)
+    # Run one step so `active` is in the engine before deleting KV caches.
+    self.assertEmpty(driver._step_engine())  # pylint: disable=protected-access
+    driver.delete_kv_caches()
+    queued_future = driver.submit_request(queued_req)
+
+    # Covers the race where `_wait_for_work` returned before `delete_kv_caches`
+    # acquired `_engine_lock`.
+    self.assertEmpty(driver._step_engine())  # pylint: disable=protected-access
+    self.assertEqual(
+        [r.request_id for r in driver._submission_queue],  # pylint: disable=protected-access
+        ['queued'],
+    )
+    self.assertFalse(active_future.done())
+    self.assertFalse(queued_future.done())
+
+    driver.reset_kv_caches()
+    driver.start()
+    expected = run_on_engine(active_req, queued_req)
+    assert_output_equal(
+        self, active_future.result(timeout=_TIMEOUT_S), expected['active']
+    )
+    assert_output_equal(
+        self, queued_future.result(timeout=_TIMEOUT_S), expected['queued']
+    )
+
+  def test_update_params_resumes_paused_loop_after_delete_kv_caches(self):
+    driver = driver_lib.VanillaInProcessDriver(
+        testing_utils.make_engine(), poll_interval_s=30.0
+    )
+    self.addCleanup(driver.shutdown)
+    prompt = [1, 2, 3]
+    request = testing_utils.make_request('0', prompt, max_tokens=4)
+    future = driver.submit_request(request)
+    # Run one step so the request is active in the engine before deleting KV.
+    self.assertEmpty(driver._step_engine())  # pylint: disable=protected-access
+    self.assertTrue(driver.engine.has_unfinished_requests())
+
+    driver.delete_kv_caches()
+    parked = threading.Event()
+    woke = threading.Event()
+    real_wait = driver._work_event.wait  # pylint: disable=protected-access
+
+    def wait_and_signal(timeout=None):
+      parked.set()
+      res = real_wait(timeout=timeout)
+      woke.set()
+      return res
+
+    with mock.patch.object(
+        driver._work_event, 'wait', side_effect=wait_and_signal  # pylint: disable=protected-access
+    ):
+      driver.start()
+      self.assertTrue(parked.wait(timeout=_TIMEOUT_S))
+      self.assertTrue(driver.is_running)
+      self.assertFalse(woke.is_set())
+      self.assertFalse(future.done())
+
+      # A failed update leaves KV caches deleted and the loop safely paused.
+      bad_offset = driver.engine.transformer_state['offset'][...][None]
+      with self.assertRaises(ValueError):
+        driver.update_params(
+            nnx.variables(
+                testing_utils.PagedSumTransformer(offset=bad_offset), nnx.Param
+            )
+        )
+      self.assertTrue(driver.engine.kv_caches_deleted)
+      self.assertTrue(driver.is_running)
+      self.assertFalse(woke.is_set())
+      self.assertFalse(future.done())
+
+      # Valid update (with `filter_types`) reallocates KV caches and wakes the
+      # loop immediately without waiting for the 30s `poll_interval_s`.
+      driver.update_params(
+          nnx.variables(
+              testing_utils.PagedSumTransformer(offset=1.0), nnx.Param
+          ),
+          filter_types=(nnx.Param,),
+      )
+      self.assertTrue(woke.wait(timeout=5.0))
+      output = future.result(timeout=_TIMEOUT_S)
+    # Two tokens were sampled before `delete_kv_caches()` drained the in-flight
+    # decode step under offset=0.0; the remaining two run under offset=1.0.
+    before_update = run_on_engine(
+        testing_utils.make_request('0', prompt, max_tokens=2)
+    )['0'].token_ids.tolist()
+    after_update = run_on_engine(
+        testing_utils.make_request('0', prompt + before_update, max_tokens=2),
+        transformer=testing_utils.PagedSumTransformer(offset=1.0),
+    )['0'].token_ids.tolist()
+    self.assertEqual(output.request_id, '0')
+    self.assertEqual(output.token_ids.tolist(), before_update + after_update)
+
+  def test_reset_kv_caches_wakes_paused_loop_immediately(self):
+    driver = driver_lib.VanillaInProcessDriver(
+        testing_utils.make_engine(), poll_interval_s=30.0
+    )
+    self.addCleanup(driver.shutdown)
+    driver.delete_kv_caches()
+    req = testing_utils.make_request('0', [1, 2, 3], max_tokens=2)
+    future = driver.submit_request(req)
+
+    parked = threading.Event()
+    woke = threading.Event()
+    real_wait = driver._work_event.wait  # pylint: disable=protected-access
+
+    def wait_and_signal(timeout=None):
+      parked.set()
+      res = real_wait(timeout=timeout)
+      woke.set()
+      return res
+
+    with mock.patch.object(
+        driver._work_event, 'wait', side_effect=wait_and_signal  # pylint: disable=protected-access
+    ):
+      driver.start()
+      self.assertTrue(parked.wait(timeout=_TIMEOUT_S))
+      self.assertTrue(driver.is_running)
+      self.assertFalse(woke.is_set())
+      self.assertFalse(future.done())
+
+      driver.reset_kv_caches()
+      self.assertTrue(woke.wait(timeout=5.0))
+      assert_output_equal(
+          self, future.result(timeout=_TIMEOUT_S), run_on_engine(req)['0']
+      )
+
+  def test_delete_kv_caches_is_idempotent(self):
+    driver = driver_lib.VanillaInProcessDriver(
+        testing_utils.make_engine(), poll_interval_s=0.005
+    )
+    self.addCleanup(driver.shutdown)
+    req = testing_utils.make_request('0', [1, 2, 3], max_tokens=4)
+    future = driver.submit_request(req)
+    self.assertEmpty(driver._step_engine())  # pylint: disable=protected-access
+
+    driver.delete_kv_caches()
+    driver.delete_kv_caches()
+    driver.start()
+
+    time.sleep(0.05)
+    self.assertTrue(driver.is_running)
+    self.assertTrue(driver.engine.kv_caches_deleted)
+    self.assertFalse(future.done())
+
+    driver.reset_kv_caches()
+    assert_output_equal(
+        self, future.result(timeout=_TIMEOUT_S), run_on_engine(req)['0']
+    )
+
+  def test_driver_pauses_when_engine_kv_caches_deleted_before_start(self):
+    engine = testing_utils.make_engine()
+    engine.delete_kv_caches()
+    driver = driver_lib.VanillaInProcessDriver(engine, poll_interval_s=0.005)
+    self.addCleanup(driver.shutdown)
+    req = testing_utils.make_request('0', [1, 2, 3], max_tokens=2)
+    future = driver.submit_request(req)
+    driver.start()
+
+    time.sleep(0.05)
+    self.assertTrue(driver.is_running)
+    self.assertFalse(future.done())
+
+    driver.reset_kv_caches()
+    assert_output_equal(
+        self, future.result(timeout=_TIMEOUT_S), run_on_engine(req)['0']
+    )
+
+  def test_submit_while_kv_caches_deleted_parks_until_reset(self):
+    driver = driver_lib.VanillaInProcessDriver(
+        testing_utils.make_engine(),
+        poll_interval_s=0.005,
+        submission_threshold=2,
+        submission_timeout_s=0.02,
+    )
+    self.addCleanup(driver.shutdown)
+    driver.start()
+    driver.delete_kv_caches()
+
+    single_req = testing_utils.make_request('single', [1, 2, 3], max_tokens=3)
+    single_future = driver.submit_request(single_req)
+
+    # Exceed `submission_timeout_s` while KV caches remain deleted.
+    time.sleep(0.05)
+    self.assertTrue(driver.is_running)
+    self.assertFalse(single_future.done())
+
+    batch_reqs = [
+        testing_utils.make_request('batch-0', [4, 5], max_tokens=2),
+        testing_utils.make_request('batch-1', [6, 7], max_tokens=2),
+    ]
+    batch_futures = driver.submit_requests(batch_reqs)
+
+    time.sleep(0.05)
+    self.assertTrue(driver.is_running)
+    self.assertFalse(single_future.done())
+    for future in batch_futures:
+      self.assertFalse(future.done())
+
+    driver.reset_kv_caches()
+    expected = run_on_engine(single_req, *batch_reqs)
+    assert_output_equal(
+        self, single_future.result(timeout=_TIMEOUT_S), expected['single']
+    )
+    for req, future in zip(batch_reqs, batch_futures):
+      assert_output_equal(
+          self, future.result(timeout=_TIMEOUT_S), expected[req.request_id]
+      )
+
+  def test_cancel_while_kv_caches_deleted_aborts_active_and_queued(self):
+    driver = driver_lib.VanillaInProcessDriver(
+        testing_utils.make_engine(), poll_interval_s=0.005
+    )
+    self.addCleanup(driver.shutdown)
+    active = driver.submit_request(
+        testing_utils.make_request('active', [1, 2, 3], max_tokens=4)
+    )
+    self.assertEmpty(driver._step_engine())  # pylint: disable=protected-access
+    driver.delete_kv_caches()
+    driver.start()
+    queued = driver.submit_request(
+        testing_utils.make_request('queued', [4, 5], max_tokens=2)
+    )
+
+    driver.cancel('active')
+    driver.cancel('queued')
+
+    self.assertTrue(active.cancelled())
+    self.assertTrue(queued.cancelled())
+    self.assertTrue(driver.is_running)
+    self.assertFalse(driver.engine.has_unfinished_requests())
+
+  def test_shutdown_while_kv_caches_deleted_fails_pending_requests(self):
+    driver = driver_lib.VanillaInProcessDriver(
+        testing_utils.make_engine(), poll_interval_s=0.005
+    )
+    self.addCleanup(driver.shutdown)
+    driver.start()
+    driver.delete_kv_caches()
+    future = driver.submit_request(
+        testing_utils.make_request('0', [1, 2, 3], max_tokens=2)
+    )
+
+    driver.shutdown()
+
+    self.assertFalse(driver.is_running)
+    with self.assertRaisesRegex(RuntimeError, 'shut down'):
+      future.result(timeout=_TIMEOUT_S)
 
 
 if __name__ == '__main__':

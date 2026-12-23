@@ -2128,16 +2128,19 @@ class TwoStageTopKTest(parameterized.TestCase):
       )
 
     # reallocate_kv_caches is a no-op while device buffers are live.
+    self.assertFalse(runner.kv_caches_deleted)
     before_arrays = dict(runner.kv_caches)
     runner.reallocate_kv_caches()
     for layer in ('layer_0', 'layer_1'):
       self.assertIs(runner.kv_caches[layer], before_arrays[layer])
 
     runner.delete_kv_caches()
+    self.assertTrue(runner.kv_caches_deleted)
     for layer in ('layer_0', 'layer_1'):
       self.assertTrue(runner.kv_caches[layer].is_deleted())
 
     runner.reallocate_kv_caches()
+    self.assertFalse(runner.kv_caches_deleted)
     for layer in ('layer_0', 'layer_1'):
       self.assertFalse(runner.kv_caches[layer].is_deleted())
       self.assertEqual(runner.kv_caches[layer].sharding, expected_sharding)
