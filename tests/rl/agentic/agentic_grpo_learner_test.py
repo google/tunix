@@ -2152,6 +2152,10 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
         grpo_learner.rl_engine.global_steps,
         4,
     )
+    # The actor and rollout share weights, so there is no sync; the policy
+    # version still advances once per global step for staleness filtering.
+    self.assertFalse(grpo_learner.should_sync_weights)
+    self.assertEqual(grpo_learner.policy_version, 4)
 
   def test_put_prompts_to_queue(self):
     vocab = test_common.MockVocab()
