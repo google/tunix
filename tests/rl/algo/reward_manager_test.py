@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import functools
 import gc
 import inspect
 import multiprocessing
@@ -66,6 +67,23 @@ def nan_reward(
 nan_reward.__name__ = "nan_reward"
 
 
+def scaled_reward(
+    prompts: List[str], completions: List[str], scale: float = 1.0, **kwargs: Any
+) -> List[float]:
+  del prompts, kwargs  # Unused
+  return [scale * len(c) for c in completions]
+
+
+class ScaledLenReward:
+  """A callable object reward fn, which has no `__name__`."""
+
+  def __call__(
+      self, prompts: List[str], completions: List[str], **kwargs: Any
+  ) -> List[float]:
+    del prompts, kwargs  # Unused
+    return [2.0 * len(c) for c in completions]
+
+
 def _step_value(log_metrics: dict[str, Any], name: str) -> float:
   """Reduces a `(values, agg_fn)` log metric the way the step loggers do."""
   values, agg_fn = log_metrics[name]
@@ -110,6 +128,29 @@ class SequenceRewardManagerTest(parameterized.TestCase):
     expected_rewards = np.array([float(len("c1_long")), float(len("c2"))])
     np.testing.assert_array_equal(rewards_info["rewards"], expected_rewards)
     self.assertLen(rewards_info["log_metrics"], 9)
+
+  def test_partial_and_callable_object_reward_fns(self):
+    manager = reward_manager.SequenceRewardManager(
+        reward_fns=[
+            functools.partial(scaled_reward, scale=3.0),
+            ScaledLenReward(),
+        ],
+        algo_config=self.test_algo_config,
+    )
+
+    rewards_info = manager(self.prompts, self.completions)
+
+    expected = np.array([3.0 * 7 + 2.0 * 7, 3.0 * 2 + 2.0 * 2])
+    np.testing.assert_array_almost_equal(rewards_info["rewards"], expected)
+
+  def test_nested_partial_reward_fns_keep_distinct_names(self):
+    nested = functools.partial(
+        functools.partial(scaled_reward, scale=3.0), scale=4.0
+    )
+    wrapped_object = functools.partial(ScaledLenReward())
+
+    self.assertEqual(reward_manager._fn_name(nested), "scaled_reward")
+    self.assertEqual(reward_manager._fn_name(wrapped_object), "ScaledLenReward")
 
   def test_multiple_reward_fns(self):
     manager = reward_manager.SequenceRewardManager(
@@ -374,6 +415,24 @@ class AgenticSequenceRewardManagerTest(parameterized.TestCase):
     self.assertEqual(_step_value(log_metrics, "rewards/max"), 22.0)
     self.assertEqual(_step_value(log_metrics, "rewards/env"), 15.0)
     self.assertEqual(_step_value(log_metrics, "rewards/len_reward"), 4.5)
+    manager.close()
+
+  def test_partial_and_callable_object_reward_fns_are_logged_by_name(self):
+    manager = reward_manager.AgenticSequenceRewardManager(
+        reward_fns=[
+            functools.partial(scaled_reward, scale=3.0),
+            ScaledLenReward(),
+        ],
+        algo_config=self.test_algo_config,
+    )
+
+    rewards_info = manager(
+        self.prompts, self.completions, trajectory_rewards=[10.0, 20.0]
+    )
+
+    log_metrics = rewards_info["log_metrics"]
+    self.assertEqual(_step_value(log_metrics, "rewards/scaled_reward"), 13.5)
+    self.assertEqual(_step_value(log_metrics, "rewards/ScaledLenReward"), 9.0)
     manager.close()
 
   def test_log_metrics_non_interference_no_reward_fns(self):
