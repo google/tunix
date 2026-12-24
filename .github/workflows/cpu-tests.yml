@@ -142,7 +142,12 @@ jobs:
       - name: Run agentic RL tests
         if: ${{ matrix.shard == 'agentic_and_utils' }}
         run: |
-          python -m pytest tests/rl/agentic/ -n auto --dist load -v --tb=short
+          # agentic_grpo_learner_test requires 2 CPU devices (4 triggers a CPU
+          # transfer_guard D2H error in test_grpo_with_lora_model), while
+          # agentic_rl_learner_test requires 4 CPU devices. Run them in separate
+          # pytest processes so xdist workers do not mix incompatible XLA_FLAGS.
+          python -m pytest tests/rl/agentic/ -n auto --dist load -v --tb=short --ignore=tests/rl/agentic/agentic_rl_learner_test.py
+          XLA_FLAGS="--xla_force_host_platform_device_count=4" python -m pytest tests/rl/agentic/agentic_rl_learner_test.py -v --tb=short
 
       - name: Run Cli utils tests
         if: ${{ matrix.shard == 'agentic_and_utils' }}
