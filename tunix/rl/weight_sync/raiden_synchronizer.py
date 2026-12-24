@@ -1166,14 +1166,18 @@ class RaidenSynchronizer:
     self._require_sync("d2h()").d2h()
 
   def release_buffers(self) -> int:
-    """Releases staged device-array references held on this synchronizer.
+    """Releases staged device-array references and native HBM holds.
 
-    Host staging buffers and listener endpoints remain intact; `bind()` must be
+    On the TCP (McJAX) transport, calls `unbind_weights()` on the native
+    synchronizer so native device buffer holds are dropped immediately while
+    host staging buffers and listener endpoints remain intact; `bind()` must be
     called again before the next `d2h()` or `h2d()`.
 
     Returns:
       The number of staged array references released.
     """
+    if self._sync is not None:
+      self._sync.unbind_weights()
     count = len(self.arrays)
     self.names = []
     self.arrays = []
@@ -1182,9 +1186,6 @@ class RaidenSynchronizer:
     self._patch_capacities = None
     self._patch_infos = ()
     self._delta_device_statuses = ()
-    # Do not call `self._sync.bind_weights([])`: the native JAX nanobind wrapper
-    # rejects empty buffer lists with InvalidArgumentError, while `self.bound`
-    # (`bool(self.arrays)`) already blocks `d2h()`/`h2d()` until `bind()` runs.
     return count
 
   def h2d(
@@ -1352,17 +1353,14 @@ class RaidenSynchronizer:
     freeing the HBM copy when no native direct-buffer hold is active; under
     `RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER=1` (the Pathways default), the
     zero-copy native handler can retain raw-buffer references until the next
-    `d2h()`. On the TCP (McJAX) transport the native synchronizer still holds
-    the raw buffers until the next `bind_weights()`, so only the Python
-    references are dropped there.
+    `d2h()`. On the TCP (McJAX) transport, `release_buffers()` calls
+    `unbind_weights()` on the native synchronizer so both native device buffer
+    holds and Python references are dropped immediately.
 
     Args:
       sync_request: The round's request. Unused.
     """
     del sync_request
-    # TODO(b/594146886): Wire tpu_raiden's `unbind_weights()` on TCP once the
-    # pinned OSS wheel in `install_raiden.sh` includes it, so release frees the
-    # HBM copy on McJAX too.
     self.release_buffers()
 
   def abort(self, sync_request: Any = None) -> None:

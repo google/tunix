@@ -81,11 +81,7 @@ class _FakeSynchronizer:
 
 
 class _FakeNativeSync:
-  """Raiden's native TCP synchronizer, minus its hold on the bound buffers.
-
-  The real one keeps raw buffer references until the next `bind_weights()`
-  (b/594146886), so tests built on this fake check only the Python references.
-  """
+  """Stands in for Raiden's native TCP synchronizer in staging tests."""
 
   listener_port = 0
   local_port = 0
@@ -93,11 +89,15 @@ class _FakeNativeSync:
 
   def __init__(self):
     self.bind_weights_calls = 0
+    self.unbind_weights_calls = 0
     self.d2h_calls = 0
 
   def bind_weights(self, arrays):
     del arrays
     self.bind_weights_calls += 1
+
+  def unbind_weights(self):
+    self.unbind_weights_calls += 1
 
   def d2h(self):
     self.d2h_calls += 1
@@ -366,6 +366,7 @@ class WeightSyncStagingTest(absltest.TestCase):
       worker, staged_ref = self._stage_then_release(fake)
 
       self.assertIsNone(staged_ref())
+      self.assertEqual(worker._sync.unbind_weights_calls, 1)
       self.assertEqual(fake.model.w.get_value().dtype, jnp.float32)
       # The next round rebinds the same native transport.
       peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
