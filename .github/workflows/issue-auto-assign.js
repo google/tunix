@@ -26,7 +26,6 @@ module.exports = async ({github, context}) => {
     "lc5211",
     "hgao327",
     "sizhit2",
-    "abheesht17",
     "jiangyangmu"
   ];
 
