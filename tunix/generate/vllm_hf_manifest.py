@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import functools
+import os
 import types
 from typing import Any, Protocol, runtime_checkable
 
@@ -57,8 +58,33 @@ _MODEL_MANIFEST_BUILDERS: Mapping[str, _FamilyManifestBuilder] = (
 )
 
 
+def validate_vllm_jax_manifest_preconditions(
+    *,
+    additional_config: Mapping[str, Any] | None = None,
+) -> None:
+  """Rejects runtime vLLM-JAX configs unsupported by HF manifests."""
+  if (
+      additional_config is not None
+      and additional_config.get("maxtext_config") is not None
+  ):
+    raise NotImplementedError(
+        "from_hf_manifest is not yet implemented for MaxTextForCausalLM."
+    )
+  layout_flag = os.environ.get("LAYOUT_Q_PROJ_AS_NDH", "0")
+  if layout_flag not in ("", "0", "false", "False"):
+    raise NotImplementedError(
+        "LAYOUT_Q_PROJ_AS_NDH is not supported by from_hf_manifest."
+    )
+
+
 def build_from_hf_manifest(
-    hf_config: HfModelConfig,
+    # `Any` rather than `HfModelConfig`: `transformers.PreTrainedConfig`
+    # declares `model_type: ClassVar[str]`, which Pyrefly rejects against
+    # `HfModelConfig`'s instance `@property` (conversely, making `model_type` a
+    # `ClassVar` would reject instance-field configs and test fakes). Using
+    # `Any` avoids pulling `transformers` into this leaf module, and
+    # `model_type` is validated at runtime immediately below.
+    hf_config: Any,
     *,
     tp_size: int = 1,
     head_sharding_size: int | None = None,

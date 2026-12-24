@@ -17,14 +17,81 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
+import json
 from typing import Any, Protocol, TYPE_CHECKING, runtime_checkable
 
 from flax import nnx
 import jax.numpy as jnp
 from tunix.common import configs
+from tunix.models import hf_mapping
 from tunix.rl.common import datatypes
 from tunix.rl.rollout import sampler as base_sampler_lib
+from tunix.rl.weight_sync import weight_utils
+
+
+def validate_manifest_coverage(
+    raw_manifest: Mapping[str, Any],
+    expected_keys: Collection[str],
+) -> dict[str, Any]:
+  """Validates manifest coverage of live weights without rewriting keys."""
+  spec = hf_mapping.parse_manifest(raw_manifest)
+  dropped = set(spec["dropped_keys"])
+  canon_to_raw: dict[str, str] = {}
+  raw_rule_targets: set[str] = set()
+  covered: set[str] = set()
+  for rule in spec["rules"]:
+    if dropped.intersection((*rule["source_keys"], *rule["target_keys"])):
+      continue
+    for tgt in rule["target_keys"]:
+      key = weight_utils.param_key(tgt)
+      if not key:
+        raise ValueError(
+            f"Manifest target key {tgt!r} canonicalized to an empty key."
+        )
+      if key in canon_to_raw and canon_to_raw[key] != tgt:
+        raise ValueError(
+            f"Manifest target keys {canon_to_raw[key]!r} and {tgt!r} collide"
+            f" on canonical key {key!r}."
+        )
+      canon_to_raw[key] = tgt
+      raw_rule_targets.add(tgt)
+      covered.add(key)
+
+  for src, dst in spec["tied_keys"]:
+    if src in dropped or dst in dropped:
+      continue
+    canon_src = weight_utils.param_key(src)
+    canon_dst = weight_utils.param_key(dst)
+    if not canon_src or not canon_dst:
+      raise ValueError(
+          f"Manifest tied_keys pair {(src, dst)!r} canonicalized to an empty"
+          " key."
+      )
+    if src not in raw_rule_targets:
+      raise ValueError(
+          f"Manifest tied_keys source {src!r} is not produced by any active"
+          " rule."
+      )
+    if canon_dst in canon_to_raw and canon_to_raw[canon_dst] != dst:
+      raise ValueError(
+          f"Manifest target keys {canon_to_raw[canon_dst]!r} and {dst!r}"
+          f" collide on canonical key {canon_dst!r}."
+      )
+    canon_to_raw[canon_dst] = dst
+    covered.add(canon_dst)
+
+  expected = set(expected_keys)
+  if covered != expected:
+    missing = sorted(expected - covered)
+    unexpected = sorted(covered - expected)
+    raise ValueError(
+        "HF manifest target keys do not match bindable rollout weights:"
+        f" missing={missing[:5]!r} ({len(missing)} total),"
+        f" unexpected={unexpected[:5]!r} ({len(unexpected)} total)."
+    )
+
+  return spec
 
 
 def _to_weight_sync_param_specs(
@@ -227,6 +294,27 @@ class DestinationWeightSyncMixin:
   def get_target_state(self) -> datatypes.WeightSyncTargetState:
     """Returns a framework-neutral shape/dtype tree for weight conversion."""
     return _to_weight_sync_param_specs(self.transformer_state)
+
+  def from_hf_manifest(self) -> dict[str, Any]:
+    """Returns the declarative `HF -> sampler` weight-mapping manifest."""
+    raise NotImplementedError(
+        f"{self.__class__.__name__} [{self.server_id}] does not implement"
+        " from_hf_manifest."
+    )
+
+  async def get_target_metadata(self) -> datatypes.WeightSyncTargetMetadata:
+    """Returns target metadata (`state`, or `hf_manifest` + `param_dtypes`)."""
+    if not self.config.weight_sync_use_hf_mapping:
+      return datatypes.WeightSyncTargetMetadata(state=self.get_target_state())
+    param_dtypes = weight_utils.bindable_param_dtypes(self.transformer_state)
+    manifest = validate_manifest_coverage(
+        self.from_hf_manifest(), [k for k, _ in param_dtypes]
+    )
+    return datatypes.WeightSyncTargetMetadata(
+        state=None,
+        hf_manifest=json.dumps(manifest, sort_keys=True),
+        param_dtypes=param_dtypes,
+    )
 
   # TODO(tunix-dev): Make `pause`/`resume` abstract (or type the host sampler
   # with a Protocol) so a sampler that forgets to override them fails loudly

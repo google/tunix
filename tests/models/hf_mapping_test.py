@@ -17,8 +17,10 @@
 import dataclasses
 import enum
 import functools
+import itertools
 import json
 import os
+import types
 from typing import Any, cast
 from unittest import mock
 
@@ -35,6 +37,8 @@ from tunix.models.gemma import params_safetensors as gemma_params_safetensors
 from tunix.models.gemma3 import model as gemma3_model
 from tunix.models.gemma3 import params_safetensors as gemma3_params_safetensors
 from tunix.models.gemma3 import vision as gemma3_vision
+from tunix.models.gemma4 import model as gemma4_model
+from tunix.models.gemma4 import params_safetensors as gemma4_params_safetensors
 from tunix.models.llama3 import model as llama3_model
 from tunix.models.llama3 import params as llama3_params
 from tunix.models.qwen2 import model as qwen2_model
@@ -2540,6 +2544,246 @@ class HfMappingTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(ValueError, "default_float_dtype"):
       hf_mapping.parse_manifest({"rules": [], "default_float_dtype": "int32"})
+
+  def test_build_hf_manifest_for_model(self):
+    def _manifest_target_keys(manifest: dict[str, Any]) -> set[str]:
+      dropped = frozenset(manifest["dropped_keys"])
+      active_rules = [
+          r
+          for r in manifest["rules"]
+          if not dropped.intersection((*r["source_keys"], *r["target_keys"]))
+      ]
+      targets = set(
+          itertools.chain.from_iterable(r["target_keys"] for r in active_rules)
+      )
+      for _, dst in manifest["tied_keys"]:
+        if dst not in dropped:
+          targets.add(dst)
+      return targets
+
+    # 1. Single-layout family (Qwen3).
+    qwen3_cfg = qwen3_model.ModelConfig(
+        num_layers=1,
+        vocab_size=32,
+        embed_dim=16,
+        hidden_dim=32,
+        num_heads=2,
+        head_dim=8,
+        num_kv_heads=1,
+        rope_theta=10_000,
+        norm_eps=1e-6,
+    )
+    qwen3_m = nnx.eval_shape(
+        lambda: qwen3_model.Qwen3(qwen3_cfg, rngs=nnx.Rngs(params=0))
+    )
+    self.assertEqual(
+        hf_mapping.build_from_hf_manifest_for_model(qwen3_m),
+        qwen3_params.build_from_hf_manifest(qwen3_cfg),
+    )
+    self.assertEqual(
+        hf_mapping.build_to_hf_manifest_for_model(qwen3_m),
+        qwen3_params.build_to_hf_manifest(qwen3_cfg),
+    )
+
+    # 2. Multi-layout family (Qwen3.5): forwards `_hf_variant`, fails on None.
+    q35_cfg = qwen3p5_model.ModelConfig(
+        num_layers=4,
+        vocab_size=32,
+        embed_dim=16,
+        hidden_dim=32,
+        num_heads=2,
+        head_dim=8,
+        num_kv_heads=1,
+        rope_theta=10_000,
+        norm_eps=1e-6,
+        use_tied_embedding=True,
+    )
+    q35_m = nnx.eval_shape(
+        lambda: qwen3p5_model.Qwen3p5(q35_cfg, rngs=nnx.Rngs(params=0))
+    )
+    with self.assertRaisesRegex(ValueError, "hf_variant"):
+      hf_mapping.build_from_hf_manifest_for_model(q35_m)
+    q35_m._hf_variant = qwen3p5_params.HfVariant.CAUSAL_LM
+    self.assertEqual(
+        hf_mapping.build_from_hf_manifest_for_model(q35_m),
+        qwen3p5_params.build_from_hf_manifest(
+            q35_cfg, hf_variant=qwen3p5_params.HfVariant.CAUSAL_LM
+        ),
+    )
+    self.assertEqual(
+        hf_mapping.build_to_hf_manifest_for_model(q35_m),
+        qwen3p5_params.build_to_hf_manifest(
+            q35_cfg, hf_variant=qwen3p5_params.HfVariant.CAUSAL_LM
+        ),
+    )
+
+    # 3. Gemma4 with multimodal config instantiated `text_only=True` omits
+    # phantom vision/audio keys.
+    base_g4 = gemma4_model.ModelConfig.gemma4_e2b()
+    assert base_g4.vision_encoder is not None
+    assert base_g4.audio_encoder is not None
+    pat = base_g4.attention_pattern or gemma4_model.GEMMA4_ATTENTION_PATTERN
+    g4_mm_cfg = dataclasses.replace(
+        base_g4,
+        num_layers=2 * len(pat),
+        frac_shared_layers=0.5,
+        vision_encoder=dataclasses.replace(
+            base_g4.vision_encoder, num_layers=2
+        ),
+        audio_encoder=dataclasses.replace(base_g4.audio_encoder, num_layers=2),
+    )
+    self.assertIsNotNone(g4_mm_cfg.vision_encoder)
+    g4_text = nnx.eval_shape(
+        lambda: gemma4_model.Gemma4(
+            g4_mm_cfg, rngs=nnx.Rngs(params=0), text_only=True
+        )
+    )
+    g4_text._hf_variant = (
+        gemma4_params_safetensors.HfVariant.CONDITIONAL_GENERATION
+    )
+    g4_from = hf_mapping.build_from_hf_manifest_for_model(g4_text)
+    g4_to = hf_mapping.build_to_hf_manifest_for_model(g4_text)
+    leaves, _ = jax.tree_util.tree_flatten_with_path(
+        nnx.state(g4_text, nnx.Param).to_pure_dict()
+    )
+    nnx_keys = {safetensors_loader.path_to_key(p) for p, _ in leaves}
+    self.assertEqual(_manifest_target_keys(g4_from), nnx_keys)
+    self.assertFalse(
+        any(
+            k.startswith(("vision_encoder.", "audio_encoder."))
+            for k in _manifest_target_keys(g4_from)
+        )
+    )
+    self.assertEqual(g4_to, hf_mapping.invert_manifest(g4_from))
+
+    # 4. Model-owned hook takes precedence over sibling module resolution.
+    class _HookedModel(nnx.Module):
+
+      def from_hf_manifest(self):
+        return {"model_type": "custom_from", "rules": []}
+
+      def to_hf_manifest(self):
+        return {"model_type": "custom_to", "rules": []}
+
+    hooked = _HookedModel()
+    self.assertEqual(
+        hf_mapping.build_from_hf_manifest_for_model(hooked),
+        {"model_type": "custom_from", "rules": []},
+    )
+    self.assertEqual(
+        hf_mapping.build_to_hf_manifest_for_model(hooked),
+        {"model_type": "custom_to", "rules": []},
+    )
+
+    # 5. Unsupported custom nnx.Module fails fast with NotImplementedError.
+    class _UnsupportedModel(nnx.Module):
+      pass
+
+    with self.assertRaises(NotImplementedError):
+      hf_mapping.build_from_hf_manifest_for_model(_UnsupportedModel())
+    with self.assertRaises(NotImplementedError):
+      hf_mapping.build_to_hf_manifest_for_model(_UnsupportedModel())
+
+  def test_build_hf_manifest_for_model_import_resolution_and_errors(self):
+    class _FakeFamilyModel:
+      __module__ = "tunix.models.fake_family.model"
+
+      def __init__(self, has_config: bool = True):
+        if has_config:
+          self.config = types.SimpleNamespace(dummy=1)
+
+    fake_model = _FakeFamilyModel()
+
+    # Transitive ModuleNotFoundError and non-missing ImportError propagate
+    # unchanged rather than being masked as NotImplementedError.
+    with mock.patch.object(
+        hf_mapping.importlib,
+        "import_module",
+        side_effect=ModuleNotFoundError(
+            "No module named 'missing_dep'", name="missing_dep"
+        ),
+    ):
+      with self.assertRaises(ModuleNotFoundError) as exc_info:
+        hf_mapping.build_from_hf_manifest_for_model(fake_model)
+      self.assertEqual(exc_info.exception.name, "missing_dep")
+
+    with mock.patch.object(
+        hf_mapping.importlib,
+        "import_module",
+        side_effect=ImportError("cannot import name 'x' from 'y'"),
+    ):
+      with self.assertRaisesRegex(ImportError, "cannot import name") as exc_ctx:
+        hf_mapping.build_from_hf_manifest_for_model(fake_model)
+      self.assertNotIsInstance(exc_ctx.exception, ModuleNotFoundError)
+
+    # Falls back to `params` when `params_safetensors` imports cleanly without
+    # `build_{direction}_hf_manifest`.
+    empty_st = types.ModuleType("tunix.models.fake_family.params_safetensors")
+    params_mod = types.ModuleType("tunix.models.fake_family.params")
+    setattr(
+        params_mod,
+        "build_from_hf_manifest",
+        lambda cfg: {"model_type": "from_params", "rules": []},
+    )
+    setattr(
+        params_mod,
+        "build_to_hf_manifest",
+        lambda cfg: {"model_type": "to_params", "rules": []},
+    )
+    modules_by_name = {
+        "tunix.models.fake_family.params_safetensors": empty_st,
+        "tunix.models.fake_family.params": params_mod,
+    }
+    with mock.patch.object(
+        hf_mapping.importlib,
+        "import_module",
+        side_effect=modules_by_name.__getitem__,
+    ):
+      self.assertEqual(
+          hf_mapping.build_from_hf_manifest_for_model(fake_model),
+          {"model_type": "from_params", "rules": []},
+      )
+      self.assertEqual(
+          hf_mapping.build_to_hf_manifest_for_model(fake_model),
+          {"model_type": "to_params", "rules": []},
+      )
+      # Missing `.config` raises NotImplementedError.
+      with self.assertRaisesRegex(NotImplementedError, "has no `config`"):
+        hf_mapping.build_from_hf_manifest_for_model(
+            _FakeFamilyModel(has_config=False)
+        )
+
+    # Neither candidate module exists -> NotImplementedError chained from the
+    # last ModuleNotFoundError.
+    def _missing_candidate(name: str):
+      raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+
+    with mock.patch.object(
+        hf_mapping.importlib,
+        "import_module",
+        side_effect=_missing_candidate,
+    ):
+      with self.assertRaisesRegex(
+          NotImplementedError, "Could not import"
+      ) as ni_ctx:
+        hf_mapping.build_from_hf_manifest_for_model(fake_model)
+      self.assertIsInstance(ni_ctx.exception.__cause__, ModuleNotFoundError)
+
+    # Imported candidate(s) lack the builder -> NotImplementedError naming the
+    # imported module(s).
+    empty_params = types.ModuleType("tunix.models.fake_family.params")
+    with mock.patch.object(
+        hf_mapping.importlib,
+        "import_module",
+        side_effect={
+            "tunix.models.fake_family.params_safetensors": empty_st,
+            "tunix.models.fake_family.params": empty_params,
+        }.__getitem__,
+    ):
+      with self.assertRaisesRegex(
+          NotImplementedError, "none expose build_from_hf_manifest"
+      ):
+        hf_mapping.build_from_hf_manifest_for_model(fake_model)
 
 
 if __name__ == "__main__":

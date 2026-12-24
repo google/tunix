@@ -73,7 +73,8 @@
             "run_id": "golden"
           },
           "weight_sync_auto_h2d": true,
-          "weight_sync_mode": "WeightSyncMode.RAIDEN"
+          "weight_sync_mode": "WeightSyncMode.RAIDEN",
+          "weight_sync_use_hf_mapping": false
         }
       }
     },
@@ -154,7 +155,8 @@
             "run_id": "golden"
           },
           "weight_sync_auto_h2d": true,
-          "weight_sync_mode": "WeightSyncMode.RAIDEN"
+          "weight_sync_mode": "WeightSyncMode.RAIDEN",
+          "weight_sync_use_hf_mapping": false
         }
       }
     },

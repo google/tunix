@@ -36,16 +36,17 @@ import jaxtyping
 import numpy as np
 import transformers
 from tunix.common import configs
+from tunix.generate import utils
+import tunix.generate.beam_search as beam_search_lib
+import tunix.generate.tokenizer_adapter as tok_adapter
+from tunix.models import hf_mapping
+from tunix.processors import audio_processor
+from tunix.processors import image_processor
+from tunix.rl import utils as rl_utils
 from tunix.rl.rollout import sampler as base_sampler_lib
 from tunix.rl.rollout.raiden_weight_sync_mixin import (
     RaidenDestinationWeightSyncMixin,
 )
-import tunix.generate.beam_search as beam_search_lib
-import tunix.generate.tokenizer_adapter as tok_adapter
-from tunix.generate import utils
-from tunix.processors import audio_processor
-from tunix.processors import image_processor
-from tunix.rl import utils as rl_utils
 from tunix.rl.weight_sync import weight_sync
 from tunix.utils import reshard
 
@@ -321,6 +322,10 @@ class VanillaSampler(
   @property
   def transformer_state(self) -> statelib.State:
     return self._transformer_state
+
+  def from_hf_manifest(self) -> dict[str, Any]:
+    """Returns the declarative HF-to-Tunix weight-mapping manifest."""
+    return hf_mapping.build_from_hf_manifest_for_model(self.transformer)
 
   @transformer_state.setter
   def transformer_state(self, state: statelib.State) -> None:

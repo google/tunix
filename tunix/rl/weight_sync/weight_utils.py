@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import collections
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import functools
 import math
 import re
@@ -57,6 +57,77 @@ class SyncedSamplerTarget(Protocol):
   @property
   def transformer_state(self) -> Any:
     ...
+
+
+@jax.tree_util.register_pytree_with_keys_class
+class OrderedWeights(Mapping[str, Any]):
+  """Weight mapping container preserving an explicit bind order in JAX pytrees.
+
+  Plain Python `dict`s flatten in sorted key order under
+  `jax.tree_util.tree_leaves_with_path`, which places `layers.10` before
+  `layers.2`. Registering `tree_flatten_with_keys` keeps array leaves in the
+  caller-supplied order so positional transports (`Raiden`) match the
+  destination bind order.
+  """
+
+  def __init__(self, items: Iterable[tuple[str, Any]]):
+    self._items: dict[str, Any] = dict(items)
+
+  def tree_flatten_with_keys(
+      self,
+  ) -> tuple[list[tuple[Any, Any]], tuple[str, ...]]:
+    children = [
+        (jax.tree_util.DictKey(key), value)
+        for key, value in self._items.items()
+    ]
+    return children, tuple(self._items.keys())
+
+  @classmethod
+  def tree_unflatten(
+      cls, aux_data: tuple[str, ...], children: Iterable[Any]
+  ) -> OrderedWeights:
+    return cls(zip(aux_data, children, strict=True))
+
+  def __getitem__(self, key: str) -> Any:
+    return self._items[key]
+
+  def __len__(self) -> int:
+    return len(self._items)
+
+  def __iter__(self):
+    return iter(self._items)
+
+
+def bindable_param_dtypes(
+    state: Any,
+) -> tuple[tuple[str, str], ...]:
+  """Returns bind-ordered `(canonical_key, dtype_name)` pairs for bindable leaves.
+
+  Args:
+    state: Destination transformer state tree.
+
+  Returns:
+    Tuple of `(canonical_param_key, dtype_name)` pairs in exact
+    `RaidenSynchronizer.bind` order.
+
+  Raises:
+    ValueError: If a bindable leaf canonicalizes to an empty key, or if two
+      bindable leaves share one canonical key.
+  """
+  names, arrays = filter_bindable(*flatten_weights(state), allow_proxy=True)
+  seen: set[str] = set()
+  entries: list[tuple[str, str]] = []
+  for name, arr in zip(names, arrays, strict=True):
+    key = param_key(name)
+    if not key:
+      raise ValueError(
+          f"Bindable parameter {name!r} canonicalized to an empty key."
+      )
+    if key in seen:
+      raise ValueError(f"Duplicate canonical bindable key: {key!r}.")
+    seen.add(key)
+    entries.append((key, jnp.dtype(arr.dtype).name))
+  return tuple(entries)
 
 
 def flatten_weights(state: Any) -> tuple[list[str], list[Any]]:

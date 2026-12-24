@@ -69,7 +69,8 @@
           "top_p": 1.0,
           "trajectory_store_config": null,
           "weight_sync_auto_h2d": true,
-          "weight_sync_mode": "WeightSyncMode.NONE"
+          "weight_sync_mode": "WeightSyncMode.NONE",
+          "weight_sync_use_hf_mapping": false
         }
       }
     },
@@ -151,7 +152,8 @@
           "top_p": 1.0,
           "trajectory_store_config": null,
           "weight_sync_auto_h2d": true,
-          "weight_sync_mode": "WeightSyncMode.NONE"
+          "weight_sync_mode": "WeightSyncMode.NONE",
+          "weight_sync_use_hf_mapping": false
         }
       }
     },

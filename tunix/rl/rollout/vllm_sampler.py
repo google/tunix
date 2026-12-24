@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import collections
 from collections.abc import Mapping, Sequence
+import json
 import logging
 import math
 import os
@@ -49,6 +50,133 @@ if TYPE_CHECKING:
 
 Sampler = base_sampler_lib.Sampler
 logger = logging.getLogger(__name__)
+
+
+def _normalize_model_dtype(raw_model_dtype: Any) -> str | None:
+  """Normalizes a dtype class, instance, torch dtype, or string to lowercase."""
+  if raw_model_dtype is None:
+    return None
+  if isinstance(raw_model_dtype, type):
+    return raw_model_dtype.__name__.lower()
+  name = getattr(raw_model_dtype, "name", None)
+  if isinstance(name, str):
+    return name.lower()
+  return str(raw_model_dtype).strip().removeprefix("torch.").lower()
+
+
+def _resolve_param_dtype(item_size: int, raw_model_dtype: Any) -> str:
+  """Resolves canonical JAX dtype name from Raiden `item_size` and model dtype.
+
+  `tpu_inference`'s `RaidenWorkerSync` publishes `item_size` without a dtype
+  name; 2-byte TPU weights default to `bfloat16` when `model_config.dtype` is
+  `bfloat16`, `auto`, or unset.
+
+  Args:
+    item_size: Byte width of each element reported by Raiden (2, 4, or 8).
+    raw_model_dtype: Model dtype from `model_config.dtype` (dtype class,
+      instance, torch dtype, string, or None).
+
+  Returns:
+    Canonical JAX dtype name (`"float16"`, `"bfloat16"`, `"float32"`, or
+    `"float64"`).
+  """
+  if item_size == 2:
+    normalized = _normalize_model_dtype(raw_model_dtype)
+    if normalized in ("float16", "fp16", "half"):
+      return "float16"
+    if normalized in (None, "", "auto", "bfloat16", "bf16"):
+      return "bfloat16"
+    raise ValueError(
+        "Cannot resolve 2-byte Raiden variable dtype from"
+        f" model_config.dtype={raw_model_dtype!r}."
+    )
+  if item_size == 4:
+    return "float32"
+  if item_size == 8:
+    return "float64"
+  raise ValueError(
+      f"Unsupported Raiden variable item_size={item_size} for HF mapping"
+      " (expected 2, 4, or 8 bytes)."
+  )
+
+
+def _unit_head_sharding_size(
+    unit: weight_sync.WorkUnitMetadata, tp_size: int
+) -> int:
+  """Extracts the `model` mesh axis size from `unit`, falling back to `tp_size`."""
+  if unit.mesh_axes and unit.mesh_shape:
+    if len(unit.mesh_axes) != len(unit.mesh_shape):
+      raise ValueError(
+          f"WorkUnit {unit.unit} has mismatched mesh_axes {unit.mesh_axes}"
+          f" and mesh_shape {unit.mesh_shape}."
+      )
+    mesh_map = dict(zip(unit.mesh_axes, unit.mesh_shape))
+    if "model" in mesh_map:
+      return int(mesh_map["model"])
+  return tp_size
+
+
+def _extract_unit_param_dtypes(
+    unit: weight_sync.WorkUnitMetadata,
+    raw_model_dtype: Any,
+) -> tuple[tuple[str, str], ...]:
+  """Extracts ordered `(canonical_key, dtype_name)` pairs from `unit.variables`."""
+  seen: set[str] = set()
+  entries: list[tuple[str, str]] = []
+  for var in unit.variables:
+    if var.name.endswith(weight_sync.PATCH_NAME_SUFFIX):
+      continue
+    if not var.name:
+      raise ValueError(
+          f"WorkUnit {unit.unit} reported an empty Raiden variable name."
+      )
+    if var.name in seen:
+      raise ValueError(
+          f"WorkUnit {unit.unit} reported duplicate canonical variable key"
+          f" {var.name!r}."
+      )
+    seen.add(var.name)
+    entries.append(
+        (var.name, _resolve_param_dtype(var.item_size, raw_model_dtype))
+    )
+  if not entries:
+    raise RuntimeError(
+        f"WorkUnit {unit.unit} reported no bindable weight variables for HF"
+        " mapping."
+    )
+  return tuple(entries)
+
+
+def _merge_hf_unit_metadata(
+    server_id: str,
+    units: Sequence[weight_sync.WorkUnitMetadata],
+    *,
+    tp_size: int,
+    raw_model_dtype: Any,
+) -> tuple[int, tuple[tuple[str, str], ...]]:
+  """Validates cross-unit agreement on `head_sharding_size` and `param_dtypes`."""
+  if not units:
+    raise RuntimeError(
+        f"VllmSampler [{server_id}] received no Raiden work-unit metadata for"
+        " HF mapping."
+    )
+  head_sharding_size = _unit_head_sharding_size(units[0], tp_size)
+  param_dtypes = _extract_unit_param_dtypes(units[0], raw_model_dtype)
+  for unit in units[1:]:
+    unit_head_sharding = _unit_head_sharding_size(unit, tp_size)
+    if unit_head_sharding != head_sharding_size:
+      raise RuntimeError(
+          f"VllmSampler [{server_id}] reported inconsistent head_sharding_size"
+          f" across work units: {head_sharding_size} vs {unit_head_sharding}"
+          f" ({unit.unit})."
+      )
+    unit_dtypes = _extract_unit_param_dtypes(unit, raw_model_dtype)
+    if unit_dtypes != param_dtypes:
+      raise RuntimeError(
+          f"VllmSampler [{server_id}] reported inconsistent param_dtypes"
+          f" across work units ({units[0].unit} vs {unit.unit})."
+      )
+  return head_sharding_size, param_dtypes
 
 
 def _is_missing_worker_method_error(exc: Exception, method_name: str) -> bool:
@@ -262,13 +390,15 @@ def _apply_request_sampling_overrides(
 class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
   """Rollout sampler backed by vLLM's asynchronous engine (`AsyncLLMEngine`).
 
-  Use this sampler to keep the engine in its own process, or with a trainer
-  that emits weights in the rollout model's layout, such as MaxText. Prefer
-  `InprocessVllmSampler` for RL training with the Tunix trainer.
+  Use this sampler to keep the engine in its own process, with a trainer that
+  emits weights in the rollout model's layout (such as MaxText), or with a
+  Tunix trainer when `weight_sync_use_hf_mapping=True` on the JAX backend.
 
   Raiden is the only way to update this sampler's weights. There is no
-  `update_params` fallback, and `get_target_state()` returns None, so the
-  trainer gets no destination weight tree to convert to.
+  `update_params` fallback, and `get_target_state()` returns None; when
+  `weight_sync_use_hf_mapping=True` (Raiden + JAX backend),
+  `get_target_metadata()` publishes `(hf_manifest, param_dtypes)` for Tunix
+  trainer weight conversion.
 
   `get_load_info()` reports real engine load, and `get_transfer_status()`
   tracks each weight transfer.
@@ -1234,6 +1364,61 @@ class VllmSampler(Sampler, weight_sync.WeightSyncDestination):
         return None
       raise
     return _merge_worker_mesh_shapes(self.server_id, results)
+
+  async def get_target_metadata(self) -> datatypes.WeightSyncTargetMetadata:
+    """Returns target metadata relayed to the trainer before weight sync."""
+    if not self.config.weight_sync_use_hf_mapping:
+      return datatypes.WeightSyncTargetMetadata(state=self.get_target_state())
+    if not self.enable_raiden:
+      raise NotImplementedError(
+          f"VllmSampler [{self.server_id}] requires weight_sync_mode='raiden'"
+          " for weight_sync_use_hf_mapping=True, got"
+          f" weight_sync_mode={self.config.weight_sync_mode!r}."
+      )
+    if self.config.rollout_vllm_tpu_backend_type != "jax":
+      raise NotImplementedError(
+          f"VllmSampler [{self.server_id}] weight_sync_use_hf_mapping requires"
+          " rollout_vllm_tpu_backend_type='jax', got"
+          f" {self.config.rollout_vllm_tpu_backend_type!r}."
+      )
+    # Lazy imports keep `tunix.rl.rollout` free of eager JAX/Flax imports.
+    from tunix.generate import vllm_hf_manifest  # pylint: disable=g-import-not-at-top
+    from tunix.rl.rollout import raiden_weight_sync_mixin  # pylint: disable=g-import-not-at-top
+
+    additional_config = self._engine_kwargs.get("additional_config")
+    vllm_hf_manifest.validate_vllm_jax_manifest_preconditions(
+        additional_config=additional_config
+    )
+    await self.bind_weight_sync()
+    units = await self.get_weight_sync_metadata()
+    if self._engine is None:
+      raise RuntimeError(
+          f"VllmSampler [{self.server_id}] engine is not running after"
+          " bind_weight_sync."
+      )
+    vllm_config = self._engine.vllm_config
+    model_config = vllm_config.model_config
+    tp_size = int(vllm_config.parallel_config.tensor_parallel_size)
+    head_sharding_size, param_dtypes = _merge_hf_unit_metadata(
+        self.server_id,
+        units,
+        tp_size=tp_size,
+        raw_model_dtype=model_config.dtype,
+    )
+    manifest = vllm_hf_manifest.build_from_hf_manifest(
+        model_config.hf_config,
+        tp_size=tp_size,
+        head_sharding_size=head_sharding_size,
+        vocab_size=int(model_config.get_vocab_size()),
+    )
+    validated = raiden_weight_sync_mixin.validate_manifest_coverage(
+        manifest, [k for k, _ in param_dtypes]
+    )
+    return datatypes.WeightSyncTargetMetadata(
+        state=None,
+        hf_manifest=json.dumps(validated, sort_keys=True),
+        param_dtypes=param_dtypes,
+    )
 
   async def get_load_info(self, **kwargs: Any) -> base_sampler_lib.LoadInfo:
     """Returns current load info (num_requests_waiting, num_requests_running, kv_cache_usage_perc)."""

@@ -629,6 +629,10 @@ class RolloutManager:
     """Returns the sampler target-state skeleton used for trainer conversion."""
     return self.sampler.get_target_state()
 
+  async def get_target_metadata(self) -> datatypes.WeightSyncTargetMetadata:
+    """Returns target metadata relayed to the trainer before weight sync."""
+    return await self.sampler.get_target_metadata()
+
   async def get_weight_mesh_shapes(self) -> dict[str, list[int]] | None:
     """Returns rollout per-weight mesh shapes for trainer ICI alignment."""
     return await self.sampler.get_weight_mesh_shapes()

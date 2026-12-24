@@ -510,6 +510,7 @@ def _rollout_config(
   config = rollout_worker.RolloutConfig(
       weight_sync_mode=weight_sync_lib.WeightSyncMode(str(ws["mode"])),
       weight_sync_auto_h2d=bool(ws["raiden"]["auto_h2d"]),
+      weight_sync_use_hf_mapping=bool(ws["use_hf_mapping"]),
       max_prompt_length=max_prompt_length,
       max_tokens_to_generate=max_tokens_to_generate,
       max_response_length=max_tokens_to_generate,
@@ -581,6 +582,7 @@ def _with_vllm_settings(
   if (
       sampler_type == "inprocess_vllm"
       and str(ws["mode"]) != common_datatypes.WeightSyncMode.FS
+      and not bool(ws["use_hf_mapping"])
   ):
     mapping_config = vllm_model_config.vllm_mapping_config_for_model(
         family_name,

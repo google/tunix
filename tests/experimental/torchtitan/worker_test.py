@@ -2918,6 +2918,17 @@ class TorchTitanWorkerTest(absltest.TestCase):
     ):
       worker.set_target_metadata({"w": None})  # pyrefly: ignore[bad-argument-type]
 
+    with self.assertRaisesRegex(
+        NotImplementedError, "does not support HF-manifest weight conversion"
+    ):
+      worker.set_target_metadata(
+          datatypes.WeightSyncTargetMetadata(
+              state=None,
+              hf_manifest='{"rules": []}',
+              param_dtypes=(),
+          )
+      )
+
   def test_orchestrator_configure_worker_drives_torchtitan_worker(self):
     cfg = TorchTitanEngineConfig(
         model_name="qwen3",

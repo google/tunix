@@ -18,7 +18,6 @@ import contextlib
 import functools
 import json
 import os
-import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -245,22 +244,20 @@ class TrainerMainTest(absltest.TestCase):
     actor = mock.Mock(spec=["config"], config=mock.sentinel.actor_cfg)
     self.assertIsNone(trainer.weight_sync_worker_factory(_hp(), actor))
 
-    # 1-arg manifest builder (e.g. Qwen3 / Llama3 / Qwen2 / Gemma).
-    one_arg_calls: list[object] = []
+    # Delegates to hf_mapping.build_to_hf_manifest_for_model(actor).
+    manifest_calls: list[object] = []
 
-    def _one_arg_builder(cfg):
-      one_arg_calls.append(cfg)
+    def _build_manifest(model):
+      manifest_calls.append(model)
       return {"rules": []}
 
     with mock.patch.object(
-        trainer.automodel,
-        "get_model_module",
-        return_value=types.SimpleNamespace(
-            build_to_hf_manifest=_one_arg_builder
-        ),
+        trainer.hf_mapping,
+        "build_to_hf_manifest_for_model",
+        side_effect=_build_manifest,
     ):
       factory = trainer.weight_sync_worker_factory(fs_hp, actor)
-    self.assertEqual(one_arg_calls, [mock.sentinel.actor_cfg])
+    self.assertEqual(manifest_calls, [actor])
     if factory is None:
       self.fail("mode=fs built no weight-sync worker factory.")
     worker = factory()
@@ -281,54 +278,22 @@ class TrainerMainTest(absltest.TestCase):
           dtype_override,
       )
       with mock.patch.object(
-          trainer.automodel,
-          "get_model_module",
-          return_value=types.SimpleNamespace(
-              build_to_hf_manifest=_one_arg_builder
-          ),
+          trainer.hf_mapping,
+          "build_to_hf_manifest_for_model",
+          side_effect=_build_manifest,
       ):
         dtype_factory = trainer.weight_sync_worker_factory(dtype_hp, actor)
       assert dtype_factory is not None
       self.assertEqual(dtype_factory().config.wire_dtype, expected_wire_dtype)
 
-    # 2-arg variant builder (e.g. Gemma3 / Gemma4 / Qwen3.5).
-    variant_calls: list[tuple[object, object]] = []
-
-    def _variant_builder(cfg, hf_variant=None):
-      if hf_variant is None:
-        raise ValueError("Pass `hf_variant` (HfVariant) explicitly; got None.")
-      variant_calls.append((cfg, hf_variant))
-      return {"rules": []}
-
-    variant_params = types.SimpleNamespace(
-        build_to_hf_manifest=_variant_builder
-    )
+    # Errors from build_to_hf_manifest_for_model propagate loudly.
     with mock.patch.object(
-        trainer.automodel, "get_model_module", return_value=variant_params
+        trainer.hf_mapping,
+        "build_to_hf_manifest_for_model",
+        side_effect=ValueError("Pass `hf_variant` (HfVariant) explicitly"),
     ):
-      variant_actor = mock.Mock(
-          spec=["config", "_hf_variant"],
-          config=mock.sentinel.variant_cfg,
-          _hf_variant=mock.sentinel.hf_variant,
-      )
-      self.assertIsNotNone(
-          trainer.weight_sync_worker_factory(fs_hp, variant_actor)
-      )
-
-      unstamped_actor = mock.Mock(
-          spec=["config", "_hf_variant"],
-          config=mock.sentinel.variant_cfg,
-          _hf_variant=None,
-      )
       with self.assertRaisesRegex(ValueError, "Pass `hf_variant`"):
-        trainer.weight_sync_worker_factory(fs_hp, unstamped_actor)
-
-    self.assertEqual(
-        variant_calls,
-        [
-            (mock.sentinel.variant_cfg, mock.sentinel.hf_variant),
-        ],
-    )
+        trainer.weight_sync_worker_factory(fs_hp, actor)
 
   def test_main_raises_on_non_positive_micro_batch_size(self):
     with self.assertRaisesRegex(

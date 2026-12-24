@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+from unittest import mock
 
 from absl.testing import absltest
 from flax import nnx
@@ -40,6 +42,22 @@ class _FakeHfConfig:
 
 
 class VllmHfManifestTest(absltest.TestCase):
+
+  def test_validate_vllm_jax_manifest_preconditions(self):
+    vllm_hf_manifest.validate_vllm_jax_manifest_preconditions()
+    vllm_hf_manifest.validate_vllm_jax_manifest_preconditions(
+        additional_config={}
+    )
+    vllm_hf_manifest.validate_vllm_jax_manifest_preconditions(
+        additional_config={"maxtext_config": None}
+    )
+    with self.assertRaisesRegex(NotImplementedError, "MaxTextForCausalLM"):
+      vllm_hf_manifest.validate_vllm_jax_manifest_preconditions(
+          additional_config={"maxtext_config": {"model_name": "qwen3"}}
+      )
+    with mock.patch.dict(os.environ, {"LAYOUT_Q_PROJ_AS_NDH": "1"}):
+      with self.assertRaisesRegex(NotImplementedError, "LAYOUT_Q_PROJ_AS_NDH"):
+        vllm_hf_manifest.validate_vllm_jax_manifest_preconditions()
 
   def test_build_from_hf_manifest_dispatches_on_model_type(self):
     cfg = _FakeHfConfig(model_type="qwen3")

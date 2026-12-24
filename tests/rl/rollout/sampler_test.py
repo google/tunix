@@ -577,6 +577,12 @@ class SamplerTest(parameterized.TestCase):
     self.assertIsInstance(sampler, base_sampler_lib.Sampler)
     self.assertIs(sampler.supports_stop_strings, False)
     self.assertIs(sampler.supports_sampling_overrides, False)
+    meta = asyncio.run(sampler.get_target_metadata())
+    self.assertIsInstance(meta, datatypes.WeightSyncTargetMetadata)
+    assert isinstance(meta, datatypes.WeightSyncTargetMetadata)
+    self.assertIsNone(meta.state)
+    self.assertIsNone(meta.hf_manifest)
+    self.assertIsNone(meta.param_dtypes)
     self.assertIs(sampler.routed_experts_excludes_last_token, False)
     self.assertIsNone(asyncio.run(sampler.get_weight_mesh_shapes()))
 

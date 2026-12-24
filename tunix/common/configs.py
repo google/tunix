@@ -88,8 +88,9 @@ def validate_routed_experts_encode_config(
 def validate_rollout_weight_sync_config(
     weight_sync_mode: str,
     weight_sync_auto_h2d: bool,
+    weight_sync_use_hf_mapping: bool = False,
 ) -> None:
-  """Validates `weight_sync_mode` and `weight_sync_auto_h2d`."""
+  """Validates `weight_sync_mode`, `weight_sync_auto_h2d`, and `weight_sync_use_hf_mapping`."""
   if weight_sync_mode not in _VALID_WEIGHT_SYNC_MODES:
     raise ValueError(
         f"weight_sync_mode must be one of {_VALID_WEIGHT_SYNC_MODES}, got"
@@ -100,6 +101,11 @@ def validate_rollout_weight_sync_config(
         "weight_sync_auto_h2d must be a bool, got"
         f" {weight_sync_auto_h2d!r}."
     )
+  if not isinstance(weight_sync_use_hf_mapping, bool):
+    raise TypeError(
+        "weight_sync_use_hf_mapping must be a bool, got"
+        f" {weight_sync_use_hf_mapping!r}."
+    )
   if (
       not weight_sync_auto_h2d
       and weight_sync_mode != datatypes.WeightSyncMode.RAIDEN.value
@@ -107,6 +113,16 @@ def validate_rollout_weight_sync_config(
     raise ValueError(
         "weight_sync_auto_h2d=False requires weight_sync_mode="
         f"{datatypes.WeightSyncMode.RAIDEN.value!r}, got"
+        f" {weight_sync_mode!r}."
+    )
+  if weight_sync_use_hf_mapping and weight_sync_mode not in (
+      datatypes.WeightSyncMode.RAIDEN.value,
+      datatypes.WeightSyncMode.NOOP.value,
+  ):
+    raise ValueError(
+        "weight_sync_use_hf_mapping=True requires weight_sync_mode in"
+        f" ({datatypes.WeightSyncMode.RAIDEN.value!r},"
+        f" {datatypes.WeightSyncMode.NOOP.value!r}), got"
         f" {weight_sync_mode!r}."
     )
 
@@ -570,6 +586,11 @@ class RolloutConfig:
   # `weight_sync_mode="raiden"`.
   weight_sync_auto_h2d: bool = True
 
+  # Whether rollout emits its declarative HF-to-sampler weight-mapping manifest
+  # and bind order via `get_target_metadata()` instead of raw target state.
+  # Valid only with `weight_sync_mode` in ("raiden", "noop").
+  weight_sync_use_hf_mapping: bool = False
+
   def __post_init__(self):
     _is_positive_integer(self.max_response_length, "max_response_length")
     validate_routed_experts_encode_config(
@@ -587,7 +608,9 @@ class RolloutConfig:
       )
     self.episode_timeout = float(self.episode_timeout)
     validate_rollout_weight_sync_config(
-        self.weight_sync_mode, self.weight_sync_auto_h2d
+        self.weight_sync_mode,
+        self.weight_sync_auto_h2d,
+        self.weight_sync_use_hf_mapping,
     )
     if self.num_logprobs < 1:
       raise ValueError(f"num_logprobs must be >= 1, got {self.num_logprobs}.")

@@ -261,12 +261,22 @@ class AbstractTrainer(Protocol):
 
     Replaces the deprecated `set_target_state`. Default implementation is a
     no-op for trainers that do not require target metadata before weight
-    synchronization.
+    synchronization, and fails fast on HF-manifest metadata.
+
+    Trainers that implement HF-manifest weight conversion must opt in by
+    declaring `supports_hf_mapping: ClassVar[bool] = True` on the class (checked
+    by `TrainerWorker.set_target_metadata` so structural non-inheriting engines
+    such as `MaxTextTrainingEngine` fail fast without requiring an extra
+    `Protocol` attribute).
 
     Args:
       metadata: The target metadata from the rollout worker.
     """
-    del metadata
+    if metadata.hf_manifest is not None:
+      raise NotImplementedError(
+          f"{type(self).__name__} does not support HF-manifest weight"
+          " conversion."
+      )
     return None
 
   def set_target_state(self, target_state: Any) -> None:

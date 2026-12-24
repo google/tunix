@@ -383,6 +383,37 @@ class ConfigsTest(absltest.TestCase):
               weight_sync_auto_h2d=False,
           )
 
+  def test_rollout_config_use_hf_mapping_validation(self):
+    self.assertFalse(configs.RolloutConfig().weight_sync_use_hf_mapping)
+    for valid_mode in ("raiden", "noop", datatypes.WeightSyncMode.RAIDEN):
+      with self.subTest(valid_mode=valid_mode):
+        self.assertTrue(
+            configs.RolloutConfig(
+                weight_sync_mode=valid_mode,
+                weight_sync_use_hf_mapping=True,
+            ).weight_sync_use_hf_mapping
+        )
+
+    for bad_flag in (1, 0, "true", None):
+      with self.subTest(bad_flag=bad_flag):
+        with self.assertRaisesRegex(
+            TypeError, "weight_sync_use_hf_mapping must be a bool"
+        ):
+          configs.RolloutConfig(
+              weight_sync_mode="raiden",
+              weight_sync_use_hf_mapping=bad_flag,
+          )
+
+    for invalid_mode in ("none", "in_memory", "fs", "nccl", "basic"):
+      with self.subTest(invalid_mode=invalid_mode):
+        with self.assertRaisesRegex(
+            ValueError, "weight_sync_use_hf_mapping=True requires"
+        ):
+          configs.RolloutConfig(
+              weight_sync_mode=invalid_mode,
+              weight_sync_use_hf_mapping=True,
+          )
+
   def test_rollout_config_validates_sampling_settings(self):
     configs.RolloutConfig(temperature=0.0, top_p=None, top_k=-1)
     configs.RolloutConfig(temperature=1.5, top_p=1.0, top_k=0)

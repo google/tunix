@@ -572,19 +572,59 @@ WeightSyncTargetState: TypeAlias = Mapping[
 class WeightSyncTargetMetadata:
   """Target metadata relayed from rollout to trainer before weight sync.
 
-  Wraps the rollout target state so trainer-side conversion inputs can grow
-  without another `AbstractTrainer` protocol change: the HF-mapping manifest
-  and bind-ordered destination parameter keys come next, followed by rollout
-  mesh/sharding metadata. Rollout workers currently expose these individually
-  (e.g. `get_target_state()`); a symmetric `get_target_metadata()` RPC is
-  planned once rollout workers converge on this type.
+  Produced by rollout workers via `get_target_metadata()` and consumed by
+  trainers via `set_target_metadata()`, allowing trainer-side conversion inputs
+  to evolve without another `AbstractTrainer` protocol change.
 
   Attributes:
     state: Wire-safe target-state shape/dtype tree, or `None` for rollout
-      engines without a target state (e.g. out-of-process vLLM).
+      engines without a target state (e.g. out-of-process vLLM or HF-manifest
+      engines). Mutually exclusive with `hf_manifest` / `param_dtypes`.
+    hf_manifest: Serialized `HF -> sampler` PrimOp weight-mapping manifest JSON
+      when `weight_sync_config.use_hf_mapping` is enabled, or `None`. Must be
+      set together with `param_dtypes`.
+    param_dtypes: Ordered `(canonical_param_key, dtype_name)` pairs matching
+      destination bind order when `hf_manifest` is set, or `None`. Must be set
+      together with `hf_manifest`.
   """
 
   state: WeightSyncTargetState | None = None
+  hf_manifest: str | None = None
+  param_dtypes: tuple[tuple[str, str], ...] | None = None
+
+  def __post_init__(self) -> None:
+    if self.hf_manifest is not None and not isinstance(self.hf_manifest, str):
+      raise TypeError(
+          "Expected hf_manifest to be str | None, got"
+          f" {type(self.hf_manifest).__name__}."
+      )
+    if self.param_dtypes is not None:
+      if not isinstance(self.param_dtypes, tuple) or not all(
+          isinstance(entry, tuple)
+          and len(entry) == 2
+          and isinstance(entry[0], str)
+          and bool(entry[0])
+          and isinstance(entry[1], str)
+          and bool(entry[1])
+          for entry in self.param_dtypes
+      ):
+        raise TypeError(
+            "Expected param_dtypes to be tuple[tuple[str, str], ...] of"
+            " non-empty (key, dtype) pairs or None, got"
+            f" {type(self.param_dtypes).__name__}."
+        )
+      keys = [k for k, _ in self.param_dtypes]
+      if len(set(keys)) != len(keys):
+        raise ValueError("param_dtypes contains duplicate parameter keys.")
+    if (self.hf_manifest is None) != (self.param_dtypes is None):
+      raise ValueError(
+          "WeightSyncTargetMetadata requires hf_manifest and param_dtypes to be"
+          " set together or both None."
+      )
+    if self.state is not None and self.hf_manifest is not None:
+      raise ValueError(
+          "WeightSyncTargetMetadata cannot set both state and hf_manifest."
+      )
 
 
 @dataclasses.dataclass(kw_only=True)

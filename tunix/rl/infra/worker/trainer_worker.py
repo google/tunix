@@ -678,6 +678,15 @@ class TrainerWorker(abstract_worker.Worker):
           f" {type(metadata).__name__}."
       )
     trainer = self._ensure_ready()
+    # TODO(lancewang): Drop supports_hf_mapping once
+    # MaxTextTrainingEngine.set_target_metadata rejects hf_manifest.
+    if metadata.hf_manifest is not None and not getattr(
+        trainer, "supports_hf_mapping", False
+    ):
+      raise NotImplementedError(
+          f"{type(trainer).__name__} does not support HF-manifest weight"
+          " conversion (supports_hf_mapping is not True)."
+      )
     trainer.set_target_metadata(metadata)
     return self._response(target_metadata_configured=True)
 

@@ -315,6 +315,11 @@ class TorchTitanTrainerWorker(abstract_worker.Worker):
           "Expected metadata to be a WeightSyncTargetMetadata, got"
           f" {type(metadata).__name__}."
       )
+    if metadata.hf_manifest is not None:
+      raise NotImplementedError(
+          f"{type(self).__name__} does not support HF-manifest weight"
+          " conversion."
+      )
     return self._response(target_metadata_configured=True)
 
   @abstract_worker.offload_to_thread

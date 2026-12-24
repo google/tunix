@@ -364,6 +364,16 @@ class AbstractTrainerTest(absltest.TestCase):
             datatypes.WeightSyncTargetMetadata(state=None)
         )
     )
+    with self.assertRaisesRegex(
+        NotImplementedError, "does not support HF-manifest weight conversion"
+    ):
+      trainer.set_target_metadata(
+          datatypes.WeightSyncTargetMetadata(
+              state=None,
+              hf_manifest='{"rules": []}',
+              param_dtypes=(),
+          )
+      )
     self.assertIsNone(trainer.release_weight_sync(sync_request="req-1"))
     self.assertIsNone(trainer.close())
 

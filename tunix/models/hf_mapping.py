@@ -20,11 +20,12 @@ from collections.abc import Set as AbstractSet
 import dataclasses
 import enum
 import functools
+import importlib
 import itertools
 import json
 import math
 import string
-from typing import Any, Final, TypeAlias, TypedDict, TypeVar
+from typing import Any, Final, Literal, TypeAlias, TypedDict, TypeVar
 
 import jax
 from jax import typing as jax_typing
@@ -1108,3 +1109,84 @@ def apply_host_manifest(
         f" {sorted(pending)!r}"
     )
   return out
+
+
+_MODELS_MODULE_PREFIX: Final[str] = "tunix.models."
+
+
+def _build_hf_manifest_for_model(
+    # `Any` intentionally avoids pulling `flax.nnx` into leaf
+    # `models:hf_mapping` and allows hook-bearing models without subclassing
+    # `nnx.Module`.
+    model: Any,
+    direction: Literal["from", "to"],
+) -> dict[str, Any]:
+  """Builds the declarative HF manifest for an instantiated Tunix model."""
+  hook = getattr(model, f"{direction}_hf_manifest", None)
+  if callable(hook):
+    return hook()
+
+  module_name = type(model).__module__
+  if not module_name.startswith(_MODELS_MODULE_PREFIX):
+    raise NotImplementedError(
+        f"Model {type(model).__name__} ({module_name}) does not expose"
+        f" {direction}_hf_manifest() and is not under"
+        f" {_MODELS_MODULE_PREFIX.rstrip('.')!r}."
+    )
+  family = module_name[len(_MODELS_MODULE_PREFIX) :].split(".", 1)[0]
+  builder_name = f"build_{direction}_hf_manifest"
+  candidates = tuple(
+      f"{_MODELS_MODULE_PREFIX}{family}.{suffix}"
+      for suffix in ("params_safetensors", "params")
+  )
+
+  params_module: Any = None
+  builder: Callable[..., Any] | None = None
+  imported_modules: list[str] = []
+  last_import_error: ModuleNotFoundError | None = None
+  for module_path in candidates:
+    try:
+      candidate_module = importlib.import_module(module_path)
+    except ModuleNotFoundError as exc:
+      if exc.name is None or not (
+          module_path == exc.name or module_path.startswith(f"{exc.name}.")
+      ):
+        raise
+      last_import_error = exc
+      continue
+    candidate_builder = getattr(candidate_module, builder_name, None)
+    if callable(candidate_builder):
+      params_module = candidate_module
+      builder = candidate_builder
+      break
+    imported_modules.append(module_path)
+
+  if builder is None:
+    if imported_modules:
+      raise NotImplementedError(
+          f"Imported {', '.join(imported_modules)} for model"
+          f" {type(model).__name__}, but none expose {builder_name}."
+      )
+    raise NotImplementedError(
+        f"Could not import {candidates[0]} or {candidates[1]} for model"
+        f" {type(model).__name__}."
+    ) from last_import_error
+
+  if not hasattr(model, "config"):
+    raise NotImplementedError(
+        f"Model {type(model).__name__} has no `config` attribute for"
+        f" {builder_name}."
+    )
+  if hasattr(params_module, "HfVariant"):
+    return builder(model.config, hf_variant=getattr(model, "_hf_variant", None))
+  return builder(model.config)
+
+
+def build_from_hf_manifest_for_model(model: Any) -> dict[str, Any]:
+  """Builds the declarative `HF -> Tunix` manifest for `model`."""
+  return _build_hf_manifest_for_model(model, "from")
+
+
+def build_to_hf_manifest_for_model(model: Any) -> dict[str, Any]:
+  """Builds the declarative `Tunix -> HF` manifest for `model`."""
+  return _build_hf_manifest_for_model(model, "to")

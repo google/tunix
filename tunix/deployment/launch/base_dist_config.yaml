@@ -438,6 +438,12 @@ weight_sync_config:
   # `rollout_engine: inprocess_vllm`. "basic" stages whole canonical HF tensors
   # in host RAM and streams them over TCP.
   mode: "none"
+  # Opt-in declarative HF weight-mapping conversion for `mode: "raiden"`/`"noop"`
+  # (one jitted trainer `to_hf` -> rollout `from_hf` step instead of
+  # `MappingConfig`). Requires a trainer and rollout backend that support
+  # HF-manifest conversion (e.g. Tunix `PeftTrainer` with `vllm` (Raiden +
+  # JAX TPU), `inprocess_vllm` JAX NNX, or `vanilla` rollout, without LoRA).
+  use_hf_mapping: false
   use_weight_converter: true
   prefuse_moe_weights: true
   # Log weight checksums on both sides of each sync, and Raiden's transfer

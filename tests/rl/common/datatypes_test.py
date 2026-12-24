@@ -692,6 +692,8 @@ class IsValidTrajectoryTest(absltest.TestCase):
   def test_target_metadata_defaults_frozen_and_round_trips(self):
     default_md = datatypes.WeightSyncTargetMetadata()
     self.assertIsNone(default_md.state)
+    self.assertIsNone(default_md.hf_manifest)
+    self.assertIsNone(default_md.param_dtypes)
     rpc_utils.validate_wire_safe(default_md)
     with self.assertRaises(dataclasses.FrozenInstanceError):
       setattr(default_md, "state", {"w": 1})
@@ -710,6 +712,53 @@ class IsValidTrajectoryTest(absltest.TestCase):
     )
     rpc_utils.validate_wire_safe(restored)
     self.assertEqual(restored, metadata)
+
+    decoupled = datatypes.WeightSyncTargetMetadata(
+        state=None,
+        hf_manifest='{"rules": []}',
+        param_dtypes=(("layers.2.w", "bfloat16"), ("layers.10.w", "float32")),
+    )
+    rpc_utils.validate_wire_safe(decoupled)
+    self.assertEqual(
+        cloudpickle.loads(cloudpickle.dumps(decoupled)), decoupled  # pylint: disable=g-unsafe-pickle-load
+    )
+    # Hashable when state is None.
+    self.assertEqual(hash(decoupled), hash(decoupled))
+
+    with self.assertRaisesRegex(TypeError, "hf_manifest"):
+      datatypes.WeightSyncTargetMetadata(hf_manifest=123)  # pyrefly: ignore[bad-argument-type]
+    for bad_dtypes in (
+        [("w", "bfloat16")],
+        (("w",),),
+        (("", "bfloat16"),),
+        (("w", ""),),
+        ((123, "bfloat16"),),
+        (("w", 123),),
+        (["w", "bfloat16"],),
+    ):
+      with self.subTest(bad_dtypes=bad_dtypes):
+        with self.assertRaisesRegex(TypeError, "param_dtypes"):
+          datatypes.WeightSyncTargetMetadata(
+              hf_manifest='{"rules": []}',
+              param_dtypes=bad_dtypes,  # pyrefly: ignore[bad-argument-type]
+          )
+    with self.assertRaisesRegex(ValueError, "duplicate"):
+      datatypes.WeightSyncTargetMetadata(
+          hf_manifest='{"rules": []}',
+          param_dtypes=(("w", "bfloat16"), ("w", "float32")),
+      )
+    with self.assertRaisesRegex(ValueError, "set together or both None"):
+      datatypes.WeightSyncTargetMetadata(hf_manifest='{"rules": []}')
+    with self.assertRaisesRegex(ValueError, "set together or both None"):
+      datatypes.WeightSyncTargetMetadata(param_dtypes=(("w", "bfloat16"),))
+    with self.assertRaisesRegex(
+        ValueError, "cannot set both state and hf_manifest"
+    ):
+      datatypes.WeightSyncTargetMetadata(
+          state=target_state,
+          hf_manifest='{"rules": []}',
+          param_dtypes=(("w", "bfloat16"),),
+      )
 
 
 class AllocatedChipsTest(absltest.TestCase):

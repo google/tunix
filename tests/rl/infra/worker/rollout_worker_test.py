@@ -429,6 +429,33 @@ class RolloutWorkerTest(parameterized.TestCase):
       )
       mock_get.assert_awaited_once_with()
 
+  def test_get_target_metadata_initializes_from_pending_and_delegates(self):
+    pending_worker = rollout_worker.RolloutWorker(
+        config=rollout_worker.RolloutConfig(),
+        worker_id="rollout_pending_target_meta",
+        sampler=self.sampler,
+        env_name="mock_env",
+        agent_name="mock_agent",
+        tokenizer=self.tokenizer,
+        chat_parser=self.chat_parser,
+    )
+    self.assertEqual(pending_worker.state, datatypes.WorkerState.PENDING)
+    expected = datatypes.WeightSyncTargetMetadata(
+        state=None,
+        hf_manifest='{"rules": []}',
+        param_dtypes=(("w", "bfloat16"),),
+    )
+    with mock.patch.object(
+        self.sampler,
+        "get_target_metadata",
+        new=mock.AsyncMock(return_value=expected),
+    ) as mock_get:
+      self.assertEqual(
+          asyncio.run(pending_worker.get_target_metadata()), expected
+      )
+      mock_get.assert_awaited_once_with()
+    self.assertEqual(pending_worker.state, datatypes.WorkerState.READY)
+
   def test_weight_sync_status_prefers_sampler_round_tracker(self):
     tracker_report = {"req_id": "wsync-v2-r1", "uuid": 2, "phase": "committed"}
     with mock.patch.object(

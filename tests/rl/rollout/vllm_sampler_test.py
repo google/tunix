@@ -18,6 +18,8 @@
 
 import asyncio
 import collections
+import json
+import os
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -26,9 +28,13 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
 from tunix.common import configs
+from tunix.generate import vllm_hf_manifest
+from tunix.models import hf_mapping
 from tunix.rl.rollout import sampler as base_sampler_lib
 from tunix.rl.rollout import vllm_sampler
 from tunix.rl.weight_sync import raiden_weight_sync_delegate
+from tunix.rl.weight_sync import weight_sync
+from tunix.rl.weight_sync import weight_utils
 from tunix.tests.rl import vllm_testing
 
 vllm_testing.prepare_vllm_import()
@@ -184,6 +190,485 @@ class VllmSamplerTest(parameterized.TestCase):
           server_id="fs_unsupported",
           config=_config(weight_sync_mode="fs"),
       )
+
+  def _qwen3_vllm_config(
+      self,
+      *,
+      tp_size: int = 1,
+      vocab_size: int = 32,
+      dtype: Any = "bfloat16",
+      tie_word_embeddings: bool = True,
+  ) -> SimpleNamespace:
+    hf_config = SimpleNamespace(
+        model_type="qwen3",
+        vocab_size=vocab_size,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        tie_word_embeddings=tie_word_embeddings,
+        attention_bias=False,
+    )
+    model_config = SimpleNamespace(
+        hf_config=hf_config,
+        dtype=dtype,
+        get_vocab_size=lambda: vocab_size,
+    )
+    parallel_config = SimpleNamespace(
+        tensor_parallel_size=tp_size,
+        data_parallel_size=1,
+        data_parallel_size_local=1,
+        data_parallel_external_lb=False,
+        data_parallel_hybrid_lb=False,
+        local_engines_only=False,
+        data_parallel_rank_local=None,
+    )
+    return SimpleNamespace(
+        model_config=model_config,
+        parallel_config=parallel_config,
+    )
+
+  def _qwen3_raiden_variables(
+      self,
+      vllm_config: SimpleNamespace,
+      *,
+      item_sizes: dict[str, int] | None = None,
+      include_delta_patch: bool = False,
+  ) -> list[dict[str, Any]]:
+    hf_cfg = vllm_config.model_config.hf_config
+    target_keys = ["model.embed_tokens.weight", "model.norm.weight"]
+    for layer_idx in range(hf_cfg.num_hidden_layers):
+      p = f"model.layers.{layer_idx}"
+      target_keys.extend([
+          f"{p}.input_layernorm.weight",
+          f"{p}.post_attention_layernorm.weight",
+          f"{p}.self_attn.q_norm.weight",
+          f"{p}.self_attn.k_norm.weight",
+          f"{p}.self_attn.q_proj.weight",
+          f"{p}.self_attn.k_proj.weight",
+          f"{p}.self_attn.v_proj.weight",
+          f"{p}.self_attn.o_proj.weight",
+          f"{p}.mlp.gate_proj.weight",
+          f"{p}.mlp.up_proj.weight",
+          f"{p}.mlp.down_proj.weight",
+      ])
+    if not hf_cfg.tie_word_embeddings:
+      target_keys.append("lm_head.weight")
+    item_sizes = item_sizes or {}
+    variables: list[dict[str, Any]] = []
+    for idx, tgt in enumerate(target_keys):
+      canon = weight_utils.param_key(tgt)
+      bracketed = "".join(f"['{seg}']" for seg in tgt.split("."))
+      variables.append({
+          "name": f"['base']{bracketed}.value",
+          "shape": (4, 4),
+          "mesh_shape": (1, 1),
+          "layout": (1, 0),
+          "item_size": item_sizes.get(canon, 2),
+          "layer_idx": idx,
+      })
+    if include_delta_patch and variables:
+      variables.append({
+          "name": variables[0]["name"] + weight_sync.PATCH_NAME_SUFFIX,
+          "shape": (1, 1, 8),
+          "mesh_shape": (1, 1, 1),
+          "layout": (2, 1, 0),
+          "item_size": weight_sync.PATCH_ITEM_SIZE,
+          "layer_idx": len(variables),
+      })
+    return variables
+
+  def test_get_target_metadata_disabled_is_lazy_and_returns_none_state(self):
+    unstarted = vllm_sampler.VllmSampler(
+        server_id="vllm_lazy",
+        config=_config(
+            weight_sync_mode="raiden", weight_sync_use_hf_mapping=False
+        ),
+    )
+    meta = asyncio.run(unstarted.get_target_metadata())
+    self.assertIsNone(meta.state)
+    self.assertIsNone(meta.hf_manifest)
+    self.assertIsNone(meta.param_dtypes)
+    self.assertFalse(unstarted._is_running)
+
+  def test_get_target_metadata_hf_mapping_happy_path_and_sharding(self):
+    vllm_cfg = self._qwen3_vllm_config(tp_size=2, dtype="bfloat16")
+    self.mock_engine.vllm_config = vllm_cfg
+    variables = self._qwen3_raiden_variables(
+        vllm_cfg,
+        item_sizes={"norm.weight": 4},
+        include_delta_patch=True,
+    )
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # bind_raiden_sync
+        [{
+            "unit": {"job_name": "replica_vllm_hf", "data_replica_idx": 0},
+            "variables": variables,
+            "mesh_shape": (1, 4),
+            "mesh_axes": ("data", "model"),
+        }],
+    ]
+    hf_sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_hf",
+        config=_config(
+            tensor_parallel_size=2,
+            weight_sync_mode="raiden",
+            weight_sync_use_hf_mapping=True,
+        ),
+    )
+    hf_sampler._engine = self.mock_engine
+    hf_sampler._is_running = True
+
+    meta = asyncio.run(hf_sampler.get_target_metadata())
+    self.assertIsNone(meta.state)
+    self.assertIsNotNone(meta.hf_manifest)
+    self.assertIsNotNone(meta.param_dtypes)
+    parsed = json.loads(meta.hf_manifest)
+    expected_manifest = vllm_hf_manifest.build_from_hf_manifest(
+        vllm_cfg.model_config.hf_config,
+        tp_size=2,
+        head_sharding_size=4,
+        vocab_size=32,
+    )
+    self.assertEqual(parsed, hf_mapping.parse_manifest(expected_manifest))
+    dtypes_dict = dict(meta.param_dtypes)
+    self.assertEqual(dtypes_dict["norm.weight"], "float32")
+    self.assertEqual(dtypes_dict["embed_tokens.weight"], "bfloat16")
+    self.assertFalse(
+        any(k.endswith(weight_sync.PATCH_NAME_SUFFIX) for k in dtypes_dict)
+    )
+
+  def test_get_target_metadata_hf_mapping_pads_indivisible_vocab(self):
+    vllm_cfg = self._qwen3_vllm_config(
+        tp_size=2,
+        vocab_size=31,
+        dtype="bfloat16",
+        tie_word_embeddings=False,
+    )
+    self.mock_engine.vllm_config = vllm_cfg
+    variables = self._qwen3_raiden_variables(vllm_cfg)
+    self.mock_engine.collective_rpc.side_effect = [
+        [],  # bind_raiden_sync
+        [{
+            "unit": {"job_name": "replica_vllm_hf", "data_replica_idx": 0},
+            "variables": variables,
+            "mesh_shape": (1, 2),
+            "mesh_axes": ("data", "model"),
+        }],
+    ]
+    hf_sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_hf_pad",
+        config=_config(
+            tensor_parallel_size=2,
+            weight_sync_mode="raiden",
+            weight_sync_use_hf_mapping=True,
+        ),
+    )
+    hf_sampler._engine = self.mock_engine
+    hf_sampler._is_running = True
+
+    meta = asyncio.run(hf_sampler.get_target_metadata())
+    assert meta.hf_manifest is not None
+    parsed = json.loads(meta.hf_manifest)
+    ops_by_target = {r["target_keys"][0]: r["ops"] for r in parsed["rules"]}
+    expected_pad = {"pad": {"axis": 0, "sizes": [0, 1]}}
+    self.assertIn(expected_pad, ops_by_target["model.embed_tokens.weight"])
+    self.assertIn(expected_pad, ops_by_target["lm_head.weight"])
+
+  def test_get_target_metadata_hf_mapping_covers_parsed_manifest_targets(self):
+    for tie_word_embeddings in (True, False):
+      with self.subTest(tie_word_embeddings=tie_word_embeddings):
+        vllm_cfg = self._qwen3_vllm_config(
+            tp_size=1,
+            dtype="bfloat16",
+            tie_word_embeddings=tie_word_embeddings,
+        )
+        self.mock_engine.vllm_config = vllm_cfg
+        variables = self._qwen3_raiden_variables(
+            vllm_cfg, item_sizes={"norm.weight": 4}
+        )
+        self.mock_engine.collective_rpc.side_effect = [
+            [],
+            [{
+                "unit": {"job_name": "replica_vllm_hf", "data_replica_idx": 0},
+                "variables": variables,
+                "mesh_shape": (1, 1),
+                "mesh_axes": ("data", "model"),
+            }],
+        ]
+        hf_sampler = vllm_sampler.VllmSampler(
+            server_id="vllm_hf",
+            config=_config(
+                tensor_parallel_size=1,
+                weight_sync_mode="raiden",
+                weight_sync_use_hf_mapping=True,
+                rollout_vllm_additional_config={"maxtext_config": None},
+            ),
+        )
+        hf_sampler._engine = self.mock_engine
+        hf_sampler._is_running = True
+
+        meta = asyncio.run(hf_sampler.get_target_metadata())
+        self.assertIsNotNone(meta.hf_manifest)
+        self.assertIsNotNone(meta.param_dtypes)
+        assert meta.hf_manifest is not None and meta.param_dtypes is not None
+        parsed = hf_mapping.parse_manifest(meta.hf_manifest)
+        dropped = set(parsed["dropped_keys"])
+        expected_keys = set()
+        for rule in parsed["rules"]:
+          if dropped.intersection((*rule["source_keys"], *rule["target_keys"])):
+            continue
+          for tgt in rule["target_keys"]:
+            expected_keys.add(weight_utils.param_key(tgt))
+        dtypes_dict = dict(meta.param_dtypes)
+        self.assertLen(meta.param_dtypes, len(expected_keys))
+        self.assertEqual(set(dtypes_dict), expected_keys)
+        self.assertEqual(dtypes_dict["norm.weight"], "float32")
+        self.assertEqual(dtypes_dict["embed_tokens.weight"], "bfloat16")
+        if tie_word_embeddings:
+          self.assertNotIn("lm_head.weight", dtypes_dict)
+        else:
+          self.assertIn("lm_head.weight", dtypes_dict)
+          self.assertEqual(dtypes_dict["lm_head.weight"], "bfloat16")
+
+  def test_get_target_metadata_hf_mapping_head_sharding_fallback_and_dtypes(
+      self,
+  ):
+    class _TorchFloat16Like:
+
+      def __str__(self) -> str:
+        return "torch.float16"
+
+    for raw_dtype, expected_2b in (
+        (np.float16, "float16"),
+        (np.dtype(np.float16), "float16"),
+        (_TorchFloat16Like(), "float16"),
+        ("float16", "float16"),
+        ("fp16", "float16"),
+        ("half", "float16"),
+        ("torch.float16", "float16"),
+        ("bfloat16", "bfloat16"),
+        ("bf16", "bfloat16"),
+        ("auto", "bfloat16"),
+        (None, "bfloat16"),
+    ):
+      with self.subTest(raw_dtype=raw_dtype):
+        vllm_cfg = self._qwen3_vllm_config(tp_size=2, dtype=raw_dtype)
+        self.mock_engine.vllm_config = vllm_cfg
+        variables = self._qwen3_raiden_variables(
+            vllm_cfg, item_sizes={"norm.weight": 8}
+        )
+        self.mock_engine.collective_rpc.side_effect = [
+            [],
+            [{
+                "unit": {"job_name": "replica_vllm_hf", "data_replica_idx": 0},
+                "variables": variables,
+                "mesh_shape": (2,),
+                "mesh_axes": ("fsdp",),
+            }],
+        ]
+        hf_sampler = vllm_sampler.VllmSampler(
+            server_id="vllm_hf",
+            config=_config(
+                tensor_parallel_size=2,
+                weight_sync_mode="raiden",
+                weight_sync_use_hf_mapping=True,
+            ),
+        )
+        hf_sampler._engine = self.mock_engine
+        hf_sampler._is_running = True
+        meta = asyncio.run(hf_sampler.get_target_metadata())
+        assert meta.hf_manifest is not None and meta.param_dtypes is not None
+        parsed = json.loads(meta.hf_manifest)
+        ops_by_target = {r["target_keys"][0]: r["ops"] for r in parsed["rules"]}
+        # tp_size=2, num_key_value_heads=1, mesh_axes=("fsdp",) ->
+        # head_sharding_size falls back to tp_size=2 and repeats K/V heads 2x.
+        self.assertIn(
+            {"repeat": {"axis": 1, "times": 2}},
+            ops_by_target["model.layers.0.self_attn.k_proj.weight"],
+        )
+        self.assertIn(
+            {"repeat": {"axis": 1, "times": 2}},
+            ops_by_target["model.layers.0.self_attn.v_proj.weight"],
+        )
+        dtypes_dict = dict(meta.param_dtypes)
+        self.assertEqual(dtypes_dict["embed_tokens.weight"], expected_2b)
+        self.assertEqual(dtypes_dict["norm.weight"], "float64")
+
+    for bad_dtype in ("float32", "int16", np.float32, np.dtype(np.int16)):
+      with self.subTest(bad_dtype=bad_dtype):
+        vllm_cfg = self._qwen3_vllm_config(tp_size=1, dtype=bad_dtype)
+        self.mock_engine.vllm_config = vllm_cfg
+        variables = self._qwen3_raiden_variables(vllm_cfg)
+        self.mock_engine.collective_rpc.side_effect = [
+            [],
+            [{
+                "unit": {"job_name": "replica_vllm_hf", "data_replica_idx": 0},
+                "variables": variables,
+                "mesh_shape": (1,),
+                "mesh_axes": ("model",),
+            }],
+        ]
+        hf_sampler = vllm_sampler.VllmSampler(
+            server_id="vllm_hf",
+            config=_config(
+                tensor_parallel_size=1,
+                weight_sync_mode="raiden",
+                weight_sync_use_hf_mapping=True,
+            ),
+        )
+        hf_sampler._engine = self.mock_engine
+        hf_sampler._is_running = True
+        with self.assertRaisesRegex(
+            ValueError, "Cannot resolve 2-byte Raiden variable dtype"
+        ):
+          asyncio.run(hf_sampler.get_target_metadata())
+
+  def test_get_target_metadata_hf_mapping_precondition_guards(self):
+    non_raiden = vllm_sampler.VllmSampler(
+        server_id="vllm_hf_noop",
+        config=_config(
+            weight_sync_mode="noop", weight_sync_use_hf_mapping=True
+        ),
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, "weight_sync_mode='raiden'"
+    ):
+      asyncio.run(non_raiden.get_target_metadata())
+
+    non_jax = vllm_sampler.VllmSampler(
+        server_id="vllm_hf_torchax",
+        config=_config(
+            weight_sync_mode="raiden",
+            weight_sync_use_hf_mapping=True,
+            rollout_vllm_tpu_backend_type="torchax",
+        ),
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, "rollout_vllm_tpu_backend_type='jax'"
+    ):
+      asyncio.run(non_jax.get_target_metadata())
+
+    maxtext_sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_hf_maxtext",
+        config=_config(
+            weight_sync_mode="raiden",
+            weight_sync_use_hf_mapping=True,
+            rollout_vllm_additional_config={"maxtext_config": {"model": "q3"}},
+        ),
+    )
+    with self.assertRaisesRegex(NotImplementedError, "MaxTextForCausalLM"):
+      asyncio.run(maxtext_sampler.get_target_metadata())
+
+    layout_sampler = vllm_sampler.VllmSampler(
+        server_id="vllm_hf_layout",
+        config=_config(
+            weight_sync_mode="raiden", weight_sync_use_hf_mapping=True
+        ),
+    )
+    with mock.patch.dict(os.environ, {"LAYOUT_Q_PROJ_AS_NDH": "1"}):
+      with self.assertRaisesRegex(NotImplementedError, "LAYOUT_Q_PROJ_AS_NDH"):
+        asyncio.run(layout_sampler.get_target_metadata())
+
+  def test_get_target_metadata_hf_mapping_validation_errors(self):
+    vllm_cfg = self._qwen3_vllm_config(tp_size=1)
+    self.mock_engine.vllm_config = vllm_cfg
+    base_vars = self._qwen3_raiden_variables(vllm_cfg)
+
+    def _run_with_units(units):
+      self.mock_engine.collective_rpc.side_effect = [[], units]
+      hf_sampler = vllm_sampler.VllmSampler(
+          server_id="vllm_hf_err",
+          config=_config(
+              weight_sync_mode="raiden", weight_sync_use_hf_mapping=True
+          ),
+      )
+      hf_sampler._engine = self.mock_engine
+      hf_sampler._is_running = True
+      return asyncio.run(hf_sampler.get_target_metadata())
+
+    # Empty units.
+    with self.assertRaisesRegex(RuntimeError, "no Raiden work-unit metadata"):
+      _run_with_units([])
+
+    # Unknown item_size.
+    bad_size_vars = [{**base_vars[0], "item_size": 1}, *base_vars[1:]]
+    with self.assertRaisesRegex(ValueError, "Unsupported Raiden variable"):
+      _run_with_units([{
+          "unit": {"job_name": "replica_vllm_hf_err", "data_replica_idx": 0},
+          "variables": bad_size_vars,
+      }])
+
+    # Coverage mismatch (missing one variable).
+    with self.assertRaisesRegex(ValueError, "do not match bindable rollout"):
+      _run_with_units([{
+          "unit": {"job_name": "replica_vllm_hf_err", "data_replica_idx": 0},
+          "variables": base_vars[:-1],
+      }])
+
+    # Multi-unit head_sharding_size mismatch.
+    with self.assertRaisesRegex(
+        RuntimeError, "inconsistent head_sharding_size"
+    ):
+      _run_with_units([
+          {
+              "unit": {
+                  "job_name": "replica_vllm_hf_err",
+                  "data_replica_idx": 0,
+              },
+              "variables": base_vars,
+              "mesh_shape": (1, 2),
+              "mesh_axes": ("data", "model"),
+          },
+          {
+              "unit": {
+                  "job_name": "replica_vllm_hf_err",
+                  "data_replica_idx": 1,
+              },
+              "variables": base_vars,
+              "mesh_shape": (1, 4),
+              "mesh_axes": ("data", "model"),
+          },
+      ])
+
+    # Multi-unit param_dtypes mismatch.
+    reordered_vars = list(reversed(base_vars))
+    with self.assertRaisesRegex(RuntimeError, "inconsistent param_dtypes"):
+      _run_with_units([
+          {
+              "unit": {
+                  "job_name": "replica_vllm_hf_err",
+                  "data_replica_idx": 0,
+              },
+              "variables": base_vars,
+          },
+          {
+              "unit": {
+                  "job_name": "replica_vllm_hf_err",
+                  "data_replica_idx": 1,
+              },
+              "variables": reordered_vars,
+          },
+      ])
+
+    # Multi-unit agreement succeeds.
+    meta = _run_with_units([
+        {
+            "unit": {"job_name": "replica_vllm_hf_err", "data_replica_idx": 0},
+            "variables": base_vars,
+            "mesh_shape": (1, 1),
+            "mesh_axes": ("data", "model"),
+        },
+        {
+            "unit": {"job_name": "replica_vllm_hf_err", "data_replica_idx": 1},
+            "variables": base_vars,
+            "mesh_shape": (1, 1),
+            "mesh_axes": ("data", "model"),
+        },
+    ])
+    self.assertIsNotNone(meta.hf_manifest)
 
   def test_sample_error_resilience(self):
     async def mock_failing_stream(

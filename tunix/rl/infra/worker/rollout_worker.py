@@ -385,6 +385,11 @@ class RolloutWorker(abstract_worker.Worker):
     self._ensure_initialized()
     return await self.manager.get_weight_mesh_shapes()
 
+  async def get_target_metadata(self) -> datatypes.WeightSyncTargetMetadata:
+    """Returns target metadata relayed to the trainer before weight sync."""
+    self._ensure_initialized()
+    return await self.manager.get_target_metadata()
+
   def _stamp_worker_lineage(
       self,
       metadata: dict[str, Any] | None,
