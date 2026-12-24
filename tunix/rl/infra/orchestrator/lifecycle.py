@@ -130,7 +130,22 @@ class LifecycleDriver:
       *,
       pre_compile_fn: PreCompileFn | None = None,
   ) -> None:
-    """Runs initialize -> verify -> pre_compile_fn -> compile -> start."""
+    """Runs initialize -> verify -> pre_compile_fn -> compile -> start.
+
+    When both rollout-only workers and non-rollout workers (e.g. trainer,
+    reference) are present, rollout bring-up (`initialize -> verify -> compile
+    -> start`) overlaps with non-rollout bring-up (`initialize -> wait for
+    verify -> pre_compile_fn -> compile -> start`) so slow rollout compilation
+    does not sit idle behind trainer restore and AOT compilation.
+
+    Args:
+      resolved_targets: Sequence of `(WorkerInfo, WorkerHandle)` pairs to bring
+        up.
+      dummy_data: Default dummy input passed to `compile` when `pre_compile_fn`
+        does not supply a per-worker payload.
+      pre_compile_fn: Optional callback run before `compile` for non-rollout
+        workers, returning per-worker dummy data overrides.
+    """
 
     def _init_worker(target: WorkerTarget) -> None:
       info, handle = target
@@ -152,26 +167,12 @@ class LifecycleDriver:
           time.monotonic() - t0,
       )
 
-    worker_ids = [info.worker_id for info, _ in resolved_targets]
-    self._warn_if_exceeds_max_workers("bring-up", len(resolved_targets))
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=self._max_workers
-    ) as pool:
-      # TODO(noghabi): Refactor to allow successful workers to proceed to
-      # compile/start and potentially retry failed ones, rather than fail-fast
-      # on the first error.
-      if worker_ids:
-        logging.info(
-            "Lifecycle bring-up: starting initialize for %s.", worker_ids
-        )
-      list(pool.map(_init_worker, resolved_targets))
-      if self._verify_fn is not None:
-        self._verify_fn([info for info, _ in resolved_targets])
-      per_worker_dummy: Mapping[str, Any] = {}
-      if pre_compile_fn is not None:
-        resolved_dummies = pre_compile_fn(resolved_targets)
-        if resolved_dummies is not None:
-          per_worker_dummy = resolved_dummies
+    def _compile_and_start(
+        pool: concurrent.futures.ThreadPoolExecutor,
+        targets: Sequence[WorkerTarget],
+        per_worker_dummy: Mapping[str, Any],
+    ) -> None:
+      wids = [info.worker_id for info, _ in targets]
 
       def _compile_worker(target: WorkerTarget) -> None:
         info, handle = target
@@ -183,30 +184,107 @@ class LifecycleDriver:
         handle.submit("compile", worker_dummy)
 
       t_compile = time.monotonic()
-      if worker_ids:
-        logging.info("Lifecycle bring-up: starting compile for %s.", worker_ids)
-      list(pool.map(_compile_worker, resolved_targets))
-      if worker_ids:
+      if wids:
+        logging.info("Lifecycle bring-up: starting compile for %s.", wids)
+      list(pool.map(_compile_worker, targets))
+      if wids:
         logging.info(
             "Lifecycle bring-up: finished compile for %s in %.2fs.",
-            worker_ids,
+            wids,
             time.monotonic() - t_compile,
         )
       t_start = time.monotonic()
-      if worker_ids:
-        logging.info("Lifecycle bring-up: starting start for %s.", worker_ids)
-      list(
-          pool.map(
-              lambda target: target[1].submit("start"),
-              resolved_targets,
-          )
-      )
-      if worker_ids:
+      if wids:
+        logging.info("Lifecycle bring-up: starting start for %s.", wids)
+      list(pool.map(lambda target: target[1].submit("start"), targets))
+      if wids:
         logging.info(
             "Lifecycle bring-up: finished start for %s in %.2fs.",
-            worker_ids,
+            wids,
             time.monotonic() - t_start,
         )
+
+    rollout_only_roles = frozenset({datatypes.Role.ROLLOUT.value})
+    rollout_targets = [
+        t for t in resolved_targets if t[0].roles == rollout_only_roles
+    ]
+    other_targets = [
+        t for t in resolved_targets if t[0].roles != rollout_only_roles
+    ]
+
+    self._warn_if_exceeds_max_workers("bring-up", len(resolved_targets))
+
+    # Single-group fast path (all rollout or all non-rollout): run phase by
+    # phase across the group.
+    if not rollout_targets or not other_targets:
+      worker_ids = [info.worker_id for info, _ in resolved_targets]
+      with concurrent.futures.ThreadPoolExecutor(
+          max_workers=self._max_workers
+      ) as pool:
+        if worker_ids:
+          logging.info(
+              "Lifecycle bring-up: starting initialize for %s.", worker_ids
+          )
+        list(pool.map(_init_worker, resolved_targets))
+        if self._verify_fn is not None:
+          self._verify_fn([info for info, _ in resolved_targets])
+        per_worker_dummy: Mapping[str, Any] = {}
+        if pre_compile_fn is not None:
+          resolved_dummies = pre_compile_fn(resolved_targets)
+          if resolved_dummies is not None:
+            per_worker_dummy = resolved_dummies
+        _compile_and_start(pool, resolved_targets, per_worker_dummy)
+      return
+
+    # Mixed fleet: overlap rollout bring-up (initialize -> verify -> compile ->
+    # start) with non-rollout bring-up (initialize -> wait for verify ->
+    # pre_compile_fn -> compile -> start).
+    verify_done = threading.Event()
+    verify_error: list[BaseException] = []
+
+    def _bring_up_rollouts() -> None:
+      rollout_ids = [info.worker_id for info, _ in rollout_targets]
+      try:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._max_workers
+        ) as pool:
+          logging.info(
+              "Lifecycle bring-up: starting initialize for %s.", rollout_ids
+          )
+          list(pool.map(_init_worker, rollout_targets))
+          if self._verify_fn is not None:
+            self._verify_fn([info for info, _ in rollout_targets])
+          verify_done.set()
+          _compile_and_start(pool, rollout_targets, {})
+      except BaseException as exc:
+        verify_error.append(exc)
+        verify_done.set()
+        raise
+
+    def _bring_up_others() -> None:
+      other_ids = [info.worker_id for info, _ in other_targets]
+      with concurrent.futures.ThreadPoolExecutor(
+          max_workers=self._max_workers
+      ) as pool:
+        logging.info(
+            "Lifecycle bring-up: starting initialize for %s.", other_ids
+        )
+        list(pool.map(_init_worker, other_targets))
+        verify_done.wait()
+        if verify_error:
+          return
+        per_worker_dummy: Mapping[str, Any] = {}
+        if pre_compile_fn is not None:
+          resolved_dummies = pre_compile_fn(other_targets)
+          if resolved_dummies is not None:
+            per_worker_dummy = resolved_dummies
+        _compile_and_start(pool, other_targets, per_worker_dummy)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as group_pool:
+      f_rollout = group_pool.submit(_bring_up_rollouts)
+      f_other = group_pool.submit(_bring_up_others)
+      f_rollout.result()
+      f_other.result()
 
   def bring_up(
       self,

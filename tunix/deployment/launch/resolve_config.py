@@ -1119,21 +1119,30 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
         f" cluster_config.rollout_replicas must be 1, got {replicas}."
     )
   min_replicas = cluster["startup_min_rollout_replicas"]
-  if min_replicas is None:
-    return
+  if min_replicas is not None:
+    if (
+        isinstance(min_replicas, bool)
+        or not isinstance(min_replicas, int)
+        or min_replicas < 1
+    ):
+      raise ValueError(
+          "cluster_config.startup_min_rollout_replicas must be null or an int"
+          f" >= 1, got {min_replicas!r}."
+      )
+    if min_replicas > replicas:
+      raise ValueError(
+          f"cluster_config.startup_min_rollout_replicas ({min_replicas}) must"
+          f" be <= cluster_config.rollout_replicas ({replicas})."
+      )
+  grace_s = cluster["startup_registration_grace_s"]
   if (
-      isinstance(min_replicas, bool)
-      or not isinstance(min_replicas, int)
-      or min_replicas < 1
+      isinstance(grace_s, bool)
+      or not isinstance(grace_s, (int, float))
+      or grace_s < 0
   ):
     raise ValueError(
-        "cluster_config.startup_min_rollout_replicas must be null or an int"
-        f" >= 1, got {min_replicas!r}."
-    )
-  if min_replicas > replicas:
-    raise ValueError(
-        f"cluster_config.startup_min_rollout_replicas ({min_replicas}) must be"
-        f" <= cluster_config.rollout_replicas ({replicas})."
+        "cluster_config.startup_registration_grace_s must be a number >= 0, got"
+        f" {grace_s!r}."
     )
 
 
