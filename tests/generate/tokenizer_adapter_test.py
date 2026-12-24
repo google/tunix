@@ -14,6 +14,10 @@
 
 #
 
+import copy
+import pickle
+from typing import Any
+
 from absl.testing import absltest
 from unittest import mock
 import transformers
@@ -21,6 +25,27 @@ from tunix.generate import tokenizer_adapter as adapter
 
 
 AutoTokenizer = transformers.AutoTokenizer
+
+
+class _FakeTokenizer:
+  """A picklable tokenizer with the methods the adapter requires."""
+
+  bos_token: str = '<bos>'
+
+  def encode(self, text: str, **kwargs: Any) -> list[int]:
+    return [1, 2, 3]
+
+  def decode(self, ids: list[int], **kwargs: Any) -> str:
+    return 'decoded'
+
+  def bos_id(self) -> int:
+    return 11
+
+  def eos_id(self) -> int:
+    return 12
+
+  def pad_id(self) -> int:
+    return 0
 
 
 class TokenizerAdapterTest(absltest.TestCase):
@@ -39,6 +64,24 @@ class TokenizerAdapterTest(absltest.TestCase):
 
     self.assertEqual(tokenizer_adapter.bos_token, '<bos>')
     self.assertEqual(tokenizer_adapter.eos_token, '<eos>')
+
+  def test_adapter_can_be_deep_copied(self):
+    tokenizer_adapter = adapter.TokenizerAdapter(_FakeTokenizer())
+
+    copied = copy.deepcopy(tokenizer_adapter)
+
+    self.assertIsInstance(copied, adapter.TokenizerAdapter)
+    self.assertIsNot(copied.tokenizer, tokenizer_adapter.tokenizer)
+    self.assertEqual(copied.bos_token, '<bos>')
+
+  def test_adapter_can_be_pickled(self):
+    tokenizer_adapter = adapter.TokenizerAdapter(_FakeTokenizer())
+
+    restored = pickle.loads(pickle.dumps(tokenizer_adapter))
+
+    self.assertIsInstance(restored, adapter.TokenizerAdapter)
+    self.assertEqual(restored.bos_id(), 11)
+    self.assertEqual(restored.encode('x'), [1, 2, 3])
 
   def test_hf_tokenizer_adapter(self):
     # Additional assignment to handle google internal logics.

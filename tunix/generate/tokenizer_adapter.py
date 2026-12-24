@@ -143,6 +143,11 @@ class TokenizerAdapter:
     tokenizer attributes such as bos_token/eos_token while still using the
     normalized adapter interface for encode/decode/id helpers.
     """
+    # Do not forward dunder lookups (`__deepcopy__`, `__setstate__`, ...) and
+    # guard `_tokenizer` itself: on an instance made by `copy` or `pickle` it is
+    # not set yet, so forwarding recurses until RecursionError.
+    if name == '_tokenizer' or (name.startswith('__') and name.endswith('__')):
+      raise AttributeError(name)
     return getattr(self._tokenizer, name)
 
   def apply_chat_template(
