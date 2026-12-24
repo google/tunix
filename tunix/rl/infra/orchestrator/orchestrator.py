@@ -565,9 +565,9 @@ def managed_cluster_teardown(
 
   When entered on the main thread, SIGTERM raises `SystemExit(128 + SIGTERM)`
   for the duration of the scope. Delivery is cooperative: Python runs the
-  handler on the main thread between bytecodes, so teardown starts only once the
-  main thread's current blocking call returns (for example, after in-flight
-  bring-up RPCs finish).
+  handler on the main thread between bytecodes (blocking waits inside
+  `LifecycleDriver` unwind immediately rather than waiting for in-flight
+  bring-up RPCs, whereas uninterruptible native calls still run to completion).
 
   Args:
     cluster: `ClusterOrchestrator` instance managing registered workers.

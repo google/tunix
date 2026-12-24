@@ -53,6 +53,38 @@ PreCompileFn: TypeAlias = Callable[
     [Sequence[WorkerTarget]], Mapping[str, Any] | None
 ]
 
+# Poll interval while awaiting bring-up futures so process-level SIGTERM
+# delivered to a background thread still wakes the main thread promptly.
+_PHASE_SIGNAL_POLL_S: float = 0.5
+
+
+def _run_phase_interruptibly(
+    pool: concurrent.futures.ThreadPoolExecutor,
+    fn: Callable[[WorkerTarget], Any],
+    targets: Sequence[WorkerTarget],
+) -> None:
+  """Runs `fn` across `targets` in `pool` while remaining signal-interruptible.
+
+  Args:
+    pool: Executor running the per-worker RPCs for this bring-up phase.
+    fn: Per-worker phase function submitted for each target.
+    targets: Target `(WorkerInfo, ActorHandle)` pairs for the phase.
+  """
+  futures = [pool.submit(fn, target) for target in targets]
+  try:
+    for future in futures:
+      while True:
+        done, _ = concurrent.futures.wait(
+            (future,), timeout=_PHASE_SIGNAL_POLL_S
+        )
+        if done:
+          future.result()
+          break
+  except BaseException:
+    for future in futures:
+      future.cancel()
+    raise
+
 
 class LifecycleError(RuntimeError):
   """Aggregated failures from a lifecycle phase across multiple workers."""
@@ -154,9 +186,9 @@ class LifecycleDriver:
 
     worker_ids = [info.worker_id for info, _ in resolved_targets]
     self._warn_if_exceeds_max_workers("bring-up", len(resolved_targets))
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=self._max_workers
-    ) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=self._max_workers)
+    wait_for_pool = True
+    try:
       # TODO(noghabi): Refactor to allow successful workers to proceed to
       # compile/start and potentially retry failed ones, rather than fail-fast
       # on the first error.
@@ -164,7 +196,7 @@ class LifecycleDriver:
         logging.info(
             "Lifecycle bring-up: starting initialize for %s.", worker_ids
         )
-      list(pool.map(_init_worker, resolved_targets))
+      _run_phase_interruptibly(pool, _init_worker, resolved_targets)
       if self._verify_fn is not None:
         self._verify_fn([info for info, _ in resolved_targets])
       per_worker_dummy: Mapping[str, Any] = {}
@@ -185,7 +217,7 @@ class LifecycleDriver:
       t_compile = time.monotonic()
       if worker_ids:
         logging.info("Lifecycle bring-up: starting compile for %s.", worker_ids)
-      list(pool.map(_compile_worker, resolved_targets))
+      _run_phase_interruptibly(pool, _compile_worker, resolved_targets)
       if worker_ids:
         logging.info(
             "Lifecycle bring-up: finished compile for %s in %.2fs.",
@@ -195,11 +227,10 @@ class LifecycleDriver:
       t_start = time.monotonic()
       if worker_ids:
         logging.info("Lifecycle bring-up: starting start for %s.", worker_ids)
-      list(
-          pool.map(
-              lambda target: target[1].submit("start"),
-              resolved_targets,
-          )
+      _run_phase_interruptibly(
+          pool,
+          lambda target: target[1].submit("start"),
+          resolved_targets,
       )
       if worker_ids:
         logging.info(
@@ -207,6 +238,15 @@ class LifecycleDriver:
             worker_ids,
             time.monotonic() - t_start,
         )
+    except (SystemExit, KeyboardInterrupt):
+      # Unwind immediately on termination signals instead of blocking in
+      # `pool.shutdown(wait=True)` for slow in-flight bring-up RPCs (e.g. a
+      # minutes-long model load), so `managed_cluster_teardown` can send
+      # `stop(abort=True)` within the scheduler's grace period.
+      wait_for_pool = False
+      raise
+    finally:
+      pool.shutdown(wait=wait_for_pool, cancel_futures=not wait_for_pool)
 
   def bring_up(
       self,
