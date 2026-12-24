@@ -1704,6 +1704,7 @@ class ProgramTest(absltest.TestCase):
         "agentic_grpo_config.trajectory_group_order=prompt_arrival",
         "weight_sync_config.mode=in_memory",
         "dist_training_config.precompile_trainer=false",
+        "dist_training_config.overlap_trainer_with_weight_sync=false",
         "vllm_config.return_routed_experts=true",
         "rollout_config.temperature=0.5",
     )
@@ -1718,6 +1719,7 @@ class ProgramTest(absltest.TestCase):
     self.assertEqual(program.group_order, rl_program.GroupOrder.PROMPT_ARRIVAL)
     self.assertTrue(program.sync_weights)
     self.assertFalse(program.precompile_trainer)
+    self.assertFalse(program.overlap_trainer_with_weight_sync)
     self.assertTrue(program._rollout_returns_routed_experts)
     self.assertEqual(program.algo_config.temperature, 0.5)
 

@@ -424,6 +424,10 @@ dist_training_config:
   pack_pad_position: "end"
   # Precompile the trainer step before the first rollout batch arrives.
   precompile_trainer: true
+  # Let off-policy training resume once weights are staged. Set false to wait
+  # for sync commit and avoid holding staged weights during the next step.
+  # Independent of weight_sync_config.in_flight_weight_updates on rollouts.
+  overlap_trainer_with_weight_sync: true
   # Whether the orchestrator logs the trajectories of each step, to
   # `trajectory_log_dir` or, when that is empty, under <log_dir>/trajectories
   # of `rl_training_config.metrics_logging_options` (none when that is null).

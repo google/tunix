@@ -226,6 +226,8 @@ rl_training_config:
 
 dist_training_config:
   precompile_trainer: true
+  # Keep staged weights out of the next trainer step's peak HBM footprint.
+  overlap_trainer_with_weight_sync: false
   segment_alignment_boundary: 64
   pack_pad_position: "start"
   trajectory_logging: false
