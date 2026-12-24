@@ -41,8 +41,8 @@
 
 set -euo pipefail
 
-RAIDEN_WHEEL_URL=${RAIDEN_WHEEL_URL:-"https://files.pythonhosted.org/packages/49/44/f6a030ea27380d96528ca54b3d1e9f8dfd644dabdcdbeb113c7667a35613/tpu_sync_jax-0.0.1.dev20261020082529-0112-cp312-cp312-manylinux_2_31_x86_64.whl"}
-RAIDEN_WHEEL_SHA256=${RAIDEN_WHEEL_SHA256:-"ed62a4ff7830b8fd773f697642c3e41c8142598c4447c6b4012fa6bd4a93a40c"}
+RAIDEN_WHEEL_URL=${RAIDEN_WHEEL_URL:-"https://files.pythonhosted.org/packages/82/7c/1fcb24025301c5c595141438e8ee135e2ee53ca8ba38f2f1027e4bf34a91/tpu_sync_jax-0.1.2.dev20261223081447-cp312-cp312-manylinux_2_31_x86_64.whl"}
+RAIDEN_WHEEL_SHA256=${RAIDEN_WHEEL_SHA256:-"bf08cf95873341745eaa8bde48f8dc94e599eeb2ba328cdfe293b7fa9d03926c"}
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 RAIDEN_WHEEL_DIR=${RAIDEN_WHEEL_DIR:-"${ROOT_DIR}/raiden_wheels"}
@@ -59,7 +59,7 @@ PIP_INSTALL=("${PIP[@]}" --force-reinstall --no-deps)
 # orchestrator. If it is missing, weight sync silently no-ops and only surfaces
 # much later as a confusing transfer failure, so assert the import every time.
 verify_install() {
-  python3 -c "import tpu_sync; from tpu_sync.frameworks.jax import weight_synchronizer_ffi as ffi; assert getattr(ffi, 'ENDPOINTS_API_VERSION', None) == 1, 'Incompatible tpu_sync wheel: expected weight_synchronizer_ffi.ENDPOINTS_API_VERSION == 1'"
+  python3 -c "import tpu_sync; from tpu_sync.api.jax.weight_synchronizer import WeightSynchronizer; from tpu_sync.frameworks.jax import weight_synchronizer_ffi as ffi; assert getattr(ffi, 'ENDPOINTS_API_VERSION', None) == 1, 'Incompatible tpu_sync wheel: expected weight_synchronizer_ffi.ENDPOINTS_API_VERSION == 1'; assert hasattr(WeightSynchronizer, 'unbind_weights'), 'Incompatible tpu_sync wheel: expected WeightSynchronizer.unbind_weights'"
   echo "Raiden (tpu_sync) installed."
 }
 
