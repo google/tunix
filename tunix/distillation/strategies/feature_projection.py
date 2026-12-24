@@ -48,6 +48,7 @@ class FeatureProjectionStrategy(base_strategy.BaseStrategy):
       feature_loss_fn: (
           Callable[[jax.Array, jax.Array], jax.Array] | None
       ) = None,
+      batch_axis: int | None = 0,
   ):
     """Initializes the FeatureProjection strategy.
 
@@ -62,6 +63,10 @@ class FeatureProjectionStrategy(base_strategy.BaseStrategy):
         alpha: Weight to balance feature loss and task loss (0.0 to 1.0).
         feature_loss_fn: A function that takes two jax. Arrays (student_map,
           teacher_map) and returns a scalar loss. Defaults to MSE.
+        batch_axis: Batch axis of the captured layer outputs. Each example is
+          projected independently, so the projection does not mix examples
+          and works for any batch size. Set to None if the captured outputs
+          have no batch axis.
     """
     super().__init__(student_forward_fn, teacher_forward_fn, labels_fn)
     if not (0.0 <= alpha <= 1.0):
@@ -80,6 +85,7 @@ class FeatureProjectionStrategy(base_strategy.BaseStrategy):
     self.feature_layer = feature_layer
     self.dummy_input = dummy_input
     self.rngs = rngs
+    self.batch_axis = batch_axis
 
   @override
   def pre_process_models(
@@ -96,6 +102,7 @@ class FeatureProjectionStrategy(base_strategy.BaseStrategy):
         self.dummy_input,
         self.dummy_input,
         rngs=self.rngs,
+        batch_axis=self.batch_axis,
     )
 
   @override
