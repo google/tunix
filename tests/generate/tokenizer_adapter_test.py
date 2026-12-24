@@ -60,6 +60,35 @@ class TokenizerAdapterTest(absltest.TestCase):
     self.assertIsNotNone(decoded)
     self.assertEqual(decoded, 'test')
 
+  def _adapter_echoing_messages(self) -> adapter.TokenizerAdapter:
+    tokenizer = mock.Mock()
+    tokenizer.apply_chat_template.side_effect = lambda messages, **kw: messages
+    return adapter.TokenizerAdapter(tokenizer)
+
+  def test_chat_template_keeps_list_content_as_parts(self):
+    image = {'type': 'image', 'url': 'x.png'}
+    messages = [{
+        'role': 'user',
+        'content': [{'type': 'text', 'text': 'hi <eos>there'}, image],
+    }]
+
+    out = self._adapter_echoing_messages().apply_chat_template(messages)
+
+    self.assertEqual(
+        out[0]['content'], [{'type': 'text', 'text': 'hi there'}, image]
+    )
+
+  def test_chat_template_accepts_a_message_without_content(self):
+    messages = [
+        {'role': 'assistant', 'tool_calls': [{'id': '1'}]},
+        {'role': 'user', 'content': 'a<bos>b'},
+    ]
+
+    out = self._adapter_echoing_messages().apply_chat_template(messages)
+
+    self.assertEqual(out[0], {'role': 'assistant', 'tool_calls': [{'id': '1'}]})
+    self.assertEqual(out[1]['content'], 'ab')
+
 
 class TokenizerTest(absltest.TestCase):
 
