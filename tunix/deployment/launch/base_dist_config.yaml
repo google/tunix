@@ -449,6 +449,12 @@ weight_sync_config:
   # `rollout_engine: inprocess_vllm`. "basic" stages whole canonical HF tensors
   # in host RAM and streams them over TCP.
   mode: "none"
+  # Opt-in declarative HF weight-mapping conversion for `mode: "raiden"`/`"noop"`
+  # (one jitted trainer `to_hf` -> rollout `from_hf` step instead of
+  # `MappingConfig`). Requires a trainer and rollout backend that support
+  # HF-manifest conversion (e.g. Tunix `PeftTrainer` with `vllm` (Raiden +
+  # JAX TPU), `inprocess_vllm` JAX NNX, or `vanilla` rollout, without LoRA).
+  use_hf_mapping: false
   use_weight_converter: true
   prefuse_moe_weights: true
   # Log weight checksums on both sides of each sync, and Raiden's transfer
@@ -603,6 +609,11 @@ cluster_config:
   # bring-up; slower initial replicas join in the background and promote to
   # `ACTIVE` on weight sync. Null waits for all `rollout_replicas`.
   startup_min_rollout_replicas: null
+  # Optional grace window (seconds) to wait after `startup_min_rollout_replicas`
+  # is met so replicas arriving a few seconds later join initial bring-up
+  # instead of missing step 0 and triggering a late-joiner weight sync. Returns
+  # immediately once all `rollout_replicas` register.
+  startup_registration_grace_s: 0.0
   # One block per process. The keys mean the same on every target; a launcher
   # that does not apply one says so below.
   # - `main`: the process's entry point. The orchestrator main is shared by

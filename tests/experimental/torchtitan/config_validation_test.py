@@ -139,6 +139,24 @@ class ConfigValidationTest(absltest.TestCase):
         ])
         config_validation.validate_torchtitan_config(hp)
 
+  def test_reject_use_hf_mapping_under_noop(self):
+    hp_disabled = resolve_config.initialize([
+        *self.base_overrides,
+        "weight_sync_config.mode=noop",
+        "weight_sync_config.use_hf_mapping=false",
+    ])
+    config_validation.validate_torchtitan_config(hp_disabled)
+
+    hp_enabled = resolve_config.initialize([
+        *self.base_overrides,
+        "weight_sync_config.mode=noop",
+        "weight_sync_config.use_hf_mapping=true",
+    ])
+    with self.assertRaisesRegex(
+        ValueError, r"TorchTitan trainer.*use_hf_mapping=True"
+    ):
+      config_validation.validate_torchtitan_config(hp_enabled)
+
   def test_allow_fp32_master_with_bf16_export_and_vllm_under_basic(self):
     hp = resolve_config.initialize([
         *self.base_overrides,

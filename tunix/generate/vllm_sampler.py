@@ -741,18 +741,10 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
           "from_hf_manifest requires the JAX NNX backend"
           " (tpu_backend_type='jax'), not torchax."
       )
-    layout_flag = (
-        os.environ["LAYOUT_Q_PROJ_AS_NDH"]
-        if "LAYOUT_Q_PROJ_AS_NDH" in os.environ
-        else "0"
+    vllm_hf_manifest.validate_vllm_jax_manifest_preconditions(
+        additional_config=self.config.additional_config
     )
-    if layout_flag not in ("", "0", "false", "False"):
-      raise NotImplementedError(
-          "LAYOUT_Q_PROJ_AS_NDH is not supported by from_hf_manifest."
-      )
     runner = self._model_runner
-    model_config = runner.model_config
-    hf_config = model_config.hf_config
     parallel_cfg = runner.vllm_config.parallel_config
     tp_size = (
         int(parallel_cfg.tensor_parallel_size)
@@ -763,12 +755,12 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
     head_sharding_size = (
         int(mesh_shape["model"]) if "model" in mesh_shape else tp_size
     )
-    vocab_size = int(model_config.get_vocab_size())
+    model_config = runner.model_config
     return vllm_hf_manifest.build_from_hf_manifest(
-        hf_config,
+        model_config.hf_config,
         tp_size=tp_size,
         head_sharding_size=head_sharding_size,
-        vocab_size=vocab_size,
+        vocab_size=int(model_config.get_vocab_size()),
     )
 
   def expected_hf_shapes(self) -> dict[str, jax.ShapeDtypeStruct]:

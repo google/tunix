@@ -5639,5 +5639,184 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
           resolve_config.initialize([bad])
 
 
+class HfMappingWeightSyncTest(parameterized.TestCase):
+  """Tests for `weight_sync_config.use_hf_mapping` resolution and guards."""
+
+  def test_defaults_off_and_accepts_raiden_and_noop(self):
+    default_hp = resolve_config.initialize([])
+    self.assertIs(
+        default_hp.config_mapping("weight_sync_config")["use_hf_mapping"],
+        False,
+    )
+    for mode, engine in (
+        ("raiden", "inprocess_vllm"),
+        ("noop", "inprocess_vllm"),
+        ("raiden", "vanilla"),
+        ("noop", "vanilla"),
+        ("raiden", "vllm"),
+    ):
+      with self.subTest(mode=mode, engine=engine):
+        hp = resolve_config.initialize([
+            f"weight_sync_config.mode={mode}",
+            f"rollout_engine={engine}",
+            "weight_sync_config.use_hf_mapping=true",
+        ])
+        self.assertIs(
+            hp.config_mapping("weight_sync_config")["use_hf_mapping"], True
+        )
+
+  def test_eval_run_resets_use_hf_mapping_to_false(self):
+    hp = resolve_config.initialize([
+        "weight_sync_config.mode=raiden",
+        "weight_sync_config.use_hf_mapping=true",
+        "run_mode=eval",
+    ])
+    self.assertIs(
+        hp.config_mapping("weight_sync_config")["use_hf_mapping"], False
+    )
+
+  def test_does_not_blacklist_maxtext_model_source(self):
+    hp = resolve_config.initialize([
+        "model_config.model_source=maxtext",
+        "model_config.model_path=/ckpt/qwen3-1.7b/0/items",
+        "model_config.kwargs.maxtext_model_name=qwen3-1.7b",
+        "rollout_engine=inprocess_vllm",
+        "weight_sync_config.mode=raiden",
+        "weight_sync_config.use_hf_mapping=true",
+    ])
+    self.assertIs(
+        hp.config_mapping("weight_sync_config")["use_hf_mapping"], True
+    )
+
+  @parameterized.named_parameters(
+      (
+          "non_bool_str",
+          ["weight_sync_config.use_hf_mapping='false'"],
+          TypeError,
+          r"weight_sync_config\.use_hf_mapping must be a bool",
+      ),
+      (
+          "mode_none",
+          [
+              "weight_sync_config.mode=none",
+              "weight_sync_config.use_hf_mapping=true",
+          ],
+          ValueError,
+          r"requires weight_sync_config\.mode in \('raiden', 'noop'\)",
+      ),
+      (
+          "mode_fs",
+          [
+              "weight_sync_config.mode=fs",
+              "weight_sync_config.staging_dir=gs://bucket/ws",
+              "weight_sync_config.use_hf_mapping=true",
+          ],
+          ValueError,
+          r"requires weight_sync_config\.mode in \('raiden', 'noop'\)",
+      ),
+      (
+          "mode_basic",
+          [
+              "weight_sync_config.mode=basic",
+              "weight_sync_config.use_hf_mapping=true",
+          ],
+          ValueError,
+          r"requires weight_sync_config\.mode in \('raiden', 'noop'\)",
+      ),
+      (
+          "rollout_engine_vllm_noop",
+          [
+              "weight_sync_config.mode=noop",
+              "rollout_engine=vllm",
+              "weight_sync_config.use_hf_mapping=true",
+          ],
+          ValueError,
+          r"rollout_engine='vllm' requires weight_sync_config\.mode='raiden'",
+      ),
+      (
+          "rollout_engine_vllm_torch_tpu",
+          [
+              "weight_sync_config.mode=raiden",
+              "rollout_engine=vllm",
+              "execution_targets.trainer=jax:tpu",
+              "execution_targets.rollout=torch:tpu",
+              "weight_sync_config.use_hf_mapping=true",
+          ],
+          ValueError,
+          r"not supported on torch:tpu",
+      ),
+      (
+          "rollout_engine_vllm_torchax",
+          [
+              "weight_sync_config.mode=raiden",
+              "rollout_engine=vllm",
+              "vllm_config.tpu_backend_type=torchax",
+              "weight_sync_config.use_hf_mapping=true",
+          ],
+          ValueError,
+          r"rollout_engine='vllm' requires vllm_config\.tpu_backend_type='jax'",
+      ),
+      (
+          "actor_lora",
+          [
+              "weight_sync_config.mode=raiden",
+              "weight_sync_config.use_hf_mapping=true",
+              "actor_model_config.lora_config.rank=8",
+          ],
+          ValueError,
+          r"does not support LoRA \(actor_model_config\.lora_config",
+      ),
+      (
+          "rollout_lora",
+          [
+              "weight_sync_config.mode=raiden",
+              "weight_sync_config.use_hf_mapping=true",
+              "rollout_model_config.lora_config.rank=8",
+          ],
+          ValueError,
+          r"does not support LoRA \(rollout_model_config\.lora_config",
+      ),
+      (
+          "inprocess_vllm_torchax",
+          [
+              "weight_sync_config.mode=raiden",
+              "rollout_engine=inprocess_vllm",
+              "vllm_config.tpu_backend_type=torchax",
+              "weight_sync_config.use_hf_mapping=true",
+          ],
+          ValueError,
+          r"requires vllm_config\.tpu_backend_type='jax'",
+      ),
+      (
+          "inprocess_vllm_ray_multihost_env",
+          [
+              "weight_sync_config.mode=raiden",
+              "rollout_engine=inprocess_vllm",
+              "cluster_config.roles.rollout.env.TPU_MULTIHOST_BACKEND=ray",
+              "weight_sync_config.use_hf_mapping=true",
+          ],
+          ValueError,
+          r"TPU_MULTIHOST_BACKEND='ray'",
+      ),
+      (
+          "inprocess_vllm_ray_k8s_template",
+          [
+              "weight_sync_config.mode=raiden",
+              "rollout_engine=inprocess_vllm",
+              "cluster_config.target=k8s",
+              "cluster_config.k8s.rollout.jobset_yaml=jobset.mcjax.ray.yaml",
+              "weight_sync_config.use_hf_mapping=true",
+          ],
+          ValueError,
+          r"does not support Ray rollout template",
+      ),
+  )
+  def test_rejects_invalid_hf_mapping_settings(
+      self, overrides, exc_type, pattern
+  ):
+    with self.assertRaisesRegex(exc_type, pattern):
+      resolve_config.initialize(overrides)
+
+
 if __name__ == "__main__":
   absltest.main()

@@ -143,6 +143,8 @@ class _MockWorkerHandle(mock.MagicMock):
       return self.train_step_count, self.metrics_buffer
     elif method_name == "get_metrics":
       return self.metrics_buffer
+    elif method_name == "get_target_metadata":
+      return datatypes.WeightSyncTargetMetadata()
     elif method_name == "generate":
       if self.responses:
         return self.responses.pop(0)

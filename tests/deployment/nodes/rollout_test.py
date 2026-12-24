@@ -872,6 +872,35 @@ class SamplerTest(absltest.TestCase):
         0.8,
     )
 
+  def test_use_hf_mapping_sets_rollout_config_and_skips_vllm_mapping_config(
+      self,
+  ):
+    hf = "weight_sync_config.use_hf_mapping=true"
+    self.assertFalse(_rollout_config().weight_sync_use_hf_mapping)
+    self.assertFalse(
+        _inprocess_vllm_rollout_config().weight_sync_use_hf_mapping
+    )
+
+    with mock.patch.object(
+        rollout.vllm_model_config,
+        "vllm_mapping_config_for_model",
+        side_effect=AssertionError(
+            "use_hf_mapping must not read legacy mapping_vllm_jax"
+        ),
+    ):
+      config = _inprocess_vllm_rollout_config(
+          "weight_sync_config.mode=raiden", hf
+      )
+    self.assertTrue(config.weight_sync_use_hf_mapping)
+    self.assertIsNone(config.rollout_mapping_config)
+
+    vanilla_cfg = rollout._rollout_config(
+        _hp("rollout_engine=vanilla", "weight_sync_config.mode=raiden", hf),
+        mock.Mock(),
+        sampler_type="vanilla",
+    )
+    self.assertTrue(vanilla_cfg.weight_sync_use_hf_mapping)
+
   def test_fs_sync_delegate_binds_hf_manifest_and_validates_preconditions(self):
     self.assertIsNone(
         rollout._fs_sync_delegate(

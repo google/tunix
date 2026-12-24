@@ -1119,21 +1119,30 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
         f" cluster_config.rollout_replicas must be 1, got {replicas}."
     )
   min_replicas = cluster["startup_min_rollout_replicas"]
-  if min_replicas is None:
-    return
+  if min_replicas is not None:
+    if (
+        isinstance(min_replicas, bool)
+        or not isinstance(min_replicas, int)
+        or min_replicas < 1
+    ):
+      raise ValueError(
+          "cluster_config.startup_min_rollout_replicas must be null or an int"
+          f" >= 1, got {min_replicas!r}."
+      )
+    if min_replicas > replicas:
+      raise ValueError(
+          f"cluster_config.startup_min_rollout_replicas ({min_replicas}) must"
+          f" be <= cluster_config.rollout_replicas ({replicas})."
+      )
+  grace_s = cluster["startup_registration_grace_s"]
   if (
-      isinstance(min_replicas, bool)
-      or not isinstance(min_replicas, int)
-      or min_replicas < 1
+      isinstance(grace_s, bool)
+      or not isinstance(grace_s, (int, float))
+      or grace_s < 0
   ):
     raise ValueError(
-        "cluster_config.startup_min_rollout_replicas must be null or an int"
-        f" >= 1, got {min_replicas!r}."
-    )
-  if min_replicas > replicas:
-    raise ValueError(
-        f"cluster_config.startup_min_rollout_replicas ({min_replicas}) must be"
-        f" <= cluster_config.rollout_replicas ({replicas})."
+        "cluster_config.startup_registration_grace_s must be a number >= 0, got"
+        f" {grace_s!r}."
     )
 
 
@@ -1997,6 +2006,7 @@ def _validate_dist_invariants(
   _validate_tunix_skip_step_on_nan(hp)
   _validate_freeze_router(hp)
   _validate_fs_weight_sync(hp)
+  _validate_hf_mapping_weight_sync(hp, cluster_targets)
   _validate_rollout_weights(hp)
   _validate_library_settings(hp)
   _validate_score_centering_settings(hp)
@@ -2420,6 +2430,79 @@ def _validate_fs_weight_sync(hp: cli_config.HyperParameters) -> None:
         f" vllm_config.dtype (e.g. 'bfloat16'), got {raw_vllm_dtype!r}."
     )
   _validate_fs_rollout_deployment(hp, str(mode))
+
+
+def _validate_hf_mapping_weight_sync(
+    hp: cli_config.HyperParameters,
+    cluster_targets: execution_target.ClusterTargets,
+) -> None:
+  """Validates `weight_sync_config.use_hf_mapping` and its preconditions."""
+  ws = hp.config_mapping("weight_sync_config")
+  use_hf_mapping = ws["use_hf_mapping"]
+  if not isinstance(use_hf_mapping, bool):
+    raise TypeError(
+        "weight_sync_config.use_hf_mapping must be a bool, got"
+        f" {use_hf_mapping!r}."
+    )
+  if not use_hf_mapping:
+    return
+  mode = ws["mode"]
+  if mode not in (
+      common_datatypes.WeightSyncMode.RAIDEN.value,
+      common_datatypes.WeightSyncMode.NOOP.value,
+  ):
+    raise ValueError(
+        "weight_sync_config.use_hf_mapping=true requires"
+        " weight_sync_config.mode in ('raiden', 'noop'), got"
+        f" {mode!r}."
+    )
+  rollout_engine = hp.config["rollout_engine"]
+  for role_key in ("actor_model_config", "rollout_model_config"):
+    role_cfg = hp.config_mapping(role_key)
+    if role_cfg["lora_config"]:
+      raise ValueError(
+          "weight_sync_config.use_hf_mapping=true does not support LoRA"
+          f" ({role_key}.lora_config is non-empty); disable LoRA or set"
+          " weight_sync_config.use_hf_mapping=false."
+      )
+  if rollout_engine == "vllm":
+    if mode != common_datatypes.WeightSyncMode.RAIDEN.value:
+      raise ValueError(
+          "weight_sync_config.use_hf_mapping=true with"
+          " rollout_engine='vllm' requires"
+          f" weight_sync_config.mode='raiden', got {mode!r}."
+      )
+    if cluster_targets.rollout == execution_target.TORCH_TPU:
+      raise ValueError(
+          "weight_sync_config.use_hf_mapping=true with"
+          " rollout_engine='vllm' is not supported on torch:tpu"
+          " (vllm-torchtpu); use a JAX TPU rollout target."
+      )
+    vllm_cfg = hp.config_mapping("vllm_config")
+    tpu_backend_type = str(vllm_cfg["tpu_backend_type"])
+    if tpu_backend_type != "jax":
+      raise ValueError(
+          "weight_sync_config.use_hf_mapping=true with"
+          " rollout_engine='vllm' requires"
+          f" vllm_config.tpu_backend_type='jax', got {tpu_backend_type!r}."
+      )
+  if rollout_engine == "inprocess_vllm":
+    vllm_cfg = hp.config_mapping("vllm_config")
+    tpu_backend_type = str(vllm_cfg["tpu_backend_type"])
+    if tpu_backend_type != "jax":
+      raise ValueError(
+          "weight_sync_config.use_hf_mapping=true with"
+          " rollout_engine='inprocess_vllm' requires"
+          f" vllm_config.tpu_backend_type='jax', got {tpu_backend_type!r}."
+      )
+    _reject_ray_multihost_rollout(
+        hp,
+        "weight_sync_config.use_hf_mapping=true",
+        reason=(
+            "inprocess_vllm cannot expose live local model weights through an"
+            " external executor."
+        ),
+    )
 
 
 def _rollout_maxtext_load_parameters_path(
@@ -3211,6 +3294,7 @@ def _resolve_eval_run(hp: cli_config.HyperParameters) -> None:
   _mutable_section(hp, "opd_config")["enabled"] = False
   weight_sync = _mutable_section(hp, "weight_sync_config")
   weight_sync["mode"] = common_datatypes.WeightSyncMode.NONE.value
+  weight_sync["use_hf_mapping"] = False
   # No weight updates run in eval; keep `partial_rollout` off so eval checkpoint
   # loads reallocate the KV cache.
   weight_sync["in_flight_weight_updates"] = False

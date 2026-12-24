@@ -304,6 +304,17 @@ class VllmSamplerFromHfTest(absltest.TestCase):
     with self.assertRaisesRegex(NotImplementedError, "torchax"):
       sampler_ok.from_hf_manifest()
 
+    sampler_maxtext, _, _, _ = self._make_sampler()
+    sampler_maxtext.config = vllm_sampler.VllmConfig(
+        additional_config={"maxtext_config": None}
+    )
+    self.assertEqual(sampler_maxtext.from_hf_manifest()["model_type"], "qwen3")
+    sampler_maxtext.config = vllm_sampler.VllmConfig(
+        additional_config={"maxtext_config": {"model_name": "qwen3-0.6b"}}
+    )
+    with self.assertRaisesRegex(NotImplementedError, "MaxTextForCausalLM"):
+      sampler_maxtext.from_hf_manifest()
+
   def test_expected_hf_shapes_tied_and_untied(self):
     # Tied (e.g. Qwen3-1.7B) omits lm_head.weight;
     # untied (e.g. Qwen3-8B) keeps it.

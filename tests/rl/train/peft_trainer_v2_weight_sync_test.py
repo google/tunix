@@ -14,21 +14,33 @@
 
 """Tests for PeftTrainer V2 weight sync staging."""
 
+import asyncio
+import functools
+import json
 import os
 import types
 from unittest import mock
 import weakref
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.common import configs as common_configs
 from tunix.generate import mappings as mappings_lib
+from tunix.generate import utils as gen_utils
+from tunix.generate import vllm_hf_manifest
+from tunix.models import hf_mapping
+from tunix.models.qwen3 import model as qwen3_model
 from tunix.rl.common import datatypes
+from tunix.rl.rollout import raiden_weight_sync_mixin
+from tunix.rl.rollout import vanilla_sampler
 from tunix.rl.train import peft_trainer_v2
 from tunix.rl.weight_sync import fs_synchronizer
 from tunix.rl.weight_sync import raiden_synchronizer
+from tunix.rl.weight_sync import weight_utils
 
 
 class _FakeSynchronizer:
@@ -134,18 +146,24 @@ class _TinyModel(nnx.Module):
 
 class WeightSyncStagingTest(absltest.TestCase):
 
-  def _fake_trainer(self):
-    return types.SimpleNamespace(
-        model=_TinyModel(),
+  def _fake_trainer(self, model: nnx.Module | None = None):
+    fake = types.SimpleNamespace(
+        model=_TinyModel() if model is None else model,
         config=types.SimpleNamespace(),
         _target_state=None,
         _sampler_type="inprocess_vllm",
         _rollout_tp_size=1,
+        _lora_enabled=False,
+        _hf_converter=None,
         _weight_sync_worker=None,
         _weight_sync_worker_factory=lambda: (
             raiden_synchronizer.RaidenSynchronizer("trainer")
         ),
     )
+    fake._bind_mapping_config_state = functools.partial(
+        peft_trainer_v2.PeftTrainer._bind_mapping_config_state, fake
+    )
+    return fake
 
   def test_prepare_stages_and_returns_metadata(self):
     fake = self._fake_trainer()
@@ -622,6 +640,730 @@ class WeightSyncStagingTest(absltest.TestCase):
       peft_trainer_v2.PeftTrainer.set_target_metadata(
           fake, datatypes.WeightSyncTargetMetadata(state=[1, 2])  # pyrefly: ignore[bad-argument-type]
       )
+
+  def test_hf_mapping_compiles_once_and_runs_without_target_state(self):
+    class _TinyManifestModel(_TinyModel):
+
+      def to_hf_manifest(self):
+        return {
+            "rules": [{
+                "source_keys": ["w"],
+                "target_keys": ["hf.w"],
+                "ops": [{"transpose": {"axes": [1, 0]}}],
+            }]
+        }
+
+    fake = self._fake_trainer(model=_TinyManifestModel())
+    fake.model.w.set_value(jnp.arange(4, dtype=jnp.float32).reshape(2, 2))
+
+    def set_destination(dtype: str):
+      manifest = json.dumps({
+          "rules": [{
+              "source_keys": ["hf.w"],
+              "target_keys": ["model.dst.w"],
+              "ops": [{"reshape": {"src_shape": [2, 2], "dst_shape": [4]}}],
+          }],
+      })
+      peft_trainer_v2.PeftTrainer.set_target_metadata(
+          fake,
+          datatypes.WeightSyncTargetMetadata(
+              state=None,
+              hf_manifest=manifest,
+              param_dtypes=(("dst.w", dtype),),
+          ),
+      )
+
+    with (
+        mock.patch.object(
+            raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+        ),
+        mock.patch.object(
+            hf_mapping, "to_hf_impl", wraps=hf_mapping.to_hf_impl
+        ) as traced,
+    ):
+      set_destination("bfloat16")
+      self.assertIsNone(fake._target_state)
+      for _ in range(2):
+        peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+      self.assertEqual(traced.call_count, 1)
+      # Re-setting identical metadata preserves the compiled converter.
+      set_destination("bfloat16")
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+      self.assertEqual(traced.call_count, 1)
+      bound = fake._weight_sync_worker.bound_state
+      self.assertEqual(bound["dst.w"].dtype, jnp.bfloat16)
+      self.assertEqual(bound["dst.w"].tolist(), [0.0, 2.0, 1.0, 3.0])
+
+      # A new destination rebuilds, and recompiles, the converter.
+      set_destination("float32")
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+      self.assertEqual(traced.call_count, 2)
+      self.assertEqual(
+          fake._weight_sync_worker.bound_state["dst.w"].dtype, jnp.float32
+      )
+
+      # LoRA fails fast with NotImplementedError on set_target_metadata.
+      fake._lora_enabled = True
+      with self.assertRaisesRegex(NotImplementedError, "LoRA"):
+        set_destination("float32")
+
+  def test_set_target_metadata_rejects_lora_and_converter_errors_atomically(
+      self,
+  ):
+    fake = self._fake_trainer()
+    prior_state = nnx.State(
+        {"w": nnx.Param(jax.ShapeDtypeStruct((2, 2), jnp.bfloat16))}
+    )
+    prior_converter = mock.Mock()
+    prior_converter.matches.return_value = False
+    fake._target_state = prior_state
+    fake._hf_converter = prior_converter
+
+    valid_manifest = json.dumps({
+        "rules": [{
+            "source_keys": ["hf.w"],
+            "target_keys": ["model.dst.w"],
+            "ops": [],
+        }]
+    })
+
+    with self.subTest("lora_rejected_without_mutating_state"):
+      fake._lora_enabled = True
+      with self.assertRaisesRegex(NotImplementedError, "LoRA"):
+        peft_trainer_v2.PeftTrainer.set_target_metadata(
+            fake,
+            datatypes.WeightSyncTargetMetadata(
+                state=None,
+                hf_manifest=valid_manifest,
+                param_dtypes=(("dst.w", "bfloat16"),),
+            ),
+        )
+      self.assertIs(fake._target_state, prior_state)
+      self.assertIs(fake._hf_converter, prior_converter)
+
+    with self.subTest("converter_construction_error_preserves_prior_state"):
+      fake._lora_enabled = False
+      with (
+          mock.patch.object(
+              peft_trainer_v2.hf_manifest_converter,
+              "HFManifestConverter",
+              side_effect=ValueError("invalid manifest"),
+          ),
+          self.assertRaisesRegex(ValueError, "invalid manifest"),
+      ):
+        peft_trainer_v2.PeftTrainer.set_target_metadata(
+            fake,
+            datatypes.WeightSyncTargetMetadata(
+                state=None,
+                hf_manifest=valid_manifest,
+                param_dtypes=(("dst.w", "bfloat16"),),
+            ),
+        )
+      self.assertIs(fake._target_state, prior_state)
+      self.assertIs(fake._hf_converter, prior_converter)
+
+    with self.subTest("lora_still_accepts_non_hf_metadata"):
+      fake._lora_enabled = True
+      peft_trainer_v2.PeftTrainer.set_target_metadata(
+          fake,
+          datatypes.WeightSyncTargetMetadata(
+              state={
+                  "w": datatypes.WeightSyncParamSpec(
+                      shape=(2, 2), dtype="float32"
+                  )
+              },
+          ),
+      )
+      self.assertEqual(
+          fake._target_state["w"].value,
+          jax.ShapeDtypeStruct((2, 2), jnp.float32),
+      )
+      self.assertIsNone(fake._hf_converter)
+
+  def test_set_target_state_clears_prior_hf_manifest_converter(self):
+    class _TinyManifestModel(_TinyModel):
+
+      def to_hf_manifest(self):
+        return {
+            "rules": [{
+                "source_keys": ["w"],
+                "target_keys": ["hf.w"],
+                "ops": [],
+            }]
+        }
+
+    fake = self._fake_trainer(model=_TinyManifestModel())
+    fake._sampler_type = "vanilla"
+    manifest = json.dumps({
+        "rules": [{
+            "source_keys": ["hf.w"],
+            "target_keys": ["model.dst.w"],
+            "ops": [],
+        }]
+    })
+    peft_trainer_v2.PeftTrainer.set_target_metadata(
+        fake,
+        datatypes.WeightSyncTargetMetadata(
+            state=None,
+            hf_manifest=manifest,
+            param_dtypes=(("dst.w", "bfloat16"),),
+        ),
+    )
+    self.assertIsNotNone(fake._hf_converter)
+
+    # Falling back to deprecated set_target_state must clear _hf_converter so
+    # prepare_weight_sync does not invoke the stale HF converter.
+    peft_trainer_v2.PeftTrainer.set_target_state(
+        fake,
+        {"w": datatypes.WeightSyncParamSpec(shape=(2, 2), dtype="bfloat16")},
+    )
+    self.assertIsNone(fake._hf_converter)
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+    bound = fake._weight_sync_worker.bound_state
+    self.assertIsInstance(bound, nnx.State)
+    self.assertEqual(bound["w"].value.dtype, jnp.bfloat16)
+
+
+def _qwen3_config(
+    *,
+    tied: bool,
+    num_layers: int = 2,
+    vocab_size: int = 32,
+    embed_dim: int = 64,
+    hidden_dim: int = 128,
+    num_heads: int = 4,
+    head_dim: int = 64,
+    num_kv_heads: int = 2,
+) -> qwen3_model.ModelConfig:
+  return qwen3_model.ModelConfig(
+      num_layers=num_layers,
+      vocab_size=vocab_size,
+      embed_dim=embed_dim,
+      hidden_dim=hidden_dim,
+      num_heads=num_heads,
+      head_dim=head_dim,
+      num_kv_heads=num_kv_heads,
+      rope_theta=10000,
+      norm_eps=1e-6,
+      use_tied_embedding=tied,
+  )
+
+
+def _qwen3_hf_config(cfg: qwen3_model.ModelConfig) -> types.SimpleNamespace:
+  return types.SimpleNamespace(
+      model_type="qwen3",
+      vocab_size=cfg.vocab_size,
+      hidden_size=cfg.embed_dim,
+      intermediate_size=cfg.hidden_dim,
+      num_hidden_layers=cfg.num_layers,
+      num_attention_heads=cfg.num_heads,
+      num_key_value_heads=cfg.num_kv_heads,
+      head_dim=cfg.head_dim,
+      tie_word_embeddings=cfg.use_tied_embedding,
+      attention_bias=False,
+  )
+
+
+class _FakeRolloutMixin(
+    raiden_weight_sync_mixin.RaidenDestinationWeightSyncMixin
+):
+
+  def __init__(self, state, manifest_fn):
+    self.server_id = "rollout-0"
+    self.config = common_configs.RolloutConfig(
+        weight_sync_mode="raiden", weight_sync_use_hf_mapping=True
+    )
+    self.enable_raiden = True
+    self.raiden_sync_delegate = None
+    self._state = state
+    self._manifest_fn = manifest_fn
+
+  @property
+  def transformer_state(self):
+    return self._state
+
+  def from_hf_manifest(self):
+    return self._manifest_fn()
+
+
+def _nest(flat: dict[str, jax.Array]) -> dict[str | int, object]:
+  """Nests dotted keys into an integer-indexed layer tree like live state."""
+  tree: dict[str | int, object] = {}
+  for key, value in flat.items():
+    *parents, leaf = key.split(".")
+    node: dict[str | int, object] = tree
+    for part in parents:
+      idx = int(part) if part.isdigit() else part
+      nxt = node.setdefault(idx, {})
+      assert isinstance(nxt, dict)
+      node = nxt
+    node[leaf] = value
+  return tree
+
+
+def _vllm_jax_flat_target(
+    cfg: qwen3_model.ModelConfig, dtype: jax.typing.DTypeLike
+) -> dict[str, jax.Array]:
+  """Mimics a `tpu_inference` Qwen3 state: `model.`-rooted, `.weight` leaves."""
+  d, n, k, h, f = (
+      cfg.embed_dim,
+      cfg.num_heads,
+      cfg.num_kv_heads,
+      cfg.head_dim,
+      cfg.hidden_dim,
+  )
+  shapes = {
+      "embed_tokens.weight": (cfg.vocab_size, d),
+      "norm.weight": (d,),
+  }
+  if not cfg.use_tied_embedding:
+    shapes["lm_head.weight"] = (d, cfg.vocab_size)
+  for i in range(cfg.num_layers):
+    layer = f"layers.{i}"
+    shapes |= {
+        f"{layer}.input_layernorm.weight": (d,),
+        f"{layer}.post_attention_layernorm.weight": (d,),
+        f"{layer}.self_attn.q_norm.weight": (h,),
+        f"{layer}.self_attn.k_norm.weight": (h,),
+        f"{layer}.self_attn.q_proj.weight": (d, n, h),
+        f"{layer}.self_attn.k_proj.weight": (d, k, h),
+        f"{layer}.self_attn.v_proj.weight": (d, k, h),
+        f"{layer}.self_attn.o_proj.weight": (n, h, d),
+        f"{layer}.mlp.gate_proj.weight": (d, f),
+        f"{layer}.mlp.up_proj.weight": (d, f),
+        f"{layer}.mlp.down_proj.weight": (f, d),
+    }
+  return {
+      (key if key == "lm_head.weight" else f"model.{key}"): jnp.zeros(
+          shape, dtype
+      )
+      for key, shape in shapes.items()
+  }
+
+
+def _vllm_jax_target_state(
+    cfg: qwen3_model.ModelConfig, dtype: jax.typing.DTypeLike
+) -> nnx.State:
+  return nnx.State(_nest(_vllm_jax_flat_target(cfg, dtype)))
+
+
+def _randomized_qwen3(cfg: qwen3_model.ModelConfig) -> qwen3_model.Qwen3:
+  """Returns a Qwen3 with distinct values in every weight, norms included."""
+  model = qwen3_model.Qwen3(cfg, rngs=nnx.Rngs(params=0))
+  state = nnx.state(model, nnx.Param)
+  keys = iter(jax.random.split(jax.random.key(1), len(jax.tree.leaves(state))))
+  nnx.update(
+      model,
+      jax.tree.map(
+          lambda x: jax.random.normal(next(keys), x.shape, x.dtype), state
+      ),
+  )
+  return model
+
+
+def _legacy_vllm_jax(
+    model: qwen3_model.Qwen3,
+    cfg: qwen3_model.ModelConfig,
+    dtype: jax.typing.DTypeLike,
+) -> dict[str, jax.Array]:
+  """`MappingConfig`'s vLLM-JAX conversion, keyed by `param_key`."""
+  mapping = mappings_lib.MappingConfig.build(model=model, backend="vllm_jax")
+  legacy = gen_utils.transfer_state_with_mappings(
+      src_state=nnx.state(model),
+      dst_state=_vllm_jax_flat_target(cfg, dtype),
+      key_mappings=mapping.to_hf_mappings,
+      key_mapping_hook_fns=mapping.to_hf_hook_fns,
+      transpose_keys=mapping.to_hf_transpose_keys,
+      reshard_fn=None,
+      tp_size=1,
+  )
+  return {weight_utils.param_key(k): v for k, v in legacy.items()}
+
+
+class HfManifestWeightSyncParityTest(parameterized.TestCase):
+  """Parity and ordering tests for target_state-free HF-manifest weight sync."""
+
+  def _fake_qwen3_trainer(self, model: qwen3_model.Qwen3):
+    return types.SimpleNamespace(
+        model=model,
+        config=types.SimpleNamespace(),
+        _target_state=None,
+        _sampler_type="inprocess_vllm",
+        _rollout_tp_size=1,
+        _lora_enabled=False,
+        _hf_converter=None,
+        _weight_sync_worker=None,
+        _weight_sync_worker_factory=lambda: (
+            raiden_synchronizer.RaidenSynchronizer("trainer")
+        ),
+    )
+
+  @parameterized.named_parameters(
+      ("tied_bf16", True, jnp.bfloat16),
+      ("untied_bf16", False, jnp.bfloat16),
+      ("untied_f32", False, jnp.float32),
+  )
+  def test_vllm_jax_matches_mapping_config_bit_exactly(self, tied, dtype):
+    cfg = _qwen3_config(tied=tied, head_dim=64, vocab_size=32)
+    model = _randomized_qwen3(cfg)
+    target = _vllm_jax_target_state(cfg, dtype)
+    hf_cfg = _qwen3_hf_config(cfg)
+    rollout = _FakeRolloutMixin(
+        target,
+        lambda: vllm_hf_manifest.build_from_hf_manifest(
+            hf_cfg, tp_size=1, head_sharding_size=1, vocab_size=cfg.vocab_size
+        ),
+    )
+    metadata = asyncio.run(rollout.get_target_metadata())
+
+    fake = self._fake_qwen3_trainer(model)
+    peft_trainer_v2.PeftTrainer.set_target_metadata(fake, metadata)
+    self.assertIsNone(fake._target_state)
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+
+    names, arrays = weight_utils.flatten_weights(
+        fake._weight_sync_worker.bound_state
+    )
+    converted = {
+        weight_utils.param_key(n): a for n, a in zip(names, arrays, strict=True)
+    }
+    expected = _legacy_vllm_jax(model, cfg, dtype)
+    self.assertEqual(set(converted), set(expected))
+    for key, value in converted.items():
+      with self.subTest(key=key):
+        self.assertEqual(value.dtype, dtype)
+        np.testing.assert_array_equal(value, expected[key])
+
+  def test_vllm_jax_padded_and_replicated_round_trip(self):
+    """Tests padded vocab/head_dim & replicated KV heads through HF manifest."""
+    cfg = _qwen3_config(
+        tied=False,
+        num_layers=2,
+        vocab_size=1003,
+        embed_dim=64,
+        hidden_dim=128,
+        num_heads=4,
+        head_dim=32,
+        num_kv_heads=1,
+    )
+    model = _randomized_qwen3(cfg)
+    hf_cfg = _qwen3_hf_config(cfg)
+
+    # tp_size=2, head_sharding_size=2 -> vocab 1003->1004, head_dim 32->128,
+    # kv 1->2.
+    def _build_manifest():
+      return vllm_hf_manifest.build_from_hf_manifest(
+          hf_cfg, tp_size=2, head_sharding_size=2, vocab_size=cfg.vocab_size
+      )
+
+    # Build target state whose shapes match the padded/replicated vLLM layout.
+    d, h_pad, f, v_pad = 64, 128, 128, 1004
+    padded_flat = {
+        "model.embed_tokens.weight": jnp.zeros((v_pad, d), jnp.bfloat16),
+        "model.norm.weight": jnp.zeros((d,), jnp.bfloat16),
+        "lm_head.weight": jnp.zeros((d, v_pad), jnp.bfloat16),
+    }
+    for i in range(cfg.num_layers):
+      p = f"model.layers.{i}"
+      padded_flat |= {
+          f"{p}.input_layernorm.weight": jnp.zeros((d,), jnp.bfloat16),
+          f"{p}.post_attention_layernorm.weight": jnp.zeros((d,), jnp.bfloat16),
+          f"{p}.self_attn.q_norm.weight": jnp.zeros((h_pad,), jnp.bfloat16),
+          f"{p}.self_attn.k_norm.weight": jnp.zeros((h_pad,), jnp.bfloat16),
+          f"{p}.self_attn.q_proj.weight": jnp.zeros(
+              (d, 4, h_pad), jnp.bfloat16
+          ),
+          f"{p}.self_attn.k_proj.weight": jnp.zeros(
+              (d, 2, h_pad), jnp.bfloat16
+          ),
+          f"{p}.self_attn.v_proj.weight": jnp.zeros(
+              (d, 2, h_pad), jnp.bfloat16
+          ),
+          f"{p}.self_attn.o_proj.weight": jnp.zeros(
+              (4, h_pad, d), jnp.bfloat16
+          ),
+          f"{p}.mlp.gate_proj.weight": jnp.zeros((d, f), jnp.bfloat16),
+          f"{p}.mlp.up_proj.weight": jnp.zeros((d, f), jnp.bfloat16),
+          f"{p}.mlp.down_proj.weight": jnp.zeros((f, d), jnp.bfloat16),
+      }
+    target = nnx.State(_nest(padded_flat))
+
+    rollout = _FakeRolloutMixin(target, _build_manifest)
+    metadata = asyncio.run(rollout.get_target_metadata())
+
+    fake = self._fake_qwen3_trainer(model)
+    peft_trainer_v2.PeftTrainer.set_target_metadata(fake, metadata)
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+
+    bound = fake._weight_sync_worker.bound_state
+    self.assertIsInstance(bound, weight_utils.OrderedWeights)
+    names, arrays = weight_utils.flatten_weights(bound)
+    keys = [weight_utils.param_key(n) for n in names]
+    assert metadata.param_dtypes is not None
+    self.assertEqual(tuple(keys), tuple(k for k, _ in metadata.param_dtypes))
+    by_key = dict(zip(keys, arrays, strict=True))
+    for arr in arrays:
+      self.assertEqual(arr.dtype, jnp.bfloat16)
+
+    v, h = cfg.vocab_size, cfg.head_dim
+    embed = by_key["embed_tokens.weight"]
+    self.assertEqual(embed.shape, (v_pad, d))
+    np.testing.assert_array_equal(
+        embed[:v, :],
+        model.embedder.input_embedding.value.astype(jnp.bfloat16),
+    )
+    np.testing.assert_array_equal(
+        embed[v:, :], jnp.zeros((v_pad - v, d), jnp.bfloat16)
+    )
+
+    lm_head = by_key["lm_head.weight"]
+    self.assertEqual(lm_head.shape, (d, v_pad))
+    np.testing.assert_array_equal(
+        lm_head[:, :v], model.lm_head.w.value.astype(jnp.bfloat16)
+    )
+    np.testing.assert_array_equal(
+        lm_head[:, v:], jnp.zeros((d, v_pad - v), jnp.bfloat16)
+    )
+
+    for i, layer in enumerate(model.layers):
+      p = f"layers.{i}.self_attn"
+
+      q_proj = by_key[f"{p}.q_proj.weight"]
+      self.assertEqual(q_proj.shape, (d, 4, h_pad))
+      np.testing.assert_array_equal(
+          q_proj[:, :, :h], layer.attn.q_proj.w.value.astype(jnp.bfloat16)
+      )
+      np.testing.assert_array_equal(
+          q_proj[:, :, h:], jnp.zeros((d, 4, h_pad - h), jnp.bfloat16)
+      )
+
+      for proj_name in ("k_proj", "v_proj"):
+        proj = by_key[f"{p}.{proj_name}.weight"]
+        self.assertEqual(proj.shape, (d, 2, h_pad))
+        src_kv = (
+            getattr(layer.attn, proj_name).w.value[:, 0, :].astype(jnp.bfloat16)
+        )
+        np.testing.assert_array_equal(proj[:, 0, :h], src_kv)
+        np.testing.assert_array_equal(proj[:, 1, :h], src_kv)
+        np.testing.assert_array_equal(
+            proj[:, :, h:], jnp.zeros((d, 2, h_pad - h), jnp.bfloat16)
+        )
+
+      o_proj = by_key[f"{p}.o_proj.weight"]
+      self.assertEqual(o_proj.shape, (4, h_pad, d))
+      np.testing.assert_array_equal(
+          o_proj[:, :h, :], layer.attn.o_proj.w.value.astype(jnp.bfloat16)
+      )
+      np.testing.assert_array_equal(
+          o_proj[:, h:, :], jnp.zeros((4, h_pad - h, d), jnp.bfloat16)
+      )
+
+      for norm_name in ("q_norm", "k_norm"):
+        norm = by_key[f"{p}.{norm_name}.weight"]
+        self.assertEqual(norm.shape, (h_pad,))
+        np.testing.assert_array_equal(
+            norm[:h],
+            getattr(layer.attn, norm_name).w.value.astype(jnp.bfloat16),
+        )
+        np.testing.assert_array_equal(
+            norm[h:], jnp.zeros((h_pad - h,), jnp.bfloat16)
+        )
+
+  def test_vanilla_round_trip_is_the_direct_dtype_cast(self):
+    cfg = _qwen3_config(tied=False)
+    model = _randomized_qwen3(cfg)
+    src_state = nnx.state(model, nnx.Param)
+    target = jax.tree.map(
+        lambda x: nnx.Param(jnp.zeros(x.shape, jnp.bfloat16)),
+        src_state,
+        is_leaf=lambda x: isinstance(x, nnx.Variable),
+    )
+    vanilla = object.__new__(vanilla_sampler.VanillaSampler)
+    vanilla.server_id = "vanilla-0"
+    vanilla.config = common_configs.RolloutConfig(
+        weight_sync_mode="raiden", weight_sync_use_hf_mapping=True
+    )
+    vanilla.enable_raiden = True
+    vanilla.raiden_sync_delegate = None
+    with (
+        mock.patch.object(
+            vanilla_sampler.VanillaSampler,
+            "transformer",
+            new_callable=mock.PropertyMock,
+            return_value=model,
+        ),
+        mock.patch.object(
+            vanilla_sampler.VanillaSampler,
+            "transformer_state",
+            new_callable=mock.PropertyMock,
+            return_value=target,
+        ),
+    ):
+      metadata = asyncio.run(vanilla.get_target_metadata())
+
+    fake = self._fake_qwen3_trainer(model)
+    peft_trainer_v2.PeftTrainer.set_target_metadata(fake, metadata)
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+
+    names, arrays = weight_utils.flatten_weights(
+        fake._weight_sync_worker.bound_state
+    )
+    converted = {
+        weight_utils.param_key(n): a for n, a in zip(names, arrays, strict=True)
+    }
+
+    expected_names, expected_arrays = weight_utils.flatten_weights(
+        peft_trainer_v2._cast_state_to_target_dtypes(  # pylint: disable=protected-access
+            src_state, target
+        )
+    )
+    expected = {
+        weight_utils.param_key(n): a
+        for n, a in zip(expected_names, expected_arrays, strict=True)
+    }
+    self.assertEqual(set(converted), set(expected))
+    for key, value in converted.items():
+      with self.subTest(key=key):
+        self.assertEqual(value.dtype, jnp.bfloat16)
+        np.testing.assert_array_equal(value, expected[key])
+
+  def test_converted_tree_flattens_in_the_destination_order(self):
+    """Pins the bind order Raiden's positional pairing depends on."""
+    cfg = _qwen3_config(tied=False, num_layers=12, head_dim=64, vocab_size=32)
+    model = _randomized_qwen3(cfg)
+    target = _vllm_jax_target_state(cfg, jnp.bfloat16)
+    hf_cfg = _qwen3_hf_config(cfg)
+    rollout = _FakeRolloutMixin(
+        target,
+        lambda: vllm_hf_manifest.build_from_hf_manifest(
+            hf_cfg, tp_size=1, head_sharding_size=1, vocab_size=cfg.vocab_size
+        ),
+    )
+    metadata = asyncio.run(rollout.get_target_metadata())
+    assert metadata.param_dtypes is not None
+    param_order = tuple(k for k, _ in metadata.param_dtypes)
+
+    fake = self._fake_qwen3_trainer(model)
+    peft_trainer_v2.PeftTrainer.set_target_metadata(fake, metadata)
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+
+    bound = fake._weight_sync_worker.bound_state
+    names, arrays = weight_utils.flatten_weights(bound)
+    keys = [weight_utils.param_key(n) for n in names]
+    self.assertEqual(keys, list(param_order))
+    self.assertLess(
+        keys.index("layers.2.mlp.down_proj.weight"),
+        keys.index("layers.10.mlp.down_proj.weight"),
+    )
+    # The lexicographic flat-dict order that this test must tell apart.
+    self.assertNotEqual(sorted(keys), keys)
+
+    # Verify ordering via RaidenSynchronizer.bind() and work_unit_metadata().
+    sync = raiden_synchronizer.RaidenSynchronizer("trainer")
+    sync.bind(bound)
+    meta = sync.work_unit_metadata()
+    self.assertEqual([v.name for v in meta.variables], list(param_order))
+
+    expected = _legacy_vllm_jax(model, cfg, jnp.bfloat16)
+    for key, value in zip(keys, arrays, strict=True):
+      with self.subTest(key=key):
+        np.testing.assert_array_equal(value, expected[key])
+
+  def test_rejects_weights_the_destination_does_not_have(self):
+    cfg = _qwen3_config(tied=True, head_dim=64, vocab_size=32)
+    model = _randomized_qwen3(cfg)
+    target = _vllm_jax_target_state(cfg, jnp.bfloat16)
+    hf_cfg = _qwen3_hf_config(cfg)
+    rollout = _FakeRolloutMixin(
+        target,
+        lambda: vllm_hf_manifest.build_from_hf_manifest(
+            hf_cfg, tp_size=1, head_sharding_size=1, vocab_size=cfg.vocab_size
+        ),
+    )
+    metadata = asyncio.run(rollout.get_target_metadata())
+    assert metadata.param_dtypes is not None
+    truncated_dtypes = tuple(
+        (k, d) for k, d in metadata.param_dtypes if k != "norm.weight"
+    )
+
+    fake = self._fake_qwen3_trainer(model)
+    peft_trainer_v2.PeftTrainer.set_target_metadata(
+        fake,
+        datatypes.WeightSyncTargetMetadata(
+            state=None,
+            hf_manifest=metadata.hf_manifest,
+            param_dtypes=truncated_dtypes,
+        ),
+    )
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      with self.assertRaisesRegex(ValueError, "no destination counterpart"):
+        peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+
+  def test_vllm_jax_mixed_precision_per_key_dtypes(self):
+    cfg = _qwen3_config(tied=False, head_dim=64, vocab_size=32)
+    model = _randomized_qwen3(cfg)
+    flat_target = _vllm_jax_flat_target(cfg, jnp.bfloat16)
+    # Keep norm weights in float32 while projections stay in bfloat16.
+    for key in list(flat_target):
+      if "norm" in key:
+        flat_target[key] = flat_target[key].astype(jnp.float32)
+    target = nnx.State(_nest(flat_target))
+    hf_cfg = _qwen3_hf_config(cfg)
+    rollout = _FakeRolloutMixin(
+        target,
+        lambda: vllm_hf_manifest.build_from_hf_manifest(
+            hf_cfg, tp_size=1, head_sharding_size=1, vocab_size=cfg.vocab_size
+        ),
+    )
+    metadata = asyncio.run(rollout.get_target_metadata())
+    assert metadata.param_dtypes is not None
+    dtype_by_key = dict(metadata.param_dtypes)
+    self.assertEqual(dtype_by_key["norm.weight"], "float32")
+    self.assertEqual(dtype_by_key["embed_tokens.weight"], "bfloat16")
+
+    fake = self._fake_qwen3_trainer(model)
+    peft_trainer_v2.PeftTrainer.set_target_metadata(fake, metadata)
+    with mock.patch.object(
+        raiden_synchronizer, "RaidenSynchronizer", _FakeSynchronizer
+    ):
+      peft_trainer_v2.PeftTrainer.prepare_weight_sync(fake)
+
+    names, arrays = weight_utils.flatten_weights(
+        fake._weight_sync_worker.bound_state
+    )
+    converted = {
+        weight_utils.param_key(n): a for n, a in zip(names, arrays, strict=True)
+    }
+    expected_f32 = _legacy_vllm_jax(model, cfg, jnp.float32)
+    expected_bf16 = _legacy_vllm_jax(model, cfg, jnp.bfloat16)
+    self.assertEqual(set(converted), set(expected_bf16))
+    for key, value in converted.items():
+      with self.subTest(key=key):
+        expected_dtype = jnp.float32 if "norm" in key else jnp.bfloat16
+        expected_val = (
+            expected_f32[key]
+            if expected_dtype == jnp.float32
+            else expected_bf16[key]
+        )
+        self.assertEqual(value.dtype, expected_dtype)
+        np.testing.assert_array_equal(value, expected_val)
 
 
 if __name__ == "__main__":

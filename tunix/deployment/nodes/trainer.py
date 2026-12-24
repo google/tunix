@@ -27,7 +27,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 import dataclasses
-import inspect
 import logging
 import os
 import re
@@ -45,6 +44,7 @@ from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
 from tunix.deployment.runtime import context as context_lib
 from tunix.models import automodel
+from tunix.models import hf_mapping
 from tunix.rl.infra.worker import trainer_worker
 from tunix.rl.train import abstract_trainer
 from tunix.rl.train import peft_trainer_v2
@@ -435,24 +435,11 @@ def weight_sync_worker_factory(
   mode = str(ws["mode"])
   if mode != common_datatypes.WeightSyncMode.FS:
     return None
-  model_name = str(hp.config_mapping(_ACTOR_KEY)["model_name"])
   config = fs_synchronizer.FSSynchronizerConfig(
       staging_dir=str(ws["staging_dir"]),
       wire_dtype=_fs_wire_dtype(hp),
   )
-  params_lib = automodel.get_model_module(
-      model_name,
-      automodel.ModelModule.PARAMS,
-  )
-  model_cfg = actor_model.config  # pyrefly: ignore[missing-attribute]
-  sig = inspect.signature(params_lib.build_to_hf_manifest)
-  if "hf_variant" in sig.parameters:
-    to_hf_manifest = params_lib.build_to_hf_manifest(
-        model_cfg,
-        hf_variant=actor_model._hf_variant,  # pylint: disable=protected-access  # pyrefly: ignore[missing-attribute]
-    )
-  else:
-    to_hf_manifest = params_lib.build_to_hf_manifest(model_cfg)
+  to_hf_manifest = hf_mapping.build_to_hf_manifest_for_model(actor_model)
   return lambda: fs_synchronizer.FSSynchronizer(
       "trainer", config, to_hf_manifest=to_hf_manifest
   )

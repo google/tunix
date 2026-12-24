@@ -532,13 +532,17 @@ class DistributedRLEngine(rl_engine_interface.AbstractRLEngine):
 
     rollout = rollout_handles[0]
     try:
-      target_state = await self._invoke_worker(rollout, "get_target_state")
+      metadata = await self._invoke_worker(rollout, "get_target_metadata")
     except (AttributeError, RuntimeError) as exc:
-      if not _is_missing_rollout_rpc(exc, "get_target_state"):
+      if not _is_missing_rollout_rpc(exc, "get_target_metadata"):
         raise
       return
+    if not isinstance(metadata, datatypes.WeightSyncTargetMetadata):
+      raise TypeError(
+          "Expected rollout get_target_metadata() to return"
+          f" WeightSyncTargetMetadata, got {type(metadata).__name__}."
+      )
 
-    metadata = datatypes.WeightSyncTargetMetadata(state=target_state)
     await self._invoke_worker(
         trainer, "set_target_metadata", metadata=metadata
     )

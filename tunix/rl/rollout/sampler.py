@@ -19,7 +19,6 @@ import dataclasses
 import math
 from typing import Any, Protocol, Sequence, TypedDict, runtime_checkable
 import numpy as np
-
 from tunix.rl.common import datatypes
 
 
@@ -317,6 +316,10 @@ class Sampler(Protocol):
     Default returns None for samplers that do not expose rollout mesh shapes.
     """
     return None
+
+  async def get_target_metadata(self) -> datatypes.WeightSyncTargetMetadata:
+    """Returns target metadata relayed to the trainer before weight sync."""
+    return datatypes.WeightSyncTargetMetadata(state=self.get_target_state())
 
   async def get_weight_sync_metadata(self, **kwargs) -> Any:
     """Returns the sharding specs and layout metadata across devices for policy model weights."""

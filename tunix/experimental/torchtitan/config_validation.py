@@ -219,7 +219,8 @@ def validate_torchtitan_config(hp: resolve_config.DistHyperParameters) -> None:
           f" {sorted(non_null_kwargs)!r} (must be empty)."
       )
 
-  ws_mode = hp.config_mapping("weight_sync_config")["mode"]
+  ws_cfg = hp.config_mapping("weight_sync_config")
+  ws_mode = ws_cfg["mode"]
   allowed_ws_modes = (
       common_datatypes.WeightSyncMode.BASIC.value,
       common_datatypes.WeightSyncMode.NONE.value,
@@ -230,6 +231,11 @@ def validate_torchtitan_config(hp: resolve_config.DistHyperParameters) -> None:
         "TorchTitan trainer (execution_targets.trainer='torch:tpu') requires"
         f" weight_sync_config.mode to be one of {allowed_ws_modes},"
         f" got {ws_mode!r}."
+    )
+  if bool(ws_cfg["use_hf_mapping"]):
+    raise ValueError(
+        "TorchTitan trainer (execution_targets.trainer='torch:tpu') does not"
+        " support weight_sync_config.use_hf_mapping=True."
     )
 
   if ws_mode == common_datatypes.WeightSyncMode.BASIC.value:

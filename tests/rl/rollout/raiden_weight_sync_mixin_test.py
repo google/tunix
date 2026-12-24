@@ -15,6 +15,7 @@
 """Unit tests for RaidenDestinationWeightSyncMixin."""
 
 import asyncio
+import json
 import unittest
 from unittest import mock
 
@@ -23,6 +24,7 @@ import cloudpickle
 from flax import nnx
 import jax.numpy as jnp
 from tunix.common import configs
+from tunix.models import hf_mapping
 from tunix.rl.common import datatypes
 from tunix.rl.common import rpc_utils
 from tunix.rl.rollout import raiden_weight_sync_mixin
@@ -236,6 +238,220 @@ class RaidenDestinationWeightSyncMixinTest(unittest.IsolatedAsyncioTestCase):
     self.assertIsNone(await adapter.weight_sync(sync_request=sync_req))
     adapter.update_params.assert_called_once_with({"w": 2})
 
+  async def test_get_target_metadata_default_returns_target_state(self):
+    adapter = _MockAdapter(enable_raiden=False)
+    adapter._transformer_state = nnx.State({
+        "w": nnx.Param(jnp.ones((2, 3), dtype=jnp.float32)),
+    })
+    meta = await adapter.get_target_metadata()
+    self.assertEqual(
+        meta,
+        datatypes.WeightSyncTargetMetadata(
+            state={
+                "w": datatypes.WeightSyncParamSpec(
+                    shape=(2, 3), dtype="float32"
+                )
+            }
+        ),
+    )
+
+  async def test_get_target_metadata_hf_mapping_validates_without_rewriting(
+      self,
+  ):
+    adapter = _MockAdapter(enable_raiden=False)
+    adapter.config = configs.RolloutConfig(
+        weight_sync_mode="raiden", weight_sync_use_hf_mapping=True
+    )
+    adapter._transformer_state = nnx.State({
+        "model": {
+            "layers": {
+                10: {"weight": nnx.Param(jnp.ones((4, 3), dtype=jnp.bfloat16))},
+                2: {"weight": nnx.Param(jnp.ones((4, 3), dtype=jnp.float32))},
+            },
+            "rotary_emb": {"cos_sin_cache": nnx.Param(jnp.ones((8,)))},
+        }
+    })
+    adapter.from_hf_manifest = lambda: {
+        "rules": [
+            {
+                "source_keys": ["hf.layers.2.weight"],
+                "target_keys": ["model.layers.2.weight"],
+                "ops": [],
+            },
+            {
+                "source_keys": ["hf.layers.10.weight"],
+                "target_keys": ["model.layers.10.weight"],
+                "ops": [],
+            },
+            {
+                "source_keys": ["lm_head.weight"],
+                "target_keys": ["lm_head.weight"],
+                "ops": [],
+            },
+        ],
+        "dropped_keys": ["lm_head.weight"],
+    }
+    meta = await adapter.get_target_metadata()
+    self.assertIsNone(meta.state)
+    self.assertEqual(
+        meta.param_dtypes,
+        (("layers.2.weight", "float32"), ("layers.10.weight", "bfloat16")),
+    )
+    assert meta.hf_manifest is not None
+    parsed = json.loads(meta.hf_manifest)
+    self.assertIsNone(parsed.get("default_float_dtype"))
+    self.assertEqual(parsed["dropped_keys"], ["lm_head.weight"])
+    self.assertEqual(
+        [r["target_keys"] for r in parsed["rules"]],
+        [
+            ["model.layers.2.weight"],
+            ["model.layers.10.weight"],
+            ["lm_head.weight"],
+        ],
+    )
+
+    # Uncovered or unexpected target keys fail fast.
+    adapter.from_hf_manifest = lambda: {
+        "rules": [{
+            "source_keys": ["hf.layers.2.weight"],
+            "target_keys": ["model.layers.2.weight"],
+            "ops": [],
+        }]
+    }
+    with self.assertRaisesRegex(ValueError, "missing="):
+      await adapter.get_target_metadata()
+
+    adapter.from_hf_manifest = lambda: {
+        "rules": [
+            {
+                "source_keys": ["hf.layers.2.weight"],
+                "target_keys": ["model.layers.2.weight"],
+                "ops": [],
+            },
+            {
+                "source_keys": ["hf.layers.10.weight"],
+                "target_keys": ["model.layers.10.weight"],
+                "ops": [],
+            },
+            {
+                "source_keys": ["hf.extra"],
+                "target_keys": ["model.extra"],
+                "ops": [],
+            },
+        ]
+    }
+    with self.assertRaisesRegex(ValueError, "unexpected"):
+      await adapter.get_target_metadata()
+
+    # Colliding canonical target keys fail fast.
+    adapter.from_hf_manifest = lambda: {
+        "rules": [
+            {
+                "source_keys": ["hf.layers.2.weight"],
+                "target_keys": ["model.layers.2.weight"],
+                "ops": [],
+            },
+            {
+                "source_keys": ["hf.layers.2.dup"],
+                "target_keys": ["base.layers.2.weight"],
+                "ops": [],
+            },
+            {
+                "source_keys": ["hf.layers.10.weight"],
+                "target_keys": ["model.layers.10.weight"],
+                "ops": [],
+            },
+        ]
+    }
+    with self.assertRaisesRegex(ValueError, "collide on canonical key"):
+      await adapter.get_target_metadata()
+
+  async def test_get_target_metadata_validates_tied_keys_without_rewriting(
+      self,
+  ):
+    adapter = _MockAdapter(enable_raiden=False)
+    adapter.config = configs.RolloutConfig(
+        weight_sync_mode="raiden", weight_sync_use_hf_mapping=True
+    )
+    adapter._transformer_state = nnx.State({
+        "model": {
+            "embed": {
+                "weight": nnx.Param(jnp.ones((4, 3), dtype=jnp.bfloat16))
+            },
+            "tied_embed": {
+                "weight": nnx.Param(jnp.ones((4, 3), dtype=jnp.bfloat16))
+            },
+        }
+    })
+    adapter.from_hf_manifest = lambda: {
+        "rules": [
+            {
+                "source_keys": ["hf.embed.weight"],
+                "target_keys": ["model.embed.weight"],
+                "ops": [],
+            },
+        ],
+        "tied_keys": [
+            ["model.embed.weight", "model.tied_embed.weight"],
+            ["model.embed.weight", "model.dropped_tied.weight"],
+            ["model.dropped_src.weight", "model.other_tied.weight"],
+        ],
+        "dropped_keys": [
+            "model.dropped_tied.weight",
+            "model.dropped_src.weight",
+        ],
+    }
+    meta = await adapter.get_target_metadata()
+    assert meta.hf_manifest is not None
+    parsed = json.loads(meta.hf_manifest)
+    self.assertEqual(
+        parsed["tied_keys"],
+        [
+            ["model.embed.weight", "model.tied_embed.weight"],
+            ["model.embed.weight", "model.dropped_tied.weight"],
+            ["model.dropped_src.weight", "model.other_tied.weight"],
+        ],
+    )
+    converted = hf_mapping.from_hf_impl(
+        parsed,
+        {"hf.embed.weight": jnp.ones((4, 3), dtype=jnp.float32)},
+        mesh=None,
+    )
+    self.assertEqual(
+        set(converted.keys()),
+        {"model.embed.weight", "model.tied_embed.weight"},
+    )
+
+    # A tied_keys entry whose source rule was dropped via its HF source key
+    # must fail fast instead of leaving a dangling tied_keys reference.
+    adapter.from_hf_manifest = lambda: {
+        "rules": [
+            {
+                "source_keys": ["hf.embed.weight"],
+                "target_keys": ["model.embed.weight"],
+                "ops": [],
+            },
+        ],
+        "tied_keys": [["model.embed.weight", "model.tied_embed.weight"]],
+        "dropped_keys": ["hf.embed.weight"],
+    }
+    with self.assertRaisesRegex(ValueError, "not produced by any active rule"):
+      await adapter.get_target_metadata()
+
+    # A tied_keys entry referencing an unproduced source also fails fast.
+    adapter.from_hf_manifest = lambda: {
+        "rules": [
+            {
+                "source_keys": ["hf.embed.weight"],
+                "target_keys": ["model.embed.weight"],
+                "ops": [],
+            },
+        ],
+        "tied_keys": [["model.missing.weight", "model.tied_embed.weight"]],
+    }
+    with self.assertRaisesRegex(ValueError, "not produced by any active rule"):
+      await adapter.get_target_metadata()
+
   def test_get_target_state_maps_nnx_variables_to_weight_sync_param_specs(
       self,
   ):
@@ -313,6 +529,8 @@ class RaidenDestinationWeightSyncMixinTest(unittest.IsolatedAsyncioTestCase):
       adapter.reinitialize_cache()
     with self.assertRaises(NotImplementedError):
       adapter.refresh_state_leaves()
+    with self.assertRaises(NotImplementedError):
+      adapter.from_hf_manifest()
 
   async def test_abort_weight_sync_inhibits_resume_when_corrupted(self):
     adapter = _MockAdapter(enable_raiden=False)

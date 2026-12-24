@@ -863,7 +863,7 @@ class TrainerWorkerTest(absltest.TestCase):
 
   def test_set_target_metadata_configures_trainer(self):
     metadata = datatypes.WeightSyncTargetMetadata(
-        state={"params": datatypes.WeightSyncParamSpec((4, 4), "bfloat16")}
+        state={"params": datatypes.WeightSyncParamSpec((4, 4), "bfloat16")},
     )
     resp = self.worker.set_target_metadata(metadata=metadata)
 
@@ -871,6 +871,21 @@ class TrainerWorkerTest(absltest.TestCase):
     self.assertTrue(resp.metadata["target_metadata_configured"])
     self.assertEqual(self.fake_trainer.target_metadata, metadata)
     self.assertEqual(self.fake_trainer.target_state, metadata.state)
+
+  def test_set_target_metadata_hf_manifest_requires_supports_hf_mapping(self):
+    hf_metadata = datatypes.WeightSyncTargetMetadata(
+        state=None,
+        hf_manifest='{"rules": []}',
+        param_dtypes=(("layers.2.w", "bfloat16"), ("layers.10.w", "float32")),
+    )
+    with self.assertRaisesRegex(NotImplementedError, "supports_hf_mapping"):
+      self.worker.set_target_metadata(metadata=hf_metadata)
+    self.assertIsNone(self.fake_trainer.target_metadata)
+
+    self.fake_trainer.supports_hf_mapping = True
+    resp = self.worker.set_target_metadata(metadata=hf_metadata)
+    self.assertTrue(resp.metadata["target_metadata_configured"])
+    self.assertEqual(self.fake_trainer.target_metadata, hf_metadata)
 
   def test_set_target_metadata_rejects_invalid_type(self):
     with self.assertRaisesRegex(

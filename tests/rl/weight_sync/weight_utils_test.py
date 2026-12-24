@@ -14,6 +14,7 @@
 
 """Tests for transport-neutral weight_utils helpers."""
 
+from collections.abc import Mapping
 from unittest import mock
 
 from absl.testing import absltest
@@ -505,6 +506,57 @@ class WeightUtilsTest(absltest.TestCase):
     )
     meta = weight_utils.tensor_metadata("w", ffi_arr, 0, use_ffi=True)
     self.assertEqual(meta.global_shard_indices, (0, 1, 2, 3))
+
+  def test_ordered_weights_preserves_insertion_order_through_jit(self):
+    order = ("layers.2.w", "layers.10.w", "layers.1.w")
+    fn = jax.jit(
+        lambda x: weight_utils.OrderedWeights(
+            (k, x + i) for i, k in enumerate(order)
+        )
+    )
+    ordered = fn(jnp.zeros((2,), dtype=jnp.float32))
+    self.assertIsInstance(ordered, Mapping)
+    names, arrays = weight_utils.flatten_weights(ordered)
+    self.assertEqual([weight_utils.param_key(n) for n in names], list(order))
+    self.assertEqual([float(a[0]) for a in arrays], [0.0, 1.0, 2.0])
+
+  def test_bindable_param_dtypes_preserves_order_and_mixed_dtypes(self):
+    state = {
+        "model": {
+            "layers": {
+                10: {"w": jnp.ones((2, 2), jnp.bfloat16)},
+                2: {"w": jnp.ones((2, 2), jnp.bfloat16)},
+            },
+            "rotary_emb": {"cos_sin_cache": jnp.ones((4,), jnp.float32)},
+        }
+    }
+    param_dtypes = weight_utils.bindable_param_dtypes(state)
+    self.assertEqual(
+        param_dtypes,
+        (("layers.2.w", "bfloat16"), ("layers.10.w", "bfloat16")),
+    )
+
+    mixed_state = {
+        "norm_f32": jnp.ones((2,), jnp.float32),
+        "w_bf16": jnp.ones((2,), jnp.bfloat16),
+    }
+    self.assertEqual(
+        weight_utils.bindable_param_dtypes(mixed_state),
+        (("norm_f32", "float32"), ("w_bf16", "bfloat16")),
+    )
+
+    dup_state = {
+        "model": {"w": jnp.ones((2,), jnp.bfloat16)},
+        "base": {"w": jnp.ones((2,), jnp.bfloat16)},
+    }
+    with self.assertRaisesRegex(ValueError, "Duplicate canonical bindable key"):
+      weight_utils.bindable_param_dtypes(dup_state)
+
+    empty_key_state = {
+        "base": jnp.ones((2,), jnp.bfloat16),
+    }
+    with self.assertRaisesRegex(ValueError, "canonicalized to an empty key"):
+      weight_utils.bindable_param_dtypes(empty_key_state)
 
 
 if __name__ == "__main__":

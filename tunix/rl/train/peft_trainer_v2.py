@@ -20,7 +20,7 @@ import dataclasses
 import functools
 import os
 import time
-from typing import Any, Callable, Concatenate, Dict, List, ParamSpec, Protocol, Tuple, TypeAlias, cast
+from typing import Any, Callable, ClassVar, Concatenate, Dict, List, ParamSpec, Protocol, Tuple, TypeAlias, cast
 
 from absl import logging
 import flax
@@ -41,6 +41,7 @@ from tunix.perf import trace as perf_trace
 from tunix.rl.common import datatypes
 from tunix.rl.train import abstract_trainer
 from tunix.rl.train import jax_pytrees  # pylint: disable=unused-import
+from tunix.rl.weight_sync import hf_manifest_converter
 from tunix.sft import checkpoint_manager
 from tunix.sft import flops_spec as flops_spec_lib
 from tunix.sft import hooks
@@ -511,6 +512,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
   """
 
   supports_sequence_packing = True
+  supports_hf_mapping: ClassVar[bool] = True
   _MAX_CONSECUTIVE_SKIPPED_STEPS = 10
 
   def __init__(
@@ -630,6 +632,9 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
     self._target_state = None
     self._sampler_type = sampler_type
     self._rollout_tp_size = rollout_tp_size
+    # Set when the rollout supplies `hf_manifest` + `param_dtypes` via
+    # `set_target_metadata`: compiled once per destination manifest/dtypes.
+    self._hf_converter: hf_manifest_converter.HFManifestConverter | None = None
     self._weight_sync_worker: SourceWeightSynchronizer | None = None
     self._weight_sync_worker_factory: Callable[[], SourceWeightSynchronizer] = (
         weight_sync_worker_factory or _default_weight_sync_worker
@@ -661,7 +666,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
   def set_target_metadata(
       self, metadata: datatypes.WeightSyncTargetMetadata
   ) -> None:
-    """Stores target metadata (shape/dtype tree) for weight conversion."""
+    """Stores target metadata (`state`, `hf_manifest`, `param_dtypes`)."""
     if not isinstance(metadata, datatypes.WeightSyncTargetMetadata):
       raise TypeError(
           "Expected metadata to be a WeightSyncTargetMetadata, got"
@@ -673,7 +678,25 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
           " None, got nnx.State; nnx.State is only accepted by the deprecated"
           " set_target_state."
       )
-    self._target_state = _to_nnx_target_state(metadata.state)
+    target_state = _to_nnx_target_state(metadata.state)
+    if metadata.hf_manifest is None:
+      hf_converter = None
+    else:
+      if self._lora_enabled:
+        raise NotImplementedError(
+            "HF-manifest weight sync does not support LoRA yet."
+        )
+      assert metadata.param_dtypes is not None
+      if self._hf_converter is not None and self._hf_converter.matches(
+          metadata.hf_manifest, metadata.param_dtypes
+      ):
+        hf_converter = self._hf_converter
+      else:
+        hf_converter = hf_manifest_converter.HFManifestConverter(
+            metadata.hf_manifest, metadata.param_dtypes
+        )
+    self._target_state = target_state
+    self._hf_converter = hf_converter
 
   def set_target_state(self, target_state: Any) -> None:
     """DEPRECATED: Migrate to `set_target_metadata`.
@@ -687,6 +710,7 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
         (`WeightSyncTargetState`, `nnx.State`, or `None`).
     """
     self._target_state = _to_nnx_target_state(target_state)
+    self._hf_converter = None
 
   def clear_jit_cache(self):
     """Clears the JIT cache of the train and eval step functions.
@@ -1632,6 +1656,24 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
         # so trainer HBM does not pin an extra model copy during fwd/bwd.
         cast(_NativeStagingSynchronizer, worker).unbind()
 
+    if self._hf_converter is not None:
+      worker.bind(
+          self._hf_converter.convert(
+              self.model, nnx.state(self.model, nnx.Param)
+          )
+      )
+    else:
+      self._bind_mapping_config_state(worker)
+
+    worker.d2h(sync_request=sync_request)
+    if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
+      logging.info("source checksums: %s", worker.checksums())
+    return [worker.work_unit_metadata()]
+
+  def _bind_mapping_config_state(
+      self, worker: SourceWeightSynchronizer
+  ) -> None:
+    """Binds the weights converted by the per-family `MappingConfig`."""
     backend = "vllm_jax" if "vllm" in self._sampler_type else self._sampler_type
     mapping_config = getattr(self.config, "mapping_config", None)
     if (
@@ -1681,11 +1723,6 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
       if self._target_state is not None:
         src_state = _cast_state_to_target_dtypes(src_state, self._target_state)
       worker.bind(src_state)
-
-    worker.d2h(sync_request=sync_request)
-    if os.environ.get("VERIFY_WEIGHTS", "").lower() == "true":
-      logging.info("source checksums: %s", worker.checksums())
-    return [worker.work_unit_metadata()]
 
   @override
   def release_weight_sync(self, *, sync_request: Any = None) -> Any:

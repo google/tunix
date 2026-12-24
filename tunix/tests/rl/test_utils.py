@@ -305,6 +305,9 @@ class MockBaseSamplerImpl(base_sampler_lib.Sampler):
   def get_target_state(self) -> Any:
     return None
 
+  async def get_target_metadata(self) -> datatypes.WeightSyncTargetMetadata:
+    return datatypes.WeightSyncTargetMetadata(state=self.get_target_state())
+
   async def get_weight_sync_metadata(
       self, **kwargs
   ) -> list[weight_sync.WorkUnitMetadata]:
