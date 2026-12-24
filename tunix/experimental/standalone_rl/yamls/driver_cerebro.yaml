@@ -1,0 +1,269 @@
+# Single-JobSet Cerebro RL launcher (disaggregated or colocated).
+# Runs the Cerebro controller and IFRT Proxy server as sidecar initContainers
+# alongside the OSS Tunix driver container (JAX_PLATFORMS=proxy), and schedules
+# a uniform pool of Cerebro TPU workers across `${NUM_SLICES}` slices.
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: ${DRIVER_JOBSET_NAME}
+  namespace: ${NAMESPACE}
+  labels:
+    kueue.x-k8s.io/queue-name: ${KUEUE_QUEUE_NAME}
+spec:
+  coordinator:
+    replicatedJob: proc
+  failurePolicy:
+    maxRestarts: 0
+  network:
+    enableDNSHostnames: true
+    publishNotReadyAddresses: true
+  replicatedJobs:
+  - name: proc
+    replicas: 1
+    template:
+      metadata:
+        annotations:
+          cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+      spec:
+        backoffLimit: 0
+        completionMode: Indexed
+        completions: 1
+        parallelism: 1
+        template:
+          metadata:
+            annotations:
+              cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+          spec:
+            priorityClassName: ${PRIORITY_CLASS}
+            serviceAccountName: ${SERVICE_ACCOUNT}
+            dnsPolicy: ClusterFirstWithHostNet
+            hostNetwork: true
+            restartPolicy: Never
+            terminationGracePeriodSeconds: 60
+            nodeSelector:
+              cloud.google.com/gke-tpu-accelerator: ${TPU_ACCELERATOR}
+              cloud.google.com/gke-tpu-topology: ${CEREBRO_PROC_TPU_TOPOLOGY}
+            affinity:
+              nodeAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  nodeSelectorTerms:
+                  - matchExpressions:
+                    - key: cloud.google.com/gke-nodepool
+                      operator: NotIn
+                      values:
+                      - cpu-np
+                      - sandbox-cpu-pool
+                      - cpu-highmem-np
+              podAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchExpressions:
+                    - key: jobset.sigs.k8s.io/jobset-name
+                      operator: In
+                      values:
+                      - ${DRIVER_JOBSET_NAME}
+                    - key: jobset.sigs.k8s.io/replicatedjob-name
+                      operator: In
+                      values:
+                      - ${CEREBRO_PROC_TARGET_JOB}
+                  topologyKey: kubernetes.io/hostname
+            volumes:
+            - name: ifrt-proxy-large-transfer
+              emptyDir:
+                medium: Memory
+                sizeLimit: ${DRIVER_MEMORY_LIMIT}
+            - name: dshm
+              emptyDir:
+                medium: Memory
+            initContainers:
+            - name: cerebro-controller
+              image: ${CEREBRO_SERVER_IMAGE}
+              imagePullPolicy: IfNotPresent
+              restartPolicy: Always
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: 4G
+                limits:
+                  cpu: "24"
+                  memory: 32G
+              args:
+              - --node_type=resource_manager
+              - --server_port=29001
+              - --gcs_scratch_location=${GCS_SCRATCH_LOCATION}
+${CEREBRO_SERVER_XLA_ARGS}
+              env:
+              - name: POD_NAMESPACE
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.namespace
+              - name: REPLICATED_JOB_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['jobset.sigs.k8s.io/replicatedjob-name']
+              - name: JOBSET_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['jobset.sigs.k8s.io/jobset-name']
+              - name: HOST_ADDRESS
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/coordinator']
+              - name: TPU_SKIP_MDS_QUERY
+                value: "true"
+              ports:
+              - containerPort: 29001
+                protocol: TCP
+            - name: cerebro-proxy
+              image: ${CEREBRO_PROXY_IMAGE}
+              imagePullPolicy: IfNotPresent
+              restartPolicy: Always
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: 16G
+                limits:
+                  cpu: "16"
+                  memory: 160G
+              args:
+              - --server_port=29000
+              - --resource_manager_address=$$(PATHWAYS_HEAD):29001
+              - --gcs_scratch_location=${GCS_SCRATCH_LOCATION}
+              - --cerebro_expected_devices=${CEREBRO_EXPECTED_DEVICES}
+${CEREBRO_PROXY_XLA_ARGS}
+              env:
+              - name: PATHWAYS_HEAD
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.labels['jobset.sigs.k8s.io/coordinator']
+              - name: IFRT_PROXY_GRPC_LARGE_TRANSFER_OPTIMIZATION_DIRECTORY
+                value: /ifrt_proxy_large_transfer
+${CEREBRO_PROXY_INSECURE_ENV}
+              ports:
+              - containerPort: 29000
+                protocol: TCP
+              volumeMounts:
+              - name: ifrt-proxy-large-transfer
+                mountPath: /ifrt_proxy_large_transfer
+            containers:
+            - name: driver
+              image: ${TUNIX_IMAGE}
+              imagePullPolicy: IfNotPresent
+              resources:
+                requests:
+                  memory: ${DRIVER_MEMORY_REQUEST}
+                limits:
+                  memory: ${DRIVER_MEMORY_LIMIT}
+              env:
+              - name: JAX_PLATFORMS
+                value: proxy
+              - name: JAX_BACKEND_TARGET
+                value: grpc://127.0.0.1:29000
+              - name: ENABLE_PATHWAYS_PERSISTENCE
+                value: "1"
+              - name: HF_HOME
+                value: /dev/shm/hf
+              - name: HF_HUB_DISABLE_XET
+                value: "1"
+              - name: ONEHOT_MOE_PERMUTE_THRESHOLD
+                value: "32768"
+              - name: VLLM_LOGGING_LEVEL
+                value: INFO
+              - name: VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+                value: "1800"
+              - name: ATTN_BUCKETIZED_NUM_REQS
+                value: "true"
+              - name: ATTN_CUSTOM_NUM_REQS_BUCKETS
+                value: "4"
+              - name: RAGGED_GATHER_REDUCE_VERSION
+                value: "v2"
+              - name: VLLM_MOE_CHUNK_SIZE
+                value: "256"
+              - name: SLICE_ROPE_CACHE
+                value: "1"
+              - name: DP_SCHED_BATCH_PREFILL
+                value: "false"
+              - name: TPU_SMALL_ALL_REDUCE
+                value: "0"
+              - name: TPU_MOE_SINGLE_SORT
+                value: "0"
+              - name: TPU_MOE_ROUTER_TOPK
+                value: "sort"
+              - name: TPU_MOE_LOWTOK
+                value: "0"
+              - name: USE_BATCHED_RPA_LONG_CTX_KERNEL
+                value: "false"
+              - name: NUM_PRECOMPILE_WORKERS
+                value: "8"
+              - name: NODE_SELECTOR_KEY
+                value: cloud.google.com/gke-nodepool
+              - name: NODE_SELECTOR_VAL
+                value: sandbox-cpu-pool
+              - name: IMAGE_REWRITE_PREFIX
+                value: "${IMAGE_REWRITE_PREFIX}"
+              - name: OPENHANDS_SERVER_IMAGE
+                value: "${OPENHANDS_SERVER_IMAGE}"
+              - name: IFRT_PROXY_GRPC_LARGE_TRANSFER_OPTIMIZATION_DIRECTORY
+                value: /ifrt_proxy_large_transfer
+              - name: IFRT_PROXY_GRPC_LARGE_TRANSFER_OPTIMIZATION_THRESHOLD_BYTES
+                value: "16777216"
+${CEREBRO_PROXY_INSECURE_ENV}
+              - name: ORCHESTRATOR_ID
+                value: ${DRIVER_JOBSET_NAME}
+              - name: NAMESPACE
+                value: ${NAMESPACE}
+              - name: WANDB_API_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: ${WANDB_SECRET_NAME}
+                    key: api_key
+                    optional: true
+              - name: WANDB_ENTITY
+                value: "${WANDB_ENTITY}"
+              - name: OVERLAY_GCS
+                value: "${OVERLAY_GCS}"
+              - name: OVERLAY_SHA256
+                value: "${OVERLAY_SHA256}"
+              - name: CONFIG_PATH_IN_POD
+                value: "${CONFIG_PATH_IN_POD}"
+              - name: DRIVER_MODULE
+                value: "${DRIVER_MODULE}"
+              command:
+              - bash
+              - -c
+              - |
+                set -euo pipefail
+                # Required by the proxy sidecar (UID 99) to unlink
+                # large-transfer mmap files created by this container.
+                chmod 0777 /ifrt_proxy_large_transfer
+                python - <<'PY'
+                import hashlib, io, os, pathlib, tarfile, gcsfs, tunix
+                data = gcsfs.GCSFileSystem().cat_file(os.environ["OVERLAY_GCS"])
+                expected = os.environ["OVERLAY_SHA256"]
+                actual = hashlib.sha256(data).hexdigest()
+                if actual != expected:
+                  raise RuntimeError(
+                      f"Overlay SHA-256 mismatch: expected {expected}, got {actual}"
+                  )
+                dst = pathlib.Path(tunix.__file__).parent / "experimental" / "standalone_rl"
+                dst.mkdir(parents=True, exist_ok=True)
+                os.makedirs("/tmp/standalone_rl_cfg", exist_ok=True)
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+                  tf.extractall(dst, filter="data")
+                for p in (dst / "recipes").glob("*.yaml"):
+                  pathlib.Path("/tmp/standalone_rl_cfg", p.name).write_bytes(p.read_bytes())
+                PY
+                python -m "$$DRIVER_MODULE" \
+                  --config="$$CONFIG_PATH_IN_POD" ${DRIVER_MODE_ARGS} ${EXTRA_SET_ARGS}
+              volumeMounts:
+              - name: ifrt-proxy-large-transfer
+                mountPath: /ifrt_proxy_large_transfer
+              - name: dshm
+                mountPath: /dev/shm
+${CEREBRO_WORKER_REPLICATED_JOBS}
+  startupPolicy:
+    startupPolicyOrder: AnyOrder
+  successPolicy:
+    operator: All
+    targetReplicatedJobs:
+    - proc
