@@ -14,6 +14,7 @@
 
 import asyncio
 import contextlib
+import os
 import threading
 import time
 from unittest import mock
@@ -193,6 +194,62 @@ class TrajectoryCollectEngineTest(absltest.TestCase):
           perf_constants.ENVIRONMENT,
           tags={perf_constants.GROUP_ID: 'test_group'},
       )
+
+  def test_inference_logging_is_opt_in(self):
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        self.mock_agent, self.mock_env, model_call=self.mock_model_call
+    )
+    with (
+        mock.patch.dict(os.environ),
+        mock.patch.object(trajectory_collect_engine.logging, 'info') as info,
+    ):
+      os.environ.pop('TUNIX_DEBUG_INFERENCE_LOGS', None)
+      asyncio.run(self._run_collect(engine))
+      self.assertNotIn('[DEBUG_INFERENCE]', str(info.call_args_list))
+
+  @mock.patch.dict(os.environ, {'TUNIX_DEBUG_INFERENCE_LOGS': 'true'})
+  def test_inference_logging(self):
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        self.mock_agent,
+        self.mock_env,
+        model_call=self.mock_model_call,
+        policy_version=7,
+        trajectory_id='traj_123_g0',
+    )
+    with self.assertLogs(level='INFO') as logs:
+      asyncio.run(self._run_collect(engine))
+    lines = [line for line in logs.output if '[DEBUG_INFERENCE]' in line]
+    self.assertLen(lines, 3)
+    for index, line in enumerate(lines[:2]):
+      self.assertIn(f'[Turn] traj_id=traj_123_g0, turn={index},', line)
+      self.assertIn('prompt_tokens=1, completion_tokens=2,', line)
+    self.assertIn(
+        '[Trajectory] traj_id=traj_123_g0, global_step=7, status=SUCCEEDED, '
+        'reward=3.5, steps=2,',
+        lines[-1],
+    )
+    self.assertIn('completion_tokens=4,', lines[-1])
+    for payload in ('initial_obs', 'response1', 'obs2'):
+      self.assertNotIn(payload, str(lines))
+
+  @mock.patch.dict(os.environ, {'TUNIX_DEBUG_INFERENCE_LOGS': '1'})
+  def test_inference_logging_failed_model(self):
+    self.mock_model_call.side_effect = RuntimeError('sampler failure')
+    engine = trajectory_collect_engine.TrajectoryCollectEngine(
+        self.mock_agent,
+        self.mock_env,
+        model_call=self.mock_model_call,
+    )
+    with self.assertLogs(level='INFO') as logs:
+      with self.assertRaisesRegex(RuntimeError, 'sampler failure'):
+        asyncio.run(self._run_collect(engine))
+    lines = [line for line in logs.output if '[DEBUG_INFERENCE]' in line]
+    self.assertLen(lines, 1)
+    self.assertIn('[Trajectory]', lines[0])
+    self.assertIn('status=FAILED', lines[0])
+    self.assertIn('steps=0,', lines[0])
+    self.assertIn('tps=0.00, tpot=0.00ms', lines[0])
+    self.assertNotIn('sampler failure', lines[0])
 
   def test_collect_trajectory_mode(self):
     self.mock_env.max_steps = 5

@@ -26,6 +26,8 @@ import contextlib
 import copy
 import inspect
 import json
+import os
+import re
 import time
 from typing import (
     Any,
@@ -38,6 +40,7 @@ from typing import (
     Tuple,
     TypeVar,
 )
+import uuid
 
 from absl import logging
 import numpy as np
@@ -79,6 +82,89 @@ def _first_item(items: Optional[Sequence[_T]]) -> Optional[_T]:
   return items[0]
 
 
+class _InferenceLog:
+  """Per-episode counters; never retain prompts, token arrays or responses."""
+
+  def __init__(self, trajectory_id: str | None):
+    # IDs are join keys. Reject separators and control characters rather than
+    # letting arbitrary IDs inject fields or extra records.
+    self.trajectory_id = (
+        trajectory_id
+        if isinstance(trajectory_id, str)
+        and re.fullmatch(r"[\w.:/-]+", trajectory_id)
+        else uuid.uuid4().hex
+    )
+    self.started = time.perf_counter()
+    self.steps = 0
+    self.model_seconds = 0.0
+    self.total_tokens = 0
+    self.turn_seconds = 0.0
+    self.prompt_tokens = 0
+    self.completion_tokens = 0
+
+  def record_model(self, output: base_rollout.RolloutOutput, seconds: float):
+    # Count the sampler's unpadded IDs before clipping, masking, or adding
+    # assistant suffixes. Untracked callers may omit the valid prompt length.
+    tokens = _first_item(output.tokens)
+    self.completion_tokens = len(tokens) if tokens is not None else 0
+    self.prompt_tokens = int(_first_item(output.prompt_lengths) or 0)
+    self.turn_seconds = seconds
+
+  def log_turn(self, env_seconds: float):
+    seconds = self.turn_seconds
+    tokens = self.completion_tokens
+    # RolloutOutput carries no preemption count. Keep the legacy numeric field
+    # for readers, explicitly marking it unavailable.
+    logging.info(
+        "[DEBUG_INFERENCE][Turn] traj_id=%s, turn=%d, model_time=%.6fs, "
+        "env_time=%.6fs, total_time=%.6fs, prompt_tokens=%d, "
+        "completion_tokens=%d, preemptions=0, tps=%.2f, tpot=%.2fms, "
+        "preemptions_available=false",
+        self.trajectory_id,
+        self.steps,
+        seconds,
+        env_seconds,
+        seconds + env_seconds,
+        self.prompt_tokens,
+        tokens,
+        tokens / seconds if seconds else 0.0,
+        seconds * 1000 / tokens if tokens else 0.0,
+    )
+    self.steps += 1
+    self.model_seconds += seconds
+    self.total_tokens += tokens
+
+  def log_trajectory(
+      self,
+      trajectory: agent_types.Trajectory,
+      policy_version: int | None,
+      env_seconds: float,
+      reward_seconds: float,
+  ):
+    logging.info(
+        "[DEBUG_INFERENCE][Trajectory] traj_id=%s, global_step=%s, "
+        "status=%s, reward=%s, steps=%d, total_time=%.6fs, "
+        "model_time=%.6fs, env_time=%.6fs, reward_time=%.6fs, "
+        "mean_step_latency=%.6fs, completion_tokens=%d, preemptions=0, "
+        "tps=%.2f, tpot=%.2fms, preemptions_available=false",
+        self.trajectory_id,
+        policy_version if policy_version is not None else 0,
+        trajectory.status.name,
+        trajectory.reward,
+        self.steps,
+        time.perf_counter() - self.started,
+        self.model_seconds,
+        env_seconds,
+        reward_seconds,
+        self.model_seconds / self.steps if self.steps else 0.0,
+        self.total_tokens,
+        self.total_tokens / self.model_seconds if self.model_seconds else 0.0,
+        self.model_seconds * 1000 / self.total_tokens
+        if self.total_tokens
+        else 0.0,
+    )
+
+
 class TrajectoryCollectEngine:
   """Asynchronous trajectory collection engine for agent-env interactions.
 
@@ -94,6 +180,11 @@ class TrajectoryCollectEngine:
   Agentic learners drive this engine directly with their own `model_call`. The
   distributed rollout stack wraps it in `episode_runner.EpisodeRunner`, which
   adapts a `Sampler` to `model_call` and adds pause/resume/cancel controls.
+
+  Set TUNIX_DEBUG_INFERENCE_LOGS=true on workers to log per-turn counts and
+  timings plus a terminal summary at INFO. Model time covers the model call
+  for each committed turn, including queueing. Episode wall time also includes
+  cleanup and failed attempts. Unreported prompt lengths are logged as zero.
   """
 
   def __init__(
@@ -116,6 +207,7 @@ class TrajectoryCollectEngine:
       policy_version: Optional[int] = None,
       trajectory_store: Optional[store_lib.TrajectoryWriter] = None,
       metadata: Optional[trajectory_lib.TrajectoryMetadata] = None,
+      trajectory_id: str | None = None,
       store_routed_experts: bool = False,
       routed_experts_encode_mode: packing.RoutedExpertsEncodeMode = "int16",
       routed_experts_num_experts: Optional[int] = None,
@@ -179,6 +271,7 @@ class TrajectoryCollectEngine:
         trajectory_store: Optional TrajectoryWriter to write trajectory steps
           to.
         metadata: Optional TrajectoryMetadata for the current episode.
+        trajectory_id: Join key for debug logs when storage is disabled.
         store_routed_experts: Whether to persist captured prefill MoE
           routed_experts to `trajectory_store` on each agent step.
         routed_experts_encode_mode: Wire encoding mode (`"auto"`, `"uint8"`,
@@ -211,6 +304,8 @@ class TrajectoryCollectEngine:
     self.policy_version = policy_version
     self.trajectory_store = trajectory_store
     self.metadata = metadata
+    self._trajectory_id = trajectory_id
+    self._inference_log: _InferenceLog | None = None
     self.store_routed_experts = store_routed_experts
     self.routed_experts_encode_mode: packing.RoutedExpertsEncodeMode = (
         routed_experts_encode_mode
@@ -669,6 +764,11 @@ class TrajectoryCollectEngine:
     Returns:
         Trajectory | dict | list: Depending on mode.
     """  # fmt: skip
+    self._inference_log = None
+    if os.getenv("TUNIX_DEBUG_INFERENCE_LOGS", "").lower() in ("true", "1"):
+      self._inference_log = _InferenceLog(
+          self._trajectory_id or getattr(self.metadata, "trajectory_id", None)
+      )
     try:
       await self._reset()
 
@@ -711,6 +811,15 @@ class TrajectoryCollectEngine:
         await self._close()
       finally:
         self.record_metadata()
+        if self._inference_log is not None:
+          self._inference_log.log_trajectory(
+              self.agent.trajectory,
+              self.policy_version,
+              self.env_time["reset_latency"]
+              + sum(self.env_time["step_latency"])
+              + self.env_time["close_latency"],
+              self.reward_time["reward_latency"],
+          )
 
     if mode not in ["Trajectory", "Steps", "Token", "Conversation"]:
       raise ValueError(
@@ -1090,6 +1199,14 @@ class TrajectoryCollectEngine:
       return await self._on_env_interact(action, cur_step)
     finally:
       self._record_env_step(cur_step)
+      if self._inference_log is not None:
+        # A clipped terminal turn can skip env.step. Never reuse the previous
+        # turn's environment timing for that turn.
+        latencies = self.env_time["step_latency"]
+        turn = self._inference_log.steps
+        self._inference_log.log_turn(
+            latencies[turn] if turn < len(latencies) else 0.0
+        )
 
   async def _invoke_model_call(
       self,
@@ -1099,6 +1216,24 @@ class TrajectoryCollectEngine:
       call_kwargs: Dict[str, Any],
   ) -> base_rollout.RolloutOutput:
     """Invokes `self.model_call` directly (async) or via default executor."""
+    stats = self._inference_log
+    started = time.perf_counter() if stats else 0.0
+    output = await self._call_model(
+        chat_input,
+        max_generation_steps=max_generation_steps,
+        call_kwargs=call_kwargs,
+    )
+    if stats is not None:
+      stats.record_model(output, time.perf_counter() - started)
+    return output
+
+  async def _call_model(
+      self,
+      chat_input: Any,
+      *,
+      max_generation_steps: Optional[int],
+      call_kwargs: Dict[str, Any],
+  ) -> base_rollout.RolloutOutput:
     model_call_fn = self.model_call
     is_async = inspect.iscoroutinefunction(model_call_fn) or (
         hasattr(model_call_fn, "__call__")
