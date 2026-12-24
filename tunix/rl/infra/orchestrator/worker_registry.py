@@ -38,6 +38,10 @@ from tunix.rl.infra.worker import remote_execution
 _LIVENESS_PROBE_TIMEOUT_S = 5.0
 
 AdmissionStatus = datatypes.AdmissionStatus
+_DRAINABLE_STATUSES: frozenset[AdmissionStatus] = frozenset({
+    AdmissionStatus.ACTIVE,
+    AdmissionStatus.PENDING_WEIGHT_SYNC,
+})
 
 
 @dataclasses.dataclass
@@ -488,6 +492,48 @@ class WorkerRegistry:
       self._condition.notify_all()
       return True
 
+  def mark_draining(self, worker_id: str, instance_id: str) -> bool:
+    """Transitions a live rollout worker to `DRAINING` (ABA-safe, idempotent).
+
+    Allows `ACTIVE` and `PENDING_WEIGHT_SYNC` rollout workers whose non-empty
+    `instance_id` matches the current registration, and returns `True` without
+    notifying when already `DRAINING`.
+
+    Args:
+      worker_id: Logical worker identifier.
+      instance_id: Expected non-empty per-process incarnation identifier.
+
+    Returns:
+      True if the matching rollout worker is now `DRAINING` (including already
+      `DRAINING`), or False for unknown workers, empty or mismatched
+      `instance_id`, non-rollout or multi-role (fused) workers, or `REGISTERED`
+      workers.
+    """
+    if not instance_id:
+      return False
+    with self._condition:
+      entry = self._entries.get(worker_id)
+      if (
+          entry is None
+          or entry.info.instance_id != instance_id
+          or entry.info.roles != frozenset({datatypes.Role.ROLLOUT.value})
+      ):
+        return False
+      if entry.status is AdmissionStatus.DRAINING:
+        return True
+      if entry.status not in _DRAINABLE_STATUSES:
+        return False
+      prev_status = entry.status
+      entry.status = AdmissionStatus.DRAINING
+      self._condition.notify_all()
+    logging.info(
+        "Marked rollout worker %r (instance_id=%r) draining (was %s).",
+        worker_id,
+        instance_id,
+        prev_status.value,
+    )
+    return True
+
   def unregister(self, worker_id: str) -> None:
     """Removes a worker from the registry and closes its ActorHandle outside the lock."""
     with self._condition:
@@ -582,6 +628,18 @@ class WorkerRegistry:
   def handle(self, worker_id: str) -> remote_execution.ActorHandle:
     with self._lock:
       return self._entries[worker_id].handle
+
+  def is_draining_or_unregistered(
+      self, worker_id: str, handle: remote_execution.ActorHandle
+  ) -> bool:
+    """Returns whether `(worker_id, handle)` is `DRAINING` or unregistered."""
+    with self._lock:
+      entry = self._entries.get(worker_id)
+      return (
+          entry is None
+          or entry.handle is not handle
+          or entry.status is AdmissionStatus.DRAINING
+      )
 
   def handles(
       self,

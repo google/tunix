@@ -3086,6 +3086,7 @@ class DistributedRLEngineTest(absltest.TestCase):
               "ft/rollout/evicted_release_skips_total": 0.0,
               "ft/rejoin/promoted_total": 4.0,
               "ft/fleet/rollout_active": 5.0,
+              "ft/fleet/rollout_draining": 0.0,
               "ft/fleet/rollout_active_ratio": 1.0,
               "ft/fleet/degraded_sec/min_workers": 0.0,
               "ft/fleet/degraded_sec/staging_slots": 0.0,
@@ -3105,6 +3106,7 @@ class DistributedRLEngineTest(absltest.TestCase):
               "ft/fleet/rollout_registered": 0.0,
               "ft/fleet/rollout_pending_weight_sync": 0.0,
               "ft/fleet/rollout_active": 0.0,
+              "ft/fleet/rollout_draining": 0.0,
               "ft/fleet/rollout_active_ratio": 1.0,
               "ft/fleet/degraded_sec/min_workers": 0.0,
               "ft/fleet/degraded_sec/staging_slots": 0.0,
@@ -4437,6 +4439,203 @@ class DistributedRLEngineTest(absltest.TestCase):
       await engine.close()
 
     asyncio.run(_run())
+
+  def test_draining_rollout_skips_new_dispatch_and_sync_but_finishes_inflight(
+      self,
+  ):
+    async def _run():
+      registry = worker_registry.WorkerRegistry()
+      w0, w1 = MockActorHandle(), MockActorHandle()
+      w0_dispatched, w1_dispatched = [], []
+      w0_polls: asyncio.Queue[object] = asyncio.Queue()
+
+      def _add_active(wid, handle, inst, log):
+        async def _dispatch(req_id, *_args, **_kwargs):
+          log.append(req_id)
+          return req_id
+
+        handle.dispatch_task = _dispatch
+        registry.register_handle(
+            wid, [datatypes.Role.ROLLOUT], handle, instance_id=inst
+        )
+        worker_registry_testing.set_status(
+            registry, wid, worker_registry.AdmissionStatus.ACTIVE
+        )
+
+      async def _w0_poll(timeout_s=50.0):
+        del timeout_s
+        return await w0_polls.get()
+
+      w0.poll_responses = mock.AsyncMock(side_effect=_w0_poll)
+      _add_active("rollout-0", w0, "inst-0", w0_dispatched)
+      coordinator = _FakeWeightSyncCoordinator(workers=())
+      ftm = fault_tolerance_manager_lib.FaultToleranceManager(
+          registry,
+          config=datatypes.FaultToleranceConfig(
+              enabled=True, max_task_retries=1
+          ),
+      )
+      engine = distributed_rl_engine.DistributedRLEngine(
+          registry=registry,
+          weight_sync_coordinator=coordinator,
+          fault_tolerance_manager=ftm,
+      )
+      try:
+        req0 = datatypes.RolloutRequest(
+            request_id="req-0", prompt="p0", prompt_id="p0"
+        )
+        await engine.dispatch_rollout_requests([req0])
+        _add_active("rollout-1", w1, "inst-1", w1_dispatched)
+        self.assertTrue(registry.mark_draining("rollout-0", "inst-0"))
+        self.assertEqual(engine._rollout_handles(), [w1])
+        self.assertEqual(engine._retained_rollout_handles(), [w0, w1])
+
+        await engine.sync_weights(policy_version=2)
+        self.assertEqual(
+            coordinator.kwargs_history[-1].get("destination_statuses"),
+            (
+                worker_registry.AdmissionStatus.ACTIVE,
+                worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+            ),
+        )
+        req1 = datatypes.RolloutRequest(
+            request_id="req-1", prompt="p1", prompt_id="p1"
+        )
+        await engine.dispatch_rollout_requests([req1])
+        self.assertEqual((w0_dispatched, w1_dispatched), (["req-0"], ["req-1"]))
+
+        await w0_polls.put(None)
+        traj = datatypes.TrajectoryItem(
+            prompt_id="p0", group_index=0, traj={"tokens": [1]}
+        )
+        await w0_polls.put(
+            remote_execution.ExecutionResponse(
+                request_id="req-0",
+                result=[
+                    datatypes.RolloutResponse(
+                        request_id="req-0", status="COMPLETED", payload=traj
+                    )
+                ],
+            )
+        )
+        items = []
+        while not items:
+          items = await engine.poll_rollouts(timeout_s=0.1)
+        self.assertLen(items, 1)
+        self.assertEqual(items[0].prompt_id, "p0")
+        self.assertIn("rollout-0", registry)
+        self.assertEqual(ftm.metrics()["ft/evictions_total/task_session"], 0.0)
+
+        w0.fetch_staged.return_value = {7: np.array([1, 2], dtype=np.int16)}
+        ref = datatypes.RoutedExpertsRef(
+            worker_id="rollout-0", instance_id="inst-0", ref_id=7
+        )
+        fetch_res = await engine.fetch_routed_experts([ref])
+        self.assertEmpty(fetch_res.failed_refs)
+        self.assertIn(ref, fetch_res.fetched)
+        engine._unreleased_staged_refs[("rollout-0", "inst-0")] = 1  # pylint: disable=protected-access
+        await engine.release_routed_experts([ref])
+        w0.release_staged.assert_called_once()
+        await engine.clear_all_staged_routed_experts()
+        w0.clear_staged.assert_called_once()
+      finally:
+        await engine.close()
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
+
+  def test_release_and_clear_tolerate_exited_draining_when_ft_disabled(self):
+    async def _run():
+      registry = worker_registry.WorkerRegistry()
+      w_drain, w_active = MockActorHandle(), MockActorHandle()
+      for wid, handle, inst in (
+          ("r-drain", w_drain, "inst-d"),
+          ("r-active", w_active, "inst-a"),
+      ):
+        registry.register_handle(
+            wid, [datatypes.Role.ROLLOUT], handle, instance_id=inst
+        )
+        worker_registry_testing.set_status(
+            registry, wid, worker_registry.AdmissionStatus.ACTIVE
+        )
+      self.assertTrue(registry.mark_draining("r-drain", "inst-d"))
+      ftm = fault_tolerance_manager_lib.FaultToleranceManager(
+          registry, config=datatypes.FaultToleranceConfig(enabled=False)
+      )
+      engine = distributed_rl_engine.DistributedRLEngine(
+          registry=registry, fault_tolerance_manager=ftm
+      )
+      try:
+        # Exited DRAINING worker: transport errors skipped even with FT off.
+        w_drain.release_staged.side_effect = ConnectionError("pod exited")
+        w_drain.clear_staged.side_effect = ConnectionError("pod exited")
+        ref_d = datatypes.RoutedExpertsRef(
+            worker_id="r-drain", instance_id="inst-d", ref_id=1
+        )
+        engine._unreleased_staged_refs[("r-drain", "inst-d")] = 1  # pylint: disable=protected-access
+        await engine.release_routed_experts([ref_d])
+        self.assertEqual(engine.evicted_release_skips_total, 1)
+        await engine.clear_all_staged_routed_experts()
+        w_active.clear_staged.assert_called_once()
+
+        # ACTIVE worker with FT off must still fail fast on transport errors.
+        w_active.release_staged.side_effect = ConnectionError("crash")
+        w_active.clear_staged.side_effect = ConnectionError("crash")
+        ref_a = datatypes.RoutedExpertsRef(
+            worker_id="r-active", instance_id="inst-a", ref_id=2
+        )
+        engine._unreleased_staged_refs[("r-active", "inst-a")] = 1  # pylint: disable=protected-access
+        with self.assertRaises(ConnectionError):
+          await engine.release_routed_experts([ref_a])
+        with self.assertRaises(ConnectionError):
+          await engine.clear_all_staged_routed_experts()
+
+        # Worker transitioning ACTIVE -> DRAINING mid-RPC with FT off is
+        # re-checked inside the except block and skipped cleanly for both
+        # release_staged and clear_staged.
+        w_race = MockActorHandle()
+        registry.register_handle(
+            "r-race", [datatypes.Role.ROLLOUT], w_race, instance_id="inst-r"
+        )
+        worker_registry_testing.set_status(
+            registry, "r-race", worker_registry.AdmissionStatus.ACTIVE
+        )
+
+        marked_race: list[bool] = []
+
+        def _drain_and_fail(*_args, **_kwargs):
+          marked_race.append(registry.mark_draining("r-race", "inst-r"))
+          raise ConnectionError("exited mid-rpc")
+
+        w_race.release_staged.side_effect = _drain_and_fail
+        ref_r = datatypes.RoutedExpertsRef(
+            worker_id="r-race", instance_id="inst-r", ref_id=3
+        )
+        engine._unreleased_staged_refs[("r-race", "inst-r")] = 1  # pylint: disable=protected-access
+        await engine.release_routed_experts([ref_r])
+        self.assertEqual(marked_race, [True])
+        self.assertEqual(engine.evicted_release_skips_total, 2)
+
+        w_race2 = MockActorHandle()
+        registry.register_handle(
+            "r-race2", [datatypes.Role.ROLLOUT], w_race2, instance_id="inst-r2"
+        )
+        worker_registry_testing.set_status(
+            registry, "r-race2", worker_registry.AdmissionStatus.ACTIVE
+        )
+        w_active.clear_staged.side_effect = None
+        marked_race2: list[bool] = []
+
+        def _drain_and_fail_clear(*_args, **_kwargs):
+          marked_race2.append(registry.mark_draining("r-race2", "inst-r2"))
+          raise ConnectionError("exited mid-clear")
+
+        w_race2.clear_staged.side_effect = _drain_and_fail_clear
+        await engine.clear_all_staged_routed_experts()
+        self.assertEqual(marked_race2, [True])
+      finally:
+        await engine.close()
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
 
 
 if __name__ == "__main__":

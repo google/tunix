@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import dataclasses
 import inspect
+import math
 import threading
 import types
 from typing import Any, List, Optional, TYPE_CHECKING, Union
@@ -36,6 +37,7 @@ from tunix.rl.common import timeouts
 from tunix.rl.infra.worker import abstract_worker
 from tunix.rl.infra.worker import otel_metrics
 from tunix.rl.infra.worker import staging_buffer as staging_buffer_lib
+from tunix.rl.infra.worker import traffic_controller as traffic_controller_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
@@ -345,6 +347,7 @@ class RolloutWorker(abstract_worker.Worker):
           stack.callback(self._staging_buffer.close)
           if self._trajectory_store is not None:
             stack.callback(self._trajectory_store.close)
+          stack.callback(self.manager.stop_traffic)
           self.manager.cancel_all()
       except Exception as exc:
         self._stop_error = str(exc)
@@ -353,6 +356,58 @@ class RolloutWorker(abstract_worker.Worker):
       return self._response(stopped=True, abort=bool(abort))
     finally:
       self._notify_stopped(abort)
+
+  async def drain(self, timeout_s: float | None = None) -> datatypes.Response:
+    """Closes admission and waits for in-flight rollouts to finish.
+
+    Callers must mark the worker `DRAINING` in the control plane
+    (`ClusterOrchestrator.mark_worker_draining`) BEFORE invoking `drain()`: if
+    the worker rejects RPCs while still `ACTIVE` in `WorkerRegistry`,
+    `TaskSession` surfaces `AdmissionClosedError` instead of retrying and
+    `WeightSyncCoordinator` rolls back the round instead of dropping the
+    draining worker.
+
+    Transitions `state` to `DRAINING` (idempotent if already `DRAINING`). When
+    called during `SYNCING`, latches draining without interrupting the in-flight
+    sync round, waits within the shared `timeout_s` budget for the sync round
+    to exit atomically into `DRAINING`, and then waits for tracked episodes to
+    finish. Flushes `trajectory_store` once `remaining == 0` and `state ==
+    DRAINING`.
+
+    Args:
+      timeout_s: Optional maximum wait in seconds (`>= 0`, finite), or `None` to
+        wait until sync exit and all in-flight tasks finish. Independent of
+        `RolloutConfig.drain_timeout_s` (the pre-weight-sync soft drain window).
+
+    Returns:
+      A `Response` with `drained=(remaining == 0 and state == DRAINING)` and
+      `remaining` (count of still-active tasks). Note that `drained=True` only
+      confirms active episodes finished and `trajectory_store` flushed; it does
+      not cover pending response polls or staged `routed_experts` fetches.
+
+    Raises:
+      ValueError: If `timeout_s` is negative, non-finite, or a bool.
+      RuntimeError: If the worker cannot transition to `DRAINING` from its
+        current state.
+    """
+    if timeout_s is not None and (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s < 0.0
+    ):
+      raise ValueError(
+          f"timeout_s must be a finite float >= 0 or None, got {timeout_s!r}."
+      )
+    if self.state == WorkerState.READY:
+      self.state = WorkerState.DRAINING
+    elif self.state not in (WorkerState.SYNCING, WorkerState.DRAINING):
+      self.state = WorkerState.DRAINING  # Raises canonical RuntimeError.
+    remaining = await self.manager.drain(timeout_s)
+    drained = remaining == 0 and self.state == WorkerState.DRAINING
+    if self._trajectory_store is not None and drained:
+      await asyncio.to_thread(self._trajectory_store.flush)
+    return self._response(drained=drained, remaining=remaining)
 
   def pause(self) -> datatypes.Response:
     self.manager.pause_all()
@@ -517,6 +572,20 @@ class RolloutWorker(abstract_worker.Worker):
     self._jax_cache_syncer.sync_after_first_completed(resp.status)
     return resp
 
+  def _raise_if_draining_or_stopped(self) -> None:
+    if self.state in (WorkerState.DRAINING, WorkerState.STOPPED):
+      raise traffic_controller_lib.AdmissionClosedError(
+          f"Invalid transition from {self.state.name} to SYNCING"
+      )
+
+  def _exit_syncing(self) -> None:
+    if self.state not in (WorkerState.DRAINING, WorkerState.STOPPED):
+      self.state = (
+          WorkerState.DRAINING
+          if self.manager.is_draining
+          else WorkerState.READY
+      )
+
   async def pre_weight_sync(
       self,
       sync_request: sampler_lib.WeightSyncRequest,
@@ -524,12 +593,19 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Quiesces the worker; it stays SYNCING until post or abort."""
     self._ensure_initialized()
+    self._raise_if_draining_or_stopped()
     # TODO(b/577214994): Serialize weight-sync phases and make
     # RolloutManager.pre_weight_sync() drain() interruptible so a concurrent
     # abort_weight_sync() cannot reopen admission before a resuming pre pauses
     # collectors or the sampler.
     if await self._pre_already_handled(sync_request):
       return True
+    self._raise_if_draining_or_stopped()
+    if self.manager.is_drain_requested:
+      raise traffic_controller_lib.AdmissionClosedError(
+          f"Invalid transition from {self.state.name} to SYNCING"
+          " (drain requested)"
+      )
     self.state = WorkerState.SYNCING
     t0 = self._otel.record_pre_weight_sync_start()
     self._record_round(sync_request, "idle")
@@ -595,6 +671,7 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Materializes the received weights; the worker stays SYNCING."""
     self._ensure_initialized()
+    self._raise_if_draining_or_stopped()
     self.state = WorkerState.SYNCING
     t0 = otel_metrics.perf_counter_s()
     result = await self.manager.weight_sync(sync_request, **kwargs)
@@ -613,7 +690,7 @@ class RolloutWorker(abstract_worker.Worker):
     mgr_version = self.manager._policy_version  # pylint: disable=protected-access
     if mgr_version > 0 or self._policy_version == 0:
       self._policy_version = mgr_version
-    self.state = WorkerState.READY
+    self._exit_syncing()
     self._otel.record_post_weight_sync(t0)
     self._record_round(sync_request, "committed")
     return result
@@ -688,7 +765,7 @@ class RolloutWorker(abstract_worker.Worker):
   ) -> Any:
     """Discards the round and resumes serving the previous weights."""
     res = await self.manager.abort_weight_sync(sync_request, **kwargs)
-    self.state = WorkerState.READY
+    self._exit_syncing()
     self._record_round(sync_request, "aborted")
     if self._sync_round["phase"] == "aborted":
       self._otel.record_abort_weight_sync()
