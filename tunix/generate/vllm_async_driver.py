@@ -534,13 +534,14 @@ class VLLMInProcessDriver:
         return []
       if self._pause_mode != "wait":
         self._drain_submission_queue_locked()
-      logging.log_every_n(
-          logging.DEBUG,
-          "VLLMInProcessDriver has"
-          f" {self._llm_engine.get_num_unfinished_requests()} pending"
-          " requests.",
-          100,
-      )
+      if logging.level_debug():
+        logging.log_every_n(
+            logging.DEBUG,
+            "VLLMInProcessDriver has"
+            f" {self._llm_engine.get_num_unfinished_requests()} pending"
+            " requests.",
+            100,
+        )
       if self._llm_engine.has_unfinished_requests():
         return self._llm_engine.step()
       return []
@@ -579,6 +580,10 @@ class VLLMInProcessDriver:
   @property
   def last_error(self) -> Optional[Exception]:
     return self._last_error
+
+  @property
+  def stream_callback(self) -> Optional[StreamCallback]:
+    return self._stream_callback
 
   def __enter__(self) -> "VLLMInProcessDriver":
     return self
