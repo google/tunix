@@ -48,6 +48,7 @@ from tunix.rl.common import otel_registry
 from tunix.rl.infra.orchestrator import fault_tolerance_manager
 from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import remote_execution
+from tunix.rl.infra.worker import traffic_controller
 from tunix.rl.weight_sync import basic_handler
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing
@@ -4773,6 +4774,217 @@ class PreTransferDestinationEvictionTest(
     self.assertEqual(grpc_dest.serving, expected_pattern(2))
     self.assertGreaterEqual(retry_sleeps, 1)
     self.assertGreaterEqual(max(round2_calls.values()), 2, round2_calls)
+
+  def _make_drainable_dest(
+      self, wid: str, *, auto_h2d: bool
+  ) -> FakeDestination:
+    dest = FakeDestination(wid, [], auto_h2d=auto_h2d)
+    dest._info = dataclasses.replace(dest._info, instance_id=f"inst-{wid}")  # pylint: disable=protected-access
+    return dest
+
+  def _setup_drainable(
+      self, *wids: str, auto_h2d: bool, ft_enabled: bool = False
+  ) -> tuple[FakeDestination, ...]:
+    dests = tuple(
+        self._make_drainable_dest(wid, auto_h2d=auto_h2d) for wid in wids
+    )
+    self._make_evicting(*dests, auto_h2d=auto_h2d, ft_enabled=ft_enabled)
+    return dests
+
+  def _reject_pre_when_draining(
+      self,
+      dest: FakeDestination,
+      *,
+      auto_h2d: bool,
+      mark_draining: bool = True,
+      err: BaseException | None = None,
+      fail_abort: bool = False,
+      unregister_in_pre: bool = False,
+  ) -> list[bool]:
+    wid = dest.info().worker_id
+    exc = err or traffic_controller.WorkerDrainingError(
+        "Invalid transition from DRAINING to SYNCING"
+    )
+    marked: list[bool] = []
+    if fail_abort:
+      dest.abort_weight_sync = mock.AsyncMock(
+          side_effect=remote_execution.ClosedActorError("draining closed")
+      )
+
+    def _mark():
+      marked.append(
+          self.registry.mark_draining(wid, self.registry.info(wid).instance_id)
+      )
+
+    async def _reject_pre(*_args, **_kwargs):
+      if auto_h2d and mark_draining:
+        _mark()
+      if unregister_in_pre:
+        self.registry.unregister(wid)
+      raise exc
+
+    if auto_h2d:
+      dest.pre_weight_sync = _reject_pre
+      return marked
+
+    orig_transfer = self.handler.transfer
+
+    def _hook_transfer(*args, **kwargs):
+      if mark_draining:
+        _mark()
+      dest.pre_weight_sync = _reject_pre
+      return orig_transfer(*args, **kwargs)
+
+    self.handler.transfer = _hook_transfer
+    return marked
+
+  def _assert_aborted_unpoisoned(self, ctx, d1: FakeDestination) -> None:
+    self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertTrue(
+        any("pre_weight_sync:" in f for f in ctx.exception.result.failures),
+        ctx.exception.result.failures,
+    )
+    self.assertEqual(d1.serving, [0.0] * 4)
+    self.assertEqual(self.ftm.weight_sync_evictions_total, 0)
+
+  @parameterized.named_parameters(
+      ("auto_h2d_true_marked", True, True, False),
+      ("auto_h2d_false_marked", False, True, False),
+      ("auto_h2d_true_worker_first", True, False, False),
+      ("auto_h2d_false_worker_first", False, False, False),
+      ("auto_h2d_true_unregistered", True, True, True),
+      ("auto_h2d_false_unregistered", False, True, True),
+  )
+  def test_draining_destination_dropped_cleanly_in_pre(
+      self, auto_h2d: bool, mark_draining: bool, unregister_in_pre: bool
+  ):
+    self.assertEqual(
+        remote_execution.WORKER_DRAINING_ERROR_TYPE,
+        traffic_controller.WorkerDrainingError.__name__,
+    )
+    d1, d2 = self._setup_drainable("s1", "s2", auto_h2d=auto_h2d)
+    marked = self._reject_pre_when_draining(
+        d2,
+        auto_h2d=auto_h2d,
+        mark_draining=mark_draining,
+        fail_abort=True,
+        unregister_in_pre=unregister_in_pre,
+    )
+    result = self.sync(policy_version=1)
+    self.assertEqual(marked, [True] if mark_draining else [])
+    self.assertTrue(result.success)
+    self.assertIs(result.state, RoundState.COMMITTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual((d1.serving, d2.serving), (expected_pattern(1), [0.0] * 4))
+    self.assertNotIn("s2", self.coordinator._cache.dst_metadata)  # pylint: disable=protected-access
+    self.assertIsNone(self.coordinator._cache.last_verified_preflight)  # pylint: disable=protected-access
+    if unregister_in_pre:
+      self.assertNotIn("s2", self.registry.worker_ids())
+    else:
+      self.assertEqual(
+          self.registry.status("s2"), worker_registry.AdmissionStatus.DRAINING
+      )
+    self.assertEqual(self.ftm.weight_sync_evictions_total, 0)
+
+  @parameterized.named_parameters(
+      ("auto_h2d_true", True),
+      ("auto_h2d_false", False),
+  )
+  def test_all_destinations_draining_in_pre_aborts_without_commit(
+      self, auto_h2d: bool
+  ):
+    d1, d2 = self._setup_drainable("s1", "s2", auto_h2d=auto_h2d)
+    m1 = self._reject_pre_when_draining(d1, auto_h2d=auto_h2d, fail_abort=True)
+    m2 = self._reject_pre_when_draining(d2, auto_h2d=auto_h2d, fail_abort=True)
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEqual((m1, m2), ([True], [True]))
+    self._assert_aborted_unpoisoned(ctx, d1)
+    self.assertEqual(d2.serving, [0.0] * 4)
+    self.assertEmpty(self.coordinator._cache.dst_metadata)  # pylint: disable=protected-access
+    self.assertIsNone(self.coordinator._cache.last_verified_preflight)  # pylint: disable=protected-access
+    for wid in ("s1", "s2"):
+      self.assertEqual(
+          self.registry.status(wid), worker_registry.AdmissionStatus.DRAINING
+      )
+
+  def test_auto_h2d_draining_drop_and_transport_eviction_commits_survivor(self):
+    d1, d2, _ = self._setup_drainable(
+        "s1", "s2", "s3", auto_h2d=True, ft_enabled=True
+    )
+    marked = self._reject_pre_when_draining(d2, auto_h2d=True, fail_abort=True)
+    self._inject_transport_error(
+        "s3", "pre_weight_sync", ConnectionError("worker crashed")
+    )
+    result = self.sync(policy_version=1)
+    self.assertEqual(marked, [True])
+    self.assertTrue(result.success and result.state is RoundState.COMMITTED)
+    self.assertIsNone(self.coordinator.poisoned)
+    self.assertEqual((d1.serving, d2.serving), (expected_pattern(1), [0.0] * 4))
+    self.assertEqual(
+        self.registry.status("s2"), worker_registry.AdmissionStatus.DRAINING
+    )
+    self.assertNotIn("s3", self.registry.worker_ids())
+    self.assertEqual(self.ftm.weight_sync_evictions_total, 1)
+
+  @parameterized.named_parameters(
+      ("auto_h2d_true", True),
+      ("auto_h2d_false", False),
+  )
+  def test_mixed_draining_and_non_evictable_failure_skips_closed_draining_abort(
+      self, auto_h2d: bool
+  ):
+    d1, d2, d3 = self._setup_drainable(
+        "s1", "s2", "s3", auto_h2d=auto_h2d, ft_enabled=True
+    )
+    marked = self._reject_pre_when_draining(
+        d2, auto_h2d=auto_h2d, fail_abort=True
+    )
+    d3.pre_weight_sync = mock.AsyncMock(
+        side_effect=RuntimeError("non-evictable pre bug")
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEqual(marked, [True])
+    self._assert_aborted_unpoisoned(ctx, d1)
+    self.assertIn("s1:abort", self.log)
+    self.assertIn("s3:abort", self.log)
+    self.assertTrue(d1.admitting and d1.kv_cache)
+    self.assertEqual(
+        self.registry.status("s2"), worker_registry.AdmissionStatus.DRAINING
+    )
+
+  @parameterized.named_parameters(
+      ("draining_runtime_error", True, RuntimeError("post-pause bug")),
+      (
+          "active_stopped_admission_closed",
+          False,
+          traffic_controller.AdmissionClosedError("rollout worker is stopped"),
+      ),
+      (
+          "draining_stopped_admission_closed",
+          True,
+          traffic_controller.AdmissionClosedError("rollout worker is stopped"),
+      ),
+  )
+  def test_post_transfer_pre_non_drain_failures_stay_fail_closed(
+      self, mark_draining: bool, err: BaseException
+  ):
+    d1, d2 = self._setup_drainable("s1", "s2", auto_h2d=False)
+    marked = self._reject_pre_when_draining(
+        d2, auto_h2d=False, mark_draining=mark_draining, err=err
+    )
+    with self.assertRaises(WeightSyncError) as ctx:
+      self.sync(policy_version=1)
+    self.assertEqual(marked, [True] if mark_draining else [])
+    self._assert_aborted_unpoisoned(ctx, d1)
+    expected_status = (
+        worker_registry.AdmissionStatus.DRAINING
+        if mark_draining
+        else worker_registry.AdmissionStatus.ACTIVE
+    )
+    self.assertEqual(self.registry.status("s2"), expected_status)
 
 
 class ParallelStatusProbesTest(CoordinatorTestBase):
