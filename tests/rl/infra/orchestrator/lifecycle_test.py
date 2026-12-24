@@ -185,6 +185,37 @@ class LifecycleDriverTest(absltest.TestCase):
         ["initialize", "initialize", "compile", "compile", "start", "start"],
     )
 
+  def test_bring_up_overlaps_rollout_start_with_trainer_initialize(self):
+    registry = worker_registry.WorkerRegistry()
+    rollout_started = threading.Event()
+
+    class _SlowTrainer(mock_worker.MockWorker):
+
+      def initialize(self) -> datatypes.Response:
+        # Must unblock once rollout reaches `start`, proving rollout bring-up
+        # does not wait behind trainer `initialize` / `compile`.
+        if not rollout_started.wait(timeout=5.0):
+          raise TimeoutError("Rollout start did not overlap with trainer init")
+        return super().initialize()
+
+    class _SignalingRollout(mock_worker.MockWorker):
+
+      def start(self) -> datatypes.Response:
+        resp = super().start()
+        rollout_started.set()
+        return resp
+
+    trainer = _SlowTrainer("t0", roles={"trainer"})
+    rollout = _SignalingRollout("r0", roles={"rollout"})
+    registry.register(trainer)
+    registry.register(rollout)
+
+    lifecycle.LifecycleDriver(registry).bring_up(_DUMMY_DATA)
+
+    self.assertTrue(rollout_started.is_set())
+    self.assertEqual(trainer.state, WorkerState.READY)
+    self.assertEqual(rollout.state, WorkerState.READY)
+
   def test_shutdown_skips_unregistered_worker(self):
     registry = worker_registry.WorkerRegistry()
     driver = lifecycle.LifecycleDriver(registry)
@@ -847,19 +878,19 @@ class LifecycleDriverTest(absltest.TestCase):
 
         verify_idx = events.index("verify")
         pre_compile_idx = events.index("pre_compile")
-        init_indices = [
-            i for i, e in enumerate(events) if e.endswith(":initialize")
-        ]
-        compile_indices = [
-            i for i, e in enumerate(events) if e.endswith(":compile")
-        ]
-        start_indices = [
-            i for i, e in enumerate(events) if e.endswith(":start")
-        ]
-        self.assertLess(max(init_indices), verify_idx)
+        # Rollout: initialize -> verify -> compile -> start.
+        self.assertLess(events.index("rollout-0:initialize"), verify_idx)
+        self.assertLess(verify_idx, events.index("rollout-0:compile"))
+        self.assertLess(
+            events.index("rollout-0:compile"), events.index("rollout-0:start")
+        )
+        # Actor: initialize + verify -> pre_compile -> compile -> start.
+        self.assertLess(events.index("actor-0:initialize"), pre_compile_idx)
         self.assertLess(verify_idx, pre_compile_idx)
-        self.assertLess(pre_compile_idx, min(compile_indices))
-        self.assertLess(max(compile_indices), min(start_indices))
+        self.assertLess(pre_compile_idx, events.index("actor-0:compile"))
+        self.assertLess(
+            events.index("actor-0:compile"), events.index("actor-0:start")
+        )
         actor_handle.submit.assert_any_call("compile", actor_dummy)
         rollout_handle.submit.assert_any_call("compile", "default-dummy")
 
