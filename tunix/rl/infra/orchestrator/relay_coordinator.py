@@ -140,7 +140,9 @@ class RelayCoordinator:
       batch_config: Validated prompt/response token budgets.
       max_staleness: Maximum off-policy staleness (`S`).
       full_batch_size: Number of prompt groups per optimizer step.
-      num_generations: Rollouts generated per prompt (`G`).
+      num_generations: Maximum rollouts staged concurrently per prompt (`G` when
+        sampling is fixed, or the upper bound across rounds when sampling size
+        is decoupled from the trained group size).
     """
     validate_batch_config(batch_config)
     assert batch_config.max_prompt_length is not None
