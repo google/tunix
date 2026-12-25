@@ -315,12 +315,17 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
         perf_constants.ADVANTAGE_COMPUTATION, tags=perf_tags
     ):
       # Compute rewards and advantages
-      rewards = self._compute_rewards(
-          prompts=training_input["prompts"],  # pyrefly: ignore[bad-argument-type]
-          completions=rollout_output.text,
-          mode=mode,
-          **{k: v for k, v in training_input.items() if k != "prompts"},  # pyrefly: ignore[bad-argument-type]
-      )
+      with jax.profiler.TraceAnnotation(
+          "compute_rewards",
+          stage="compute_rewards",
+          rl_step=perf_tags[perf_constants.STEP],
+      ):
+        rewards = self._compute_rewards(
+            prompts=training_input["prompts"],  # pyrefly: ignore[bad-argument-type]
+            completions=rollout_output.text,
+            mode=mode,
+            **{k: v for k, v in training_input.items() if k != "prompts"},  # pyrefly: ignore[bad-argument-type]
+        )
       advantage_estimator = function_registry.get_advantage_estimator(
           self.algo_config.advantage_estimator
       )

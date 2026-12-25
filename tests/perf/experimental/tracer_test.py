@@ -24,7 +24,9 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import jax
 import numpy as np
+from tunix.perf.experimental import constants
 from tunix.perf.experimental import timeline
 from tunix.perf.experimental import tracer
 
@@ -756,6 +758,46 @@ class NoopTracerTest(absltest.TestCase):
     self.assertLen(all_steps, 2)
     self.assertLen(all_steps[0], 1)
     self.assertLen(all_steps[1], 1)
+
+
+class XprofAnnotationTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.mock_trace_annotation = self.enter_context(
+        mock.patch.object(jax.profiler, "TraceAnnotation")
+    )
+
+  @parameterized.named_parameters(
+      ("noop_tracer", tracer.NoopTracer),
+      ("perf_tracer", tracer.PerfTracer),
+  )
+  def test_span_forwards_step_and_role(self, tracer_cls):
+    t = tracer_cls()
+    tags = {constants.STEP: 3, constants.ROLE: "rollout", constants.GROUP_ID: 7}
+
+    with t.span("rollout", tags=tags):
+      self.mock_trace_annotation.return_value.__enter__.assert_called_once()
+      self.mock_trace_annotation.return_value.__exit__.assert_not_called()
+
+    self.mock_trace_annotation.assert_called_once_with(
+        "rollout", stage="rollout", rl_step=3, rl_role="rollout"
+    )
+    self.mock_trace_annotation.return_value.__exit__.assert_called_once()
+
+  @parameterized.named_parameters(
+      ("noop_tracer", tracer.NoopTracer),
+      ("perf_tracer", tracer.PerfTracer),
+  )
+  def test_span_without_tags(self, tracer_cls):
+    t = tracer_cls()
+
+    with t.span("data_loading"):
+      pass
+
+    self.mock_trace_annotation.assert_called_once_with(
+        "data_loading", stage="data_loading"
+    )
 
 
 class AsyncFailureTest(absltest.TestCase):

@@ -897,13 +897,27 @@ class RLLearner(abc.ABC, Generic[TConfig]):
     train_iterator = self._train_iterator(
         full_batch_iterator, full_batch_size, iterator_batch_size
     )
+    # XProf stat of each global step's `rl_step` annotation.
+    rl_placement = (
+        "colocated"
+        if self.rl_engine.is_colocated(
+            rl_engine_lib.Role.ACTOR, rl_engine_lib.Role.ROLLOUT
+        )
+        else "disaggregated"
+    )
 
     try:
       while True:  # loop over M
         try:
           initial_steps = self._iter_steps
 
-          with self.rl_engine.perf.span_group("global_step"):
+          with self.rl_engine.perf.span_group(
+              "global_step"
+          ), jax.profiler.TraceAnnotation(
+              "rl_step",
+              rl_step=self.rl_engine.global_steps,
+              rl_placement=rl_placement,
+          ):
             self._run_global_step(
                 full_batch_size,
                 mini_batch_size,
