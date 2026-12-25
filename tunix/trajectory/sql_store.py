@@ -827,19 +827,27 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
     """Builds a SQL-backed store from `config`.
 
     Args:
-      config: Requires "db_url" and "run_id", with optional boolean "copy_step"
-        (defaults to False). Accepts an optional "exclude_step_arrays" list of
-        step array fields to drop before writing.
+      config: Requires "db_url" and "run_id", with optional booleans "auto_init"
+        (defaults to True) and "copy_step" (defaults to False). Accepts an
+        optional "exclude_step_arrays" list of step array fields to drop before
+        writing.
 
     Returns:
       A new SqlTrajectoryStore.
 
     Raises:
       ValueError: If "db_url" or "run_id" is missing or empty.
+      TypeError: If "auto_init" is not a boolean.
     """
+    auto_init = config.get("auto_init", True)
+    if not isinstance(auto_init, bool):
+      raise TypeError(
+          f"'auto_init' must be a bool, got {type(auto_init).__name__}."
+      )
     return cls(
         run_id=config.get("run_id", ""),
         db_url=config.get("db_url", ""),
+        auto_init=auto_init,
         copy_step=bool(config.get("copy_step", False)),
         exclude_step_arrays=(
             ()

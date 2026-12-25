@@ -1864,6 +1864,38 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     inspector = sa.inspect(store_inst.engine)
     self.assertEmpty(inspector.get_table_names())
 
+  def test_from_config_with_auto_init_false_does_not_create_tables(
+      self,
+  ) -> None:
+    store_inst = sql_store.SqlTrajectoryStore.from_config({
+        "backend": "sql",
+        "db_url": self.db_url,
+        "run_id": "no_init_config_run",
+        "auto_init": False,
+    })
+    assert store_inst is not None
+    self.addCleanup(store_inst.close)
+
+    inspector = sa.inspect(store_inst.engine)
+    self.assertEmpty(inspector.get_table_names())
+    self.assertNotIn("auto_init", store_inst.to_config())
+
+  @parameterized.named_parameters(
+      ("string", "false"),
+      ("none", None),
+      ("int", 0),
+  )
+  def test_from_config_rejects_non_bool_auto_init(
+      self, bad_auto_init: Any
+  ) -> None:
+    with self.assertRaisesRegex(TypeError, r"'auto_init' must be a bool"):
+      sql_store.SqlTrajectoryStore.from_config({
+          "backend": "sql",
+          "db_url": self.db_url,
+          "run_id": "bad_auto_init_run",
+          "auto_init": bad_auto_init,
+      })
+
   def test_init_when_schema_init_fails_deregisters_writer_and_raises(
       self,
   ) -> None:
