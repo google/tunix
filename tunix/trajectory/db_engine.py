@@ -253,7 +253,10 @@ def create_trajectory_engine(config: EngineConfig) -> sa.Engine:
           **_pool_kwargs(config),
       )
     sa.event.listen(engine, "connect", _set_sqlite_pragmas)
-    if not is_in_memory:
+    # Switching to WAL writes to the database file, which a read-only
+    # (`mode=ro`) connection rejects; it reads in whatever journal mode the
+    # file has.
+    if not is_in_memory and parsed_url.query.get("mode") != "ro":
       sa.event.listen(engine, "connect", _set_sqlite_file_pragmas)
     return engine
 

@@ -1301,6 +1301,10 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         else self._raw_root_dir
     )
 
+  def run_exists(self) -> bool:
+    """Returns True if the run's directory exists, which a write creates."""
+    return self.root_dir.exists()
+
   def get_trajectory_dir(self, trajectory_id: str) -> epath.Path:
     """Returns the directory path for a given trajectory ID."""
     return self.root_dir / f"{_TRAJECTORY_DIR_PREFIX}{trajectory_id}"

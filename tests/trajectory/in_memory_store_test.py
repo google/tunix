@@ -129,6 +129,10 @@ class InMemoryTrajectoryStoreMetadataClsTest(
   def _create_store(self) -> store.TrajectoryStore[Any]:
     return in_memory_store.InMemoryTrajectoryStore()
 
+  def test_run_exists_while_empty(self) -> None:
+    # The store is its own run, so a reader never rejects it as mistyped.
+    self.assertTrue(self._create_store().run_exists())
+
 
 class InMemoryTrajectoryStoreConfigTest(
     store_testing.TrajectoryStoreConfigTestCase
