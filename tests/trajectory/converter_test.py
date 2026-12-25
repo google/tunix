@@ -1895,7 +1895,7 @@ class ComputeFinalMetricsTest(parameterized.TestCase):
   def test_compute_final_metrics_none_trajectory(self):
     self.assertIsNone(converter.compute_final_metrics(None))
 
-  def test_compute_final_metrics_sums_tokens_and_counts_turns(self):
+  def test_compute_final_metrics_sums_tokens_and_counts_stored_steps(self):
     traj = agent_types.Trajectory(
         steps=[
             agent_types.Step(assistant_tokens=np.array([1, 2, 3])),
@@ -1911,7 +1911,8 @@ class ComputeFinalMetricsTest(parameterized.TestCase):
         trajectory_lib.FinalMetrics(
             total_prompt_tokens=4,
             total_completion_tokens=5,
-            total_steps=2,
+            total_steps=5,  # The task step plus two steps per turn.
+            extra={"num_turns": 2},
         ),
     )
 
@@ -1943,7 +1944,8 @@ class ComputeFinalMetricsTest(parameterized.TestCase):
         trajectory_lib.FinalMetrics(
             total_prompt_tokens=None,
             total_completion_tokens=2,
-            total_steps=2,
+            total_steps=5,
+            extra={"num_turns": 2},
         ),
     )
 
@@ -1959,7 +1961,8 @@ class ComputeFinalMetricsTest(parameterized.TestCase):
         trajectory_lib.FinalMetrics(
             total_prompt_tokens=None,
             total_completion_tokens=None,
-            total_steps=2,
+            total_steps=5,
+            extra={"num_turns": 2},
         ),
     )
 
@@ -1968,7 +1971,9 @@ class ComputeFinalMetricsTest(parameterized.TestCase):
 
     self.assertEqual(
         final_metrics,
-        trajectory_lib.FinalMetrics(total_steps=0),
+        trajectory_lib.FinalMetrics(
+            total_steps=1, extra={"num_turns": 0}  # Only the task step.
+        ),
     )
 
   def test_compute_final_metrics_none_prompt_tokens(self):
@@ -1995,7 +2000,8 @@ class ComputeFinalMetricsTest(parameterized.TestCase):
         trajectory_lib.FinalMetrics(
             total_prompt_tokens=None,
             total_completion_tokens=0,
-            total_steps=1,
+            total_steps=3,
+            extra={"num_turns": 1},
         ),
     )
 
@@ -2022,7 +2028,8 @@ class ComputeFinalMetricsTest(parameterized.TestCase):
         trajectory_lib.FinalMetrics(
             total_prompt_tokens=2,
             total_completion_tokens=5,
-            total_steps=2,
+            total_steps=5,
+            extra={"num_turns": 2},
         ),
     )
 

@@ -608,7 +608,14 @@ def compute_final_metrics(
         None if the prompt was never tokenized.
       - `total_completion_tokens`: Sum of `len(step.assistant_tokens)` across
         turns that report assistant tokens, or None if no turn does.
-      - `total_steps`: Number of agent turns (`len(trajectory.steps)`).
+      - `total_steps`: Number of steps the full episode is stored as: the task
+        step plus an agent and an environment step per turn
+        (`2 * len(trajectory.steps) + 1`), not the number of turns. Tolerant
+        reads (`strict=False`) compare it with the steps they load. An episode
+        that ends without its last environment step, as a failed session can,
+        stores one step fewer.
+      - `extra`: `{"num_turns": len(trajectory.steps)}`, for readers that show
+        turns rather than steps.
     Returns None if `trajectory` is None.
   """
   if trajectory is None:
@@ -636,7 +643,8 @@ def compute_final_metrics(
   return trajectory_lib.FinalMetrics(
       total_prompt_tokens=total_prompt_tokens,
       total_completion_tokens=total_completion_tokens,
-      total_steps=len(trajectory.steps),
+      total_steps=2 * len(trajectory.steps) + 1,
+      extra={"num_turns": len(trajectory.steps)},
   )
 
 
