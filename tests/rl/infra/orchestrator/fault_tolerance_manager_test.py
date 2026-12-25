@@ -113,6 +113,15 @@ class FaultToleranceManagerTest(absltest.TestCase):
     )
     h_evict = mock.MagicMock(spec=remote_execution.ActorHandle)
     registry.register_handle("evict-0", [datatypes.Role.ROLLOUT], h_evict)
+    h_ws_evict = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "ws-evict-0", [datatypes.Role.ROLLOUT], h_ws_evict
+    )
+    worker_registry_testing.set_status(
+        registry,
+        "ws-evict-0",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
 
     mock_lifecycle = mock.MagicMock(
         spec=lifecycle.LifecycleDriver,
@@ -129,6 +138,9 @@ class FaultToleranceManagerTest(absltest.TestCase):
         lifecycle_driver=mock_lifecycle,
     )
     ftm.on_worker_unreachable(h_evict, ConnectionError("evicted"))
+    self.assertTrue(
+        ftm.on_weight_sync_destination_failed(h_ws_evict, "ws evicted")
+    )
     ftm.record_rejoin_promoted()
     ftm.record_rejoin_promoted()
 
@@ -142,6 +154,7 @@ class FaultToleranceManagerTest(absltest.TestCase):
             "ft/fleet/degraded_sec/min_workers": 0.0,
             "ft/fleet/degraded_sec/staging_slots": 0.0,
             "ft/evictions_total/task_session": 1.0,
+            "ft/evictions_total/weight_sync": 1.0,
             "ft/rollout/task_retries_total": 5.0,
             "ft/rollout/task_unrecovered_total": 6.0,
             "ft/rollout/stale_responses_total": 7.0,
@@ -163,6 +176,7 @@ class FaultToleranceManagerTest(absltest.TestCase):
             "ft/fleet/degraded_sec/min_workers": 0.0,
             "ft/fleet/degraded_sec/staging_slots": 0.0,
             "ft/evictions_total/task_session": 0.0,
+            "ft/evictions_total/weight_sync": 0.0,
             "ft/rollout/task_retries_total": 0.0,
             "ft/rollout/task_unrecovered_total": 0.0,
             "ft/rollout/stale_responses_total": 0.0,
@@ -613,16 +627,25 @@ class FaultToleranceManagerTest(absltest.TestCase):
     self.assertIn("r-active", registry.worker_ids())
     active_h.sync_close.assert_not_called()
     self.assertEqual(disabled_ftm.weight_sync_evictions_total, 0)
+    self.assertEqual(
+        disabled_ftm.metrics()["ft/evictions_total/weight_sync"], 0.0
+    )
     self.assertTrue(
         disabled_ftm.on_weight_sync_destination_failed(pending_h, "bad join")
     )
     self.assertNotIn("r-pending", registry.worker_ids())
     self.assertEqual(disabled_ftm.weight_sync_evictions_total, 1)
+    self.assertEqual(
+        disabled_ftm.metrics()["ft/evictions_total/weight_sync"], 1.0
+    )
     # Already-absent handle returns True even when disabled (no extra count).
     self.assertTrue(
         disabled_ftm.on_weight_sync_destination_failed(pending_h, "retry")
     )
     self.assertEqual(disabled_ftm.weight_sync_evictions_total, 1)
+    self.assertEqual(
+        disabled_ftm.metrics()["ft/evictions_total/weight_sync"], 1.0
+    )
 
     now = [0.0]
     enabled_ftm = fault_tolerance_manager.FaultToleranceManager(
@@ -714,6 +737,9 @@ class FaultToleranceManagerTest(absltest.TestCase):
       self.assertNotIn("r-active", registry.worker_ids())
       self.assertNotIn("r-aba", registry.worker_ids())
       self.assertEqual(enabled_ftm.weight_sync_evictions_total, 3)
+      self.assertEqual(
+          enabled_ftm.metrics()["ft/evictions_total/weight_sync"], 3.0
+      )
       # Eviction arms the min_workers grace timer immediately.
       now[0] = 15.0
       with self.assertRaises(fault_tolerance_manager.RolloutCapacityError):

@@ -248,6 +248,7 @@ class ClusterOtelMetricsFaultToleranceTest(absltest.TestCase):
         "ft/fleet/degraded_sec/min_workers": 7.5,
         "ft/fleet/degraded_sec/staging_slots": 4.0,
         "ft/rollout/task_retries_total": 5.0,
+        "ft/evictions_total/weight_sync": 2.0,
         "ft/rollout/stale_responses_total": 6.0,
     })
     emitter = otel_metrics.ClusterOtelMetrics(
@@ -275,6 +276,7 @@ class ClusterOtelMetricsFaultToleranceTest(absltest.TestCase):
         points, otel_registry.FT_EVENTS_SPEC, "event"
     )
     self.assertEqual(events["task_retry"], 5.0)
+    self.assertEqual(events["weight_sync_eviction"], 2.0)
     self.assertEqual(events["stale_response"], 6.0)
 
     emitter.close()

@@ -1538,6 +1538,15 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
         worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
     )
     _register_rollout_for_otel(registry, "reg-0")
+    ws_evict_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "ws-evict-0", [datatypes.Role.ROLLOUT], ws_evict_handle
+    )
+    worker_registry_testing.set_status(
+        registry,
+        "ws-evict-0",
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
 
     now = [100.0]
     mock_session = mock.MagicMock(
@@ -1567,6 +1576,9 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
     with mock.patch.object(
         fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
     ):
+      self.assertTrue(
+          ftm.on_weight_sync_destination_failed(ws_evict_handle, "boom")
+      )
       ftm.check_rollout_capacity()
       _, points = otel_testing.collect_metric_kinds_and_points(self.reader)
       self.assertEqual(
@@ -1588,6 +1600,7 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
           points, otel_registry.FT_EVENTS_SPEC, "event"
       )
       self.assertEqual(events["task_retry"], 3.0)
+      self.assertEqual(events["weight_sync_eviction"], 1.0)
       self.assertEqual(events["task_unrecovered"], 1.0)
       self.assertEqual(events["stale_response"], 4.0)
       self.assertEqual(events["evicted_release_skip"], 2.0)
