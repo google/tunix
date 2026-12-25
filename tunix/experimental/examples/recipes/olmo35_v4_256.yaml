@@ -201,7 +201,7 @@ agentic_grpo_config:
   sampler_rs_max: 1.002
   seq_logprob_error_threshold: 2.0
   use_rollout_logps: true
-  max_concurrency: 48
+  max_concurrency: 32
   off_policy_steps: 1
   max_version_span: 2
   trajectory_group_order: "trajectory_completion"
