@@ -3976,14 +3976,31 @@ class RLProgramTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "batch_size must be divisible"):
       self._create_program(batch_size=3)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="partial_microbatch",
+          train_micro_batch_size=4,
+          expected_num_microbatches=1,
+      ),
+      dict(
+          testcase_name="one_full_microbatch",
+          train_micro_batch_size=3,
+          expected_num_microbatches=1,
+      ),
+      dict(
+          testcase_name="several_full_microbatches",
+          train_micro_batch_size=1,
+          expected_num_microbatches=3,
+      ),
+  )
   def test_train_stage_mid_step_dataset_exhaustion_flushes_and_saves_checkpoint(
-      self,
+      self, train_micro_batch_size, expected_num_microbatches
   ):
     async def _run():
       self.algo_config.num_generations = 1
       self.batch_config.mini_batch_size = 4
       padded_assembler = batch_assembly.PaddedBatchAssembler(
-          batch_size=4,
+          batch_size=train_micro_batch_size,
           max_prompt_length=4,
           max_response_length=4,
           pad_id=0,
@@ -4022,25 +4039,29 @@ class RLProgramTest(parameterized.TestCase):
         )
 
       # Only 3 groups available (3 rollouts) instead of mini_batch_size=4 (4 rollouts)
-      # Since batch_size=4, feed() buffers all 3 without emitting.
+      # The dataset ends mid-update, whether or not the 3 rollouts fill whole
+      # microbatches.
       for g in range(3):
         await program.scored_q.put(_make_item(g))
       await program.scored_q.close()
 
       await program.train_stage()
 
-      # Flushed and trained the partial microbatch with apply_optimizer=True
-      self.assertEqual(self.mock_engine.train_step.call_count, 1)
-      self.assertTrue(
-          self.mock_engine.train_step.call_args_list[0].kwargs[
-              "apply_optimizer"
-          ]
+      # Only the last microbatch closes the update with apply_optimizer=True.
+      self.assertEqual(
+          [
+              call.kwargs["apply_optimizer"]
+              for call in self.mock_engine.train_step.call_args_list
+          ],
+          [False] * (expected_num_microbatches - 1) + [True],
       )
       # Checkpoint is executed on the flushed batch; metrics come from
       # train_step.
       self.mock_engine.get_metrics.assert_not_called()
       self.mock_engine.save_checkpoint.assert_called_once()
-      self.assertEqual(program.last_step_result.num_microbatches, 1)
+      self.assertEqual(
+          program.last_step_result.num_microbatches, expected_num_microbatches
+      )
       self.assertEqual(program.last_step_result.num_rollouts, 3)
 
     asyncio.run(_run())
