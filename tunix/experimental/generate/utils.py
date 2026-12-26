@@ -17,8 +17,10 @@
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 import math
+import numbers
 from typing import Any
 
+from absl import logging
 import jax
 import jax.numpy as jnp
 from tunix.common import configs as common_configs
@@ -70,6 +72,7 @@ def _live_arrays_hbm_usage_bytes(devices: list[Any]) -> dict[Any, int]:
 def resolve_max_device_size_gib(
     hbm_utilization: float,
     mesh: jax.sharding.Mesh,
+    fixed_size_gib: float = 0.0,
 ) -> float:
   """Computes available per-device KV cache GiB from an HBM utilization cap.
 
@@ -80,23 +83,47 @@ def resolve_max_device_size_gib(
   running under Pathways (where IFRT proxy devices do not implement
   `memory_stats()`).
 
+  If `fixed_size_gib` is positive it is returned as is, so the KV page count
+  does not depend on the HBM in use at startup. It must still fit in the same
+  headroom as the utilization budget, `int(bytes_limit * hbm_utilization) -
+  bytes_in_use`, on every local device. Only this host's devices are checked;
+  in a multi-host run each host validates its own devices.
+
   Args:
     hbm_utilization: Fraction of total device HBM (`bytes_limit`) to budget, in
-      `(0, 1]`.
+      `(0, 1]`. Also caps `fixed_size_gib`.
     mesh: The JAX mesh whose local devices are queried.
+    fixed_size_gib: If positive, the KV cache GiB per device to use instead of
+      the utilization budget. Must be a finite real number >= 0, not a bool.
 
   Returns:
-    The minimum available GiB per device across queried devices.
+    `fixed_size_gib` if positive, else the minimum available GiB per device
+    across queried devices.
 
   Raises:
-    ValueError: If `hbm_utilization` is out of `(0, 1]`, no local devices are
-      available, `memory_stats()` does not report `bytes_limit` /
-      `bytes_in_use`, or `bytes_in_use` already exceeds the utilization cap.
+    ValueError: If `hbm_utilization` is out of `(0, 1]`, `fixed_size_gib` is
+      a bool, not a real number, negative or not finite, no local devices
+      are available, `memory_stats()` does not report `bytes_limit` /
+      `bytes_in_use`, `bytes_in_use` already exceeds the utilization cap, or
+      `fixed_size_gib` exceeds
+      `int(bytes_limit * hbm_utilization) - bytes_in_use` on some device.
   """
   if not 0.0 < hbm_utilization <= 1.0:
     raise ValueError(
         "rollout_vanilla_v2_hbm_utilization must be in (0, 1], got"
         f" {hbm_utilization}."
+    )
+  # Same check as `RolloutConfig`: bool is an int subclass, so reject it
+  # before the numeric checks; non-real values (np.bool_, str) fail too.
+  if (
+      isinstance(fixed_size_gib, bool)
+      or not isinstance(fixed_size_gib, numbers.Real)
+      or not math.isfinite(fixed_size_gib)
+      or fixed_size_gib < 0
+  ):
+    raise ValueError(
+        "rollout_vanilla_v2_device_size_gib must be a finite number >= 0, got"
+        f" {fixed_size_gib!r}."
     )
   devices = list(mesh.local_devices)
   if not devices:
@@ -120,6 +147,20 @@ def resolve_max_device_size_gib(
     used = int(stats["bytes_in_use"])
     limit_cap = int(limit * hbm_utilization)
     avail = limit_cap - used
+    if fixed_size_gib > 0:
+      fixed_bytes = int(fixed_size_gib * _GIB)
+      if fixed_bytes > avail:
+        raise ValueError(
+            f"Insufficient HBM on device {device} for"
+            f" rollout_vanilla_v2_device_size_gib={fixed_size_gib}"
+            f" ({fixed_bytes} bytes) within"
+            f" rollout_vanilla_v2_hbm_utilization={hbm_utilization}: headroom"
+            f" is int(bytes_limit ({limit}) * {hbm_utilization}) -"
+            f" bytes_in_use ({used}) = {avail} bytes. Lower"
+            " rollout_vanilla_v2_device_size_gib or raise"
+            " rollout_vanilla_v2_hbm_utilization."
+        )
+      continue
     if avail <= 0:
       raise ValueError(
           f"Insufficient HBM on device {device} for"
@@ -129,7 +170,21 @@ def resolve_max_device_size_gib(
       )
     available_per_device.append(avail)
 
-  return min(available_per_device) / _GIB
+  if fixed_size_gib > 0:
+    logging.info(
+        "vanilla_v2 KV cache: %.3f GiB per device from"
+        " rollout_vanilla_v2_device_size_gib.",
+        fixed_size_gib,
+    )
+    return fixed_size_gib
+  size_gib = min(available_per_device) / _GIB
+  logging.info(
+      "vanilla_v2 KV cache: %.3f GiB per device from"
+      " rollout_vanilla_v2_hbm_utilization=%s less HBM in use.",
+      size_gib,
+      hbm_utilization,
+  )
+  return size_gib
 
 
 def to_cache_config(
@@ -141,7 +196,10 @@ def to_cache_config(
 ) -> configs.CacheConfig:
   """Returns the global cache config for `mesh`.
 
-  The device budget is per device, so every DP rank gets all of it. Host
+  The device budget is per device, so every DP rank gets all of it. It is
+  `rollout_vanilla_v2_device_size_gib` when positive (checked against the
+  utilization headroom of each device), else the
+  `rollout_vanilla_v2_hbm_utilization` budget less the HBM in use. Host
   offloading (`rollout_vanilla_v2_host_size_gib > 0`) is only supported on a
   single host with a single DP rank.
 
@@ -192,7 +250,9 @@ def to_cache_config(
 
   return configs.CacheConfig(
       max_device_size_gib=resolve_max_device_size_gib(
-          rollout_config.rollout_vanilla_v2_hbm_utilization, mesh
+          rollout_config.rollout_vanilla_v2_hbm_utilization,
+          mesh,
+          fixed_size_gib=rollout_config.rollout_vanilla_v2_device_size_gib,
       ),
       max_host_size_gib=rollout_config.rollout_vanilla_v2_host_size_gib,
       page_size=page_size,
