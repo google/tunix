@@ -39,6 +39,7 @@ if TYPE_CHECKING:
   from tunix.rl.common.train_common import ArrayLike
   from tunix.rl.common.train_common import ArrayType
   from tunix.rl.common.train_common import build_positions_from_mask
+  from tunix.rl.common.train_common import build_rollout_token_masks
   from tunix.rl.common.train_common import compute_chunked_logps
   from tunix.rl.common.train_common import compute_entropy_from_logits
   from tunix.rl.common.train_common import compute_kl_divergence
@@ -81,6 +82,7 @@ _EXPORTS: Final[frozenset[str]] = frozenset({
     "ArrayLike",
     "ArrayType",
     "build_positions_from_mask",
+    "build_rollout_token_masks",
     "compute_chunked_logps",
     "compute_entropy_from_logits",
     "compute_kl_divergence",

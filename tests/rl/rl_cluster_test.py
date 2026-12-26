@@ -34,10 +34,12 @@ import numpy as np
 import optax
 from transformers import tokenization_utils_base
 from tunix.generate import mappings
+from tunix.rl.inference import inference_worker
 from tunix.rl.infra.orchestrator import rl_engine_interface
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import mock_rollout
+from tunix.rl.rollout import vanilla_rollout
 from tunix.rl import utils
 from tunix.tests import test_common as tc
 from tunix.trajectory import file_store
@@ -764,7 +766,10 @@ class RlEngineTest(parameterized.TestCase):
           prompt_tokens: jax.Array,
           completion_tokens: jax.Array,
           completion_mask: jax.Array | None = None,
+          *,
+          token_mask: jax.Array | None = None,
       ) -> jax.Array:
+        del completion_tokens, completion_mask, token_mask
         return jax.nn.log_softmax(prompt_tokens)
 
       def model(self) -> nnx.Module:
@@ -2512,9 +2517,12 @@ class HostLocalRolloutTest(parameterized.TestCase):
     )
     engine._inference_worker = mock.Mock()
     worker_fn = getattr(engine.inference_worker, method)
-    worker_fn.side_effect = lambda p, c, pad_id, eos_id: c.astype(jnp.float32)
+    worker_fn.side_effect = (
+        lambda p, c, pad_id, eos_id, token_mask=None: c.astype(jnp.float32)
+    )
     prompt_tokens = np.arange(6, dtype=np.int32).reshape(3, 2)
     completion_tokens = np.arange(12, dtype=np.int32).reshape(3, 4)
+    token_mask = np.ones((3, 6), dtype=np.bool_)
 
     def shard_input(x, data_sharding_axis, *, leading_dim_factor=1):
       self.assertEqual(data_sharding_axis, ('fsdp',))
@@ -2540,13 +2548,16 @@ class HostLocalRolloutTest(parameterized.TestCase):
             autospec=True,
         ),
     ):
-      scores = getattr(engine, method)(prompt_tokens, completion_tokens, 0, 1)
+      scores = getattr(engine, method)(
+          prompt_tokens, completion_tokens, 0, 1, token_mask=token_mask
+      )
 
     self.assertEqual(meshes, [getattr(rl_engine_lib.Role, role)])
     # One call on the global batch: 3 rows of each of the 2 processes.
     worker_fn.assert_called_once()
     self.assertEqual(worker_fn.call_args.args[0].shape, (6, 2))
     self.assertEqual(worker_fn.call_args.args[2:], (0, 1))
+    self.assertEqual(worker_fn.call_args.kwargs['token_mask'].shape, (6, 6))
     np.testing.assert_array_equal(scores, completion_tokens)
 
   @parameterized.named_parameters(
@@ -2567,8 +2578,158 @@ class HostLocalRolloutTest(parameterized.TestCase):
       scores = getattr(engine, method)(prompt_tokens, completion_tokens, 0, 1)
 
     worker_fn = getattr(engine.inference_worker, method)
-    worker_fn.assert_called_once_with(prompt_tokens, completion_tokens, 0, 1)
+    worker_fn.assert_called_once_with(
+        prompt_tokens, completion_tokens, 0, 1, token_mask=None
+    )
     self.assertIs(scores, worker_fn.return_value)
+
+  def test_get_old_per_token_logps_slices_token_mask_by_microbatch(self):
+    engine = object.__new__(rl_engine_lib.RLEngine)
+    engine.cluster_config = types.SimpleNamespace(offload_to_cpu=False)
+    seen_masks = []
+
+    def fake_rollout_logps(prompt_tokens, completion_tokens, token_mask=None):
+      del prompt_tokens
+      seen_masks.append(np.asarray(token_mask))
+      return jnp.zeros(completion_tokens.shape, dtype=jnp.float32)
+
+    engine._rollout = types.SimpleNamespace(
+        get_per_token_logps=fake_rollout_logps,
+        model=lambda: None,
+    )
+    engine.maybe_restore_rollout_for_generation = mock.Mock()
+    engine._maybe_load_model_from_cpu = mock.Mock()
+    engine._maybe_offload_model_to_cpu = mock.Mock()
+    prompt_tokens = jnp.ones((3, 2), dtype=jnp.int32)
+    completion_tokens = jnp.ones((3, 3), dtype=jnp.int32)
+    token_mask = jnp.array([
+        [True, True, True, False, False],
+        [False, True, True, True, False],
+        [True, True, True, True, True],
+    ])
+    with mock.patch.object(
+        rl_engine_lib.RLEngine,
+        '_get_mesh_and_logical_axis_rules_cm',
+        return_value=contextlib.nullcontext(),
+    ):
+      out = engine.get_old_per_token_logps(
+          prompt_tokens,
+          completion_tokens,
+          micro_batch_size=2,
+          token_mask=token_mask,
+      )
+
+    self.assertEqual(out.shape, (3, 3))
+    self.assertLen(seen_masks, 2)
+    np.testing.assert_array_equal(seen_masks[0], np.asarray(token_mask[:2]))
+    np.testing.assert_array_equal(seen_masks[1], np.asarray(token_mask[2:]))
+
+  def test_get_old_per_token_logps_omits_token_mask_kwarg_when_none(self):
+    engine = object.__new__(rl_engine_lib.RLEngine)
+    engine.cluster_config = types.SimpleNamespace(offload_to_cpu=False)
+
+    # Legacy rollout subclass that does not yet accept `token_mask`.
+    def legacy_rollout_logps(prompt_tokens, completion_tokens):
+      del prompt_tokens
+      return jnp.zeros(completion_tokens.shape, dtype=jnp.float32)
+
+    engine._rollout = types.SimpleNamespace(
+        get_per_token_logps=legacy_rollout_logps,
+        model=lambda: None,
+    )
+    engine.maybe_restore_rollout_for_generation = mock.Mock()
+    engine._maybe_load_model_from_cpu = mock.Mock()
+    engine._maybe_offload_model_to_cpu = mock.Mock()
+    with mock.patch.object(
+        rl_engine_lib.RLEngine,
+        '_get_mesh_and_logical_axis_rules_cm',
+        return_value=contextlib.nullcontext(),
+    ):
+      out = engine.get_old_per_token_logps(
+          jnp.ones((2, 2), dtype=jnp.int32),
+          jnp.ones((2, 3), dtype=jnp.int32),
+      )
+    self.assertEqual(out.shape, (2, 3))
+
+  def test_inference_worker_and_vanilla_rollout_forward_token_mask(self):
+    # Behavioral test (no mocking of compute_score / compute_per_token_logps):
+    # with pad_id == eos_id == 2, real tokens equal to 2 must get the same
+    # positions/scores/logps as when pad_id is distinct (0), whereas omitting
+    # token_mask must diverge.
+    class _PositionCritic(nnx.Module):
+
+      def __call__(self, x, positions=None, cache=None, attention_mask=None):
+        del x, cache, attention_mask
+        return positions[..., None].astype(jnp.float32)
+
+    class _PositionLogitModel(nnx.Module):
+
+      def __init__(self):
+        self.scale = nnx.Param(jnp.array(4.0, dtype=jnp.float32))
+
+      def __call__(self, x, positions=None, cache=None, attention_mask=None):
+        del x, attention_mask
+        return self.scale[...] * jax.nn.one_hot(positions, 8), cache
+
+    class _PadEqualsEosVocab(tc.MockVocab):
+
+      def pad_id(self) -> int:
+        return 2
+
+      def eos_id(self) -> int:
+        return 2
+
+    class _DistinctPadVocab(tc.MockVocab):
+
+      def pad_id(self) -> int:
+        return 0
+
+      def eos_id(self) -> int:
+        return 2
+
+    prompt_pad2 = jnp.array([[2, 3, 2, 4]], dtype=jnp.int32)
+    comp_pad2 = jnp.array([[5, 3, 2, 2]], dtype=jnp.int32)
+    prompt_pad0 = jnp.array([[0, 3, 2, 4]], dtype=jnp.int32)
+    comp_pad0 = jnp.array([[5, 3, 2, 0]], dtype=jnp.int32)
+    token_mask = jnp.array([[False, True, True, True, True, True, True, False]])
+
+    worker = inference_worker.InferenceWorker({
+        'critic': _PositionCritic(),
+        'reward': _PositionCritic(),
+    })
+    for method in (worker.get_values, worker.get_rewards):
+      with_mask = method(
+          prompt_pad2, comp_pad2, pad_id=2, eos_id=2, token_mask=token_mask
+      )
+      without_mask = method(prompt_pad2, comp_pad2, pad_id=2, eos_id=2)
+      ground_truth = method(prompt_pad0, comp_pad0, pad_id=0, eos_id=2)
+      np.testing.assert_allclose(with_mask, ground_truth, atol=1e-5)
+      self.assertFalse(np.allclose(with_mask, without_mask))
+
+    cache_cfg = base_rollout.CacheConfig(
+        cache_size=16, num_layers=1, num_kv_heads=1, head_dim=4
+    )
+    rollout_pad2 = vanilla_rollout.VanillaRollout(
+        _PositionLogitModel(), _PadEqualsEosVocab(), cache_cfg
+    )
+    rollout_pad0 = vanilla_rollout.VanillaRollout(
+        _PositionLogitModel(), _DistinctPadVocab(), cache_cfg
+    )
+    logps_with_mask = rollout_pad2.get_per_token_logps(
+        prompt_pad2, comp_pad2, token_mask=token_mask
+    )
+    logps_without_mask = rollout_pad2.get_per_token_logps(
+        prompt_pad2, comp_pad2
+    )
+    logps_ground_truth = rollout_pad0.get_per_token_logps(
+        prompt_pad0, comp_pad0
+    )
+    np.testing.assert_allclose(
+        logps_with_mask[:, :3], logps_ground_truth[:, :3], atol=1e-5
+    )
+    self.assertFalse(
+        np.allclose(logps_with_mask[:, :3], logps_without_mask[:, :3])
+    )
 
   def test_process_local_rows_inverts_shard_input_on_device(self):
     mesh = Mesh(np.array(jax.devices()).reshape(-1, 1), ('fsdp', 'tp'))

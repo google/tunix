@@ -368,9 +368,14 @@ class GRPOLearnerTest(parameterized.TestCase):
     rl_engine, _, _ = setup({'rollout_micro_batch_size': 1})
     actor_logps_calls = []
     def fake_get_actor_per_token_logps(
-        prompt_tokens, completion_tokens, pad_id, eos_id, micro_batch_size
+        prompt_tokens,
+        completion_tokens,
+        pad_id,
+        eos_id,
+        micro_batch_size,
+        token_mask=None,
     ):
-      del pad_id, eos_id, micro_batch_size
+      del pad_id, eos_id, micro_batch_size, token_mask
       actor_logps_calls.append((prompt_tokens.shape, completion_tokens.shape))
       return jnp.full(completion_tokens.shape, -7.0, dtype=jnp.float32)
     rl_engine.get_actor_per_token_logps = fake_get_actor_per_token_logps
@@ -412,9 +417,14 @@ class GRPOLearnerTest(parameterized.TestCase):
     actor_logps_calls = []
 
     def fake_get_actor_per_token_logps(
-        prompt_tokens, completion_tokens, pad_id, eos_id, micro_batch_size
+        prompt_tokens,
+        completion_tokens,
+        pad_id,
+        eos_id,
+        micro_batch_size,
+        token_mask=None,
     ):
-      del pad_id, eos_id, micro_batch_size
+      del pad_id, eos_id, micro_batch_size, token_mask
       actor_logps_calls.append((prompt_tokens.shape, completion_tokens.shape))
       return jnp.full(completion_tokens.shape, -3.0, dtype=jnp.float32)
 
@@ -451,9 +461,14 @@ class GRPOLearnerTest(parameterized.TestCase):
     )
     actor_logps_calls = []
     def fake_get_actor_per_token_logps(
-        prompt_tokens, completion_tokens, pad_id, eos_id, micro_batch_size
+        prompt_tokens,
+        completion_tokens,
+        pad_id,
+        eos_id,
+        micro_batch_size,
+        token_mask=None,
     ):
-      del pad_id, eos_id, micro_batch_size
+      del pad_id, eos_id, micro_batch_size, token_mask
       actor_logps_calls.append((prompt_tokens.shape, completion_tokens.shape))
       return jnp.full(completion_tokens.shape, -5.0, dtype=jnp.float32)
     rl_engine.get_actor_per_token_logps = fake_get_actor_per_token_logps
@@ -1435,6 +1450,275 @@ class GRPOLearnerTest(parameterized.TestCase):
                   drop_zero_variance_groups=True,
               ),
           )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='pad_equals_eos_with_prompt_lengths',
+          pad_id=2,
+          eos_id=2,
+          prompt_tokens=np.array(
+              [[2, 2, 3, 2, 4], [2, 3, 4, 2, 5]], dtype=np.int32
+          ),
+          prompt_lengths=np.array([3, 4], dtype=np.int32),
+          completion_tokens=[
+              np.array([5, 6, 2], dtype=np.int32),
+              np.array([5, 6, 7, 8, 2], dtype=np.int32),
+          ],
+          expected_prompt_mask=np.array([
+              [False, False, True, True, True],
+              [False, True, True, True, True],
+          ]),
+          expected_completion_mask=np.array([
+              [True, True, True, False, False, False],
+              [True, True, True, True, True, False],
+          ]),
+      ),
+      dict(
+          testcase_name='alternate_stop_token_without_prompt_lengths',
+          pad_id=0,
+          eos_id=1,
+          prompt_tokens=np.array(
+              [[0, 0, 3, 4, 5], [0, 3, 4, 5, 6]], dtype=np.int32
+          ),
+          prompt_lengths=None,
+          completion_tokens=[
+              np.array([5, 6, 9], dtype=np.int32),
+              np.array([5, 6, 7, 8, 9], dtype=np.int32),
+          ],
+          expected_prompt_mask=np.array([
+              [False, False, True, True, True],
+              [False, True, True, True, True],
+          ]),
+          expected_completion_mask=np.array([
+              [True, True, True, False, False, False],
+              [True, True, True, True, True, False],
+          ]),
+      ),
+  )
+  def test_completion_mask_preserves_eos_when_pad_equals_eos(
+      self,
+      pad_id,
+      eos_id,
+      prompt_tokens,
+      prompt_lengths,
+      completion_tokens,
+      expected_prompt_mask,
+      expected_completion_mask,
+  ):
+    rl_engine, _, _ = setup({'rollout_micro_batch_size': 1})
+    rl_engine.cluster_config.rollout_config.max_tokens_to_generate = 6
+
+    rollout_output = base_rollout.RolloutOutput(
+        text=['a', 'b'],
+        logits=None,
+        tokens=completion_tokens,
+        left_padded_prompt_tokens=prompt_tokens,
+        logprobs=None,
+        prompt_lengths=prompt_lengths,
+    )
+
+    ref_token_masks = []
+    actor_token_masks = []
+
+    def fake_ref_logps(
+        prompt_tokens,
+        completion_tokens,
+        pad_id,
+        eos_id,
+        micro_batch_size=None,
+        token_mask=None,
+    ):
+      del prompt_tokens, pad_id, eos_id, micro_batch_size
+      ref_token_masks.append(token_mask)
+      return jnp.zeros(completion_tokens.shape, dtype=jnp.float32)
+
+    def fake_actor_logps(
+        prompt_tokens,
+        completion_tokens,
+        pad_id,
+        eos_id,
+        micro_batch_size=None,
+        token_mask=None,
+    ):
+      del prompt_tokens, pad_id, eos_id, micro_batch_size
+      actor_token_masks.append(token_mask)
+      return jnp.zeros(completion_tokens.shape, dtype=jnp.float32)
+
+    self.enter_context(
+        mock.patch.object(
+            rl_engine, 'generate', autospec=True, return_value=rollout_output
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine.rollout, 'pad_id', autospec=True, return_value=pad_id
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine.rollout, 'eos_id', autospec=True, return_value=eos_id
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine,
+            'get_ref_per_token_logps',
+            autospec=True,
+            side_effect=fake_ref_logps,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine,
+            'get_actor_per_token_logps',
+            autospec=True,
+            side_effect=fake_actor_logps,
+        )
+    )
+
+    grpo_learner = grpo_lib.GRPOLearner(
+        rl_engine=rl_engine,
+        reward_fns=reward_1,
+        algo_config=grpo_lib.GRPOConfig(
+            num_generations=2,
+            num_iterations=1,
+            beta=0.1,
+            use_rollout_logps=False,
+        ),
+    )
+    train_example = grpo_learner._generate_and_compute_advantage({
+        'prompts': np.array(['p0', 'p0']),
+        'answer': np.array(['a0', 'a0']),
+    })
+
+    np.testing.assert_array_equal(
+        np.asarray(train_example.prompt_mask, dtype=bool),
+        expected_prompt_mask,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(train_example.completion_mask, dtype=bool),
+        expected_completion_mask,
+    )
+    self.assertIsNotNone(train_example.completion_attention_mask)
+    np.testing.assert_array_equal(
+        np.asarray(train_example.completion_attention_mask, dtype=bool),
+        expected_completion_mask,
+    )
+    expected_token_mask = np.concatenate(
+        [expected_prompt_mask, expected_completion_mask], axis=-1
+    )
+    self.assertLen(ref_token_masks, 1)
+    self.assertIsNotNone(ref_token_masks[0])
+    np.testing.assert_array_equal(
+        np.asarray(ref_token_masks[0], dtype=bool), expected_token_mask
+    )
+    self.assertLen(actor_token_masks, 1)
+    self.assertIsNotNone(actor_token_masks[0])
+    np.testing.assert_array_equal(
+        np.asarray(actor_token_masks[0], dtype=bool), expected_token_mask
+    )
+
+  def test_completion_attention_mask_preserved_on_sampler_agreement_rejection(
+      self,
+  ):
+    rl_engine, _, _ = setup({'rollout_micro_batch_size': 1})
+    rl_engine.cluster_config.rollout_config.max_tokens_to_generate = 6
+
+    pad_eos = 2
+    prompt_tokens = np.array(
+        [[2, 2, 3, 2, 4], [2, 3, 4, 2, 5]], dtype=np.int32
+    )
+    prompt_lengths = np.array([3, 4], dtype=np.int32)
+    completion_tokens = [
+        np.array([5, 6, pad_eos], dtype=np.int32),
+        np.array([5, 6, 7, 8, pad_eos], dtype=np.int32),
+    ]
+    rollout_output = base_rollout.RolloutOutput(
+        text=['a', 'b'],
+        logits=None,
+        tokens=completion_tokens,
+        left_padded_prompt_tokens=prompt_tokens,
+        logprobs=[
+            np.array([-1.0, -1.0, -1.0], dtype=np.float32),
+            np.array([-1.0, -1.0, -1.0, -1.0, -1.0], dtype=np.float32),
+        ],
+        prompt_lengths=prompt_lengths,
+    )
+
+    def fake_actor_logps(
+        prompt_tokens,
+        completion_tokens,
+        pad_id,
+        eos_id,
+        micro_batch_size=None,
+        token_mask=None,
+    ):
+      del prompt_tokens, completion_tokens, pad_id, eos_id
+      del micro_batch_size, token_mask
+      # Row 0 agrees with rollout logprobs; row 1 diverges and is rejected.
+      return jnp.array(
+          [
+              [-1.0, -1.0, -1.0, 0.0, 0.0, 0.0],
+              [-10.0, -10.0, -10.0, -10.0, -10.0, 0.0],
+          ],
+          dtype=jnp.float32,
+      )
+
+    self.enter_context(
+        mock.patch.object(
+            rl_engine, 'generate', autospec=True, return_value=rollout_output
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine.rollout, 'pad_id', autospec=True, return_value=pad_eos
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine.rollout, 'eos_id', autospec=True, return_value=pad_eos
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine,
+            'get_actor_per_token_logps',
+            autospec=True,
+            side_effect=fake_actor_logps,
+        )
+    )
+
+    grpo_learner = grpo_lib.GRPOLearner(
+        rl_engine=rl_engine,
+        reward_fns=reward_1,
+        algo_config=grpo_lib.GRPOConfig(
+            num_generations=2,
+            num_iterations=1,
+            beta=0.0,
+            use_rollout_logps=True,
+            seq_logprob_error_threshold=1.5,
+        ),
+    )
+    train_example = grpo_learner._generate_and_compute_advantage({
+        'prompts': np.array(['p0', 'p0']),
+        'answer': np.array(['a0', 'a0']),
+    })
+
+    np.testing.assert_array_equal(
+        np.asarray(train_example.completion_mask, dtype=bool),
+        np.array([
+            [True, True, True, False, False, False],
+            [False, False, False, False, False, False],
+        ]),
+    )
+    self.assertIsNotNone(train_example.completion_attention_mask)
+    np.testing.assert_array_equal(
+        np.asarray(train_example.completion_attention_mask, dtype=bool),
+        np.array([
+            [True, True, True, False, False, False],
+            [True, True, True, True, True, False],
+        ]),
+    )
 
 
 if __name__ == '__main__':

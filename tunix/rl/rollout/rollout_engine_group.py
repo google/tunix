@@ -67,6 +67,8 @@ class RolloutEngineGroup:
       prompt_tokens: jax.Array,
       completion_tokens: jax.Array,
       completion_mask: jax.Array | None = None,
+      *,
+      token_mask: jax.Array | None = None,
       **kwargs
   ) -> jax.Array:
     raise NotImplementedError("Not implemented for RolloutEngineGroup.")
