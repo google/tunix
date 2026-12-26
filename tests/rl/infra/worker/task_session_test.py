@@ -3075,6 +3075,233 @@ class TaskSessionTest(parameterized.TestCase):
 
     asyncio.run(_run())
 
+  def test_correlated_worker_deaths_reroute_dispatch_without_burning_retry_budget(
+      self,
+  ):
+    """An orphan retry hitting concurrently dead workers still reaches a live one."""
+
+    class DeadOnPollHandle(remote_lib.ActorHandle):
+
+      def submit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def asubmit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def dispatch_task(
+          self, request_id=None, method_name=None, *args, **kwargs
+      ) -> str:
+        del method_name, args, kwargs
+        return request_id or ""
+
+      async def poll_responses(self, timeout_s=50.0):
+        del timeout_s
+        await asyncio.sleep(0.01)
+        raise ConnectionError("w1 crashed mid-poll")
+
+    class ClosedOnDispatchHandle(remote_lib.ActorHandle):
+
+      def __init__(self):
+        self.dispatch_attempts = 0
+
+      def submit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def asubmit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def dispatch_task(
+          self, request_id=None, method_name=None, *args, **kwargs
+      ) -> str:
+        del request_id, method_name, args, kwargs
+        self.dispatch_attempts += 1
+        raise remote_lib.ClosedActorError("w3 channel closed")
+
+      async def poll_responses(self, timeout_s=50.0):
+        await asyncio.sleep(timeout_s)
+        return None
+
+    async def _run():
+      w1 = DeadOnPollHandle()
+      w2 = BlipHandle(GatedEngine("w2"), fail_all=True)
+      w3 = ClosedOnDispatchHandle()
+      w4 = BlipHandle(GatedEngine("w4"))
+      unreachable: list[remote_lib.ActorHandle] = []
+      async with ft_session(
+          [w1, w2, w3, w4],
+          unreachable=unreachable,
+          route_fn=lambda actors, key: actors[0],
+          max_task_retries=1,
+          poll_retry_budget_s=0.0,
+      ) as session:
+        # w1 accepts req_1 and crashes mid-poll (consuming task.retries=1);
+        # the orphan retry hits dead w2 (TransientTransportError ->
+        # WorkerUnreachableError) and closed w3 (ClosedActorError) before
+        # landing on healthy w4.
+        await session.submit("req_1", "compute", "p1")
+        batch = await session.poll_completed(timeout_s=1.0)
+        self.assertEqual(batch, [("[w4] p1", None)])
+        self.assertEqual(unreachable, [w1, w2, w3])
+        self.assertEqual(w2.failed_dispatches, 1)
+        self.assertEqual(w3.dispatch_attempts, 1)
+        self.assertEqual(session.task_retries_total, 3)
+        self.assertEqual(session.task_unrecovered_total, 0)
+        self.assertEqual(session._in_flight, 0)
+
+    asyncio.run(_run())
+
+  def test_poison_prompt_still_bounded_after_dispatch_reroute(self):
+    """Pre-execution dispatch reroutes do not relax post-dispatch poison bounds."""
+
+    class CrashOnPollHandle(remote_lib.ActorHandle):
+
+      def __init__(self, name: str):
+        self.name = name
+        self.dispatched_count = 0
+
+      def submit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def asubmit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def dispatch_task(
+          self, request_id=None, method_name=None, *args, **kwargs
+      ) -> str:
+        del method_name, args, kwargs
+        self.dispatched_count += 1
+        return request_id or ""
+
+      async def poll_responses(self, timeout_s=50.0):
+        del timeout_s
+        while not self.dispatched_count:
+          await asyncio.sleep(0.005)
+        await asyncio.sleep(0.005)
+        raise ConnectionError(f"{self.name} crashed on poison prompt")
+
+    class DeadOnDispatchHandle(remote_lib.ActorHandle):
+
+      def __init__(self):
+        self.dispatched_count = 0
+
+      def submit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def asubmit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def dispatch_task(
+          self, request_id=None, method_name=None, *args, **kwargs
+      ) -> str:
+        del request_id, method_name, args, kwargs
+        self.dispatched_count += 1
+        raise ConnectionError("w2 dead on dispatch")
+
+      async def poll_responses(self, timeout_s=50.0):
+        await asyncio.sleep(timeout_s)
+        return None
+
+    async def _run():
+      w1 = CrashOnPollHandle("w1")
+      w2 = DeadOnDispatchHandle()
+      w3 = CrashOnPollHandle("w3")
+      w4 = CrashOnPollHandle("w4")
+      unreachable: list[remote_lib.ActorHandle] = []
+      async with ft_session(
+          [w1, w2, w3, w4],
+          unreachable=unreachable,
+          route_fn=lambda actors, key: actors[0],
+          max_task_retries=1,
+      ) as session:
+        await session.submit("req_poison", "generate")
+        batch = await session.poll_completed(timeout_s=1.0)
+        self.assertLen(batch, 1)
+        res, exc = batch[0]
+        self.assertIsNone(res)
+        self.assertIsInstance(exc, ConnectionError)
+        # w1 accepted & crashed (retries: 0 -> 1); w2 never accepted (rerouted
+        # without burning retries); w3 accepted & crashed (retries == 1 ->
+        # terminal); w4 is never dispatched to.
+        self.assertEqual(w1.dispatched_count, 1)
+        self.assertEqual(w2.dispatched_count, 1)
+        self.assertEqual(w3.dispatched_count, 1)
+        self.assertEqual(w4.dispatched_count, 0)
+        self.assertEqual(unreachable, [w1, w2, w3])
+        self.assertEqual(session.task_retries_total, 2)
+        self.assertEqual(session.task_unrecovered_total, 1)
+        self.assertEqual(session._in_flight, 0)
+
+    asyncio.run(_run())
+
+  def test_all_workers_dead_on_dispatch_fails_terminally_without_looping(self):
+    """When every live worker fails dispatch, each is evicted once and submit fails."""
+
+    class DeadOnDispatchHandle(remote_lib.ActorHandle):
+
+      def __init__(self, name: str):
+        self.name = name
+        self.attempts = 0
+
+      def submit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def asubmit(self, method_name=None, *args, **kwargs):
+        raise NotImplementedError()
+
+      async def dispatch_task(
+          self, request_id=None, method_name=None, *args, **kwargs
+      ) -> str:
+        del request_id, method_name, args, kwargs
+        self.attempts += 1
+        raise ConnectionError(f"{self.name} unreachable")
+
+      async def poll_responses(self, timeout_s=50.0):
+        await asyncio.sleep(timeout_s)
+        return None
+
+    async def _run():
+      workers = [DeadOnDispatchHandle(f"w{i}") for i in range(3)]
+      unreachable: list[remote_lib.ActorHandle] = []
+      async with ft_session(
+          list(workers),
+          unreachable=unreachable,
+          route_fn=lambda actors, key: actors[0],
+          max_task_retries=1,
+      ) as session:
+        with self.assertRaisesRegex(ConnectionError, "w2 unreachable"):
+          await session.submit("req_1", "compute", "p1")
+        self.assertEqual([w.attempts for w in workers], [1, 1, 1])
+        self.assertEqual(unreachable, workers)
+        self.assertEqual(session.task_retries_total, 2)
+        self.assertEqual(session.task_unrecovered_total, 1)
+        self.assertEqual(session._in_flight, 0)
+
+    asyncio.run(_run())
+
+  def test_dispatch_reroute_disabled_when_max_task_retries_is_zero(self):
+    """With max_task_retries=0, dispatch failures evict without rerouting."""
+
+    async def _run():
+      w1 = BlipHandle(GatedEngine("w1"), fail_all=True)
+      w2 = BlipHandle(GatedEngine("w2"))
+      unreachable: list[remote_lib.ActorHandle] = []
+      async with ft_session(
+          [w1, w2],
+          unreachable=unreachable,
+          route_fn=lambda actors, key: actors[0],
+          max_task_retries=0,
+          poll_retry_budget_s=0.0,
+      ) as session:
+        with self.assertRaises(task_session.WorkerUnreachableError):
+          await session.submit("req_1", "compute", "p1")
+        self.assertEqual(unreachable, [w1])
+        self.assertEmpty(w2.dispatch_log)
+        self.assertEqual(session.task_retries_total, 0)
+        self.assertEqual(session.task_unrecovered_total, 1)
+        self.assertEqual(session._in_flight, 0)
+
+    asyncio.run(_run())
+
 
 if __name__ == "__main__":
   absltest.main()

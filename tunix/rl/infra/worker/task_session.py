@@ -61,8 +61,10 @@ class TaskSessionFaultToleranceConfig:
   Attributes:
     max_task_retries: Maximum number of times an in-flight task is re-dispatched
       onto surviving healthy workers when its assigned worker fails with an
-      unrecoverable transport error. Defaults to `0` (disabled). Requires
-      `on_worker_unreachable` to be set when `> 0`.
+      unrecoverable transport error after accepting the task (pre-execution
+      dispatch transport/eviction failures reroute onto untried live workers
+      without consuming this budget when `max_task_retries > 0`). Defaults to
+      `0` (disabled). Requires `on_worker_unreachable` to be set when `> 0`.
     on_worker_unreachable: Optional synchronous upward notification callback
       `(actor, exc) -> None` invoked on the event loop when `TaskSession`
       detects an unrecoverable worker-level transport failure. Must not block,
@@ -418,6 +420,19 @@ class TaskSession:
     actors = self._actors_fn()
     return bool(actors) and failed_actor not in actors
 
+  def _can_reroute_dispatch(
+      self, failed_actor: ActorHandle, tried_actors: set[ActorHandle]
+  ) -> bool:
+    """Returns whether a failed pre-execution dispatch can reroute elsewhere."""
+    if self._closed or self._max_task_retries <= 0:
+      return False
+    actors = self._actors_fn()
+    return (
+        bool(actors)
+        and failed_actor not in actors
+        and any(actor not in tried_actors for actor in actors)
+    )
+
   def _compute_retry_backoff_s(self, attempt: int, elapsed_s: float) -> float:
     remaining_budget_s = self._poll_retry_budget_s - elapsed_s
     raw_backoff_s = min(
@@ -634,6 +649,11 @@ class TaskSession:
   async def _dispatch_with_retries(self, task: _InFlightTask) -> None:
     """Routes and dispatches `task`, retrying on surviving workers on failure.
 
+    Pre-execution dispatch transport failures (including closed handles and
+    concurrent worker evictions) reroute onto another untried live worker
+    without consuming `task.retries`, while post-dispatch worker failures during
+    polling still consume `max_task_retries` to bound poison prompts.
+
     Returns normally once `task` is acknowledged by a worker, or if another
     path (the poller) already settled it. Raises only while this coroutine still
     owns `task` (after removing it from the ledger), or on cancellation.
@@ -646,24 +666,37 @@ class TaskSession:
       WorkerUnreachableError: If the target worker fails while dispatching with
         fault tolerance enabled and no retry succeeds.
     """
+    tried_actors: set[ActorHandle] = set()
+    dispatch_reroutes = 0
     while True:
       live_actors = self._actors_fn()
       if not live_actors:
         raise RuntimeError("TaskSession has no registered ActorHandles.")
+      candidates = (
+          [a for a in live_actors if a not in tried_actors]
+          if tried_actors
+          else live_actors
+      )
+      if not candidates:
+        raise WorkerUnreachableError(
+            "All live workers failed while dispatching"
+            f" request_id={task.request_id!r}."
+        )
       preferred = task.preferred_actor
       task.preferred_actor = None
       actor = (
           preferred
-          if preferred is not None and preferred in live_actors
-          else self._route_fn(live_actors, task.route_key)
+          if preferred is not None and preferred in candidates
+          else self._route_fn(candidates, task.route_key)
       )
+      tried_actors.add(actor)
       dispatched_map = self._dispatched_tasks.setdefault(actor, {})
       task.dispatching = True
       dispatched_map[task.request_id] = task
       self._ensure_worker_polling(actor)
       dedup_eviction = False
       try:
-        if task.retries > 0:
+        if task.retries > 0 or dispatch_reroutes > 0:
           self._task_retries_total += 1
         try:
           await actor.dispatch_task(
@@ -733,6 +766,11 @@ class TaskSession:
         ):
           if poller_alive or not dedup_eviction:
             self._handle_worker_failure(actor, exc)
+          if remote_execution.is_transport_error(
+              exc, handle=actor
+          ) and self._can_reroute_dispatch(actor, tried_actors):
+            dispatch_reroutes += 1
+            continue
           if self._can_retry(task, actor):
             task.retries += 1
             continue
