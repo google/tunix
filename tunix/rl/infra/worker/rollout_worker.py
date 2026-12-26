@@ -128,7 +128,8 @@ class RolloutWorker(abstract_worker.Worker):
         `metadata["env_config"]` entries are shallow-merged on top of these.
       agent_config: Default agent constructor kwargs. A request's
         `metadata["agent_config"]` replaces these entirely when present.
-      max_concurrency: Maximum number of concurrent episodes.
+      max_concurrency: Maximum number of concurrent episodes; values `<= 0`
+        disable the limit (unlimited).
       jax_cache_config: Optional JAX compilation cache configuration.
       otel_meter_provider: Optional OpenTelemetry MeterProvider override for
         testing; defaults to the global MeterProvider when None.
