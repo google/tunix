@@ -16,6 +16,7 @@
 
 import asyncio
 from collections.abc import Mapping
+import contextlib
 import functools
 import logging
 import threading
@@ -128,6 +129,15 @@ class RolloutManager:
     self._active_collectors: Dict[str, episode_runner_lib.EpisodeRunner] = {}
     self._active_tasks: Dict[str, asyncio.Task[Any]] = {}
     self._traffic_inst = None
+    self._concurrency_sem: asyncio.Semaphore | None = None
+
+  @property
+  def _concurrency_limit(self) -> contextlib.AbstractAsyncContextManager[None]:
+    if self.max_concurrency <= 0:
+      return contextlib.nullcontext()
+    if self._concurrency_sem is None:
+      self._concurrency_sem = asyncio.Semaphore(self.max_concurrency)
+    return self._concurrency_sem
 
   @property
   def drain_timeout_s(self) -> float:
@@ -311,92 +321,99 @@ class RolloutManager:
       raise traffic_controller_lib.AdmissionClosedError(
           "rollout worker is stopped"
       )
-    reservation = await self._reserve_for_request(request)
-    try:
-      await self._traffic.wait_for_admission()
+    async with self._concurrency_limit:
       if self._traffic.state == datatypes.WorkerState.STOPPED:
         raise traffic_controller_lib.AdmissionClosedError(
             "rollout worker is stopped"
         )
-      if reservation is not None and not reservation.attach_to_task():
-        raise traffic_controller_lib.AdmissionClosedError(
-            "rollout staging buffer is clearing or reservation was revoked"
-        )
-      self._stamp_target_policy_version(request)
-      if self._events.enabled:
-        lineage_ctx = lineage.extract_lineage(request.metadata)
-        if lineage_ctx is not None:
-          self._events.emit(
-              episode_runner_lib.EPISODE_EVENT_COMPONENT,
-              "start",
-              lineage_ctx=lineage_ctx,
-              attributes={"policy_version": int(request.target_policy_version)},
-          )
-      loop = asyncio.get_running_loop()
-      future: asyncio.Future[TrajectoryOrError] = loop.create_future()
-
-      def _resolve(result: TrajectoryOrError) -> None:
-        if future.done():
-          self._release_item_ref(result)
-          return
-        if on_complete:
-          on_complete(result)
-        future.set_result(result)
-
-      traj_id = request.traj_id
-      collector = self._build_collector(traj_id, request)
-      slot_key = traj_id
-      if (
-          traj_id in self._active_tasks
-          or traj_id in self._active_collectors
-      ):
-        slot_key = f"{traj_id}#{id(collector):x}"
-      owned_reservation, reservation = reservation, None
-      task = asyncio.create_task(
-          self._run_and_enqueue(
-              collector,
-              request,
-              owned_reservation,
-              _resolve,
-              slot_key=slot_key,
-          )
-      )
-      task.add_done_callback(
-          functools.partial(
-              self._on_episode_task_done,
-              slot_key,
-              collector,
-              owned_reservation,
-              future,
-          )
-      )
-      with self._collectors_lock:
-        self._active_collectors[slot_key] = collector
-      self._active_tasks[slot_key] = task
-      self._traffic.track(task)
-    except BaseException:
-      if reservation is not None:
-        reservation.cancel()
-      raise
-
-    try:
-      return await future
-    except BaseException:
-      collector.cancel()
-      task.cancel()
+      reservation = await self._reserve_for_request(request)
       try:
-        await task
-      except BaseException:  # pylint: disable=broad-exception-caught
-        pass
-      if owned_reservation is not None:
-        owned_reservation.cancel()
-      if (
-          future.done()
-          and not future.cancelled()
-          and future.exception() is None
-      ):
-        self._release_item_ref(future.result())
-      raise
+        await self._traffic.wait_for_admission()
+        if self._traffic.state == datatypes.WorkerState.STOPPED:
+          raise traffic_controller_lib.AdmissionClosedError(
+              "rollout worker is stopped"
+          )
+        if reservation is not None and not reservation.attach_to_task():
+          raise traffic_controller_lib.AdmissionClosedError(
+              "rollout staging buffer is clearing or reservation was revoked"
+          )
+        self._stamp_target_policy_version(request)
+        if self._events.enabled:
+          lineage_ctx = lineage.extract_lineage(request.metadata)
+          if lineage_ctx is not None:
+            self._events.emit(
+                episode_runner_lib.EPISODE_EVENT_COMPONENT,
+                "start",
+                lineage_ctx=lineage_ctx,
+                attributes={
+                    "policy_version": int(request.target_policy_version)
+                },
+            )
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[TrajectoryOrError] = loop.create_future()
+
+        def _resolve(result: TrajectoryOrError) -> None:
+          if future.done():
+            self._release_item_ref(result)
+            return
+          if on_complete:
+            on_complete(result)
+          future.set_result(result)
+
+        traj_id = request.traj_id
+        collector = self._build_collector(traj_id, request)
+        slot_key = traj_id
+        if (
+            traj_id in self._active_tasks
+            or traj_id in self._active_collectors
+        ):
+          slot_key = f"{traj_id}#{id(collector):x}"
+        owned_reservation, reservation = reservation, None
+        task = asyncio.create_task(
+            self._run_and_enqueue(
+                collector,
+                request,
+                owned_reservation,
+                _resolve,
+                slot_key=slot_key,
+            )
+        )
+        task.add_done_callback(
+            functools.partial(
+                self._on_episode_task_done,
+                slot_key,
+                collector,
+                owned_reservation,
+                future,
+            )
+        )
+        with self._collectors_lock:
+          self._active_collectors[slot_key] = collector
+        self._active_tasks[slot_key] = task
+        self._traffic.track(task)
+      except BaseException:
+        if reservation is not None:
+          reservation.cancel()
+        raise
+
+      try:
+        return await future
+      except BaseException:
+        collector.cancel()
+        task.cancel()
+        try:
+          await task
+        except BaseException:  # pylint: disable=broad-exception-caught
+          pass
+        if owned_reservation is not None:
+          owned_reservation.cancel()
+        if (
+            future.done()
+            and not future.cancelled()
+            and future.exception() is None
+        ):
+          self._release_item_ref(future.result())
+        raise
 
   async def generate(
       self,
