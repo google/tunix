@@ -175,6 +175,7 @@ class TitoTokenStream:
       self,
       *,
       max_response_length: int | None = None,
+      max_context_length: int | None = None,
       max_close_tokens: int = 0,
       overlong_filter: bool = True,
       filter_statuses: frozenset[agent_types.TrajectoryStatus] = (
@@ -187,6 +188,10 @@ class TitoTokenStream:
       max_response_length = _validate_int_bound(
           max_response_length, name="max_response_length", min_value=1
       )
+    if max_context_length is not None:
+      max_context_length = _validate_int_bound(
+          max_context_length, name="max_context_length", min_value=1
+      )
     max_close_tokens = _validate_int_bound(
         max_close_tokens, name="max_close_tokens", min_value=0
     )
@@ -196,6 +201,7 @@ class TitoTokenStream:
       )
 
     self._max_response_length: int | None = max_response_length
+    self._max_context_length: int | None = max_context_length
     self._max_close_tokens: int = max_close_tokens
     self._overlong_filter: bool = overlong_filter
     self._filter_statuses: frozenset[agent_types.TrajectoryStatus] = frozenset(
@@ -247,15 +253,25 @@ class TitoTokenStream:
     extra_int = _validate_int_bound(
         extra_tokens, name="extra_tokens", min_value=0
     )
-    if self._max_response_length is None:
+    budgets: list[int] = []
+    if self._max_response_length is not None:
+      budgets.append(
+          self._max_response_length
+          - self._response_token_count
+          - extra_int
+          - self._max_close_tokens
+      )
+    if self._max_context_length is not None and self._prompt_length is not None:
+      budgets.append(
+          self._max_context_length
+          - self._prompt_length
+          - self._response_token_count
+          - extra_int
+          - self._max_close_tokens
+      )
+    if not budgets:
       return None
-    return max(
-        0,
-        self._max_response_length
-        - self._response_token_count
-        - extra_int
-        - self._max_close_tokens,
-    )
+    return max(0, min(budgets))
 
   def should_mask_out(self, status: agent_types.TrajectoryStatus) -> bool:
     """Whether `overlong_filter` zeroes training masks for `status`."""
@@ -337,6 +353,8 @@ class TitoTokenStream:
           f"echoed_prompt_length ({prompt_len}) exceeds echoed_prompt_tokens"
           f" length ({echo_arr.size})."
       )
+    if plan.turn_idx == 0 and prompt_len == 0:
+      raise ValueError("Turn 0 echoed_prompt_length must be positive, got 0.")
     if plan.turn_idx > 0:
       assert plan.prompt_token_ids is not None
       unpadded_echo = packing.unpad_prompt(echo_arr, prompt_len)

@@ -54,6 +54,7 @@ from tunix.rl.rollout import base_rollout
 from tunix.trajectory import base_store as store_lib
 from tunix.trajectory import converter as converter_lib
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 BaseTaskEnv = base_environment.BaseTaskEnv
 ConversationAgentBase = base_agent.ConversationAgentBase
@@ -104,6 +105,7 @@ class TrajectoryCollectEngine:
       model_call_kwargs: Optional[Dict[str, Any]] = None,
       gamma: float = 1.0,
       max_response_length: Optional[int] = None,
+      max_context_length: Optional[int] = None,
       timeout: float = 600.0,
       reset_timeout: Optional[float] = 3600.0,
       final_reward_timeout: Optional[float] = 3600.0,
@@ -144,8 +146,12 @@ class TrajectoryCollectEngine:
         max_response_length (Optional[int]): Maximum number of context tokens to
           use before forced termination.
         timeout (float): Maximum episode duration in seconds before timeout
-          termination. Model calls after the first turn are cut off, and no
-          model call or env.step starts, once it is spent. Time between
+          termination, counted from the end of `env.reset`. Every model call,
+          including the first, is cut off, and no model call or env.step starts,
+          once it is spent; a synchronous `model_call` may still run in its
+          executor thread after its turn is cut off. If no turn was recorded
+          yet, `collect()` raises `asyncio.TimeoutError` (like `reset_timeout`);
+          otherwise it returns the trajectory as `TIMEOUT`. Time between
           `pause_budget()` and `resume_budget()` does not count.
         reset_timeout (Optional[float]): Deadline in seconds for `env.reset`; if
           it passes, `collect()` raises `asyncio.TimeoutError` and closes the
@@ -229,6 +235,17 @@ class TrajectoryCollectEngine:
     self.max_response_length: Optional[int] = (
         int(max_response_length) if max_response_length is not None else None
     )
+    if max_context_length is not None and (
+        isinstance(max_context_length, bool)
+        or not isinstance(max_context_length, (int, np.integer))
+    ):
+      raise ValueError(
+          "max_context_length must be an int or None, got"
+          f" {max_context_length!r}."
+      )
+    self.max_context_length: Optional[int] = (
+        int(max_context_length) if max_context_length is not None else None
+    )
     # Tokens the chat parser appends after each sampled assistant turn; probed
     # lazily from the parser (see `_assistant_suffix_len`).
     self._assistant_suffix_len_cache: Optional[int] = None
@@ -309,8 +326,14 @@ class TrajectoryCollectEngine:
         if self.max_response_length is not None and self.max_response_length > 0
         else None
     )
+    stream_max_context_length: Optional[int] = (
+        self.max_context_length
+        if self.max_context_length is not None and self.max_context_length > 0
+        else None
+    )
     return tito_stream.TitoTokenStream(
         max_response_length=stream_max_response_length,
+        max_context_length=stream_max_context_length,
         max_close_tokens=self._assistant_suffix_len(),
         overlong_filter=self.overlong_filter,
         filter_statuses=frozenset(self.filter_statuses),
@@ -576,7 +599,7 @@ class TrajectoryCollectEngine:
             break
         if not user_msg and task is not None:
           user_msg = str(task)
-        task_step = trajectory_lib.TunixEnvStep(
+        task_step = trajectory_types.TunixEnvStep(
             step_id=0,
             source=trajectory_lib.Source.USER,
             message=user_msg,
@@ -1016,13 +1039,28 @@ class TrajectoryCollectEngine:
           asyncio.get_running_loop().time() + max(0.0, self._remaining_time())
       )
 
-  def _mark_timeout(self) -> None:
-    """Marks the trajectory `TIMEOUT` once the `timeout` budget is spent."""
+  def _end_on_spent_budget(self) -> bool:
+    """Ends the episode once the `timeout` budget is spent.
+
+    Returns:
+      True (the episode is done) once at least one turn is recorded; the
+      trajectory keeps those turns and ends `TIMEOUT`.
+
+    Raises:
+      asyncio.TimeoutError: If no turn was recorded. Like a `reset_timeout`,
+        an episode that produced nothing is a failure, not a trajectory.
+    """
+    if not self.agent.trajectory.steps:
+      raise asyncio.TimeoutError(
+          f"Episode timeout ({self.timeout}s) spent before the first model"
+          " turn finished."
+      )
     self.agent.trajectory.status = agent_types.TrajectoryStatus.TIMEOUT
     logging.warning(
         "%s Episode timed out after %.1fs.", self._debug_prefix, self.timeout
     )
     self._log_trajectory_clip("TIMEOUT")
+    return True
 
   async def _one_step(self) -> bool:
     """Executes a single step and returns the Step object and Done status.
@@ -1037,13 +1075,11 @@ class TrajectoryCollectEngine:
     """
     if self._check_and_set_context_limit_reached():
       return True
-    # Like env.step, a turn only gets what is left of the budget (the first turn
-    # is exempt so a timed-out episode is never empty) and is skipped once it is
-    # spent.
-    remaining = self._remaining_time() if self.agent.trajectory.steps else None
-    if remaining is not None and remaining <= 0:
-      self._mark_timeout()
-      return True
+    # Like env.step, every turn (including the first) only gets what is left of
+    # the budget and is skipped once it is spent.
+    remaining = self._remaining_time()
+    if remaining <= 0:
+      return self._end_on_spent_budget()
     # `step_idx` is bound to `_one_step()` (starts at -1 on reset; first turn is 0)
     # rather than `len(steps)` so it is available before `update_from_model()`.
     self.agent.trajectory.step_idx += 1
@@ -1053,10 +1089,9 @@ class TrajectoryCollectEngine:
     deadline = asyncio.timeout(remaining)
     try:
       async with deadline:
-        if remaining is not None:
-          self._budget_deadline = deadline
-          if self._paused_since is not None:
-            deadline.reschedule(None)  # Re-armed by `resume_budget()`.
+        self._budget_deadline = deadline
+        if self._paused_since is not None:
+          deadline.reschedule(None)  # Re-armed by `resume_budget()`.
         try:
           action, cur_step = await self._on_model_interact()
         finally:
@@ -1067,8 +1102,7 @@ class TrajectoryCollectEngine:
       # No step was recorded; as with MAX_STEPS_REACHED, the last recorded step
       # keeps done=False (its env tokens are already in the completion).
       self.agent.trajectory.step_idx -= 1
-      self._mark_timeout()
-      return True
+      return self._end_on_spent_budget()
     self._record_agent_step(cur_step)
     try:
       return await self._on_env_interact(action, cur_step)
@@ -1338,8 +1372,9 @@ class TrajectoryCollectEngine:
     """Executes environment step and populates environment-side step fields."""
     remaining_time = self._remaining_time()
     tags = self._get_perf_tags()
-    # If the budget is already spent (e.g. by the unbounded first model call),
-    # skip env.step and end as TIMEOUT below rather than as a hung env.
+    # If the budget ran out between the model call returning and now (e.g.
+    # during agent or token post-processing), skip env.step and end as TIMEOUT
+    # below rather than as a hung env.
     budget_spent = remaining_time <= 0
     truncated = False
     if not budget_spent and not self._check_and_set_context_limit_reached():
@@ -1432,9 +1467,8 @@ class TrajectoryCollectEngine:
       self._record_turn(cur_step, terminal=done or step_timed_out)
 
     if step_timed_out:
-      self._mark_timeout()
       cur_step.done = True
-      return True
+      return self._end_on_spent_budget()
 
     if truncated:
       self.agent.trajectory.status = (

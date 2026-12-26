@@ -400,6 +400,24 @@ class TitoTokenStreamTest(parameterized.TestCase):
     stream = tito_stream.TitoTokenStream(routed_experts_encode_mode="int16")
     plan0 = stream.plan_turn()
 
+    # Turn 0 echoed_prompt_length == 0 fails closed (e.g. empty error echo).
+    with self.assertRaisesRegex(ValueError, "Turn 0 echoed_prompt_length"):
+      stream.validate_turn_echo(
+          plan=plan0,
+          echoed_prompt_tokens=_i32(0),
+          echoed_prompt_length=0,
+          has_routed_experts=False,
+      )
+    with self.assertRaisesRegex(ValueError, "Turn 0 echoed_prompt_length"):
+      stream.commit_turn(
+          plan=plan0,
+          echoed_prompt_tokens=_i32(),
+          echoed_prompt_length=0,
+          sampled_token_ids=_i32(10),
+          missing_close_token_ids=_i32(),
+          sampled_logprobs=None,
+      )
+
     # echoed_prompt_length > len(echoed_prompt_tokens) fails fast.
     with self.assertRaisesRegex(ValueError, "exceeds echoed_prompt_tokens"):
       stream.validate_turn_echo(
@@ -519,6 +537,28 @@ class TitoTokenStreamTest(parameterized.TestCase):
     self.assertEqual(stream.num_turns, 2)
     self.assertEqual(stream.response_token_count, 6)
     self.assertEqual(stream.routing.episode_encoding, "uint10")
+
+  def test_max_context_length_caps_budget_and_rejects_overflow_env_tokens(self):
+    stream = tito_stream.TitoTokenStream(
+        max_response_length=100,
+        max_context_length=10,
+        max_close_tokens=1,
+    )
+    # Turn 0 prompt is 6 tokens (> max_context_length - max_response_length),
+    # leaving only 10 - 6 - 2 - 1 = 1 token after Turn 0 commits 2 tokens.
+    plan0 = stream.plan_turn()
+    stream.commit_turn(
+        plan=plan0,
+        echoed_prompt_tokens=_i32(1, 2, 3, 4, 5, 6),
+        echoed_prompt_length=6,
+        sampled_token_ids=_i32(10, 11),
+        missing_close_token_ids=_i32(),
+        sampled_logprobs=_f32(-0.1, -0.2),
+    )
+    self.assertEqual(stream.remaining_generation_budget(), 1)
+    # Appending 1 env token leaves 0 remaining tokens (no room for next turn).
+    self.assertFalse(stream.commit_env_tokens(_i32(30), _i32(0)))
+    self.assertEqual(stream.response_token_count, 2)
 
 
 if __name__ == "__main__":
