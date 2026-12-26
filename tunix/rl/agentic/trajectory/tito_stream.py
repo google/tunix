@@ -353,8 +353,6 @@ class TitoTokenStream:
           f"echoed_prompt_length ({prompt_len}) exceeds echoed_prompt_tokens"
           f" length ({echo_arr.size})."
       )
-    if plan.turn_idx == 0 and prompt_len == 0:
-      raise ValueError("Turn 0 echoed_prompt_length must be positive, got 0.")
     if plan.turn_idx > 0:
       assert plan.prompt_token_ids is not None
       unpadded_echo = packing.unpad_prompt(echo_arr, prompt_len)
