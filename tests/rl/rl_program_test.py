@@ -2319,6 +2319,154 @@ class RLProgramTest(parameterized.TestCase):
 
     asyncio.run(_run())
 
+  def test_tied_group_without_kl_preserves_completion_length_metrics(self):
+    async def _run():
+      self.mock_create_trainer_payloads.side_effect = (
+          self._orig_create_trainer_payloads
+      )
+      trained_masks = []
+      recorded_items = []
+
+      def _capture_masks(prompt_id, group):
+        del prompt_id
+        for item in group:
+          item.prompt_tokens = np.array([1, 2], dtype=np.int32)
+          item.completion_tokens = np.array([3, 4, 5], dtype=np.int32)
+          item.traj["prompt_tokens"] = np.array([1, 2], dtype=np.int32)
+          item.traj["conversation_tokens"] = np.array(
+              [3, 4, 5], dtype=np.int32
+          )
+          item.traj["conversation_masks"] = np.array(
+              [1.0, 0.0, 1.0], dtype=np.float32
+          )
+          item.traj["old_logprobs"] = np.zeros(3, dtype=np.float32)
+
+      program, _ = self._zero_variance_program(
+          [[1.0, 1.0]],
+          dataset=["prompt_0"],
+          max_steps=1,
+          drop_zero_variance_groups=False,
+          item_mutator=_capture_masks,
+      )
+      program.trajectory_logger = types.SimpleNamespace(
+          log_item_async=recorded_items.append,
+          stop=lambda: None,
+      )
+
+      def _train_step(batch, **_):
+        trained_masks.append(np.asarray(batch.completion_mask))
+        return "step_done"
+
+      self.mock_engine.train_step.side_effect = _train_step
+      logged = await self._run_and_capture_metrics(program)
+
+      self.assertLen(trained_masks, 1)
+      np.testing.assert_array_equal(trained_masks[0], 0.0)
+      self.assertAlmostEqual(
+          logged[("rollout/completions/mean_length", 0)], 2.0
+      )
+      self.assertAlmostEqual(
+          logged[("rollout/completions/min_length", 0)], 2.0
+      )
+      self.assertAlmostEqual(logged[("rollout/total_tokens_mean", 0)], 4.0)
+      self.assertLen(recorded_items, 2)
+      for row in recorded_items:
+        np.testing.assert_array_equal(
+            row["trajectory"]["conversation_masks"], [1.0, 0.0, 1.0]
+        )
+
+    asyncio.run(_run())
+
+  def test_build_scored_item_masks_invalid_and_fills_missing_masks(self):
+    async def _run():
+      self.mock_create_trainer_payloads.side_effect = (
+          self._orig_create_trainer_payloads
+      )
+      self.algo_config = algorithm_config.GRPOConfig(
+          num_generations=3,
+          beta=0.0,
+          use_rollout_logps=False,
+          reward_mode="env",
+          drop_zero_variance_groups=False,
+      )
+      recorded_items = []
+
+      def _mutate_group(prompt_id, group):
+        del prompt_id
+        for item, rew, valid in zip(
+            group, (1.0, float("nan"), 2.0), (True, True, False), strict=True
+        ):
+          item.is_valid = valid
+          item.prompt_tokens = np.array([1, 2], dtype=np.int32)
+          item.completion_tokens = np.array([3, 4], dtype=np.int32)
+          item.traj["prompt_tokens"] = np.array([1, 2], dtype=np.int32)
+          item.traj["conversation_tokens"] = np.array([3, 4], dtype=np.int32)
+          item.traj["conversation_masks"] = np.array(
+              [1.0, 1.0], dtype=np.float32
+          )
+          item.traj["trajectory_reward"] = rew
+
+      program, _ = self._zero_variance_program(
+          None,
+          dataset=["prompt_0"],
+          max_steps=1,
+          drop_zero_variance_groups=False,
+          item_mutator=_mutate_group,
+          assembler=batch_assembly.SequencePackedBatchAssembler(
+              batch_size=1,
+              num_generations=3,
+              mini_batch_size=1,
+              max_packed_len=24,
+          ),
+      )
+      program.trajectory_logger = types.SimpleNamespace(
+          log_item_async=recorded_items.append,
+          stop=lambda: None,
+      )
+      logged = await self._run_and_capture_metrics(program)
+
+      # Only item 0 is valid with a finite reward (length 2); item 1 (NaN
+      # reward) and item 2 (is_valid=False) get zeroed masks and length 0.
+      self.assertAlmostEqual(
+          logged[("rollout/completions/mean_length", 0)], 2.0 / 3.0
+      )
+      self.assertAlmostEqual(
+          logged[("rollout/completions/min_length", 0)], 0.0
+      )
+      self.assertLen(recorded_items, 3)
+      np.testing.assert_array_equal(
+          recorded_items[0]["trajectory"]["conversation_masks"], [1.0, 1.0]
+      )
+      np.testing.assert_array_equal(
+          recorded_items[1]["trajectory"]["conversation_masks"], [0.0, 0.0]
+      )
+      np.testing.assert_array_equal(
+          recorded_items[2]["trajectory"]["conversation_masks"], [0.0, 0.0]
+      )
+
+      # When `traj` lacks `conversation_masks`, `_build_scored_item` falls back
+      # to `payload.completion_mask`.
+      missing_mask_item = datatypes.TrajectoryItem(
+          prompt_id="p_missing",
+          group_index=0,
+          traj={"status": datatypes.TrajectoryStatus.SUCCEEDED},
+      )
+      fallback_payload = datatypes.RLTrainerPayload(
+          prompt_ids=np.array([1], dtype=np.int32),
+          prompt_mask=np.array([1.0], dtype=np.float32),
+          completion_ids=np.array([2, 3], dtype=np.int32),
+          completion_mask=np.array([1.0, 0.0], dtype=np.float32),
+          advantages=np.array([0.0, 0.0], dtype=np.float32),
+      )
+      scored = program._build_scored_item(
+          missing_mask_item, fallback_payload, 1.0
+      )
+      np.testing.assert_array_equal(
+          scored.traj["conversation_masks"], [1.0, 0.0]
+      )
+
+    asyncio.run(_run())
+
   @parameterized.named_parameters(
       dict(
           testcase_name="with_dropped_group",
@@ -6892,6 +7040,68 @@ class RLProgramTest(parameterized.TestCase):
           ),
           0.25,
           places=6,
+      )
+
+    asyncio.run(_run())
+
+  def test_stacked_empty_microbatch_min_and_weighted_metrics(self):
+    async def _run():
+      mock_buffer = datatypes.MetricsBuffer(
+          id=0,
+          scalar_metrics={
+              "loss": np.array([0.0, 0.0]),
+              "is_ratio/min": np.array([0.95, np.nan, 0.88], dtype=np.float32),
+              "rollout_corr/is_weight_min": np.array(
+                  [np.nan, np.nan], dtype=np.float32
+              ),
+          },
+          weighted_metrics={
+              "is_ratio/mean": sft_utils.WeightedMetric(
+                  unreduced_sum=np.array([3.6, 0.0]),
+                  denominator=np.array([3.0, 0.0]),
+                  min_denom=1.0,
+              ),
+          },
+          mode="train",
+      )
+      rollout_worker = _MockWorkerHandle(role="rollout")
+      rollout_worker.responses = [[
+          _create_rollout_response(
+              "req_0", "prompt_data_0", group_index=0, reward=2.0
+          ),
+          _create_rollout_response(
+              "req_1", "prompt_data_0", group_index=1, reward=1.0
+          ),
+      ]]
+      trainer_worker = _MockWorkerHandle(role="trainer")
+      trainer_worker.metrics_buffer = mock_buffer
+
+      engine = _make_engine(
+          rollout_workers=[rollout_worker],
+          trainer_workers={datatypes.Role.ACTOR: trainer_worker},
+      )
+      self.algo_config.reward_mode = "env"
+      program = self._create_program(
+          dataset=["prompt_data_0"],
+          reward_fns=[],
+          sync_weights=False,
+          rollout_temperature=1.0,
+      )
+      await program.run_async(engine, max_steps=1)
+
+      logger = program.metrics_logger
+      self.assertAlmostEqual(
+          logger.get_metric("actor", "is_ratio/min", "train"),
+          0.88,
+          places=6,
+      )
+      self.assertAlmostEqual(
+          logger.get_metric("actor", "is_ratio/mean", "train"),
+          1.2,
+          places=6,
+      )
+      self.assertFalse(
+          logger.metric_exists("rollout_corr", "is_weight_min", "train")
       )
 
     asyncio.run(_run())

@@ -1374,7 +1374,16 @@ class StandardRLProgram(RLProgram):
     metadata.pop("routed_experts", None)
     traj_dict["trajectory_reward"] = reward_val
     traj_dict["status"] = status
-    traj_dict["conversation_masks"] = payload.completion_mask
+    # Keep healthy rollouts' assistant-vs-tool masks intact when tied-group
+    # masking zeroes `payload.completion_mask`; mirror `payload_builder`'s
+    # per-item `valid_mask` predicate (`is_valid and np.isfinite(r)`) so
+    # invalid or non-finite-reward items still log zeroed masks.
+    if (
+        not src_item.is_valid
+        or not np.isfinite(reward_val)
+        or traj_dict.get("conversation_masks") is None
+    ):
+      traj_dict["conversation_masks"] = payload.completion_mask
     return datatypes.TrajectoryItem(
         prompt_id=src_item.prompt_id,
         group_index=src_item.group_index,
@@ -1422,10 +1431,14 @@ class StandardRLProgram(RLProgram):
           "critique", time.monotonic() - critique_start
       )
       return rewards
+    has_opd_teacher_signal = (
+        self.opd_config is not None and self.opd_config.coefficient > 0
+    )
     payloads = payload_builder.create_trainer_payloads(
         group,
         rewards=rewards,
         algo_config=self.algo_config,
+        mask_tied_groups=not has_opd_teacher_signal,
     )
     if len(payloads) != len(group):
       raise ValueError(
@@ -2634,8 +2647,19 @@ class StandardRLProgram(RLProgram):
               step_prompt_lengths.append(
                   int(np.count_nonzero(payload.prompt_mask))
               )
+              raw_masks = (
+                  item.traj.get("conversation_masks")
+                  if isinstance(item.traj, Mapping)
+                  else None
+              )
               step_completion_lengths.append(
-                  int(np.count_nonzero(payload.completion_mask))
+                  int(
+                      np.count_nonzero(
+                          payload.completion_mask
+                          if raw_masks is None
+                          else raw_masks
+                      )
+                  )
               )
               payload = dataclasses.replace(
                   payload,

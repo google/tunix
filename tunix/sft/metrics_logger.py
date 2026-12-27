@@ -262,13 +262,15 @@ def default_scalar_reducer(name: str) -> Callable[[Any], Any]:
       ``"rollout_corr/logp_diff_max"`` or ``"is_ratio/min"``).
 
   Returns:
-    ``np.max`` for ``_max``/``/max`` keys, ``np.min`` for ``_min``/``/min``
-    keys, ``np.sum`` for ``_count``/``/count`` keys, and ``np.mean`` otherwise.
+    ``np.max`` for ``_max``/``/max`` keys, ``np.nanmin`` for ``_min``/``/min``
+    keys (treating ``NaN`` from empty or all-masked microbatches as missing
+    data, whereas ``_max``/``/max`` keeps ``np.max``), ``np.sum`` for
+    ``_count``/``/count`` keys, and ``np.mean`` otherwise.
   """
   if name.endswith(("_max", "/max")):
     return np.max
   if name.endswith(("_min", "/min")):
-    return np.min
+    return np.nanmin
   if name.endswith(("_count", "/count")):
     return np.sum
   return np.mean
@@ -305,12 +307,13 @@ def extract_scalar(
       microbatch-stacked ``WeightedMetric`` or ``PearsonMetric``), or metric
       object exposing ``compute()``.
     aggregation_fn: Optional reduction applied to non-weighted scalar/array
-      values (e.g. ``np.max``, ``np.min``, ``np.sum``). When ``None``,
+      values (e.g. ``np.max``, ``np.nanmin``, ``np.sum``). When ``None``,
       multi-element arrays default to ``np.mean``.
 
   Returns:
-    The reduced Python ``float``, or ``None`` if ``val`` is ``None``, empty, or
-    cannot be computed/converted.
+    The reduced Python ``float``, or ``None`` if ``val`` is ``None``, empty,
+    all-``NaN`` floating input under ``np.nanmin``, or cannot be
+    computed/converted.
   """
   if val is None:
     return None
@@ -326,6 +329,12 @@ def extract_scalar(
     if arr.size == 0:
       return None
     if aggregation_fn is not None:
+      if (
+          aggregation_fn is np.nanmin
+          and np.issubdtype(arr.dtype, np.floating)
+          and np.all(np.isnan(arr))
+      ):
+        return None
       arr = np.asarray(aggregation_fn(arr))
       if arr.size == 0:
         return None

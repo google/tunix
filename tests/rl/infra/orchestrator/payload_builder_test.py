@@ -793,6 +793,117 @@ class ExcludeMaskedFromAdvantageTest(absltest.TestCase):
       decoded = packing.decode_routed_experts(p.routed_experts, batched=False)
       np.testing.assert_array_equal(decoded, idx + 1)
 
+  def test_tied_rewards_zeroes_masks_advantages_and_refs_without_kl(self):
+    cfg = algorithm_config.GRPOConfig(
+        num_generations=4, beta=0.0, use_rollout_logps=False
+    )
+    for label, rewards in (
+        ("all_solve", [1.0, 1.0, 1.0, 1.0]),
+        ("all_fail", [0.0, 0.0, 0.0, 0.0]),
+        ("fp32_tie", [1.0, 1.0 + 5e-7, 1.0, 1.0]),
+    ):
+      with self.subTest(case=label):
+        items = [
+            dataclasses.replace(
+                self._item(i),
+                routed_experts_ref=datatypes.RoutedExpertsRef(
+                    worker_id="w0", instance_id="inst0", ref_id=20 + i
+                ),
+            )
+            for i in range(4)
+        ]
+        payloads = payload_builder.create_trainer_payloads(
+            items, rewards=rewards, algo_config=cfg
+        )
+        for p in payloads:
+          np.testing.assert_array_equal(p.completion_mask, [0.0, 0.0])
+          np.testing.assert_array_equal(p.advantages, [0.0, 0.0])
+          self.assertIsNone(p.routed_experts_ref)
+
+  def test_tied_rewards_with_masked_peer_zeroes_all(self):
+    group = [self._item(0), self._item(1), self._item(2, masked=True)]
+    cfg = algorithm_config.GRPOConfig(
+        num_generations=3, beta=0.0, use_rollout_logps=False
+    )
+    payloads = payload_builder.create_trainer_payloads(
+        group, rewards=[1.0, 1.0, 0.0], algo_config=cfg
+    )
+    for p in payloads:
+      np.testing.assert_array_equal(p.completion_mask, [0.0, 0.0])
+      np.testing.assert_array_equal(p.advantages, [0.0, 0.0])
+
+  def test_tied_rewards_preserves_masks_when_beta_nonzero(self):
+    group = [self._item(i) for i in range(4)]
+    cfg = algorithm_config.GRPOConfig(
+        num_generations=4, beta=0.01, use_rollout_logps=False
+    )
+    payloads = payload_builder.create_trainer_payloads(
+        group, rewards=[1.0, 1.0, 1.0, 1.0], algo_config=cfg
+    )
+    for p in payloads:
+      np.testing.assert_array_equal(p.completion_mask, [1.0, 1.0])
+      np.testing.assert_array_equal(p.advantages, [0.0, 0.0])
+
+  def test_tied_rewards_zeroes_masks_when_force_compute_kl_only(self):
+    items = [
+        dataclasses.replace(
+            self._item(i),
+            routed_experts_ref=datatypes.RoutedExpertsRef(
+                worker_id="w0", instance_id="inst0", ref_id=40 + i
+            ),
+        )
+        for i in range(4)
+    ]
+    cfg = algorithm_config.GRPOConfig(
+        num_generations=4,
+        beta=0.0,
+        force_compute_kl=True,
+        use_rollout_logps=False,
+    )
+    payloads = payload_builder.create_trainer_payloads(
+        items, rewards=[1.0, 1.0, 1.0, 1.0], algo_config=cfg
+    )
+    for p in payloads:
+      np.testing.assert_array_equal(p.completion_mask, [0.0, 0.0])
+      np.testing.assert_array_equal(p.advantages, [0.0, 0.0])
+      self.assertIsNone(p.routed_experts_ref)
+
+  def test_tied_rewards_preserves_masks_for_gae(self):
+    group = [self._item(i) for i in range(2)]
+    cfg = algorithm_config.PPOConfig(
+        num_generations=2, beta=0.0, use_rollout_logps=False
+    )
+    payloads = payload_builder.create_trainer_payloads(
+        group, rewards=[1.0, 1.0], algo_config=cfg
+    )
+    for p in payloads:
+      np.testing.assert_array_equal(p.completion_mask, [1.0, 1.0])
+      np.testing.assert_array_equal(p.advantages, [1.0, 1.0])
+
+  def test_tied_rewards_preserves_masks_when_mask_tied_groups_false(self):
+    items = [
+        dataclasses.replace(
+            self._item(i),
+            routed_experts_ref=datatypes.RoutedExpertsRef(
+                worker_id="w0", instance_id="inst0", ref_id=30 + i
+            ),
+        )
+        for i in range(4)
+    ]
+    cfg = algorithm_config.GRPOConfig(
+        num_generations=4, beta=0.0, use_rollout_logps=False
+    )
+    payloads = payload_builder.create_trainer_payloads(
+        items,
+        rewards=[0.0, 0.0, 0.0, 0.0],
+        algo_config=cfg,
+        mask_tied_groups=False,
+    )
+    for i, p in enumerate(payloads):
+      np.testing.assert_array_equal(p.completion_mask, [1.0, 1.0])
+      np.testing.assert_array_equal(p.advantages, [0.0, 0.0])
+      self.assertEqual(p.routed_experts_ref.ref_id, 30 + i)
+
 
 class ScoreCenteringPayloadTest(absltest.TestCase):
 

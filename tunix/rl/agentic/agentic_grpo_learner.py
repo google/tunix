@@ -248,17 +248,17 @@ class GRPOLearner(agentic_rl_learner.AgenticRLLearner[TGrpoConfig]):
     self.rl_engine.actor_trainer.with_rl_metrics_to_log({
         "kl": common.mean_of_means,
         "entropy": common.mean_of_means,
-        "reduced_pg_loss": common.mean_of_means,
+        "reduced_pg_loss": common.global_weighted_mean,
         "unreduced_pg_loss": common.global_weighted_mean,
         "pg_clipfrac": common.mean_of_means,
         "ppo_kl": common.mean_of_means,
         "kl_loss": common.mean_of_means,
-        "is_ratio/mean": common.mean_of_means,
+        "is_ratio/mean": common.global_weighted_mean,
         "is_ratio/max": np.max,
-        "is_ratio/min": np.min,
-        "log_ratio/abs_mean": common.mean_of_means,
-        "pg_loss/unclipped_mean": common.mean_of_means,
-        "pg_loss/clipped_mean": common.mean_of_means,
+        "is_ratio/min": np.nanmin,
+        "log_ratio/abs_mean": common.global_weighted_mean,
+        "pg_loss/unclipped_mean": common.global_weighted_mean,
+        "pg_loss/clipped_mean": common.global_weighted_mean,
         **common.ROLLOUT_CORR_METRICS,
     })
     self.rl_engine.actor_trainer.with_tqdm_metrics_to_display([  # pyrefly: ignore[bad-argument-type]

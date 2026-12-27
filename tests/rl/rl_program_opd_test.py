@@ -376,6 +376,20 @@ class OPDProgramTest(_ProgramTestCase):
     )
     self.assertEmpty(default.calls + math.calls)
 
+  async def test_zero_coefficient_tied_rewards_zeroes_masks_and_advantages(
+      self,
+  ):
+    default, math = _GroupTeacher(), _GroupTeacher()
+    program = self._program(
+        opd_config=_OPD(coefficient=0.0, task_reward_coefficient=1.0),
+        teacher_scorers={"default": default, "math": math},
+    )
+    scored = await self._critique(program, _group((1.0, 1.0)))
+    self.assertEmpty(default.calls + math.calls)
+    for payload in scored.payloads:
+      np.testing.assert_array_equal(payload.completion_mask, 0)
+      np.testing.assert_array_equal(payload.advantages, 0)
+
   @parameterized.named_parameters(
       ("prompt", {"prompt_tokens": np.arange(4, dtype=np.int32)}),
       (

@@ -2054,10 +2054,7 @@ setattr(mean_of_means, "cross_process_kind", "mean_of_means")
 
 # Single source of truth for all `rollout_corr/*` metrics and their canonical
 # cross-microbatch reducers. Consumed both when building per-microbatch metric
-# tuples in this module and when registering learner metrics to log. Note: on
-# the single-controller `LossOutput` path, non-weighted scalar reducers
-# (`np.max`/`np.min`/`np.sum`) still await the `TODO(tsbao)` in
-# `tunix/rl/trainer.py` (`_post_process_train_step`).
+# tuples in this module and when registering learner metrics to log.
 ROLLOUT_CORR_METRICS: Mapping[str, MetricReducer] = types.MappingProxyType({
     "rollout_corr/logp_diff_mean": global_weighted_mean,
     "rollout_corr/logp_diff_max": np.max,
@@ -2070,7 +2067,7 @@ ROLLOUT_CORR_METRICS: Mapping[str, MetricReducer] = types.MappingProxyType({
     "rollout_corr/seq_geo_ratio_mean": global_weighted_mean,
     "rollout_corr/seq_geo_ratio_max": np.max,
     "rollout_corr/is_weight_mean": global_weighted_mean,
-    "rollout_corr/is_weight_min": np.min,
+    "rollout_corr/is_weight_min": np.nanmin,
     "rollout_corr/is_weight_max": np.max,
     "rollout_corr/is_clipped_frac": global_weighted_mean,
     "rollout_corr/rs_rejected_frac": global_weighted_mean,
