@@ -26,7 +26,7 @@ import sys
 import textwrap
 
 import simple_parsing
-from tunix.trajectory import store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory.explorer.commands import base
 from tunix.trajectory.explorer.commands import loading
@@ -83,7 +83,7 @@ class ShowCommand(base.BaseCommand):
 
   def execute(
       self,
-      reader: store.TrajectoryReader,
+      reader: trajectory_client.TrajectoryReader,
       output_json: bool = False,
       *,
       diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics] = (),
@@ -163,7 +163,7 @@ class ShowCommand(base.BaseCommand):
 
 
 def _group_summaries(
-    reader: store.TrajectoryReader,
+    reader: trajectory_client.TrajectoryReader,
     trajectories: Mapping[str, trajectory_lib.Trajectory[trajectory_lib.Step]],
     diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
     incomplete: list[str],
@@ -242,12 +242,12 @@ def _group_summaries(
 
 
 def _metrics(
-    reader: store.TrajectoryReader, trajectory_id: str
+    reader: trajectory_client.TrajectoryReader, trajectory_id: str
 ) -> trajectory_lib.TrajectoryMetrics | None:
   """Returns the metrics of a trajectory, or None if the store has none."""
   try:
     return reader.get_trajectories_metrics([trajectory_id])[trajectory_id]
-  except store.TrajectoryMetricsNotFoundError:
+  except trajectory_client.TrajectoryMetricsNotFoundError:
     return None
 
 

@@ -21,6 +21,7 @@ from absl.testing import parameterized
 import pandas as pd
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer.diagnostics import conditions
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import tunix_diagnostics
@@ -287,7 +288,7 @@ class MetadataMatchesTest(absltest.TestCase):
 
   def setUp(self) -> None:
     super().setUp()
-    rollout = trajectory_testing.PAIRED_TUNIX_TRAJECTORY.get_metadata()
+    rollout = trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.get_metadata()
     self.metadata: dict[str, trajectory_lib.TrajectoryMetadata] = {
         "t1": rollout.model_copy(update={"trajectory_id": "t1"}),
         "t2": rollout.model_copy(

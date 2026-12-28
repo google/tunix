@@ -17,7 +17,7 @@
 import abc
 from collections.abc import Sequence
 import dataclasses
-from tunix.trajectory import store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 
 
@@ -36,7 +36,7 @@ class BaseCommand(abc.ABC):
   @abc.abstractmethod
   def execute(
       self,
-      reader: store.TrajectoryReader,
+      reader: trajectory_client.TrajectoryReader,
       output_json: bool = False,
       *,
       diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics] = (),

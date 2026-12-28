@@ -26,7 +26,7 @@ from tunix.rl.infra.worker import task_session
 from tunix.rl.rollout import episode_runner
 from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import in_memory_store
-from tunix.trajectory import store as trajectory_store_lib
+from tunix.trajectory import trajectory_store as trajectory_store_lib
 
 
 class RolloutWorkerTest(parameterized.TestCase):
