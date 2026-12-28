@@ -155,7 +155,7 @@ _GRPC_HTTP2_MAX_FRAME_BYTES = 4 * 1024 * 1024
 _GRPC_TCP_MAX_READ_CHUNK_BYTES = 4 * 1024 * 1024
 
 _SERDE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
-    max_workers=8,
+    max_workers=max(1, int(os.environ.get("TUNIX_SERDE_WORKERS", "16"))),
     thread_name_prefix="tunix-rpc-serde",
 )
 
@@ -654,19 +654,21 @@ _TRANSFER_TOKEN_BYTES = 16
 _BULK_CMD_STRUCT = struct.Struct("<B16sQQQQQ")
 _MIN_BULK_STRIPE_BYTES = 32 * 1024 * 1024
 _MAX_BULK_STRIPE_BYTES = 1024 * 1024 * 1024
-_MAX_BULK_STRIPES = 4
-# Caps per-transfer stripe target calculation at the _BULK_IO_EXECUTOR worker
-# count (16); multi-buffer or concurrent transfers may still queue.
-_MAX_TOTAL_BULK_STRIPES = 16
+_MAX_BULK_STRIPES = max(
+    1, int(os.environ.get("TUNIX_BULK_MAX_STRIPES", "4"))
+)
+# Caps per-transfer stripe target calculation against concurrent worker threads;
+# multi-buffer or concurrent transfers may still queue.
+_MAX_TOTAL_BULK_STRIPES = max(16, _MAX_BULK_STRIPES * 2)
 _MAX_BULK_TRANSFER_BYTES = 64 * 1024 * 1024 * 1024
 _MAX_BULK_BUFFERS = 65536
-_BULK_SOCKET_TIMEOUT_S = 30.0
+_BULK_SOCKET_TIMEOUT_S = 120.0
 _BULK_PROBE_TIMEOUT_S = 2.0
 _BULK_PROBE_RETRY_COOLDOWN_S = 60.0
-# Client pooled socket idle TTL (15s) MUST remain strictly smaller than the
-# server's SO_RCVTIMEO (_BULK_SOCKET_TIMEOUT_S = 30s) so idle sockets are
+# Client pooled socket idle TTL (90s) MUST remain strictly smaller than the
+# server's SO_RCVTIMEO (_BULK_SOCKET_TIMEOUT_S = 120s) so idle sockets are
 # retired on the client before the server closes them mid-reuse.
-_MAX_IDLE_SOCKET_AGE_S = 15.0
+_MAX_IDLE_SOCKET_AGE_S = 90.0
 _INCOMING_TTL_S = 120.0
 _MAX_ACTIVE_SERVER_CONNS = 128
 # Maximum number of iovecs per vectored `sock.sendmsg` call (well below Linux
@@ -697,9 +699,13 @@ _MAX_UNCLAIMED_INCOMING_BYTES = min(
 )
 _UNCLAIMED_BUDGET_WAIT_S = 5.0
 
-_BULK_IO_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
-    max_workers=16,
-    thread_name_prefix="tunix-bulk-io",
+_BULK_PULL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(1, int(os.environ.get("TUNIX_BULK_PULL_WORKERS", "64"))),
+    thread_name_prefix="tunix-bulk-pull",
+)
+_BULK_PUSH_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=max(1, int(os.environ.get("TUNIX_BULK_PUSH_WORKERS", "16"))),
+    thread_name_prefix="tunix-bulk-push",
 )
 
 
@@ -2230,7 +2236,7 @@ async def _stream_bulk_push_chunks(
     ):
       if seen_bulk_targets is not None:
         seen_bulk_targets.add((target_host, bulk_port))
-      raw_fut = _BULK_IO_EXECUTOR.submit(
+      raw_fut = _BULK_PUSH_EXECUTOR.submit(
           _push_stripe_sync,
           target_host,
           bulk_port,
@@ -2425,7 +2431,7 @@ async def _deserialize_from_async_chunks(
           ) in zip(stripe_hosts, stripes):
             if seen_bulk_targets is not None:
               seen_bulk_targets.add((target_host, first_meta.port))
-            raw_fut = _BULK_IO_EXECUTOR.submit(
+            raw_fut = _BULK_PULL_EXECUTOR.submit(
                 _pull_stripe_sync,
                 target_host,
                 first_meta.port,

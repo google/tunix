@@ -16,21 +16,59 @@
 
 import asyncio
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Mapping,
     Sequence,
 )
+import contextlib
+import dataclasses
+import itertools
 import math
 import threading
 import time
-from typing import cast
+from typing import Any, TypeVar, cast
 
 from absl import logging
 import numpy as np
 from tunix.rl.common import datatypes
 from tunix.rl.infra.orchestrator import batch_assembly
 from tunix.rl.infra.orchestrator import rl_engine_interface
+
+
+_T = TypeVar("_T")
+
+
+def _call_locked(
+    lock: threading.Lock, fn: Callable[..., _T], *args: Any, **kwargs: Any
+) -> _T:
+  """Invokes `fn(*args, **kwargs)` while holding `lock`."""
+  with lock:
+    return fn(*args, **kwargs)
+
+
+async def _cancel_task_suppress(task: asyncio.Task[Any] | None) -> None:
+  """Cancels `task` if incomplete and awaits it suppressing errors."""
+  if task is None:
+    return
+  if not task.done():
+    task.cancel()
+  with contextlib.suppress(asyncio.CancelledError, Exception):
+    await task
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PrefetchedMicrobatch:
+  """Single assembled microbatch emitted by relay or serial step streams."""
+
+  batch: batch_assembly.AssembledBatch
+  pack_dt: float
+  fetch_dt: float
+  exposed_fetch_dt: float
+  rollout_ready_mono: float | None
+  is_step_boundary: bool
 
 
 def validate_batch_config(batch_config: batch_assembly.BatchConfig) -> None:
@@ -219,6 +257,160 @@ class RelayCoordinator:
         if src.routed_experts_ref is not None and p.routed_experts_ref is None
     ])
 
+  async def _fetch_refs(
+      self, refs: tuple[datatypes.RoutedExpertsRef, ...]
+  ) -> tuple[rl_engine_interface.RoutedExpertsFetchResult, float]:
+    """Fetches staged routed experts for `refs` and returns `(result, dt)`."""
+    assert self._engine is not None
+    fetch_start = time.monotonic()
+    fetch_result = await self._engine.fetch_routed_experts(refs)
+    return fetch_result, time.monotonic() - fetch_start
+
+  def _extract_fetched_and_mask_faults(
+      self, fetch_result: rl_engine_interface.RoutedExpertsFetchResult
+  ) -> tuple[
+      dict[datatypes.RoutedExpertsRef, np.ndarray],
+      frozenset[datatypes.RoutedExpertsRef],
+  ]:
+    """Extracts fetched arrays and records/logs any evicted worker refs."""
+    failed_refs = fetch_result.failed_refs
+    if failed_refs:
+      self._masked_trajectories_total += len(failed_refs)
+      failed_wids = sorted({r.worker_id for r in failed_refs})
+      logging.warning(
+          "Masking %d staged routed_experts ref(s) from evicted or"
+          " restarted rollout worker(s) %s"
+          " (masked_trajectories_total=%d).",
+          len(failed_refs),
+          failed_wids,
+          self._masked_trajectories_total,
+      )
+    return dict(fetch_result.fetched), failed_refs
+
+  async def plan_group(
+      self,
+      *,
+      assembler: batch_assembly.BatchAssembler[datatypes.RLTrainerPayload],
+      lock: threading.Lock,
+      payloads: list[datatypes.RLTrainerPayload] | None,
+  ) -> tuple[list[tuple[batch_assembly.BatchPlan, float]], bool]:
+    """Ingests `payloads` (or starts tail flush) and plans microbatches.
+
+    Does not call `assembler.reset()` on tail flush; the caller must reset
+    `assembler` under `lock` only after all returned plans have finished
+    `pack_fetched_plan(...)`.
+
+    Args:
+      assembler: Two-phase `BatchAssembler` configured with `RoutedExpertsSpec`.
+      lock: Mutex serializing `assembler` access across background threads.
+      payloads: One group's payloads (or `None` to flush buffered tails).
+
+    Returns:
+      `(plans_with_dt, need_reset)` where `need_reset` is True iff
+      `payloads is None` (tail flush).
+    """
+    is_tail_flush = payloads is None
+    if is_tail_flush:
+      drain_all = True
+    else:
+      drain_all = await asyncio.to_thread(
+          _call_locked, lock, assembler.ingest, payloads
+      )
+    del payloads
+
+    plans: list[tuple[batch_assembly.BatchPlan, float]] = []
+    try:
+      while True:
+        plan_start = time.perf_counter()
+        plan = await asyncio.to_thread(
+            _call_locked,
+            lock,
+            assembler.plan_next_batch,
+            drain_all=drain_all,
+        )
+        plan_dt = time.perf_counter() - plan_start
+        if plan is None:
+          break
+        plans.append((plan, plan_dt))
+    except BaseException:
+      self.enqueue_release(
+          list(itertools.chain.from_iterable(p.refs for p, _ in plans))
+      )
+      raise
+    return plans, is_tail_flush
+
+  def start_fetch_task(
+      self, refs: tuple[datatypes.RoutedExpertsRef, ...]
+  ) -> (
+      asyncio.Task[tuple[rl_engine_interface.RoutedExpertsFetchResult, float]]
+      | None
+  ):
+    """Starts an asynchronous `fetch_routed_experts` task for `refs`."""
+    if not refs:
+      return None
+    return asyncio.create_task(self._fetch_refs(refs))
+
+  async def pack_fetched_plan(
+      self,
+      *,
+      assembler: batch_assembly.BatchAssembler[datatypes.RLTrainerPayload],
+      lock: threading.Lock,
+      plan: batch_assembly.BatchPlan,
+      fetch_task: (
+          asyncio.Task[
+              tuple[rl_engine_interface.RoutedExpertsFetchResult, float]
+          ]
+          | None
+      ),
+      plan_dt: float,
+  ) -> tuple[batch_assembly.AssembledBatch, float, float, float]:
+    """Awaits `fetch_task`, masks faults, packs `plan`, and enqueues release.
+
+    Args:
+      assembler: Two-phase `BatchAssembler` configured with `RoutedExpertsSpec`.
+      lock: Mutex serializing `assembler` access across background threads.
+      plan: Single-use `BatchPlan` emitted by `plan_group`.
+      fetch_task: Optional prefetched `start_fetch_task` future for `plan.refs`.
+      plan_dt: CPU planning duration in seconds for `plan`.
+
+    Returns:
+      `(mb, pack_dt, fetch_dt, exposed_fetch_dt)`.
+    """
+    fetched: dict[datatypes.RoutedExpertsRef, np.ndarray] = {}
+    failed_refs: frozenset[datatypes.RoutedExpertsRef] = frozenset()
+    fetch_dt = 0.0
+    exposed_fetch_dt = 0.0
+    try:
+      if fetch_task is not None:
+        wait_start = time.monotonic()
+        fetch_result, fetch_dt = await fetch_task
+        exposed_fetch_dt = time.monotonic() - wait_start
+        fetched, failed_refs = self._extract_fetched_and_mask_faults(
+            fetch_result
+        )
+      elif plan.refs:
+        fetch_result, fetch_dt = await self._fetch_refs(plan.refs)
+        exposed_fetch_dt = fetch_dt
+        fetched, failed_refs = self._extract_fetched_and_mask_faults(
+            fetch_result
+        )
+      pack_start = time.perf_counter()
+      ready = [
+          await asyncio.to_thread(
+              _call_locked,
+              lock,
+              assembler.pack_planned_batch,
+              plan,
+              fetched,
+              failed_refs=failed_refs,
+          )
+      ]
+      pack_dt = plan_dt + (time.perf_counter() - pack_start)
+      del fetched, failed_refs
+    finally:
+      self.enqueue_release(plan.refs)
+    return ready.pop(), pack_dt, fetch_dt, exposed_fetch_dt
+
   async def iter_planned_microbatches(
       self,
       *,
@@ -240,76 +432,40 @@ class RelayCoordinator:
       empty).
     """
     assert self._engine is not None
-    is_tail_flush = payloads is None
+    plans, need_reset = await self.plan_group(
+        assembler=assembler, lock=lock, payloads=payloads
+    )
+    del payloads
+    consumed = 0
+    try:
+      for plan, plan_dt in plans:
+        consumed += 1
+        mb, pack_dt, fetch_dt, _ = await self.pack_fetched_plan(
+            assembler=assembler,
+            lock=lock,
+            plan=plan,
+            fetch_task=None,
+            plan_dt=plan_dt,
+        )
+        del plan
+        yield mb, pack_dt, fetch_dt
+      if need_reset:
+        await asyncio.to_thread(_call_locked, lock, assembler.reset)
+    finally:
+      self.enqueue_release(
+          list(
+              itertools.chain.from_iterable(
+                  rem_plan.refs for rem_plan, _ in plans[consumed:]
+              )
+          )
+      )
 
-    def _ingest() -> bool:
-      with lock:
-        return True if is_tail_flush else assembler.ingest(payloads)
-
-    drain_all = await asyncio.to_thread(_ingest)
-    del payloads, _ingest
-
-    def _plan_next() -> batch_assembly.BatchPlan | None:
-      with lock:
-        plan = assembler.plan_next_batch(drain_all=drain_all)
-        if plan is None and is_tail_flush:
-          assembler.reset()
-        return plan
-
-    while True:
-      plan_start = time.perf_counter()
-      # Cancellation while awaiting _plan_next only occurs on terminal paths;
-      # any popped plan's staged refs are reclaimed by teardown's clear_staged.
-      plan = await asyncio.to_thread(_plan_next)
-      plan_dt = time.perf_counter() - plan_start
-      if plan is None:
-        break
-      fetched: dict[datatypes.RoutedExpertsRef, np.ndarray] = {}
-      failed_refs: frozenset[datatypes.RoutedExpertsRef] = frozenset()
-      fetch_dt = 0.0
-      try:
-        if plan.refs:
-          fetch_start = time.monotonic()
-          fetch_result = await self._engine.fetch_routed_experts(plan.refs)
-          fetch_dt = time.monotonic() - fetch_start
-          fetched = fetch_result.fetched
-          failed_refs = fetch_result.failed_refs
-          if failed_refs:
-            self._masked_trajectories_total += len(failed_refs)
-            failed_wids = sorted({r.worker_id for r in failed_refs})
-            logging.warning(
-                "Masking %d staged routed_experts ref(s) from evicted or"
-                " restarted rollout worker(s) %s"
-                " (masked_trajectories_total=%d).",
-                len(failed_refs),
-                failed_wids,
-                self._masked_trajectories_total,
-            )
-        pack_start = time.perf_counter()
-
-        def _pack(
-            p: batch_assembly.BatchPlan = plan,
-            f: dict[datatypes.RoutedExpertsRef, np.ndarray] = fetched,
-            failed: frozenset[datatypes.RoutedExpertsRef] = failed_refs,
-        ) -> batch_assembly.AssembledBatch:
-          with lock:
-            return assembler.pack_planned_batch(p, f, failed_refs=failed)
-
-        ready = [await asyncio.to_thread(_pack)]
-        pack_dt = plan_dt + (time.perf_counter() - pack_start)
-        del fetched, failed_refs, _pack
-      finally:
-        if plan.refs:
-          self.enqueue_release(plan.refs)
-      del plan
-      yield ready.pop(), pack_dt, fetch_dt
-
-  async def log_staging_metrics(
+  def log_local_metrics(
       self,
       log_step: int,
       log_fn: Callable[[str, float, int], None],
   ) -> None:
-    """Queries RolloutWorkers and logs aggregated staging buffer watermarks."""
+    """Logs orchestrator-local relay counters synchronously on commit."""
     if self._engine is None:
       return
     log_fn(
@@ -317,6 +473,28 @@ class RelayCoordinator:
         float(self._masked_trajectories_total),
         log_step,
     )
+
+  async def flush_and_log_remote_metrics(
+      self,
+      log_step: int,
+      log_fn: Callable[[str, float, int], None],
+  ) -> None:
+    """Flushes deferred releases and logs worker staging metrics."""
+    await self.flush_releases()
+    await self.log_staging_metrics(log_step, log_fn, include_local=False)
+
+  async def log_staging_metrics(
+      self,
+      log_step: int,
+      log_fn: Callable[[str, float, int], None],
+      *,
+      include_local: bool = True,
+  ) -> None:
+    """Queries RolloutWorkers and logs aggregated staging buffer watermarks."""
+    if self._engine is None:
+      return
+    if include_local:
+      self.log_local_metrics(log_step, log_fn)
     worker_metrics = await self._engine.get_metrics(role=datatypes.Role.ROLLOUT)
     if not worker_metrics:
       return
@@ -364,3 +542,251 @@ class RelayCoordinator:
           first_err = exc
     if first_err is not None:
       raise first_err
+
+
+_FetchTask = asyncio.Task[
+    tuple[rl_engine_interface.RoutedExpertsFetchResult, float]
+]
+_QueuedPlan = tuple[
+    batch_assembly.BatchPlan,
+    _FetchTask | None,
+    float,
+    float | None,
+    bool,
+]
+_TaskWatcher = tuple[
+    Callable[[], asyncio.Task[Any] | None],
+    Callable[[], Awaitable[None]],
+]
+
+
+class RelayStepPrefetcher:
+  """Overlaps relay routed-experts fetches with packing and trainer steps."""
+
+  def __init__(
+      self,
+      *,
+      relay: RelayCoordinator,
+      assembler: batch_assembly.BatchAssembler[datatypes.RLTrainerPayload],
+      lock: threading.Lock,
+      next_group: Callable[
+          [],
+          Awaitable[
+              tuple[list[datatypes.RLTrainerPayload] | None, float | None, bool]
+          ],
+      ],
+      prefetch_depth: int,
+  ) -> None:
+    self._relay = relay
+    self._assembler = assembler
+    self._lock = lock
+    self._next_group = next_group
+    self._watchers: list[_TaskWatcher] = []
+    self._plan_q: asyncio.Queue[_QueuedPlan | None] = asyncio.Queue()
+    self._fetch_sem = asyncio.Semaphore(max(1, prefetch_depth))
+    self._need_reset = False
+    self._gen_wait_start: float | None = None
+    self._consumer_wait_start: float | None = None
+    self._gen_charged_until = 0.0
+    self.exposed_gen_s = 0.0
+    self.exposed_fetch_s = 0.0
+    self.mb_wait_s = 0.0
+
+  def watch(
+      self,
+      get_task: Callable[[], asyncio.Task[Any] | None],
+      drain: Callable[[], Awaitable[None]],
+  ) -> None:
+    """Registers a sibling background task pair polled while waiting."""
+    self._watchers.append((get_task, drain))
+
+  def _charge_exposed_gen(self, now: float) -> None:
+    if self._gen_wait_start is None or self._consumer_wait_start is None:
+      return
+    start = max(
+        self._gen_wait_start,
+        self._consumer_wait_start,
+        self._gen_charged_until,
+    )
+    self.exposed_gen_s += max(0.0, now - start)
+    self._gen_charged_until = max(self._gen_charged_until, now)
+
+  async def _enqueue_plans(
+      self,
+      plans: list[tuple[batch_assembly.BatchPlan, float]],
+      *,
+      rollout_ready_mono: float | None,
+      is_step_end: bool,
+  ) -> None:
+    """Acquires prefetch permits, launches fetch tasks, and queues plans."""
+    num_plans = len(plans)
+    enqueued = 0
+    try:
+      for plan_idx, (plan, plan_dt) in enumerate(plans):
+        await self._fetch_sem.acquire()
+        fetch_task: _FetchTask | None = None
+        try:
+          fetch_task = self._relay.start_fetch_task(plan.refs)
+          is_boundary = is_step_end and (plan_idx == num_plans - 1)
+          await self._plan_q.put((
+              plan,
+              fetch_task,
+              plan_dt,
+              rollout_ready_mono,
+              is_boundary,
+          ))
+          enqueued = plan_idx + 1
+        except BaseException:
+          await _cancel_task_suppress(fetch_task)
+          self._fetch_sem.release()
+          raise
+    except BaseException:
+      self._relay.enqueue_release(
+          list(
+              itertools.chain.from_iterable(
+                  rem_plan.refs for rem_plan, _ in plans[enqueued:]
+              )
+          )
+      )
+      raise
+
+  async def _produce(self) -> None:
+    """Plans incoming scored groups and launches bounded prefetch fetches."""
+    while True:
+      self._gen_wait_start = time.monotonic()
+      payloads, rollout_ready_mono, is_step_end = await self._next_group()
+      self._charge_exposed_gen(time.monotonic())
+      self._gen_wait_start = None
+      plans, need_reset = await self._relay.plan_group(
+          assembler=self._assembler,
+          lock=self._lock,
+          payloads=payloads,
+      )
+      del payloads
+      self._need_reset |= need_reset
+      await self._enqueue_plans(
+          plans,
+          rollout_ready_mono=rollout_ready_mono,
+          is_step_end=is_step_end,
+      )
+      if is_step_end:
+        break
+    await self._plan_q.put(None)
+
+  async def _await_with_watchers(
+      self,
+      target_task: asyncio.Task[Any],
+      producer_task: asyncio.Task[None],
+  ) -> Any:
+    """Awaits `target_task` while surfacing sibling/producer exceptions."""
+    while True:
+      if producer_task.done():
+        await producer_task
+      watched = [producer_task] if not producer_task.done() else []
+      for get_fn, drain_fn in self._watchers:
+        task = get_fn()
+        if task is not None and task.done():
+          await drain_fn()
+        elif task is not None:
+          watched.append(task)
+      if target_task.done() or not watched:
+        return await target_task
+      await asyncio.wait(
+          (target_task, *watched), return_when=asyncio.FIRST_COMPLETED
+      )
+
+  async def _next_plan(
+      self, producer_task: asyncio.Task[None]
+  ) -> _QueuedPlan | None:
+    """Waits for the next planned microbatch while polling sibling tasks."""
+    wait_t0 = time.monotonic()
+    self._consumer_wait_start = wait_t0
+    get_task = asyncio.ensure_future(self._plan_q.get())
+    try:
+      return await self._await_with_watchers(get_task, producer_task)
+    except BaseException:
+      if (
+          get_task.done()
+          and not get_task.cancelled()
+          and get_task.exception() is None
+      ):
+        self._plan_q.put_nowait(get_task.result())
+      else:
+        get_task.cancel()
+      raise
+    finally:
+      now = time.monotonic()
+      self._charge_exposed_gen(now)
+      self._consumer_wait_start = None
+      self.mb_wait_s += now - wait_t0
+
+  async def _pack_and_release(
+      self,
+      queued_plan: _QueuedPlan,
+      producer_task: asyncio.Task[None],
+  ) -> PrefetchedMicrobatch:
+    """Completes fetch + pack for one plan and frees its prefetch slot."""
+    plan, fetch_task, plan_dt, mb_ready_mono, is_boundary = queued_plan
+    pre_wait_dt = 0.0
+    try:
+      if fetch_task is not None and not fetch_task.done():
+        wait_t0 = time.monotonic()
+        try:
+          await self._await_with_watchers(fetch_task, producer_task)
+        except BaseException:
+          await _cancel_task_suppress(fetch_task)
+          self._relay.enqueue_release(plan.refs)
+          raise
+        pre_wait_dt = time.monotonic() - wait_t0
+      mb, pack_dt, fetch_dt, exposed_fetch_dt = (
+          await self._relay.pack_fetched_plan(
+              assembler=self._assembler,
+              lock=self._lock,
+              plan=plan,
+              fetch_task=fetch_task,
+              plan_dt=plan_dt,
+          )
+      )
+    finally:
+      self._fetch_sem.release()
+    # Yield one tick right after releasing `_fetch_sem` so `_produce` can
+    # launch the next fetch before consumer trainer prep begins.
+    await asyncio.sleep(0)
+    total_exposed_fetch_dt = pre_wait_dt + exposed_fetch_dt
+    self.exposed_fetch_s += total_exposed_fetch_dt
+    return PrefetchedMicrobatch(
+        batch=mb,
+        pack_dt=pack_dt,
+        fetch_dt=fetch_dt,
+        exposed_fetch_dt=total_exposed_fetch_dt,
+        rollout_ready_mono=mb_ready_mono,
+        is_step_boundary=is_boundary,
+    )
+
+  async def _cleanup(self, producer_task: asyncio.Task[None]) -> None:
+    """Cancels producer/prefetch tasks and releases unconsumed staged refs."""
+    await _cancel_task_suppress(producer_task)
+    while not self._plan_q.empty():
+      rem = self._plan_q.get_nowait()
+      if rem is not None:
+        rem_plan, rem_fetch, _, _, _ = rem
+        await _cancel_task_suppress(rem_fetch)
+        self._relay.enqueue_release(rem_plan.refs)
+
+  async def iter_microbatches(
+      self,
+  ) -> AsyncGenerator[PrefetchedMicrobatch, None]:
+    """Yields packed step microbatches while prefetching ahead on fetches."""
+    producer_task = asyncio.create_task(self._produce())
+    try:
+      while True:
+        queued_plan = await self._next_plan(producer_task)
+        if queued_plan is None:
+          break
+        yield await self._pack_and_release(queued_plan, producer_task)
+      await producer_task
+      if self._need_reset:
+        with self._lock:
+          self._assembler.reset()
+    finally:
+      await self._cleanup(producer_task)
