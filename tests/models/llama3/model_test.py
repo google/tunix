@@ -14,6 +14,7 @@
 
 """Llama3 RoPE tests."""
 
+import dataclasses
 import math
 from unittest import mock
 
@@ -117,6 +118,30 @@ class Llama3RopeTest(parameterized.TestCase):
     self.assertEqual(cfg.llama3p1_405b().rope_scaling_factor, 8.0)
     self.assertEqual(cfg.llama3p2_1b().rope_scaling_factor, 32.0)
     self.assertEqual(cfg.llama3p2_3b().rope_scaling_factor, 32.0)
+
+  @parameterized.parameters(
+      dict(rope_scaling_factor=0.0),
+      dict(rope_scaling_factor=8.0, rope_low_freq_factor=0.0),
+      dict(rope_scaling_factor=8.0, rope_high_freq_factor=-1.0),
+      dict(
+          rope_scaling_factor=8.0,
+          rope_low_freq_factor=4.0,
+          rope_high_freq_factor=4.0,
+      ),
+  )
+  def test_invalid_rope_scaling_raises(self, **rope_kwargs):
+    with self.assertRaises(ValueError):
+      dataclasses.replace(
+          llama3_model.ModelConfig.llama3p1_8b(), **rope_kwargs
+      )
+
+  def test_rope_factors_ignored_without_scaling(self):
+    cfg = dataclasses.replace(
+        llama3_model.ModelConfig.llama3_70b(),
+        rope_low_freq_factor=4.0,
+        rope_high_freq_factor=4.0,
+    )
+    self.assertIsNone(cfg.rope_scaling_factor)
 
 
 if __name__ == "__main__":

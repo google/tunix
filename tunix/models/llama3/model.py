@@ -108,6 +108,28 @@ class ModelConfig:
   remat_config: RematConfig = RematConfig.NONE
   use_flash_attention: bool = False
 
+  def __post_init__(self):
+    # `apply_rope` divides by `rope_scaling_factor`, the frequency factors and
+    # their difference, so reject values that would yield inf/NaN.
+    if self.rope_scaling_factor is None:
+      return
+    if self.rope_scaling_factor <= 0:
+      raise ValueError(
+          'rope_scaling_factor must be positive; got'
+          f' {self.rope_scaling_factor}.'
+      )
+    if self.rope_low_freq_factor <= 0 or self.rope_high_freq_factor <= 0:
+      raise ValueError(
+          'rope_low_freq_factor and rope_high_freq_factor must be positive;'
+          f' got {self.rope_low_freq_factor} and'
+          f' {self.rope_high_freq_factor}.'
+      )
+    if self.rope_high_freq_factor <= self.rope_low_freq_factor:
+      raise ValueError(
+          'rope_high_freq_factor must be greater than rope_low_freq_factor;'
+          f' got {self.rope_high_freq_factor} <='
+          f' {self.rope_low_freq_factor}.'
+      )
 
   @classmethod
   def llama3p2_1b(cls):
