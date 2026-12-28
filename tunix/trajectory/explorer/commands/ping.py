@@ -19,7 +19,7 @@ import dataclasses
 import json
 import sys
 import termcolor
-from tunix.trajectory import store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory.explorer.commands import base
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 
@@ -30,7 +30,7 @@ class PingCommand(base.BaseCommand):
 
   def execute(
       self,
-      reader: store.TrajectoryReader,
+      reader: trajectory_client.TrajectoryReader,
       output_json: bool = False,
       *,
       diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics] = (),

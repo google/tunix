@@ -85,7 +85,7 @@ from tunix.rl.infra.orchestrator import otel_events
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.sft import metrics_logger as metrics_logger_lib
-from tunix.trajectory import store as trajectory_store_lib
+from tunix.trajectory import client as trajectory_store_lib
 
 # Lower bound for the worker RPC deadline derived from the weight-sync phase
 # timeouts when `cluster_config.rpc_timeout_s` is null.

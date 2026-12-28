@@ -64,7 +64,7 @@ from tunix.rl.infra.orchestrator import rl_engine_interface
 from tunix.rl.infra.orchestrator import step_telemetry
 from tunix.rl.infra.queue import trajectory_queue_manager
 from tunix.sft import metrics_logger as metrics_logger_lib
-from tunix.trajectory import store as trajectory_store_lib
+from tunix.trajectory import client as trajectory_store_lib
 from tunix.utils import trajectory_logger
 
 if TYPE_CHECKING:

@@ -4,9 +4,9 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import file_store
 from tunix.trajectory import in_memory_store
-from tunix.trajectory import sql_store
 from tunix.trajectory import store as store_lib
 from tunix.trajectory.benchmarks import benchmark_lib
 from tunix.trajectory.benchmarks import data_generator
@@ -49,8 +49,11 @@ class BenchmarkLibTest(parameterized.TestCase):
 
   def _verify_recovery_benchmark(
       self,
-      reader: store_lib.TrajectoryReader,
-      writer: store_lib.TrajectoryWriter | Sequence[store_lib.TrajectoryWriter],
+      reader: trajectory_client.TrajectoryReader,
+      writer: (
+          trajectory_client.TrajectoryWriter
+          | Sequence[trajectory_client.TrajectoryWriter]
+      ),
       expected_type_name: str,
       workload: data_generator.WorkloadConfig,
   ) -> None:
@@ -143,7 +146,7 @@ class BenchmarkLibTest(parameterized.TestCase):
   def test_run_recovery_benchmark_sql_store(
       self, workload: data_generator.WorkloadConfig
   ) -> None:
-    store_instance = sql_store.SqlTrajectoryStore(
+    store_instance = store_lib.SqlTrajectoryStore(
         run_id="bench_run", db_url="sqlite:///:memory:"
     )
     self.addCleanup(store_instance.close)
@@ -160,7 +163,7 @@ class BenchmarkLibTest(parameterized.TestCase):
     db_url = f"sqlite:///{db_file}"
     writers = []
     for _ in range(4):
-      writer = sql_store.SqlTrajectoryStore(run_id="bench_run", db_url=db_url)
+      writer = store_lib.SqlTrajectoryStore(run_id="bench_run", db_url=db_url)
       self.addCleanup(writer.close)
       writers.append(writer)
 

@@ -16,12 +16,12 @@
 
 import abc
 from collections.abc import Callable, Iterable, Mapping, Sequence
+import inspect
 from typing import Any, ClassVar, Protocol, Self, TypeVar, cast, get_args, get_origin, runtime_checkable
 
 from absl import logging
 import pydantic
 from tunix.trajectory import trajectory as trajectory_lib
-from tunix.trajectory import trajectory_types
 
 MetadataT = TypeVar("MetadataT", bound=trajectory_lib.TrajectoryMetadata)
 _RawStepT = TypeVar("_RawStepT")
@@ -299,9 +299,10 @@ class TrajectoryStore(
 
   # Bound metadata class for this store. Starts as `None` on unparameterized
   # stores, is set on the class when a subclass specifies a concrete metadata
-  # type (e.g. `class MyStore(InMemoryStore[TunixMetadata])`), and is set on the
-  # instance (`self._metadata_cls`) either from `self.__orig_class__` (e.g.
-  # `InMemoryStore[TunixMetadata]()`) or on the first read/write operation.
+  # type (e.g. `class CustomTrajectoryStore(InMemoryStore[CustomMetadata])`),
+  # and is set on the instance (`self._metadata_cls`) either from
+  # `self.__orig_class__` (e.g. `InMemoryStore[CustomMetadata]()`) or on the
+  # first read/write operation.
   _metadata_cls: type[MetadataT] | None = None
 
   # Whether `exclude_step_arrays` has been validated against the bound metadata
@@ -317,9 +318,9 @@ class TrajectoryStore(
       cls._REGISTRY[backend] = cls
 
     # When a class inherits from a parameterized generic such as
-    # `TrajectoryStore[TunixTrajectoryMetadata]`, Python erases the `[...]` type
-    # argument from `cls.__bases__` and preserves the parameterized alias object
-    # in `cls.__orig_bases__` (PEP 560).
+    # `TrajectoryStore[CustomTrajectoryMetadata]`, Python erases the `[...]`
+    # type argument from `cls.__bases__` and preserves the parameterized alias
+    # object in `cls.__orig_bases__` (PEP 560).
     bases = cls.__dict__.get("__orig_bases__") or cls.__bases__
     metadata_classes = {
         meta_cls
@@ -339,8 +340,8 @@ class TrajectoryStore(
 
     Args:
       base_or_alias: Either a `TrajectoryStore` class (e.g.
-        `TunixTrajectoryStore`) or a parameterized generic alias (e.g.
-        `InMemoryTrajectoryStore[TunixTrajectoryMetadata]`).
+        `CustomTrajectoryStore`) or a parameterized generic alias (e.g.
+        `InMemoryTrajectoryStore[CustomTrajectoryMetadata]`).
     """
     # For a parameterized alias like `Store[Meta]`, `get_origin` returns `Store`
     # and `get_args` returns `(Meta,)`. For a plain class, `get_origin` returns
@@ -357,7 +358,7 @@ class TrajectoryStore(
         return cast(type[MetadataT], type_arg)
     # If `base_or_alias` was not directly parameterized (or was parameterized
     # with an unbound TypeVar), inherit any metadata class already bound on
-    # `origin` (e.g. when subclassing `TunixTrajectoryStore`).
+    # `origin` (e.g. when subclassing `CustomTrajectoryStore`).
     return getattr(origin, "_metadata_cls", None)
 
   def _get_bound_metadata_cls(self) -> type[MetadataT] | None:
@@ -365,7 +366,7 @@ class TrajectoryStore(
     if self._metadata_cls is None:
       # CPython's `typing._GenericAlias.__call__` sets `self.__orig_class__` on
       # the instance *after* `__init__` returns, so subscripted instantiations
-      # like `InMemoryTrajectoryStore[TunixTrajectoryMetadata]()` are resolved
+      # like `InMemoryTrajectoryStore[CustomTrajectoryMetadata]()` are resolved
       # lazily here on first read or write.
       orig_class = getattr(self, "__orig_class__", None)
       if orig_class is not None:
@@ -440,15 +441,15 @@ class TrajectoryStore(
           f" {meta_cls.__name__}."
       )
     bound_cls = self._get_bound_metadata_cls()
-    if bound_cls is None:
-      self._metadata_cls = meta_cls
-    elif meta_cls is not bound_cls:
+    if bound_cls is not None and meta_cls is not bound_cls:
       raise TypeError(
           f"{type(self).__name__} is bound to metadata type"
           f" {bound_cls.__name__}, got {meta_cls.__name__}."
       )
     if not self._step_array_exclusions_validated:
       self._validate_step_array_exclusions(meta_cls)
+    if bound_cls is None:
+      self._metadata_cls = meta_cls
 
   def _rehydrate_metadata(
       self, atif_metadata: trajectory_lib.TrajectoryMetadata
@@ -472,14 +473,15 @@ class TrajectoryStore(
             atif_metadata
         ),
     )
-    if bound_cls is None:
-      self._metadata_cls = resolved_cls
-    elif resolved_cls is not bound_cls:
+    if bound_cls is not None and resolved_cls is not bound_cls:
       raise TypeError(
           f"{type(self).__name__} is bound to metadata type"
           f" {bound_cls.__name__}, got {resolved_cls.__name__}."
       )
-    return resolved_cls.from_atif_metadata(atif_metadata)
+    rehydrated = resolved_cls.from_atif_metadata(atif_metadata)
+    if bound_cls is None:
+      self._metadata_cls = resolved_cls
+    return rehydrated
 
   def update_metrics(
       self,
@@ -553,6 +555,46 @@ class TrajectoryStore(
     return self.to_config()
 
   @classmethod
+  def _resolve_backend_cls(
+      cls, backend: Any
+  ) -> type["TrajectoryStore[Any]"]:
+    """Resolves `backend` to `cls` on matching `BACKEND`, or via registry."""
+    expected_backend = getattr(cls, "BACKEND", None)
+    if expected_backend:
+      if backend != expected_backend:
+        raise ValueError(
+            f"{cls.__name__}.from_config requires backend"
+            f" {expected_backend!r}, got {backend!r}."
+        )
+      return cls
+    backend_cls = (
+        cls._REGISTRY.get(backend) if isinstance(backend, str) else None
+    )
+    if backend_cls is not None:
+      return backend_cls
+    raise ValueError(
+        f"Unknown Trajectory Store backend {backend!r}; expected one of"
+        f" {sorted(cls._REGISTRY)}. Backends register when their module is"
+        " imported."
+    )
+
+  @classmethod
+  def _check_metadata_cls_compatible(
+      cls,
+      backend: Any,
+      backend_cls: type["TrajectoryStore[Any]"],
+      metadata_cls: type[MetadataT],
+      existing_cls: type[trajectory_lib.TrajectoryMetadata] | None,
+  ) -> None:
+    """Raises TypeError when `existing_cls` conflicts with `metadata_cls`."""
+    if existing_cls is not None and existing_cls is not metadata_cls:
+      raise TypeError(
+          f"Backend {backend!r} ({backend_cls.__name__}) is bound to metadata"
+          f" type {existing_cls.__name__}, which conflicts with"
+          f" {cls.__name__} ({metadata_cls.__name__})."
+      )
+
+  @classmethod
   def from_config(cls, config: Mapping[str, Any] | None) -> Self | None:
     """Builds the store described by `config`, or None when it is disabled.
 
@@ -567,15 +609,20 @@ class TrajectoryStore(
         "backend" key selects the implementation.
 
     Returns:
-      A store instance, or None if `config` is None.
+      A store instance (an instance of `cls` when `cls` is a concrete subclass
+      with a matching `BACKEND`), or None if `config` is None.
 
     Raises:
-      ValueError: If `config` contains the removed "enabled" key, "backend"
-        names no known implementation, "exclude_step_arrays" names fields the
-        bound metadata class's step classes cannot exclude, or the selected
-        backend rejects the rest of the config.
+      ValueError: If `config` contains the removed "enabled" key, `cls` declares
+        a concrete `BACKEND` that does not match `config["backend"]`, "backend"
+        names no registered implementation (backends register when their module
+        is imported), "exclude_step_arrays" names fields the bound metadata
+        class's step classes cannot exclude, or the selected backend rejects the
+        rest of the config.
       TypeError: If "exclude_step_arrays" is a string or contains non-string
-        entries.
+        entries, the resolved backend class is abstract, or the instantiated
+        backend is already bound to a different `TrajectoryMetadata` class than
+        `cls`.
     """
     if config is None:
       return None
@@ -589,31 +636,34 @@ class TrajectoryStore(
       )
 
     backend = config.get("backend")
-    if backend not in cls._REGISTRY:
-      raise ValueError(
-          f"Unknown Trajectory Store backend {backend!r}; expected one of"
-          f" {sorted(cls._REGISTRY)}."
+    backend_cls = cls._resolve_backend_cls(backend)
+    if inspect.isabstract(backend_cls):
+      raise TypeError(
+          f"Can't instantiate abstract class {backend_cls.__name__}."
       )
     metadata_cls = getattr(cls, "_metadata_cls", None)
-    # Fail fast at startup for schema-bound stores (e.g. TunixTrajectoryStore);
-    # unbound stores validate on the first write instead.
-    exclude = config.get("exclude_step_arrays")
-    if metadata_cls is not None and exclude is not None:
-      trajectory_lib.validate_step_array_exclusions(
-          exclude, allowed_fields=metadata_cls.excludable_step_array_fields()
-      )
-    store = cls._REGISTRY[backend]._from_config(config)  # pylint: disable=protected-access
     if metadata_cls is not None:
+      cls._check_metadata_cls_compatible(
+          backend,
+          backend_cls,
+          metadata_cls,
+          getattr(backend_cls, "_metadata_cls", None),
+      )
+      # Fail fast at startup for schema-bound stores (e.g.
+      # CustomTrajectoryStore). Unbound stores validate on the first write.
+      exclude = config.get("exclude_step_arrays")
+      if exclude is not None:
+        trajectory_lib.validate_step_array_exclusions(
+            exclude, allowed_fields=metadata_cls.excludable_step_array_fields()
+        )
+    store: TrajectoryStore[Any] = backend_cls._from_config(config)  # pylint: disable=protected-access
+    if metadata_cls is not None:
+      try:
+        cls._check_metadata_cls_compatible(
+            backend, backend_cls, metadata_cls, store.bound_metadata_cls
+        )
+      except TypeError:
+        store.close()
+        raise
       store._metadata_cls = metadata_cls  # pylint: disable=protected-access
     return cast(Self, store)
-
-
-class TunixTrajectoryStore(
-    TrajectoryStore[trajectory_types.TunixTrajectoryMetadata],
-):
-  """TrajectoryStore bound to TunixTrajectoryMetadata.
-
-  `TunixTrajectoryStore.from_config(config)` instantiates the configured backend
-  (`FileTrajectoryStore`, `SqlTrajectoryStore`, or `InMemoryTrajectoryStore`)
-  and binds it to `TunixTrajectoryMetadata`.
-  """

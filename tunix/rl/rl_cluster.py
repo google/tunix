@@ -61,8 +61,7 @@ from tunix.sft import metrics_logger
 from tunix.sft import peft_trainer
 from tunix.sft import sharding_utils
 from tunix.sft import utils as sft_utils
-from tunix.trajectory import base_store
-from tunix.trajectory import file_store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.utils import env_utils
 from tunix.utils import mesh as mesh_lib
@@ -1205,7 +1204,9 @@ class RLEngine:
     if trajectory_store is not None:
       trajectory_store.close()
 
-  def _create_trajectory_store(self) -> base_store.TrajectoryWriter | None:
+  def _create_trajectory_store(
+      self,
+  ) -> trajectory_client.TrajectoryWriter | None:
     """Creates the per-trajectory metrics store if a metrics log dir is set.
 
     Like the metrics logging backends, the store only lives on the main process
@@ -1219,13 +1220,14 @@ class RLEngine:
       return None
     # A new run directory per engine, so a relaunch does not overwrite the
     # trajectories of an earlier launch (trajectory ids restart at 0).
-    return file_store.FileTrajectoryStore(
-        root_dir=os.path.join(options.log_dir, _TRAJECTORY_STORE_SUBDIR),
-        run_id=f"run_{int(time.time())}",
-    )
+    return trajectory_client.TrajectoryStore.from_config({
+        "backend": "file",
+        "root_dir": os.path.join(options.log_dir, _TRAJECTORY_STORE_SUBDIR),
+        "run_id": f"run_{int(time.time())}",
+    })
 
   @property
-  def trajectory_store(self) -> base_store.TrajectoryWriter | None:
+  def trajectory_store(self) -> trajectory_client.TrajectoryWriter | None:
     """The store per-trajectory metrics are written to, or None if disabled."""
     return self._trajectory_store
 

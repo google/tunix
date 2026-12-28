@@ -46,8 +46,8 @@ from tunix.tests.rl import otel_testing
 from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import file_store
 from tunix.trajectory import trajectory as trajectory_lib
-from tunix.trajectory import trajectory_testing
 from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 
 
 class RolloutWorkerTest(parameterized.TestCase):
@@ -823,8 +823,8 @@ class RolloutWorkerTrajectoryStoreTest(absltest.TestCase):
     worker.stop()
     with self.assertRaises(RuntimeError):
       store.add_step(
-          trajectory_testing.TUNIX_ENV_STEP_0,
-          trajectory_testing.TUNIX_METADATA_1,
+          trajectory_types_testing.TUNIX_ENV_STEP_0,
+          trajectory_types_testing.TUNIX_METADATA_1,
       )
 
   def test_stop_closes_the_store_even_when_cancel_all_raises(self):

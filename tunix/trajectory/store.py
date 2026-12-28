@@ -12,27 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Protocols and factory registry for Trajectory Store implementations."""
+"""Public SQL store entry point for Trajectory Store.
 
-from tunix.trajectory import base_store
-from tunix.trajectory import file_store
-from tunix.trajectory import in_memory_store
-from tunix.trajectory import sql_store
+Exposes `SqlTrajectoryStore` and registers the SQL backend with
+`TrajectoryStore.from_config`. Import this module rather than internal
+submodules.
+"""
 
-# Ensure built-in backends are imported so their __init_subclass__ hooks
-# register them in TrajectoryStore._REGISTRY before TrajectoryStore.from_config
-# lookup.
-_BUILTIN_BACKENDS = (
-    file_store.FileTrajectoryStore,
-    in_memory_store.InMemoryTrajectoryStore,
-    sql_store.SqlTrajectoryStore,
-)
+from tunix.trajectory import sql_store as _sql_store
 
-MetadataT = base_store.MetadataT
-TrajectoryNotFoundError = base_store.TrajectoryNotFoundError
-TrajectoryMetadataNotFoundError = base_store.TrajectoryMetadataNotFoundError
-TrajectoryMetricsNotFoundError = base_store.TrajectoryMetricsNotFoundError
-TrajectoryReader = base_store.TrajectoryReader
-TrajectoryWriter = base_store.TrajectoryWriter
-TrajectoryStore = base_store.TrajectoryStore
-TunixTrajectoryStore = base_store.TunixTrajectoryStore
+SqlTrajectoryStore = _sql_store.SqlTrajectoryStore
+
+__all__ = ["SqlTrajectoryStore"]

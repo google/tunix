@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """File-based implementation for Trajectory Store."""
 
 import collections
@@ -50,8 +64,9 @@ _STEPS_CHUNK_FILENAME_TEMPLATE: Final[str] = (
 _STEPS_CHUNK_FILENAME_REGEX: Final[re.Pattern[str]] = re.compile(
     r"^steps_(\d+)_(\d+)\.jsonl$"
 )
-# Canonical `grpc.StatusCode` numbers on `gfile.GOSError.status.code` or
-# `tf.errors.OpError.error_code` indicating transient throttling or outages.
+# Canonical `grpc.StatusCode` numbers on an exception's `status.code` (e.g.
+# a status-coded `OSError`) or `tf.errors.OpError.error_code` indicating
+# transient throttling or outages.
 _RETRYABLE_GRPC_STATUS_CODES: Final[frozenset[int]] = frozenset({
     4,  # DEADLINE_EXCEEDED.
     8,  # RESOURCE_EXHAUSTED.
@@ -90,7 +105,7 @@ _RETRYABLE_GCS_STATUS_NAMES: Final[frozenset[str]] = frozenset({
     "UNAVAILABLE",
 })
 # Canonical `grpc.StatusCode.NOT_FOUND` (5) and HTTP 404 status codes raised by
-# cloud storage backends (`gfile.GOSError`, `tf.errors.NotFoundError`,
+# cloud storage backends (status-coded `OSError`, `tf.errors.NotFoundError`,
 # `GoogleAPICallError`) when an object or prefix does not exist.
 _NOT_FOUND_STATUS_CODE: Final[int] = 5
 _NOT_FOUND_HTTP_STATUS_CODE: Final[int] = 404
@@ -418,7 +433,7 @@ def _resolve_streaming_target(
   # Route `fsspec` GCS reads and writes to PyArrow's C++ `GcsFileSystem` so
   # network transfers release the GIL instead of holding it in `gcsfs`.
   # `etils.epath` has no public backend API. Check `_GPath._backend` directly so
-  # native C++ GCS backends (GFile, TensorFlow) stay on `epath`.
+  # native C++ GCS backends stay on `epath`.
   # pylint: disable=protected-access
   if isinstance(path, epath_gpath._GPath) and isinstance(
       path._backend, epath_backend._FileSystemSpecBackend

@@ -191,11 +191,11 @@ The numbers come from `diagnostics/stats.py`, which notebooks and scripts can
 use directly:
 
 ```python
-from tunix.trajectory import store
+from tunix.trajectory import client
 from tunix.trajectory.explorer.diagnostics import stats
 from tunix.trajectory.explorer.diagnostics import tunix_diagnostics
 
-reader = store.TrajectoryStore.from_config(
+reader = client.TrajectoryStore.from_config(
     {"backend": "file", "root_dir": "/tmp/tx_smoke", "run_id": "run_95d297b1"}
 )
 ids = list(reader.get_trajectories_metadata())
@@ -266,7 +266,7 @@ describes what else you can override, such as `HIDDEN_COLUMNS`,
 
       def execute(
           self,
-          reader: store.TrajectoryReader,
+          reader: client.TrajectoryReader,
           output_json: bool = False,
           *,
           diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics] = (),

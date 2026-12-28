@@ -23,9 +23,9 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
-from tunix.trajectory import store
-from tunix.trajectory import trajectory_testing
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer.commands import find
 from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.commands import testing
@@ -41,7 +41,7 @@ def _rollout(
     trajectory_id: str, **update: Any
 ) -> trajectory_types.TunixTrajectory:
   """Returns the paired Tunix fixture with another ID and `update` applied."""
-  return trajectory_testing.PAIRED_TUNIX_TRAJECTORY.model_copy(
+  return trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.model_copy(
       update={"trajectory_id": trajectory_id, **update}
   )
 
@@ -65,11 +65,11 @@ _TRAJECTORIES = (
         status=None,
         total_reward=-1.0,
         steps=[
-            trajectory_testing.TUNIX_ENV_STEP_0,
-            trajectory_testing.TUNIX_AGENT_STEP_1.model_copy(
+            trajectory_types_testing.TUNIX_ENV_STEP_0,
+            trajectory_types_testing.TUNIX_AGENT_STEP_1.model_copy(
                 update={"logprobs": np.array([-3.0, -1.0])}
             ),
-            trajectory_testing.TUNIX_ENV_STEP_2,
+            trajectory_types_testing.TUNIX_ENV_STEP_2,
         ],
     ),
 )
@@ -230,7 +230,9 @@ class FindTest(parameterized.TestCase):
   def test_an_invalid_condition_exits_2_before_any_read(
       self, condition: str, error: str
   ) -> None:
-    reader = mock.create_autospec(store.TrajectoryReader, instance=True)
+    reader = mock.create_autospec(
+        trajectory_client.TrajectoryReader, instance=True
+    )
     stderr = io.StringIO()
     with contextlib.redirect_stderr(stderr):
       exit_code, out = testing.execute_command(

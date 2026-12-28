@@ -45,7 +45,7 @@ from tunix.rl.rollout import openai_wire
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.rl.rollout import sampler_turn
 from tunix.rl.rollout import session_runner
-from tunix.trajectory import base_store as store_lib
+from tunix.trajectory import client as store_lib
 from tunix.trajectory import converter as converter_lib
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_types
