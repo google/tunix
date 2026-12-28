@@ -17,6 +17,7 @@ import builtins
 from collections.abc import Sequence
 import dataclasses
 import itertools
+import os
 import threading
 import types
 from typing import Any
@@ -9027,6 +9028,159 @@ class RLProgramTest(parameterized.TestCase):
 
     asyncio.run(_run())
 
+  def test_score_group_env_fast_path_parity_and_validation(self):
+    self.algo_config.reward_mode = "env"
+    program = self._create_program(reward_fns=[])
+    try:
+      items = [
+          datatypes.TrajectoryItem(
+              prompt_id="p_fast",
+              group_index=idx,
+              is_valid=(idx != 2),
+              traj={
+                  "policy_versions": [0],
+                  "status": (
+                      datatypes.TrajectoryStatus.SUCCEEDED
+                      if idx != 2
+                      else datatypes.TrajectoryStatus.FAILED
+                  ),
+                  "trajectory_reward": float(idx) * 0.5,
+                  "conversation_masks": np.ones(2, dtype=np.float32),
+                  "conversation_text": [
+                      {"role": "user", "content": f"q_{idx}"},
+                      {"role": "assistant", "content": f"a_{idx}"},
+                  ],
+              },
+              metadata={"extra_col": "v"},
+          )
+          for idx in range(3)
+      ]
+      fast_rewards, fast_metrics = rl_program.score_group(
+          items, reward_manager=program.reward_manager, mode=program.mode
+      )
+      with mock.patch.dict(os.environ, {"TUNIX_DEBUG_REWARDS": "1"}):
+        slow_rewards, slow_metrics = rl_program.score_group(
+            items, reward_manager=program.reward_manager, mode=program.mode
+        )
+      self.assertEqual(fast_rewards, slow_rewards)
+      self.assertEqual(fast_rewards, [0.0, 0.5, 0.0])
+      self.assertEqual(set(fast_metrics), set(slow_metrics))
+      for k in fast_metrics:
+        np.testing.assert_allclose(fast_metrics[k][0], slow_metrics[k][0])
+
+      no_user = dataclasses.replace(
+          items[0],
+          traj={
+              **items[0].traj,
+              "conversation_text": [{"role": "assistant", "content": "only_a"}],
+          },
+      )
+      with self.assertRaisesRegex(
+          ValueError, "contain at least one 'user' message"
+      ):
+        rl_program.score_group(
+            [no_user], reward_manager=program.reward_manager, mode=program.mode
+        )
+
+      bad_entry = dataclasses.replace(
+          items[0], traj={**items[0].traj, "conversation_text": ["not_a_dict"]}
+      )
+      with self.assertRaisesRegex(TypeError, "entries to be dicts"):
+        rl_program.score_group(
+            [bad_entry],
+            reward_manager=program.reward_manager,
+            mode=program.mode,
+        )
+
+      bad_type = dataclasses.replace(
+          items[0], traj={**items[0].traj, "conversation_text": 123}
+      )
+      with self.assertRaisesRegex(TypeError, "list\\[dict\\] or str"):
+        rl_program.score_group(
+            [bad_type],
+            reward_manager=program.reward_manager,
+            mode=program.mode,
+        )
+    finally:
+      program.close()
+
+  def test_critique_stage_concurrent_fifo_preserves_order_and_drops(self):
+    async def _run():
+      self.algo_config.reward_mode = "env"
+      self.algo_config.drop_zero_variance_groups = True
+      program = self._create_program(reward_fns=[])
+      program.engine = self.mock_engine
+      orig_critique = program._critique_group
+      slow_started = threading.Event()
+      release_slow = threading.Event()
+
+      def _delayed_first(group, rollout_ready_mono=None):
+        if group[0].prompt_id == "p0":
+          slow_started.set()
+          release_slow.wait(timeout=5.0)
+        elif group[0].prompt_id == "p1":
+          # Wait until p0 is actively inside _critique_group so we prove p1 runs
+          # concurrently yet still commits after p0 in FIFO order.
+          slow_started.wait(timeout=5.0)
+          release_slow.set()
+        return orig_critique(group, rollout_ready_mono)
+
+      try:
+        with (
+            mock.patch.dict(os.environ, {"TUNIX_MAX_CONCURRENT_CRITIQUE": "4"}),
+            mock.patch.object(
+                program, "_critique_group", side_effect=_delayed_first
+            ),
+        ):
+          for pid, rewards in (
+              ("p0", (1.0, 0.0)),
+              ("p1", (0.0, 1.0)),
+              ("p_tied", (1.0, 1.0)),
+          ):
+            for g in range(2):
+              await program.raw_q.put(
+                  datatypes.TrajectoryItem(
+                      prompt_id=pid,
+                      group_index=g,
+                      is_valid=True,
+                      prompt_tokens=np.array([1, 2], dtype=np.int32),
+                      completion_tokens=np.array([3, 4], dtype=np.int32),
+                      action_mask=np.array([1, 1], dtype=np.int32),
+                      traj={
+                          "policy_versions": [0],
+                          "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                          "trajectory_reward": rewards[g],
+                          "conversation_text": [
+                              {"role": "user", "content": "q"},
+                              {"role": "assistant", "content": "a"},
+                          ],
+                      },
+                      metadata={"batch_idx": 0},
+                  )
+              )
+          await program.raw_q.close()
+          await program.critique_stage()
+          out0 = await program.scored_q.get()
+          out1 = await program.scored_q.get()
+          end = await program.scored_q.get()
+          self.assertIsNotNone(out0)
+          self.assertIsNotNone(out1)
+          assert out0 is not None and out1 is not None
+          self.assertEqual(out0.items[0].prompt_id, "p0")
+          self.assertEqual(out1.items[0].prompt_id, "p1")
+          self.assertIsNone(end)
+          self.assertEqual(
+              program._filtered_drops.groups_by_reason[
+                  otel_events.FILTER_REASON_TIED_REWARDS
+              ],
+              1,
+          )
+      finally:
+        release_slow.set()
+        program.close()
+
+    asyncio.run(_run())
+
   def test_staleness_filtered_groups_release_dispatch_capacity_and_avoid_deadlock(
       self,
   ):
@@ -9287,6 +9441,129 @@ class RLProgramTest(parameterized.TestCase):
             ),
         )
       finally:
+        program.close()
+
+    asyncio.run(_run())
+
+  def test_relay_post_step_staging_metrics_run_async_and_flush_on_exit(self):
+    async def _run():
+      self.algo_config.routed_experts_encode_mode = "uint8"
+      self.mock_create_trainer_payloads.side_effect = (
+          self._orig_create_trainer_payloads
+      )
+      step_calls = 0
+      step0_gate = asyncio.Event()
+
+      async def _slow_step0_get_metrics(*, role):
+        del role
+        nonlocal step_calls
+        step_calls += 1
+        if step_calls == 1:
+          await step0_gate.wait()
+        return [{
+            "staging/used_bytes": 100 * step_calls,
+            "staging/reserved_bytes": 200,
+            "staging/zombie_evictions_total": step_calls,
+        }]
+
+      self.mock_engine.get_metrics = mock.AsyncMock(
+          side_effect=_slow_step0_get_metrics
+      )
+      ref0 = datatypes.RoutedExpertsRef(
+          worker_id="w0", instance_id="inst0", ref_id=1
+      )
+      ref1 = datatypes.RoutedExpertsRef(
+          worker_id="w0", instance_id="inst0", ref_id=2
+      )
+      self.mock_engine.fetch_routed_experts.return_value = (
+          rl_engine_interface.RoutedExpertsFetchResult(
+              fetched={
+                  ref0: np.full((6, 2, 2), 3, dtype=np.uint8),
+                  ref1: np.full((6, 2, 2), 5, dtype=np.uint8),
+              },
+              failed_refs=frozenset(),
+          )
+      )
+
+      def _make_group(pid: str):
+        return [
+            datatypes.TrajectoryItem(
+                prompt_id=pid,
+                group_index=g,
+                traj={
+                    "conversation_text": [
+                        {"role": "user", "content": "q"},
+                        {"role": "assistant", "content": f"a{g}"},
+                    ],
+                    "prompt_tokens": np.array([1, 2], dtype=np.int32),
+                    "conversation_tokens": np.array([3, 4], dtype=np.int32),
+                    "conversation_masks": np.array([1, 1], dtype=np.int32),
+                    "old_logprobs": np.array([-0.2, -0.3], dtype=np.float32),
+                    "trajectory_reward": 1.0 if g == 0 else -1.0,
+                    "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                    "policy_versions": [0],
+                },
+                prompt_tokens=np.array([1, 2], dtype=np.int32),
+                completion_tokens=np.array([3, 4], dtype=np.int32),
+                routed_experts_ref=ref0 if g == 0 else ref1,
+                metadata={
+                    "prompt_idx": 0,
+                    "batch_idx": 0,
+                    "intra_batch_idx": 0,
+                },
+            )
+            for g in range(2)
+        ]
+
+      _set_mock_poll_batches(
+          self.mock_engine, _make_group("p0"), _make_group("p1"), []
+      )
+      batch_cfg = batch_assembly.BatchConfig(
+          mini_batch_size=1,
+          train_micro_batch_size=1,
+          max_seq_token_per_tpu=16,
+          max_prompt_length=8,
+          max_response_length=8,
+      )
+      assembler = batch_assembly.SequencePackedBatchAssembler(
+          batch_size=1,
+          num_generations=2,
+          mini_batch_size=1,
+          max_packed_len=16,
+      )
+      program = self._create_program(
+          dataset=["q0", "q1"],
+          max_steps=2,
+          assembler=assembler,
+          batch_config=batch_cfg,
+          reward_fns=[
+              lambda prompts, completions, **_: [1.0, -1.0][: len(prompts)]
+          ],
+          rollout_returns_routed_experts=True,
+      )
+      try:
+        orig_on_step_begin = program.on_step_begin
+
+        def _release_on_step1(step_idx: int) -> None:
+          if orig_on_step_begin is not None:
+            orig_on_step_begin(step_idx)
+          if step_idx == 1:
+            # Reaching step 1 proves step 0 did NOT block on get_metrics.
+            step0_gate.set()
+
+        program.on_step_begin = _release_on_step1
+        await asyncio.wait_for(
+            program.run_async(self.mock_engine), timeout=5.0
+        )
+        self.assertEqual(step_calls, 2)
+        self.assertAlmostEqual(
+            program.metrics_logger.get_metric(
+                "rollout", "staging_zombie_evictions_total", "train"
+            ),
+            1.5,
+        )
+      finally:
+        step0_gate.set()
         program.close()
 
     asyncio.run(_run())

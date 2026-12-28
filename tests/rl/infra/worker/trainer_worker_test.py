@@ -2993,6 +2993,48 @@ class TrainerWorkerDataWaitTelemetryTest(parameterized.TestCase):
         recs[1].items(),
     )
 
+  def test_fwd_bwd_and_update_log_trainer_dp_and_reset(self):
+    worker = trainer_worker.TrainerWorker(
+        trainer_factory=FakeTrainer,
+        worker_id="trainer_dp_log",
+    )
+    worker.initialize()
+    self.addCleanup(worker.stop)
+    payload = datatypes.RLTrainerPayload(
+        prompt_ids=np.array([[1, 2]], dtype=np.int32),
+        completion_ids=np.array([[3, 4]], dtype=np.int32),
+        prompt_mask=np.array([[1.0, 1.0]], dtype=np.float32),
+        completion_mask=np.array([[1.0, 1.0]], dtype=np.float32),
+        advantages=np.array([[1.0, -1.0]], dtype=np.float32),
+        metadata={},
+    )
+    worker.fwd_bwd(
+        datatypes.TrainRequest(
+            request_id="mb0", payload=payload, metadata={"role": "actor"}
+        )
+    )
+    worker.fwd_bwd(
+        datatypes.TrainRequest(
+            request_id="mb1", payload=payload, metadata={"role": "actor"}
+        )
+    )
+    with self.assertLogs(level="INFO") as cm1:
+      worker.update()
+    self.assertTrue(
+        any("[trainer_dp]" in m and "mbs=2" in m for m in cm1.output)
+    )
+
+    worker.fwd_bwd(
+        datatypes.TrainRequest(
+            request_id="mb2", payload=payload, metadata={"role": "actor"}
+        )
+    )
+    with self.assertLogs(level="INFO") as cm2:
+      worker.update()
+    self.assertTrue(
+        any("[trainer_dp]" in m and "mbs=1" in m for m in cm2.output)
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -360,6 +360,7 @@ class TrainerWorker(abstract_worker.Worker):
     # Keeps `release_weight_sync`, which runs on its own thread, apart from
     # the trainer calls that own the same staging: prepare and close.
     self._weight_sync_lock = threading.Lock()
+    self._step_fwd_bwd_host_s: list[float] = []
 
   def _policy_version(self) -> int:
     trainer = self._trainer
@@ -759,7 +760,9 @@ class TrainerWorker(abstract_worker.Worker):
               phase="fwd_bwd", token_counts=token_counts
           ) as set_device_wait,
       ):
+        t_fb_start = time.perf_counter()
         token = trainer.fwd_bwd(request.payload)
+        self._step_fwd_bwd_host_s.append(time.perf_counter() - t_fb_start)
         if token is not None:
           track_device(set_device_wait, token.block_until_ready)
       self._last_error = None
@@ -787,6 +790,18 @@ class TrainerWorker(abstract_worker.Worker):
         # metrics stay unpolluted, but inside `self._events.track()` so
         # `sync_window()` reuses this single observer flush barrier.
         data_waits = self._otel.complete_step_and_flush_waits()
+      host_times = self._step_fwd_bwd_host_s
+      self._step_fwd_bwd_host_s = []
+      if host_times:
+        logging.info(
+            "[trainer_dp] step=%d mbs=%d fwd_bwd_host_sum=%.3fs"
+            " fwd_bwd_host_max=%.3fs waits=%s",
+            int(train_step),
+            len(host_times),
+            sum(host_times),
+            max(host_times),
+            [round(w, 3) for w in data_waits],
+        )
       metrics = _as_metrics_buffer(
           raw_metrics, microbatch_data_waits=data_waits
       )
