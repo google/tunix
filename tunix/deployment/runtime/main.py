@@ -46,12 +46,15 @@ Usage Examples:
 
 import argparse
 import concurrent.futures
+import contextlib
 import dataclasses
+import faulthandler
 import importlib
 import logging
 import os
 import sys
-from typing import Any, Callable
+import threading
+from typing import Any, Callable, Final, NoReturn
 
 from tunix.deployment.runtime import context
 from tunix.rl.common import execution_target
@@ -199,6 +202,94 @@ def prepare_process(argv: list[str]) -> PreparedProcess:
   )
 
 
+_FORCE_EXIT_FLUSH_TIMEOUT_S: Final[float] = 5.0
+
+
+def _exit_now(code: int, *, exc: BaseException | None = None) -> NoReturn:
+  """Dumps thread stacks on failure, logs/flushes output, and calls `os._exit`."""
+  # Bound thread-dump and flush calls so a held handler lock or blocked pipe
+  # cannot hang exit indefinitely.
+  watchdog = threading.Timer(_FORCE_EXIT_FLUSH_TIMEOUT_S, os._exit, (code,))
+  watchdog.daemon = True
+  try:
+    # Still dump threads and flush logs if thread exhaustion prevents starting
+    # the watchdog; `watchdog.cancel()` is a safe no-op on an unstarted Timer.
+    with contextlib.suppress(RuntimeError):
+      watchdog.start()
+    if code:
+      # Write to fd 2 directly so a None or non-fileno sys.stderr still dumps,
+      # and dump before any logging call in case another thread holds a handler
+      # lock. Isolate each diagnostic/flush step so one Exception does not skip
+      # subsequent log or stream flushes, while BaseException (e.g. a second
+      # KeyboardInterrupt) still aborts remaining flushes immediately.
+      with contextlib.suppress(Exception):
+        faulthandler.dump_traceback(file=2, all_threads=True)
+      if exc is not None:
+        with contextlib.suppress(Exception):
+          logging.error(
+              "Distributed process terminated abnormally; forcefully exiting"
+              " with code %d.",
+              code,
+              exc_info=exc,
+          )
+    with contextlib.suppress(Exception):
+      logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+      if stream is not None:
+        with contextlib.suppress(Exception):
+          stream.flush()
+  except BaseException:  # pylint: disable=broad-except
+    # Secondary interrupts during exit diagnostics must never bypass `os._exit`.
+    pass
+  finally:
+    watchdog.cancel()
+  os._exit(code)
+
+
+def _run_processes(
+    run_fn: Callable[[Callable[..., Any], list[str], argparse.Namespace], None],
+    prepared_processes: list[PreparedProcess],
+) -> None:
+  """Runs prepared processes, forcing bounded exit on failure or peer exit."""
+  try:
+    if len(prepared_processes) == 1:
+      prepared = prepared_processes[0]
+      run_fn(prepared.main_fn, prepared.argv, prepared.context_args)
+      return
+
+    # Do not use `with ThreadPoolExecutor`: its __exit__ waits for all peer
+    # threads, which hangs when one worker fails while peers remain blocked.
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=len(prepared_processes)
+    )
+    futures = [
+        executor.submit(
+            run_fn,
+            prepared.main_fn,
+            prepared.argv,
+            prepared.context_args,
+        )
+        for prepared in prepared_processes
+    ]
+    for future in concurrent.futures.as_completed(futures):
+      future.result()
+    executor.shutdown(wait=True)
+  except BaseException as e:  # pylint: disable=broad-except
+    code = 1
+    if isinstance(e, SystemExit):
+      if e.code is None:
+        code = 0
+      elif isinstance(e.code, int):
+        code = int(e.code)
+    if not code and len(prepared_processes) == 1:
+      # Preserve normal interpreter teardown (e.g. atexit handlers) on clean
+      # single-process exit. Multi-process still calls os._exit(0) because
+      # sibling worker threads may remain active.
+      raise
+    # Force exit so lingering non-daemon or peer threads cannot hang shutdown.
+    _exit_now(code, exc=e)
+
+
 def main(argv: list[str]) -> None:
   """Main entry point for distributed process runtime execution.
 
@@ -236,42 +327,7 @@ def main(argv: list[str]) -> None:
       prepare_process(slice_argv)
       for slice_argv in split_process_argv(processes_argv)
   ]
-
-  if len(prepared_processes) == 1:
-    prepared = prepared_processes[0]
-    process_executor.run(prepared.main_fn, prepared.argv, prepared.context_args)
-  else:
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=len(prepared_processes)
-    ) as executor:
-      futures = [
-          executor.submit(
-              process_executor.run,
-              prepared.main_fn,
-              prepared.argv,
-              prepared.context_args,
-          )
-          for prepared in prepared_processes
-      ]
-      try:
-        for future in concurrent.futures.as_completed(futures):
-          future.result()
-      except SystemExit as e:
-        code = (
-            e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
-        )
-        if code != 0:
-          logging.exception(
-              "Distributed process exited with non-zero code. Forcefully"
-              " terminating application."
-          )
-        os._exit(code)
-      except BaseException:
-        logging.exception(
-            "Distributed process execution failed or interrupted. Forcefully"
-            " terminating application."
-        )
-        os._exit(1)
+  _run_processes(process_executor.run, prepared_processes)
 
 
 if __name__ == "__main__":
