@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Asynchronous queue and worker thread engine for Trajectory Store."""
 
 import abc
@@ -655,8 +669,8 @@ class AsyncWriter(abc.ABC, Generic[_TaskT]):
     """Projects, writes, and records telemetry for one collected task batch."""
     with self._batch_failed_lock:
       self._batch_failed_ids.clear()
-    # Estimate payload bytes before `to_atif()` converts Tunix steps into base
-    # ATIF `Step` objects whose `EXCLUDABLE_ARRAY_FIELDS` is empty.
+    # Estimate payload bytes before `to_atif()` converts subclass steps into
+    # base ATIF `Step` objects whose `EXCLUDABLE_ARRAY_FIELDS` is empty.
     bytes_by_task_id = {id(t): _estimate_task_bytes(t) for t in tasks}
     ready_tasks = [t for t in tasks if self._project_task_to_atif(t)]
     if not ready_tasks:

@@ -23,14 +23,15 @@ from unittest import mock
 import weakref
 
 from absl.testing import absltest
-from tunix.trajectory import store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.commands import testing
 
 _ONE_STEP_TRAJECTORY = trajectory_testing.TRAJECTORY_1
-_SUCCEEDED_TRAJECTORY = trajectory_testing.PAIRED_ATIF_TRAJECTORY
+_SUCCEEDED_TRAJECTORY = trajectory_types_testing.PAIRED_ATIF_TRAJECTORY
 _GAP_TRAJECTORY = testing.drop_step(
     _SUCCEEDED_TRAJECTORY.model_copy(update={"trajectory_id": "t_gap"}), 2
 )
@@ -49,7 +50,7 @@ class LoadTrajectoriesTest(absltest.TestCase):
 
   def _load(
       self,
-      reader: store.TrajectoryReader,
+      reader: trajectory_client.TrajectoryReader,
       trajectory_ids: Sequence[str],
   ) -> tuple[list[trajectory_lib.Trajectory[Any]], str]:
     stderr = io.StringIO()

@@ -19,11 +19,11 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import pandas as pd
-from tunix.trajectory import base_store
+from tunix.trajectory import client
 from tunix.trajectory import export
 from tunix.trajectory import file_store
 from tunix.trajectory import in_memory_store
-from tunix.trajectory import sql_store
+from tunix.trajectory import store as store_lib
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_types
 
@@ -52,7 +52,7 @@ def _metadata(
 
 class ExportTrajectoriesDfTest(parameterized.TestCase):
 
-  def _create_store(self, backend: str) -> base_store.TrajectoryStore[Any]:
+  def _create_store(self, backend: str) -> client.TrajectoryStore[Any]:
     tmp_dir = self.create_tempdir().full_path
     match backend:
       case "memory":
@@ -60,7 +60,7 @@ class ExportTrajectoriesDfTest(parameterized.TestCase):
       case "file":
         trajectory_store = file_store.FileTrajectoryStore(root_dir=tmp_dir)
       case "sql":
-        trajectory_store = sql_store.SqlTrajectoryStore(
+        trajectory_store = store_lib.SqlTrajectoryStore(
             run_id="export_test",
             db_url=f"sqlite:///{os.path.join(tmp_dir, 'store.db')}",
         )
@@ -71,7 +71,7 @@ class ExportTrajectoriesDfTest(parameterized.TestCase):
 
   def _populate(
       self,
-      trajectory_store: base_store.TrajectoryStore[Any],
+      trajectory_store: client.TrajectoryStore[Any],
       metadata: list[trajectory_lib.TrajectoryMetadata],
       metrics: dict[str, trajectory_lib.TrajectoryMetrics],
   ) -> None:
@@ -193,7 +193,7 @@ class ExportTrajectoriesDfTest(parameterized.TestCase):
     trajectory_store = in_memory_store.InMemoryTrajectoryStore()
     self._populate(trajectory_store, metadata=[_metadata("t1")], metrics={})
 
-    with self.assertRaises(base_store.TrajectoryMetadataNotFoundError):
+    with self.assertRaises(client.TrajectoryMetadataNotFoundError):
       export.export_trajectories_df(trajectory_store, trajectory_ids=["nope"])
 
   @parameterized.parameters("memory", "file", "sql")

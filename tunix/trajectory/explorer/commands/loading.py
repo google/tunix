@@ -18,7 +18,7 @@ from collections.abc import Iterator, Sequence
 import sys
 from typing import Any
 
-from tunix.trajectory import store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import trajectory as trajectory_lib
 
 # How many trajectories are loaded at a time, so that a subcommand that reads
@@ -30,7 +30,7 @@ _MAX_LISTED_IDS = 10
 
 
 def load_trajectories(
-    reader: store.TrajectoryReader, trajectory_ids: Sequence[str]
+    reader: trajectory_client.TrajectoryReader, trajectory_ids: Sequence[str]
 ) -> Iterator[trajectory_lib.Trajectory[Any]]:
   """Yields the trajectories `trajectory_ids`, loading `CHUNK_SIZE` at a time.
 
@@ -44,8 +44,8 @@ def load_trajectories(
       them.
 
   Raises:
-    store.TrajectoryNotFoundError: If the store does not hold a trajectory of
-      `trajectory_ids`.
+    trajectory_client.TrajectoryNotFoundError: If the store does not hold a
+      trajectory of `trajectory_ids`.
     pydantic.ValidationError: If a trajectory cannot be read even in part, for
       instance because its metadata is corrupt.
   """

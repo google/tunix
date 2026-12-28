@@ -20,15 +20,17 @@ import io
 import json
 from typing import Any
 
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import in_memory_store
-from tunix.trajectory import store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 from tunix.trajectory.explorer.commands import base
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 
 
-class TrackingReader(store.TrajectoryReader[trajectory_lib.TrajectoryMetadata]):
+class TrackingReader(
+    trajectory_client.TrajectoryReader[trajectory_lib.TrajectoryMetadata]
+):
   """Tracks the trajectory IDs that each read method was asked for.
 
   Attributes:
@@ -39,7 +41,7 @@ class TrackingReader(store.TrajectoryReader[trajectory_lib.TrajectoryMetadata]):
       a call that reads the metrics of the whole run.
   """
 
-  def __init__(self, delegate: store.TrajectoryReader[Any]) -> None:
+  def __init__(self, delegate: trajectory_client.TrajectoryReader[Any]) -> None:
     self._delegate = delegate
     self.requested_ids: list[list[str]] = []
     self.metadata_requests: list[list[str] | None] = []
@@ -138,7 +140,7 @@ def drop_step(
 
 def execute_command(
     cmd: base.BaseCommand,
-    reader: store.TrajectoryReader,
+    reader: trajectory_client.TrajectoryReader,
     *,
     output_json: bool = False,
     diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics] = (),

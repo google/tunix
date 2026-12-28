@@ -26,15 +26,16 @@ from absl.testing import absltest
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer.commands import show
 from tunix.trajectory.explorer.commands import testing
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import tunix_diagnostics
 
 _NO_OUTCOME_TRAJECTORY = trajectory_testing.TRAJECTORY_2
-_TOOL_CALLING_TRAJECTORY = trajectory_testing.PAIRED_ATIF_TRAJECTORY
-_SUCCEEDED_TRAJECTORY = trajectory_testing.PAIRED_TUNIX_TRAJECTORY
-_ROLLOUT_TRAJECTORY = trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY
+_TOOL_CALLING_TRAJECTORY = trajectory_types_testing.PAIRED_ATIF_TRAJECTORY
+_SUCCEEDED_TRAJECTORY = trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY
+_ROLLOUT_TRAJECTORY = trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY
 _TUNIX_DIAGNOSTICS = (tunix_diagnostics.TunixDiagnostics(),)
 
 
@@ -723,7 +724,7 @@ class ShowTest(absltest.TestCase):
 
 
 # 7 valid rollouts with rewards 1, 1, 0, 0, 1, 0 and 0, then a masked-out one.
-_PROMPT_GROUP = trajectory_testing.TUNIX_PROMPT_GROUP
+_PROMPT_GROUP = trajectory_types_testing.TUNIX_PROMPT_GROUP
 _PROMPT_GROUP_STATS = "valid reward mean 0.429, std 0.535, valid 7/8"
 
 
@@ -732,7 +733,7 @@ def _prompt_group(
 ) -> list[trajectory_types.TunixTrajectory]:
   """Returns valid rollouts of prompt `p_<prompt>`, one per reward.
 
-  As in `trajectory_testing.make_prompt_group`, rollout i has the ID
+  As in `trajectory_types_testing.make_prompt_group`, rollout i has the ID
   `traj_p<prompt>_g<i>`.
 
   Args:
@@ -746,7 +747,9 @@ def _prompt_group(
               "prompt_id": f"p_{prompt}",
           }
       )
-      for i, rollout in enumerate(trajectory_testing.make_prompt_group(rewards))
+      for i, rollout in enumerate(
+          trajectory_types_testing.make_prompt_group(rewards)
+      )
   ]
 
 

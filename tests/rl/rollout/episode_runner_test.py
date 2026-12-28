@@ -45,7 +45,6 @@ from tunix.tests.rl import test_utils as mocks
 from tunix.trajectory import converter as converter_lib
 from tunix.trajectory import file_store
 from tunix.trajectory import in_memory_store
-from tunix.trajectory import sql_store
 
 
 class _MultiStepEnv(base_environment.BaseTaskEnv):
@@ -1997,14 +1996,6 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
         file_cmp_dir = tmp_root / "file_cmp"
         f_store_i16 = file_store.FileTrajectoryStore(root_dir=str(file_i16_dir))
         f_store_cmp = file_store.FileTrajectoryStore(root_dir=str(file_cmp_dir))
-        sql_i16_db = tmp_root / "sql_i16.db"
-        sql_cmp_db = tmp_root / "sql_cmp.db"
-        s_store_i16 = sql_store.SqlTrajectoryStore(
-            run_id="r1", db_url=f"sqlite:///{sql_i16_db}"
-        )
-        s_store_cmp = sql_store.SqlTrajectoryStore(
-            run_id="r1", db_url=f"sqlite:///{sql_cmp_db}"
-        )
 
         try:
           item_i16 = _collect_with_mode(
@@ -2024,27 +2015,13 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
           )
           f_store_cmp.flush()
 
-          _collect_with_mode(
-              "int16", s_store_i16, "t_s_i16", routed_turns, num_experts
-          )
-          s_store_i16.flush()
-          _collect_with_mode(
-              "auto", s_store_cmp, "t_s_cmp", routed_turns, num_experts
-          )
-          s_store_cmp.flush()
-
           stored_f_i16 = f_store_i16.get_trajectories(["t_f_i16"])["t_f_i16"]
           stored_f_cmp = f_store_cmp.get_trajectories(["t_f_cmp"])["t_f_cmp"]
-
-          stored_s_i16 = s_store_i16.get_trajectories(["t_s_i16"])["t_s_i16"]
-          stored_s_cmp = s_store_cmp.get_trajectories(["t_s_cmp"])["t_s_cmp"]
         finally:
           f_store_i16.close()
           f_store_cmp.close()
-          s_store_i16.close()
-          s_store_cmp.close()
 
-        # 1. Storage size measurements across InMemory, File (JSON), and SQLite.
+        # 1. Storage size measurements across InMemory and File (JSON).
         steps_i16 = [s for s in stored_f_i16.steps if s.source.value == "agent"]
         steps_cmp = [s for s in stored_f_cmp.steps if s.source.value == "agent"]
         self.assertLen(steps_cmp, 3)
@@ -2066,18 +2043,7 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
         self.assertGreater(file_bytes_cmp, 0)
         self.assertLess(file_bytes_cmp, file_bytes_i16)
 
-        sql_bytes_i16 = len(
-            stored_s_i16.model_dump_json(exclude_none=True).encode("utf-8")
-        )
-        sql_bytes_cmp = len(
-            stored_s_cmp.model_dump_json(exclude_none=True).encode("utf-8")
-        )
-        self.assertLess(sql_bytes_cmp, sql_bytes_i16)
-        sql_db_bytes_i16 = sql_i16_db.stat().st_size
-        sql_db_bytes_cmp = sql_cmp_db.stat().st_size
-        self.assertLess(sql_db_bytes_cmp, sql_db_bytes_i16)
-
-        # 2. Bitwise parity on stored prefill_routed_experts (File & SQL).
+        # 2. Bitwise parity on stored prefill_routed_experts (File).
         for idx, raw_turn in enumerate(routed_turns):
           self.assertEqual(
               packing.routed_experts_encoding(
@@ -2088,16 +2054,6 @@ class RolloutCompactRoutedExpertsEncodingTest(absltest.TestCase):
           np.testing.assert_array_equal(
               packing.decode_routed_experts(
                   steps_cmp[idx].prefill_routed_experts, batched=False
-              ),
-              raw_turn,
-          )
-        steps_sql_cmp = [
-            s for s in stored_s_cmp.steps if s.source.value == "agent"
-        ]
-        for idx, raw_turn in enumerate(routed_turns):
-          np.testing.assert_array_equal(
-              packing.decode_routed_experts(
-                  steps_sql_cmp[idx].prefill_routed_experts, batched=False
               ),
               raw_turn,
           )

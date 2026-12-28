@@ -41,7 +41,7 @@ from tunix.rl.infra.worker import remote_execution
 from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
-from tunix.trajectory import store as trajectory_store_lib
+from tunix.trajectory import trajectory_store as trajectory_store_lib
 
 if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
@@ -76,10 +76,11 @@ class ClusterOrchestrator:
       monitor: Health monitor to use; one is created if omitted.
       weight_sync_mode: Weight sync mode, if any.
       trajectory_store_config: Trajectory Store configuration for this process,
-        or None to run without a store. See `store.TrajectoryStore.from_config`.
-        Pass the same config to every process in the run: for the file backend
-        it is the shared root_dir and run_id that will make the workers' writes
-        visible to this process's reads once read/write wiring is connected.
+        or None to run without a store. See
+        `client.TrajectoryStore.from_config`. Pass the same config to every
+        process in the run: for the file backend it is the shared root_dir and
+        run_id that will make the workers' writes visible to this process's
+        reads once read/write wiring is connected.
       weight_sync_timeouts: Per-phase deadlines forwarded to
         `WeightSyncCoordinator`, or None to use `PhaseTimeouts()` defaults.
       fault_tolerance_config: Fault-tolerance configuration for the

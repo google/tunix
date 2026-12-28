@@ -8,7 +8,7 @@ import threading
 import time
 
 import termcolor
-from tunix.trajectory import store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory.benchmarks import data_generator
 
@@ -94,7 +94,7 @@ class BenchmarkReport:
 
 
 def _write_trajectory(
-    writer: store.TrajectoryWriter,
+    writer: trajectory_client.TrajectoryWriter,
     metadata: trajectory_lib.TrajectoryMetadata,
     steps: list[trajectory_lib.Step],
     metrics_updates: int = 0,
@@ -123,7 +123,7 @@ def _write_trajectory(
 
 
 def _drain_trajectories(
-    writer: store.TrajectoryWriter,
+    writer: trajectory_client.TrajectoryWriter,
     trajectories: Iterator[
         tuple[trajectory_lib.TrajectoryMetadata, list[trajectory_lib.Step]]
     ],
@@ -161,7 +161,7 @@ def _drain_trajectories(
 
 
 def _validate_checkpoint_reads(
-    reader: store.TrajectoryReader,
+    reader: trajectory_client.TrajectoryReader,
     target_ids: Sequence[str],
     metas: Mapping[str, trajectory_lib.TrajectoryMetadata],
     loaded_trajs: Mapping[str, trajectory_lib.Trajectory],
@@ -186,8 +186,8 @@ def _validate_checkpoint_reads(
 
 
 def _run_checkpoint(
-    reader: store.TrajectoryReader,
-    writers: Sequence[store.TrajectoryWriter],
+    reader: trajectory_client.TrajectoryReader,
+    writers: Sequence[trajectory_client.TrajectoryWriter],
     data_iter: Iterator[
         tuple[trajectory_lib.TrajectoryMetadata, list[trajectory_lib.Step]]
     ],
@@ -276,8 +276,11 @@ def _run_checkpoint(
 
 
 def run_recovery_benchmark(
-    reader: store.TrajectoryReader,
-    writer: store.TrajectoryWriter | Sequence[store.TrajectoryWriter],
+    reader: trajectory_client.TrajectoryReader,
+    writer: (
+        trajectory_client.TrajectoryWriter
+        | Sequence[trajectory_client.TrajectoryWriter]
+    ),
     workload: data_generator.WorkloadConfig,
 ) -> BenchmarkReport:
   """Runs progressive recovery benchmarks across all checkpoints.
@@ -295,8 +298,10 @@ def run_recovery_benchmark(
     ValueError: If the number of writers does not match the worker topology
       requested by `workload`.
   """
-  writers: Sequence[store.TrajectoryWriter] = (
-      (writer,) if isinstance(writer, store.TrajectoryWriter) else tuple(writer)
+  writers: Sequence[trajectory_client.TrajectoryWriter] = (
+      (writer,)
+      if isinstance(writer, trajectory_client.TrajectoryWriter)
+      else tuple(writer)
   )
   expected_writers = workload.num_workers if workload.writer_per_worker else 1
   if len(writers) != expected_writers:

@@ -1,37 +1,277 @@
-"""Testing utilities and fixtures for trajectory tests."""
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-import collections
-from collections.abc import Collection, Iterator, Sequence
-import contextlib
-import dataclasses
+"""Testing utilities, fixtures, and custom subclasses for trajectory tests."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence, Set
 import datetime
-import threading
-from typing import Final
+from typing import Any, ClassVar, Final, Self
 
 from absl.testing import parameterized
 import numpy as np
 import pydantic
-from tunix.rl.agentic.agents import agent_types
 from tunix.trajectory import trajectory as trajectory_lib
-from tunix.trajectory import trajectory_types
 
-
-def to_atif_trajectory(
-    tunix_trajectory: trajectory_types.TunixTrajectory,
-) -> trajectory_lib.Trajectory:
-  """Projects a TunixTrajectory to the base ATIF Trajectory a store returns."""
-  return trajectory_lib.Trajectory(
-      **tunix_trajectory.to_atif_metadata().model_dump(),
-      steps=[step.to_atif_step() for step in tunix_trajectory.steps],
-  )
-
-
+# Shared constants and configuration.
 TEST_TIMESTAMP: Final[datetime.datetime] = datetime.datetime(
     2026, 1, 1, 12, 0, 0, tzinfo=datetime.timezone.utc
 )
-
-# A single trajectory with a single step.
 TRAJECTORY_ID_1: Final[str] = "traj_1001"
+TRAJECTORY_ID_2: Final[str] = "traj_1002"
+CUSTOM_EXTENSIONS_KEY: Final[str] = "_custom_trajectory_extensions"
+
+_CUSTOM_STEP_MODEL_CONFIG: Final[pydantic.ConfigDict] = pydantic.ConfigDict(
+    arbitrary_types_allowed=True,
+    extra="forbid",
+    ser_json_inf_nan="strings",
+)
+
+
+# Base ATIF factories and test base class.
+def make_metadata(
+    trajectory_id: str | None = TRAJECTORY_ID_1,
+    agent: trajectory_lib.Agent | None = None,
+    session_id: str | None = None,
+) -> trajectory_lib.TrajectoryMetadata:
+  """Factory creating a TrajectoryMetadata instance with sensible defaults."""
+  if agent is None:
+    agent = trajectory_lib.Agent(name="test_agent", version="1.0")
+  return trajectory_lib.TrajectoryMetadata(
+      trajectory_id=trajectory_id,
+      agent=agent,
+      session_id=session_id,
+  )
+
+
+def make_step(
+    step_id: int = 1,
+    source: trajectory_lib.Source = trajectory_lib.Source.AGENT,
+    message: str = "test message",
+    timestamp: datetime.datetime | None = TEST_TIMESTAMP,
+) -> trajectory_lib.Step:
+  """Factory creating a Step instance with sensible defaults."""
+  return trajectory_lib.Step(
+      step_id=step_id,
+      source=source,
+      message=message,
+      timestamp=timestamp,
+  )
+
+
+class TrajectoryTestCase(parameterized.TestCase):
+  """Base TestCase providing custom assertion methods for trajectory objects."""
+
+  def assertStepEqual(
+      self,
+      actual: trajectory_lib.Step,
+      expected: trajectory_lib.Step,
+      msg: str | None = None,
+  ) -> None:
+    """Asserts that two Step instances are equal."""
+    self.assertEqual(type(actual), type(expected))
+    self.assertEqual(actual.model_dump(), expected.model_dump(), msg=msg)
+
+  def assertTrajectoryEqual(
+      self,
+      actual: trajectory_lib.Trajectory,
+      expected: trajectory_lib.Trajectory,
+      msg: str | None = None,
+  ) -> None:
+    """Asserts that two Trajectory instances are equal."""
+    self.assertIsInstance(actual, trajectory_lib.Trajectory)
+    self.assertIsInstance(expected, trajectory_lib.Trajectory)
+    self.assertEqual(actual.model_dump(), expected.model_dump(), msg=msg)
+
+
+# Generic 0-indexed ATIF subclasses for store and writer tests.
+class CustomAgentStep(trajectory_lib.Step):
+  """Generic 0-indexed agent step subclass for store and writer tests."""
+
+  model_config = _CUSTOM_STEP_MODEL_CONFIG
+
+  EXTENSIONS_KEY: ClassVar[str] = CUSTOM_EXTENSIONS_KEY
+  EXCLUDABLE_ARRAY_FIELDS: ClassVar[frozenset[str]] = frozenset({
+      "tokens",
+      "masks",
+      "scores",
+      "routing_ids",
+  })
+  _ROUTING_COMPANION_FIELDS: ClassVar[frozenset[str]] = frozenset({
+      "routing_start",
+      "routing_count",
+  })
+
+  tokens: trajectory_lib.IntArray = None
+  masks: trajectory_lib.IntArray = None
+  scores: trajectory_lib.FloatArray = None
+  version: int | None = None
+  routing_ids: trajectory_lib.IntArray = None
+  routing_start: int | None = None
+  routing_count: int | None = None
+
+  @pydantic.model_validator(mode="after")
+  def validate_custom_agent_step(self) -> CustomAgentStep:
+    """Validates that companion routing fields are all None or all set."""
+    routing_fields = (self.routing_ids, self.routing_start, self.routing_count)
+    if any(x is not None for x in routing_fields) and not all(
+        x is not None for x in routing_fields
+    ):
+      raise ValueError(
+          "routing_ids, routing_start, and routing_count must be all None or"
+          " all set."
+      )
+    return self
+
+  def without_excluded_fields(self, exclude: Set[str]) -> Self:
+    """Drops `exclude` fields, clearing routing scalars with `routing_ids`."""
+    if "routing_ids" in exclude:
+      exclude = exclude | self._ROUTING_COMPANION_FIELDS
+    return super().without_excluded_fields(exclude)
+
+  def to_atif_step(self, step_id_offset: int = 1) -> trajectory_lib.Step:
+    """Converts this 0-indexed step to a 1-indexed base ATIF Step."""
+    return super().to_atif_step(step_id_offset=step_id_offset)
+
+  @classmethod
+  def from_atif_step(
+      cls, step: trajectory_lib.Step, step_id_offset: int = 1
+  ) -> Self:
+    """Rehydrates a 1-indexed ATIF Step into a 0-indexed CustomAgentStep."""
+    return super().from_atif_step(step, step_id_offset=step_id_offset)
+
+
+class CustomEnvStep(trajectory_lib.Step):
+  """Generic 0-indexed environment step subclass for store and writer tests."""
+
+  model_config = _CUSTOM_STEP_MODEL_CONFIG
+
+  EXTENSIONS_KEY: ClassVar[str] = CUSTOM_EXTENSIONS_KEY
+  EXCLUDABLE_ARRAY_FIELDS: ClassVar[frozenset[str]] = frozenset({
+      "env_tokens",
+      "env_masks",
+  })
+
+  reward: float | None = None
+  done: bool | None = None
+  env_tokens: trajectory_lib.IntArray = None
+  env_masks: trajectory_lib.IntArray = None
+
+  def to_atif_step(self, step_id_offset: int = 1) -> trajectory_lib.Step:
+    """Converts this 0-indexed step to a 1-indexed base ATIF Step."""
+    return super().to_atif_step(step_id_offset=step_id_offset)
+
+  @classmethod
+  def from_atif_step(
+      cls, step: trajectory_lib.Step, step_id_offset: int = 1
+  ) -> Self:
+    """Rehydrates a 1-indexed ATIF Step into a 0-indexed CustomEnvStep."""
+    return super().from_atif_step(step, step_id_offset=step_id_offset)
+
+
+def _upcast_custom_step(
+    step: trajectory_lib.Step,
+) -> CustomAgentStep | CustomEnvStep:
+  """Rehydrates a 1-indexed ATIF Step into the custom subclass by source."""
+  if isinstance(step, (CustomAgentStep, CustomEnvStep)):
+    return step
+  match step.source:
+    case trajectory_lib.Source.AGENT:
+      return CustomAgentStep.from_atif_step(step)
+    case trajectory_lib.Source.USER | trajectory_lib.Source.SYSTEM:
+      return CustomEnvStep.from_atif_step(step)
+    case _:
+      raise ValueError(f"Unsupported step source: {step.source}")
+
+
+class CustomTrajectoryMetadata(trajectory_lib.TrajectoryMetadata):
+  """Generic metadata subclass extending base ATIF TrajectoryMetadata."""
+
+  EXTENSIONS_KEY: ClassVar[str] = CUSTOM_EXTENSIONS_KEY
+  STEP_CLASSES: ClassVar[tuple[type[trajectory_lib.Step], ...]] = (
+      CustomAgentStep,
+      CustomEnvStep,
+  )
+
+  prompt_id: str | None = None
+  group_index: int = 0
+  target_versions: list[int] | None = None
+  gamma: float | None = None
+  hyperparams: trajectory_lib.MetadataDict = None
+  timings: trajectory_lib.MetadataDict = None
+
+  def create_trajectory(
+      self,
+      steps: Sequence[trajectory_lib.Step] | None = None,
+      subagent_trajectories: (
+          Sequence[trajectory_lib.Trajectory[Any]] | None
+      ) = None,
+      *,
+      strict: bool = True,
+      is_incomplete: bool = False,
+  ) -> CustomTrajectory:
+    """Creates a CustomTrajectory, rehydrating 1-indexed ATIF inputs."""
+    return self._create_paired_trajectory(
+        CustomTrajectory,
+        steps,
+        subagent_trajectories,
+        step_rehydrator=_upcast_custom_step,
+        subagent_rehydrator=CustomTrajectory.from_atif_trajectory,
+        strict=strict,
+        is_incomplete=is_incomplete,
+    )
+
+
+class CustomTrajectory(
+    CustomTrajectoryMetadata,
+    trajectory_lib.Trajectory[CustomAgentStep | CustomEnvStep],
+):
+  """Generic paired trajectory subclass with 0-indexed steps."""
+
+  STEP_ID_START: ClassVar[int] = 0
+  # Redeclare to satisfy Pydantic 2 when subclassing parameterized
+  # `Trajectory[StepT]` across modules without re-exporting `Trajectory`.
+  subagent_trajectories: list[CustomTrajectory] | None = None
+
+  def get_metadata(self) -> CustomTrajectoryMetadata:
+    """Returns metadata without steps or subagent trajectories."""
+    data = self.model_dump(exclude={"steps", "subagent_trajectories"})
+    return CustomTrajectoryMetadata(**data)
+
+  @classmethod
+  def from_atif_trajectory(
+      cls,
+      atif_trajectory: trajectory_lib.Trajectory[Any],
+      *,
+      strict: bool = True,
+  ) -> CustomTrajectory:
+    """Rehydrates a 1-indexed ATIF Trajectory into a CustomTrajectory."""
+    if isinstance(atif_trajectory, cls):
+      return atif_trajectory
+
+    return CustomTrajectoryMetadata.from_atif_metadata(
+        atif_trajectory
+    ).create_trajectory(
+        steps=atif_trajectory.steps,
+        subagent_trajectories=atif_trajectory.subagent_trajectories,
+        strict=strict,
+    )
+
+
+# Base ATIF fixtures (metadata, steps, then trajectory).
+# A single trajectory with one step.
 METADATA_1: Final[trajectory_lib.TrajectoryMetadata] = (
     trajectory_lib.TrajectoryMetadata(
         trajectory_id=TRAJECTORY_ID_1,
@@ -49,8 +289,7 @@ TRAJECTORY_1: Final[trajectory_lib.Trajectory] = trajectory_lib.Trajectory(
     steps=[STEP_1_1],
 )
 
-# A single trajectory with two steps.
-TRAJECTORY_ID_2: Final[str] = "traj_1002"
+# A single trajectory with five steps.
 METADATA_2: Final[trajectory_lib.TrajectoryMetadata] = (
     trajectory_lib.TrajectoryMetadata(
         trajectory_id=TRAJECTORY_ID_2,
@@ -92,105 +331,12 @@ TRAJECTORY_2: Final[trajectory_lib.Trajectory] = trajectory_lib.Trajectory(
     steps=[STEP_2_1, STEP_2_2, STEP_2_3, STEP_2_4, STEP_2_5],
 )
 
-TUNIX_ENV_STEP_0: Final[trajectory_types.TunixEnvStep] = (
-    trajectory_types.TunixEnvStep(
-        step_id=0,
-        timestamp=TEST_TIMESTAMP,
-        source=trajectory_lib.Source.USER,
-        message="User prompt",
-        observation=trajectory_lib.Observation(
-            results=[
-                trajectory_lib.ObservationResult(
-                    source_call_id="call_env_0",
-                    content="env observation content",
-                    subagent_trajectory_ref=[
-                        trajectory_lib.SubagentTrajectoryRef(
-                            trajectory_id="sub_traj_ref_0",
-                            session_id="sub_sess_ref_0",
-                            extra={"ref_key": "ref_val"},
-                        )
-                    ],
-                    extra={"obs_res_key": "obs_res_val"},
-                )
-            ]
-        ),
-        is_copied_context=False,
-        llm_call_count=1,
-        extra={"env_extra_key": "env_extra_val"},
-        reward=1.0,
-        done=False,
-        env_tokens=np.array([1, 2]),
-        env_masks=np.array([1, 1]),
-    )
-)
-
-TUNIX_AGENT_STEP_1: Final[trajectory_types.TunixAgentStep] = (
-    trajectory_types.TunixAgentStep(
-        step_id=1,
-        timestamp=TEST_TIMESTAMP,
-        source=trajectory_lib.Source.AGENT,
-        model_name="gemini-2.5-pro",
-        reasoning_effort=0.8,
-        message="Agent turn",
-        reasoning_content="Reasoning trace",
-        tool_calls=[
-            trajectory_lib.ToolCall(
-                tool_call_id="call_1",
-                function_name="search",
-                arguments={"query": "tunix"},
-                extra={"tc_key": "tc_val"},
-            )
-        ],
-        observation=trajectory_lib.Observation(
-            results=[
-                trajectory_lib.ObservationResult(
-                    source_call_id="call_1",
-                    content="search result",
-                    subagent_trajectory_ref=[
-                        trajectory_lib.SubagentTrajectoryRef(
-                            trajectory_id="sub_traj_ref_1",
-                            session_id="sub_sess_ref_1",
-                            extra={"ref_key": "ref_val"},
-                        )
-                    ],
-                    extra={"obs_res_key": "obs_res_val"},
-                )
-            ]
-        ),
-        metrics=trajectory_lib.Metrics(
-            prompt_tokens=100,
-            completion_tokens=50,
-            cached_tokens=20,
-            cost_usd=0.01,
-            prompt_token_ids=[1, 2],
-            completion_token_ids=[3, 4],
-            logprobs=[-0.1, -0.2],
-            extra={"metric_key": "metric_val"},
-        ),
-        is_copied_context=False,
-        llm_call_count=1,
-        extra={"user_key": "val"},
-        assistant_tokens=np.array([10, 20]),
-        assistant_masks=np.array([1, 1]),
-        logprobs=np.array([-0.5, -0.2]),
-        policy_version=3,
-        prefill_routed_experts=np.array([[[1, 2]], [[3, 4]], [[5, 6]]]),
-        prefill_start=0,
-        prefill_num_context=1,
-    )
-)
-
-TUNIX_ENV_STEP_2: Final[trajectory_types.TunixEnvStep] = (
-    TUNIX_ENV_STEP_0.model_copy(
-        update={"step_id": 2, "reward": 1.0, "done": True}
-    )
-)
-
-TUNIX_METADATA_1: Final[trajectory_types.TunixTrajectoryMetadata] = (
-    trajectory_types.TunixTrajectoryMetadata(
+# Custom subclass fixtures (metadata, steps, then trajectories).
+CUSTOM_METADATA_1: Final[CustomTrajectoryMetadata] = (
+    CustomTrajectoryMetadata(
         schema_version="ATIF-v1.7",
         session_id="sess_01",
-        trajectory_id="t_atif",
+        trajectory_id="t_custom",
         agent=trajectory_lib.Agent(
             name="agent_v1",
             version="1.0",
@@ -211,251 +357,104 @@ TUNIX_METADATA_1: Final[trajectory_types.TunixTrajectoryMetadata] = (
         extra={"user_meta": "val"},
         prompt_id="p_1",
         group_index=2,
-        target_policy_versions=[2, 3],
+        target_versions=[2, 3],
         status="SUCCEEDED",
         total_reward=3.5,
         gamma=0.9,
-        masked_out=False,
         hyperparams={"temperature": 0.7},
-        env_time={"step_0": 0.05},
-        reward_time={"step_1": 0.02},
+        timings={"step_0": 0.05},
     )
 )
-
-TUNIX_SUBAGENT_TRAJECTORY_1: Final[trajectory_types.TunixTrajectory] = (
-    trajectory_types.TunixTrajectory(
-        **TUNIX_METADATA_1.model_dump(exclude={"trajectory_id"}),
-        trajectory_id="sub_traj_1",
-        steps=[TUNIX_ENV_STEP_0, TUNIX_AGENT_STEP_1],
-        subagent_trajectories=[],
-    )
+CUSTOM_ENV_STEP_0: Final[CustomEnvStep] = CustomEnvStep(
+    step_id=0,
+    timestamp=TEST_TIMESTAMP,
+    source=trajectory_lib.Source.USER,
+    message="User prompt",
+    observation=trajectory_lib.Observation(
+        results=[
+            trajectory_lib.ObservationResult(
+                source_call_id="call_env_0",
+                content="env observation content",
+                subagent_trajectory_ref=[
+                    trajectory_lib.SubagentTrajectoryRef(
+                        trajectory_id="sub_traj_ref_0",
+                        session_id="sub_sess_ref_0",
+                        extra={"ref_key": "ref_val"},
+                    )
+                ],
+                extra={"obs_res_key": "obs_res_val"},
+            )
+        ]
+    ),
+    is_copied_context=False,
+    llm_call_count=1,
+    extra={"env_extra_key": "env_extra_val"},
+    reward=1.0,
+    done=False,
+    env_tokens=np.array([1, 2]),
+    env_masks=np.array([1, 1]),
 )
-
-TUNIX_TRAJECTORY_1: Final[trajectory_types.TunixTrajectory] = (
-    trajectory_types.TunixTrajectory(
-        **TUNIX_METADATA_1.model_dump(),
-        steps=[TUNIX_ENV_STEP_0, TUNIX_AGENT_STEP_1],
-        subagent_trajectories=[TUNIX_SUBAGENT_TRAJECTORY_1],
-    )
-)
-
-PAIRED_TUNIX_TRAJECTORY: Final[trajectory_types.TunixTrajectory] = (
-    trajectory_types.TunixTrajectory(
-        **TUNIX_METADATA_1.model_dump(exclude={"status"}),
-        status="SUCCEEDED",
-        steps=[TUNIX_ENV_STEP_0, TUNIX_AGENT_STEP_1, TUNIX_ENV_STEP_2],
-    )
-)
-
-
-PAIRED_ATIF_TRAJECTORY: Final[trajectory_lib.Trajectory] = to_atif_trajectory(
-    PAIRED_TUNIX_TRAJECTORY
-)
-
-# A Tunix rollout with the token fields that the trajectory collector records:
-# step 0 carries the prompt token IDs, each agent step's metrics report only
-# completion tokens (no prompt tokens), and the terminal environment step
-# records no tokens.
-TUNIX_ROLLOUT_TRAJECTORY: Final[trajectory_types.TunixTrajectory] = (
-    trajectory_types.TunixTrajectory(
-        trajectory_id="t_rollout",
-        agent=trajectory_lib.Agent(name="agent_v1", version="1.0"),
-        steps=[
-            trajectory_types.TunixEnvStep(
-                step_id=0,
-                source=trajectory_lib.Source.USER,
-                message="Task prompt",
-                env_tokens=np.array([1, 2, 3, 4]),
-            ),
-            trajectory_types.TunixAgentStep(
-                step_id=1,
-                source=trajectory_lib.Source.AGENT,
-                message="Agent turn 0",
-                metrics=trajectory_lib.Metrics(completion_tokens=3),
-                assistant_tokens=np.array([10, 11, 12]),
-            ),
-            trajectory_types.TunixEnvStep(
-                step_id=2,
-                source=trajectory_lib.Source.SYSTEM,
-                message="Observation 0",
-                env_tokens=np.array([20, 21]),
-            ),
-            trajectory_types.TunixAgentStep(
-                step_id=3,
-                source=trajectory_lib.Source.AGENT,
-                message="Agent turn 1",
-                metrics=trajectory_lib.Metrics(completion_tokens=5),
-                assistant_tokens=np.array([30, 31, 32, 33, 34]),
-            ),
-            trajectory_types.TunixEnvStep(
-                step_id=4,
-                source=trajectory_lib.Source.SYSTEM,
-                message="Observation 1",
-                done=True,
-            ),
-        ],
-    )
-)
-
-
-def make_metadata(
-    trajectory_id: str | None = TRAJECTORY_ID_1,
-    agent: trajectory_lib.Agent | None = None,
-    session_id: str | None = None,
-) -> trajectory_lib.TrajectoryMetadata:
-  """Factory creating a TrajectoryMetadata instance with sensible defaults."""
-  if agent is None:
-    agent = trajectory_lib.Agent(name="test_agent", version="1.0")
-  return trajectory_lib.TrajectoryMetadata(
-      trajectory_id=trajectory_id,
-      agent=agent,
-      session_id=session_id,
-  )
-
-
-def make_step(
-    step_id: int = 1,
-    source: trajectory_lib.Source = trajectory_lib.Source.AGENT,
-    message: str = "test message",
-    timestamp: datetime.datetime | None = TEST_TIMESTAMP,
-) -> trajectory_lib.Step:
-  """Factory creating a Step instance with sensible defaults."""
-  return trajectory_lib.Step(
-      step_id=step_id,
-      source=source,
-      message=message,
-      timestamp=timestamp,
-  )
-
-
-def make_prompt_group(
-    rewards: Sequence[float | None], *, masked_out: Collection[int] = ()
-) -> list[trajectory_types.TunixTrajectory]:
-  """Factory creating the rollouts of one prompt from `PAIRED_TUNIX_TRAJECTORY`.
-
-  Args:
-    rewards: The `total_reward` of each rollout, in order.
-    masked_out: The positions of the rollouts that the overlong filter masked
-      out.
-
-  Returns:
-    One succeeded rollout of prompt `p_1` per reward: rollout i has the ID
-    `traj_p1_g<i>` and the `group_index` i.
-  """
-  return [
-      PAIRED_TUNIX_TRAJECTORY.model_copy(
-          update={
-              "trajectory_id": f"traj_p1_g{index}",
-              "group_index": index,
-              "total_reward": reward,
-              "masked_out": index in masked_out,
-          }
-      )
-      for index, reward in enumerate(rewards)
-  ]
-
-
-# A finished prompt group of 8 rollouts: 7 valid ones with rewards 1, 1, 0, 0,
-# 1, 0 and 0, then one that the overlong filter masked out. The valid rewards
-# have a mean of 0.429 and a sample standard deviation of 0.535, so the `grpo`
-# advantage is 1.07 for a reward of 1 and -0.802 for a reward of 0.
-TUNIX_PROMPT_GROUP: Final[tuple[trajectory_types.TunixTrajectory, ...]] = (
-    tuple(
-        make_prompt_group(
-            [1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], masked_out={7}
+CUSTOM_AGENT_STEP_1: Final[CustomAgentStep] = CustomAgentStep(
+    step_id=1,
+    timestamp=TEST_TIMESTAMP,
+    source=trajectory_lib.Source.AGENT,
+    model_name="gemini-2.5-pro",
+    reasoning_effort=0.8,
+    message="Agent turn",
+    reasoning_content="Reasoning trace",
+    tool_calls=[
+        trajectory_lib.ToolCall(
+            tool_call_id="call_1",
+            function_name="search",
+            arguments={"query": "example"},
+            extra={"tc_key": "tc_val"},
         )
-    )
+    ],
+    observation=trajectory_lib.Observation(
+        results=[
+            trajectory_lib.ObservationResult(
+                source_call_id="call_1",
+                content="search result",
+                subagent_trajectory_ref=[
+                    trajectory_lib.SubagentTrajectoryRef(
+                        trajectory_id="sub_traj_ref_1",
+                        session_id="sub_sess_ref_1",
+                        extra={"ref_key": "ref_val"},
+                    )
+                ],
+                extra={"obs_res_key": "obs_res_val"},
+            )
+        ]
+    ),
+    metrics=trajectory_lib.Metrics(
+        prompt_tokens=100,
+        completion_tokens=50,
+        cached_tokens=20,
+        cost_usd=0.01,
+        prompt_token_ids=[1, 2],
+        completion_token_ids=[3, 4],
+        logprobs=[-0.1, -0.2],
+        extra={"metric_key": "metric_val"},
+    ),
+    is_copied_context=False,
+    llm_call_count=1,
+    extra={"user_key": "val"},
+    tokens=np.array([10, 20]),
+    masks=np.array([1, 1]),
+    scores=np.array([-0.5, -0.2]),
+    version=3,
+    routing_ids=np.array([1, 2, 3]),
+    routing_start=0,
+    routing_count=1,
 )
-
-
-class TrajectoryTestCase(parameterized.TestCase):
-  """Base TestCase providing custom assertion methods for trajectory objects."""
-
-  def assertStepEqual(
-      self,
-      actual: trajectory_lib.Step | agent_types.Step,
-      expected: trajectory_lib.Step | agent_types.Step,
-      msg: str | None = None,
-  ) -> None:
-    """Asserts that two Step instances (ATIF or Tunix) are equal."""
-    self.assertEqual(type(actual), type(expected))
-    if isinstance(actual, pydantic.BaseModel) and isinstance(
-        expected, pydantic.BaseModel
-    ):
-      self.assertEqual(actual.model_dump(), expected.model_dump(), msg=msg)
-    elif dataclasses.is_dataclass(actual):
-      for field in dataclasses.fields(actual):
-        v1 = getattr(actual, field.name)
-        v2 = getattr(expected, field.name)
-        if isinstance(v1, np.ndarray) or isinstance(v2, np.ndarray):
-          np.testing.assert_array_equal(
-              v1, v2, err_msg=msg or f"Field '{field.name}' mismatch"
-          )
-        else:
-          self.assertEqual(v1, v2, msg=msg or f"Field '{field.name}' mismatch")
-    else:
-      self.assertEqual(actual, expected, msg=msg)
-
-  def assertTrajectoryEqual(
-      self,
-      actual: trajectory_lib.Trajectory | trajectory_types.TunixTrajectory,
-      expected: (
-          trajectory_lib.Trajectory | trajectory_types.TunixTrajectory
-      ),
-      msg: str | None = None,
-  ) -> None:
-    """Asserts that two Trajectory instances (ATIF or Tunix) are equal."""
-    self.assertIsInstance(
-        actual,
-        (trajectory_lib.Trajectory, trajectory_types.TunixTrajectory),
-    )
-    self.assertIsInstance(
-        expected,
-        (trajectory_lib.Trajectory, trajectory_types.TunixTrajectory),
-    )
-    self.assertEqual(actual.model_dump(), expected.model_dump(), msg=msg)
-
-
-class RecordingTelemetry:
-  """Thread-safe in-memory `StoreTelemetry` fake for trajectory unit tests."""
-
-  def __init__(self) -> None:
-    self._lock = threading.Lock()
-    self.caller_ops: collections.Counter[str] = collections.Counter()
-    self.write_count: int = 0
-    self.lost_tasks: collections.Counter[str] = collections.Counter()
-    self.tasks_written: int = 0
-    self.bytes_written: collections.Counter[str] = collections.Counter()
-    self.closed: int = 0
-
-  @contextlib.contextmanager
-  def track_caller_stall(self, op: str) -> Iterator[None]:
-    try:
-      yield
-    finally:
-      with self._lock:
-        self.caller_ops[op] += 1
-
-  @contextlib.contextmanager
-  def track_write(self) -> Iterator[None]:
-    try:
-      yield
-    finally:
-      with self._lock:
-        self.write_count += 1
-
-  def record_lost_tasks(self, reason: str, count: int = 1) -> None:
-    with self._lock:
-      self.lost_tasks[reason] += count
-
-  def record_tasks_written(self, count: int = 1) -> None:
-    with self._lock:
-      self.tasks_written += count
-
-  def record_bytes_written(self, record_type: str, num_bytes: int) -> None:
-    with self._lock:
-      self.bytes_written[record_type] += num_bytes
-
-  def close(self) -> None:
-    with self._lock:
-      self.closed += 1
+CUSTOM_ENV_STEP_2: Final[CustomEnvStep] = CUSTOM_ENV_STEP_0.model_copy(
+    update={"step_id": 2, "reward": 1.0, "done": True}
+)
+CUSTOM_TRAJECTORY_1: Final[CustomTrajectory] = CustomTrajectory(
+    **CUSTOM_METADATA_1.model_dump(),
+    steps=[CUSTOM_ENV_STEP_0, CUSTOM_AGENT_STEP_1],
+)
+PAIRED_CUSTOM_TRAJECTORY: Final[CustomTrajectory] = CustomTrajectory(
+    **CUSTOM_METADATA_1.model_dump(),
+    steps=[CUSTOM_ENV_STEP_0, CUSTOM_AGENT_STEP_1, CUSTOM_ENV_STEP_2],
+)

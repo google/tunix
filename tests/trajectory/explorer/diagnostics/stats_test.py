@@ -22,8 +22,8 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import pandas as pd
 from tunix.trajectory import trajectory as trajectory_lib
-from tunix.trajectory import trajectory_testing
 from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
 from tunix.trajectory.explorer.diagnostics import stats as stats_lib
 from tunix.trajectory.explorer.diagnostics import tunix_diagnostics
@@ -544,7 +544,7 @@ class RunStatsTest(parameterized.TestCase):
         _trajectory([_step(1, trajectory_lib.Source.SYSTEM)]),
         # A rollout reports only completion tokens: it adds to `completion`
         # and to `num_with_tokens`, but not to `prompt` or `cached`.
-        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY,
+        trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY,
     ])
 
     self.assertEqual(run.num_trajectories, 4)
@@ -777,7 +777,7 @@ class JsonDictTest(absltest.TestCase):
     )
     # A rollout reports only completion tokens; the other counts stay null.
     rollout_payload = stats_lib.TrajectoryStats.from_trajectory(
-        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY
+        trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY
     ).to_json_dict()
     self.assertEqual(
         rollout_payload["tokens"],
@@ -842,7 +842,7 @@ class JsonDictTest(absltest.TestCase):
   def test_run_records_keep_full_precision_and_nulls_as_none(self) -> None:
     run = stats_lib.RunStats.from_trajectories([
         _tunix_trajectory(total_reward=1 / 3),
-        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY,
+        trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY,
     ])
 
     records = run.to_json_records()
@@ -859,7 +859,7 @@ class JsonDictTest(absltest.TestCase):
   def test_run_records_only_of_the_selected_rows(self) -> None:
     run = stats_lib.RunStats.from_trajectories([
         _tunix_trajectory(total_reward=1 / 3),
-        trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY,
+        trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY,
     ])
 
     records = run.to_json_records(rows=run.df["trajectory_id"] == "t_rollout")

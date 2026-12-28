@@ -34,7 +34,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 import pandas as pd
-from tunix.trajectory import base_store
+from tunix.trajectory import client
 from tunix.trajectory import trajectory as trajectory_lib
 
 TRAJECTORY_ID_COLUMN = "trajectory_id"
@@ -115,7 +115,7 @@ def _check_no_metrics_collision(metadata_columns: Iterable[str]) -> None:
 
 
 def _get_metrics(
-    reader: base_store.TrajectoryReader[Any],
+    reader: client.TrajectoryReader[Any],
     trajectory_ids: Sequence[str] | None,
     metadata_ids: set[str | None],
 ) -> dict[str, trajectory_lib.TrajectoryMetrics]:
@@ -134,7 +134,7 @@ def _get_metrics(
   if trajectory_ids is not None:
     try:
       metrics_by_id = reader.get_trajectories_metrics(trajectory_ids)
-    except base_store.TrajectoryMetricsNotFoundError:
+    except client.TrajectoryMetricsNotFoundError:
       if len(set(trajectory_ids)) == 1:
         # The only requested trajectory has no metrics.
         return {}
@@ -151,7 +151,7 @@ def _get_metrics(
 
 
 def export_trajectories_df(
-    reader: base_store.TrajectoryReader[Any],
+    reader: client.TrajectoryReader[Any],
     trajectory_ids: Sequence[str] | None = None,
 ) -> pd.DataFrame:
   """Returns one flat row per trajectory, combining its metadata and metrics.

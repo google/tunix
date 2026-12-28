@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Unit tests for FileTrajectoryStore file layout and on-disk write behavior."""
 
 from collections.abc import Callable, Iterator, Sequence
@@ -20,12 +34,12 @@ from etils.epath import backend as epath_backend
 from etils.epath import gpath as epath_gpath
 import pydantic
 from tunix.trajectory import async_writer
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import file_store
-from tunix.trajectory import store
 from tunix.trajectory import store_testing
+from tunix.trajectory import telemetry_testing
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
-from tunix.trajectory import trajectory_types
 
 # How long a file read in the parallel read tests waits for the reads that
 # should run at the same time as it.
@@ -145,8 +159,8 @@ def _make_fsspec_path_cls(
   return _FsspecPath
 
 
-def _make_gfile_error(code: int) -> OSError:
-  err = OSError(f"gfile status {code}")
+def _make_status_os_error(code: int) -> OSError:
+  err = OSError(f"status {code}")
   setattr(err, "status", types.SimpleNamespace(code=code))
   return err
 
@@ -258,7 +272,7 @@ class FileTrajectoryReaderTest(store_testing.TrajectoryReaderTestCase):
           ]
           | None
       ) = None,
-  ) -> store.TrajectoryReader:
+  ) -> trajectory_client.TrajectoryReader:
     tmp_dir = epath.Path(self.enter_context(tempfile.TemporaryDirectory()))
     file_s = file_store.FileTrajectoryStore(
         root_dir=tmp_dir,
@@ -280,7 +294,9 @@ class FileTrajectoryWriterTest(store_testing.TrajectoryWriterTestCase):
 
   def _create_reader_and_writer(
       self,
-  ) -> tuple[store.TrajectoryReader, store.TrajectoryWriter]:
+  ) -> tuple[
+      trajectory_client.TrajectoryReader, trajectory_client.TrajectoryWriter
+  ]:
     tmp_dir = epath.Path(self.enter_context(tempfile.TemporaryDirectory()))
     file_s = file_store.FileTrajectoryStore(
         root_dir=tmp_dir,
@@ -308,24 +324,24 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     filtered_s = file_store.FileTrajectoryStore(
         root_dir=self.tmp_dir,
         run_id="filtered_run",
-        exclude_step_arrays=["assistant_tokens", "logprobs"],
+        exclude_step_arrays=["tokens", "scores"],
     )
     self.addCleanup(filtered_s.close)
-    step = trajectory_testing.TUNIX_AGENT_STEP_1
-    meta = trajectory_testing.TUNIX_METADATA_1
+    step = trajectory_testing.CUSTOM_AGENT_STEP_1
+    meta = trajectory_testing.CUSTOM_METADATA_1
 
-    filtered_s.add_step(trajectory_testing.TUNIX_ENV_STEP_0, meta)
+    filtered_s.add_step(trajectory_testing.CUSTOM_ENV_STEP_0, meta)
     filtered_s.add_step(step, meta)
     filtered_s.flush()
 
     traj = filtered_s.get_trajectories([meta.trajectory_id])[meta.trajectory_id]
     written_step = traj.steps[1]
-    self.assertIsNone(written_step.assistant_tokens)
-    self.assertIsNone(written_step.logprobs)
-    self.assertEqual(list(written_step.assistant_masks), [1, 1])
+    self.assertIsNone(written_step.tokens)
+    self.assertIsNone(written_step.scores)
+    self.assertEqual(list(written_step.masks), [1, 1])
     # The caller's step is unchanged.
-    self.assertIsNotNone(step.assistant_tokens)
-    self.assertIsNotNone(step.logprobs)
+    self.assertIsNotNone(step.tokens)
+    self.assertIsNotNone(step.scores)
 
   def test_exclude_step_arrays_round_trips_through_config(self) -> None:
     """Verifies exclude_step_arrays is restored by from_config/to_config."""
@@ -364,8 +380,8 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
     with self.assertRaisesRegex(ValueError, r"Unsupported.*'message'"):
       unbound_s.add_step(
-          trajectory_testing.TUNIX_ENV_STEP_0,
-          trajectory_testing.TUNIX_METADATA_1,
+          trajectory_testing.CUSTOM_ENV_STEP_0,
+          trajectory_testing.CUSTOM_METADATA_1,
       )
 
   def test_exclude_step_arrays_rejects_string(self) -> None:
@@ -375,33 +391,31 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
           root_dir=self.tmp_dir, exclude_step_arrays="logprobs"
       )
 
-  def test_exclude_step_arrays_with_copy_step_drops_prefill_arrays(
+  def test_exclude_step_arrays_with_copy_step_drops_companion_fields(
       self,
   ) -> None:
-    """Verifies prefill companions are dropped and copy_step still applies."""
+    """Verifies companion scalars are dropped and copy_step still applies."""
     filtered_s = file_store.FileTrajectoryStore(
         root_dir=self.tmp_dir,
-        run_id="prefill_run",
+        run_id="routing_run",
         copy_step=True,
-        exclude_step_arrays=["prefill_routed_experts"],
+        exclude_step_arrays=["routing_ids"],
     )
     self.addCleanup(filtered_s.close)
-    step = trajectory_testing.TUNIX_AGENT_STEP_1
-    meta = trajectory_testing.TUNIX_METADATA_1
+    step = trajectory_testing.CUSTOM_AGENT_STEP_1
+    meta = trajectory_testing.CUSTOM_METADATA_1
 
-    filtered_s.add_step(trajectory_testing.TUNIX_ENV_STEP_0, meta)
+    filtered_s.add_step(trajectory_testing.CUSTOM_ENV_STEP_0, meta)
     filtered_s.add_step(step, meta)
     filtered_s.flush()
 
     traj = filtered_s.get_trajectories([meta.trajectory_id])[meta.trajectory_id]
     written_step = traj.steps[1]
-    self.assertIsNone(written_step.prefill_routed_experts)
-    self.assertIsNone(written_step.prefill_start)
-    self.assertIsNone(written_step.prefill_num_context)
-    self.assertEqual(
-        list(written_step.assistant_tokens), list(step.assistant_tokens)
-    )
-    self.assertIsNotNone(step.prefill_routed_experts)
+    self.assertIsNone(written_step.routing_ids)
+    self.assertIsNone(written_step.routing_start)
+    self.assertIsNone(written_step.routing_count)
+    self.assertEqual(list(written_step.tokens), list(step.tokens))
+    self.assertIsNotNone(step.routing_ids)
 
   def test_root_dir_with_run_id(self) -> None:
     """Verifies root_dir is scoped under root_dir / run_id when run_id is provided."""
@@ -512,7 +526,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     )
     meta_path.unlink()
 
-    with self.assertRaises(store.TrajectoryMetadataNotFoundError):
+    with self.assertRaises(trajectory_client.TrajectoryMetadataNotFoundError):
       self.file_s.get_trajectories_metadata()
 
   def test_get_trajectories_metadata_reads_files_in_parallel(self) -> None:
@@ -726,12 +740,12 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       (
           "get_trajectories",
           file_store.FileTrajectoryStore.get_trajectories,
-          store.TrajectoryNotFoundError,
+          trajectory_client.TrajectoryNotFoundError,
       ),
       (
           "get_trajectories_metadata",
           file_store.FileTrajectoryStore.get_trajectories_metadata,
-          store.TrajectoryMetadataNotFoundError,
+          trajectory_client.TrajectoryMetadataNotFoundError,
       ),
   )
   def test_missing_ids_raise_error_for_first_missing_id(
@@ -785,7 +799,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       dict(
           testcase_name="missing_first",
           trajectory_ids=["missing", trajectory_testing.TRAJECTORY_ID_2],
-          expected_error=store.TrajectoryNotFoundError,
+          expected_error=trajectory_client.TrajectoryNotFoundError,
       ),
   )
   def test_get_trajectories_raises_error_of_first_failing_trajectory(
@@ -816,7 +830,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         trajectory_testing.TRAJECTORY_ID_2
     ).unlink()
 
-    with self.assertRaises(store.TrajectoryNotFoundError):
+    with self.assertRaises(trajectory_client.TrajectoryNotFoundError):
       self.file_s.get_trajectories([trajectory_testing.TRAJECTORY_ID_2])
 
   def test_get_trajectories_with_unparsable_step_file_raises_error(
@@ -883,7 +897,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies strict=False clips at a corrupt .json step file without mutating disk."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="corrupt_json_traj",
         session_id="sess_corrupt_json",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
@@ -903,7 +917,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     trajs = self.file_s.get_trajectories(["corrupt_json_traj"], strict=False)
 
     traj = trajs["corrupt_json_traj"]
-    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.CustomTrajectory)
     self.assertEqual([s.step_id for s in traj.steps], [0])
     self.assertEqual([s.message for s in traj.steps], ["step 1"])
     self.assertIsNone(traj.status)
@@ -920,7 +934,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies strict=False salvages valid lines from corrupt or empty .jsonl chunks."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="corrupt_chunk_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -966,7 +980,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a corrupt step_XXXXXX.json revision evicts the stale chunk step."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="corrupt_revision_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -999,7 +1013,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a revision file gone after listing evicts its chunk step."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="missing_revision_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1049,7 +1063,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a last step file gone after listing clears the outcome."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="missing_tail_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1096,7 +1110,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a step file cut inside a UTF-8 character is a corrupt step."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="torn_json_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1134,7 +1148,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies strict=False keeps chunk lines before a torn UTF-8 character."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="torn_chunk_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1245,7 +1259,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     with mock.patch.object(
         path_cls, "read_text", autospec=True, side_effect=read_text_slowly
     ):
-      with self.assertRaises(store.TrajectoryMetadataNotFoundError):
+      with self.assertRaises(trajectory_client.TrajectoryMetadataNotFoundError):
         self.file_s.get_trajectories_metadata(
             ["missing", trajectory_testing.TRAJECTORY_ID_1]
         )
@@ -1355,16 +1369,16 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
   @parameterized.named_parameters(
       (
           "agent_step",
-          trajectory_types.TunixAgentStep(
+          trajectory_testing.CustomAgentStep(
               step_id=0,
               source=trajectory_lib.Source.AGENT,
               message="agent turn",
-              policy_version=7,
+              version=7,
           ),
       ),
       (
           "env_step",
-          trajectory_types.TunixEnvStep(
+          trajectory_testing.CustomEnvStep(
               step_id=0,
               source=trajectory_lib.Source.USER,
               message="env turn",
@@ -1372,10 +1386,10 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
           ),
       ),
   )
-  def test_tunix_step_filename_matches_projected_atif_step_id(
+  def test_custom_step_filename_matches_projected_atif_step_id(
       self, step: trajectory_lib.Step
   ) -> None:
-    """Verifies 0-indexed Tunix steps are written to their 1-indexed ATIF path."""
+    """Verifies 0-indexed steps are written to their 1-indexed ATIF path."""
     self.file_s.add_step(step, trajectory_testing.METADATA_1)
     self.file_s.flush()
 
@@ -1388,16 +1402,16 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     )
     self.assertEqual(saved_step.step_id, 1)
 
-  def test_tunix_step_sequence_writes_distinct_offset_files(self) -> None:
-    """Verifies a mixed Tunix step sequence maps each step_id to step_id + 1."""
+  def test_custom_step_sequence_writes_distinct_offset_files(self) -> None:
+    """Verifies a mixed step sequence maps each step_id to step_id + 1."""
     steps = [
-        trajectory_types.TunixEnvStep(
+        trajectory_testing.CustomEnvStep(
             step_id=0, source=trajectory_lib.Source.USER, message="prompt"
         ),
-        trajectory_types.TunixAgentStep(
+        trajectory_testing.CustomAgentStep(
             step_id=1, source=trajectory_lib.Source.AGENT, message="answer"
         ),
-        trajectory_types.TunixEnvStep(
+        trajectory_testing.CustomEnvStep(
             step_id=4, source=trajectory_lib.Source.USER, message="feedback"
         ),
     ]
@@ -1420,13 +1434,13 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
   def test_writes_compact_json_files(self) -> None:
     """Verifies metadata and step files hold compact, unindented JSON."""
-    step = trajectory_types.TunixAgentStep(
+    step = trajectory_testing.CustomAgentStep(
         step_id=0,
         source=trajectory_lib.Source.AGENT,
         message="agent turn",
-        assistant_tokens=[11, 12, 13],
-        assistant_masks=[1, 1, 1],
-        logprobs=[-0.5, -0.25, -0.125],
+        tokens=[11, 12, 13],
+        masks=[1, 1, 1],
+        scores=[-0.5, -0.25, -0.125],
     )
     self.file_s.add_step(step, trajectory_testing.METADATA_1)
     self.file_s.flush()
@@ -2233,15 +2247,15 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     )
 
     self.file_s.get_trajectory_metadata_path(traj_id).unlink()
-    with self.assertRaises(store.TrajectoryMetadataNotFoundError):
+    with self.assertRaises(trajectory_client.TrajectoryMetadataNotFoundError):
       self.file_s.get_trajectories_metadata()
 
   @parameterized.named_parameters(
-      ("gfile_resource_exhausted", _make_gfile_error(8), True),
-      ("gfile_aborted", _make_gfile_error(10), True),
-      ("gfile_internal", _make_gfile_error(13), True),
-      ("gfile_unavailable", _make_gfile_error(14), True),
-      ("gfile_deadline_exceeded", _make_gfile_error(4), True),
+      ("status_os_resource_exhausted", _make_status_os_error(8), True),
+      ("status_os_aborted", _make_status_os_error(10), True),
+      ("status_os_internal", _make_status_os_error(13), True),
+      ("status_os_unavailable", _make_status_os_error(14), True),
+      ("status_os_deadline_exceeded", _make_status_os_error(4), True),
       ("tf_resource_exhausted", _make_tf_error(8), True),
       ("tf_aborted", _make_tf_error(10), True),
       ("tf_internal", _make_tf_error(13), True),
@@ -2257,8 +2271,8 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       ("http_status_code_429", _FakeStatusCodeError(429), True),
       ("timeout_error", TimeoutError("timed out"), True),
       ("connection_reset_error", ConnectionResetError("reset"), True),
-      ("gfile_not_found", _make_gfile_error(5), False),
-      ("gfile_permission_denied", _make_gfile_error(7), False),
+      ("status_os_not_found", _make_status_os_error(5), False),
+      ("status_os_permission_denied", _make_status_os_error(7), False),
       ("tf_permission_denied", _make_tf_error(7), False),
       ("http_401_unauthorized", _FakeHttpError(401), False),
       ("http_403_forbidden", _FakeHttpError(403), False),
@@ -2323,7 +2337,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
           False,
       ),
       (
-          "gos_error_prefers_status_canonical_code_over_posix_eacces_raw_code",
+          "file_error_prefers_status_canonical_code_over_posix_eacces_raw_code",
           _FakeFileError(
               "permission denied",
               status=_FakeStatusNotOkError(
@@ -2690,7 +2704,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         path_self: epath.Path, *args: Any, **kwargs: Any
     ) -> Any:
       if path_self == failing_chunk_tmp_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       return orig_write_text(path_self, *args, **kwargs)
 
     with (
@@ -2759,7 +2773,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         path_self: epath.Path, *args: Any, **kwargs: Any
     ) -> Any:
       if path_self.parent in failing_dirs:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       return orig_write_text(path_self, *args, **kwargs)
 
     with (
@@ -2853,7 +2867,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         path_self: epath.Path, *args: Any, **kwargs: Any
     ) -> Any:
       if path_self == meta_tmp_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       return orig_write_text(path_self, *args, **kwargs)
 
     with (
@@ -2912,7 +2926,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         path_self: epath.Path, *args: Any, **kwargs: Any
     ) -> Any:
       if path_self == step_2_tmp_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       return orig_write_text(path_self, *args, **kwargs)
 
     with (
@@ -2984,7 +2998,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
     def fail_on_metrics_write(path: epath.Path, text: str) -> None:
       if path == metrics_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       orig_write_text(path, text)
 
     with (
@@ -3090,7 +3104,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
     def fail_on_metadata_write(path: epath.Path, text: str) -> None:
       if path == meta_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       orig_write_text(path, text)
 
     with (
@@ -3139,7 +3153,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       if batch.trajectory_id == traj_1:
         raise async_writer.RetryableBatchError(
             trajectory_tasks, source_tasks=trajectory_tasks
-        ) from _make_gfile_error(8)
+        ) from _make_status_os_error(8)
       if batch.trajectory_id == traj_2:
         raise RuntimeError("unexpected worker bug")
       orig_write_batch(batch, trajectory_tasks)
@@ -3185,7 +3199,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
     def fail_metadata_after_step_1(path: epath.Path, text: str) -> None:
       if path == meta_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       orig_write_text(path, text)
 
     with (
@@ -3237,7 +3251,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
     def fail_on_step_2(path: epath.Path, text: str) -> None:
       if path == step_2_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       orig_write_text(path, text)
 
     with (
@@ -3283,7 +3297,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         path_self: epath.Path, *args: Any, **kwargs: Any
     ) -> Any:
       if path_self == metrics_tmp_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       return orig_write_text(path_self, *args, **kwargs)
 
     # Phase 1: unbatched write of step 1 writes step_000001.json.
@@ -3328,7 +3342,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     self.assertEqual(file_s.batching, custom_batch)
 
   @parameterized.named_parameters(
-      dict(testcase_name="gfile_not_found", exc=_make_gfile_error(5)),
+      dict(testcase_name="status_os_not_found", exc=_make_status_os_error(5)),
       dict(testcase_name="tf_not_found", exc=_make_tf_error(5)),
       dict(testcase_name="http_404", exc=_FakeHttpError(404)),
   )
@@ -3384,7 +3398,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
             path_cls,
             "iterdir",
             autospec=True,
-            side_effect=_make_gfile_error(5),
+            side_effect=_make_status_os_error(5),
         ),
         mock.patch.object(path_cls, "exists", autospec=True) as mock_exists,
     ):
@@ -3647,7 +3661,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self.assertEqual(traj.notes, meta.notes)
 
   def test_telemetry_records_caller_stalls_write_latency_and_bytes(self):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
 
     root_dir = self.create_tempdir().full_path
     file_s = file_store.FileTrajectoryStore(
@@ -3679,7 +3693,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     self.assertGreater(telemetry.bytes_written["metrics"], 0)
 
   def test_telemetry_lost_tasks_counts_retryable_and_replay_failures(self):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
 
     # 1. Retryable error on a 2-task trajectory batch counts both tasks as lost.
     writer = file_store._AsyncFileWriter(telemetry=telemetry)
@@ -3919,7 +3933,7 @@ class FileTrajectoryStoreMetadataClsTest(
         self.enter_context(tempfile.TemporaryDirectory())
     )
 
-  def _create_store(self) -> store.TrajectoryStore[Any]:
+  def _create_store(self) -> trajectory_client.TrajectoryStore[Any]:
     file_s = file_store.FileTrajectoryStore(
         root_dir=self._root_dir,
         run_id="metadata_cls_run",
@@ -4351,7 +4365,7 @@ class FileTrajectoryStoreStreamingFsTest(parameterized.TestCase):
   def test_get_trajectories_metadata_on_file_not_found_skips_probe(
       self,
   ) -> None:
-    with self.assertRaises(store.TrajectoryMetadataNotFoundError):
+    with self.assertRaises(trajectory_client.TrajectoryMetadataNotFoundError):
       self.gcs_store.get_trajectories_metadata(["missing"])
     self.assertEmpty(self.streaming_fs.get_file_info_calls)
 
@@ -4367,7 +4381,7 @@ class FileTrajectoryStoreStreamingFsTest(parameterized.TestCase):
   ) -> None:
     self.streaming_fs.raise_on_open_input = exc
 
-    with self.assertRaises(store.TrajectoryMetadataNotFoundError):
+    with self.assertRaises(trajectory_client.TrajectoryMetadataNotFoundError):
       self.gcs_store.get_trajectories_metadata(["missing"])
     self.assertNotEmpty(self.streaming_fs.get_file_info_calls)
 
