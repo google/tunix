@@ -26,6 +26,7 @@ from tunix.trajectory import store as store_lib
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 
 
 class BackendRegistrationTest(absltest.TestCase):
@@ -294,8 +295,8 @@ class FromConfigTest(absltest.TestCase):
             r"bound to TunixTrajectoryMetadata: Unsupported.*'message'",
         ):
           store.add_step(
-              trajectory_testing.TUNIX_ENV_STEP_0,
-              trajectory_testing.TUNIX_METADATA_1,
+              trajectory_types_testing.TUNIX_ENV_STEP_0,
+              trajectory_types_testing.TUNIX_METADATA_1,
           )
 
   def test_base_metadata_store_rejects_tunix_exclusions_on_first_write(self):

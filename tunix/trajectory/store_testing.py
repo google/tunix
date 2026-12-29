@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Abstract test cases defining contract tests for TrajectoryStore implementations."""
 
 import abc
@@ -327,7 +341,7 @@ class TrajectoryReaderTestCase(
       self,
   ) -> None:
     """Tests that strict=False returns a complete trajectory unchanged."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="complete_traj",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status="SUCCEEDED",
@@ -348,9 +362,9 @@ class TrajectoryReaderTestCase(
 
   @parameterized.named_parameters(
       (
-          "tunix_metadata",
-          trajectory_types.TunixTrajectoryMetadata,
-          trajectory_types.TunixTrajectory,
+          "example_metadata",
+          trajectory_testing.ExampleTrajectoryMetadata,
+          trajectory_testing.ExampleTrajectory,
           [0, 1],
       ),
       (
@@ -405,7 +419,7 @@ class TrajectoryReaderTestCase(
       self,
   ) -> None:
     """Tests that strict=False returns empty steps when initial step misses."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="head_truncated_traj",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status="COMPLETED",
@@ -421,7 +435,7 @@ class TrajectoryReaderTestCase(
 
     trajs = reader.get_trajectories(["head_truncated_traj"], strict=False)
     traj = trajs["head_truncated_traj"]
-    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.ExampleTrajectory)
     self.assertEmpty(traj.steps)
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
@@ -430,7 +444,7 @@ class TrajectoryReaderTestCase(
       self,
   ) -> None:
     """Tests that strict=False resets completion when len(steps) < total_steps."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="tail_truncated_traj",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status="SUCCEEDED",
@@ -443,7 +457,7 @@ class TrajectoryReaderTestCase(
 
     trajs = reader.get_trajectories(["tail_truncated_traj"], strict=False)
     traj = trajs["tail_truncated_traj"]
-    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.ExampleTrajectory)
     self.assertEqual([s.step_id for s in traj.steps], [0, 1])
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
@@ -453,7 +467,7 @@ class TrajectoryReaderTestCase(
       self,
   ) -> None:
     """Tests that strict=False resets completion when all steps are missing."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="zero_steps_traj",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status="SUCCEEDED",
@@ -464,7 +478,7 @@ class TrajectoryReaderTestCase(
 
     trajs = reader.get_trajectories(["zero_steps_traj"], strict=False)
     traj = trajs["zero_steps_traj"]
-    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.ExampleTrajectory)
     self.assertEmpty(traj.steps)
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
@@ -472,8 +486,8 @@ class TrajectoryReaderTestCase(
   def test_get_trajectories_strict_false_skips_corrupt_subclass_step(
       self,
   ) -> None:
-    """Tests that strict=False skips steps with corrupt Tunix extensions."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    """Tests that strict=False skips steps with corrupt subclass extensions."""
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="corrupt_ext_traj",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status="SUCCEEDED",
@@ -485,13 +499,13 @@ class TrajectoryReaderTestCase(
         source=trajectory_lib.Source.AGENT,
         message="step 2",
         extra={
-            "_tunix_extensions": {
-                "prefill_start": -5,
-                "prefill_num_context": 0,
-                "prefill_routed_experts": {
-                    "shape": [1, 1, 1],
-                    "dtype": "int16",
-                    "data": "AAAA",
+            trajectory_testing.EXAMPLE_EXTENSIONS_KEY: {
+                "routing_start": -5,
+                "routing_count": 0,
+                "routing_ids": {
+                    "shape": [1],
+                    "dtype": "int32",
+                    "data": "AA==",
                 },
             }
         },
@@ -501,12 +515,12 @@ class TrajectoryReaderTestCase(
         initial_data=[(meta, [step1, step2_corrupt, step3])]
     )
 
-    with self.assertRaisesRegex(ValueError, "Decoded Int3DArray byte length"):
+    with self.assertRaisesRegex(ValueError, "Decoded IntArray byte length"):
       reader.get_trajectories(["corrupt_ext_traj"], strict=True)
 
     trajs = reader.get_trajectories(["corrupt_ext_traj"], strict=False)
     traj = trajs["corrupt_ext_traj"]
-    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.ExampleTrajectory)
     self.assertEqual([s.step_id for s in traj.steps], [0])
     self.assertEqual([s.message for s in traj.steps], ["step 1"])
     self.assertIsNone(traj.status)
@@ -895,7 +909,7 @@ class TrajectoryWriterTestCase(
     """Verifies that passing a Trajectory instance as metadata raises TypeError."""
     for traj in (
         trajectory_testing.TRAJECTORY_1,
-        trajectory_testing.TUNIX_TRAJECTORY_1,
+        trajectory_testing.EXAMPLE_TRAJECTORY_1,
     ):
       with self.assertRaisesRegex(
           TypeError, "Expected a TrajectoryMetadata instance"
@@ -1092,43 +1106,43 @@ class TrajectoryStoreMetadataClsTestCase(
   def _create_store(self) -> store.TrajectoryStore[Any]:
     """Creates a TrajectoryStore instance."""
 
-  def test_tunix_trajectory_with_step_zero(self) -> None:
-    """Verifies storing and retrieving Tunix metadata and steps with step_id=0."""
-    tunix_store = self._create_store()
-    meta = trajectory_types.TunixTrajectoryMetadata(
-        trajectory_id="tunix_1",
+  def test_example_trajectory_with_step_zero(self) -> None:
+    """Verifies storing and retrieving 0-indexed example metadata and steps."""
+    example_store = self._create_store()
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
+        trajectory_id="example_1",
         agent=trajectory_lib.Agent(name="a1", version="1.0"),
         status="RUNNING",
     )
-    step0 = trajectory_types.TunixEnvStep(
+    step0 = trajectory_testing.ExampleEnvStep(
         step_id=0, source=trajectory_lib.Source.USER, message="prompt"
     )
-    step1 = trajectory_types.TunixAgentStep(
+    step1 = trajectory_testing.ExampleAgentStep(
         step_id=1, source=trajectory_lib.Source.AGENT, message="response"
     )
-    tunix_store.add_step(step0, meta)
-    tunix_store.add_step(step1, meta)
-    tunix_store.flush()
+    example_store.add_step(step0, meta)
+    example_store.add_step(step1, meta)
+    example_store.flush()
 
-    metas = tunix_store.get_trajectories_metadata(["tunix_1"])
+    metas = example_store.get_trajectories_metadata(["example_1"])
     self.assertLen(metas, 1)
     self.assertIsInstance(
-        metas["tunix_1"], trajectory_types.TunixTrajectoryMetadata
+        metas["example_1"], trajectory_testing.ExampleTrajectoryMetadata
     )
-    self.assertEqual(metas["tunix_1"].status, "RUNNING")
+    self.assertEqual(metas["example_1"].status, "RUNNING")
 
-    trajs = tunix_store.get_trajectories(["tunix_1"])
+    trajs = example_store.get_trajectories(["example_1"])
     self.assertLen(trajs, 1)
     self.assertIsInstance(
-        trajs["tunix_1"], trajectory_types.TunixTrajectory
+        trajs["example_1"], trajectory_testing.ExampleTrajectory
     )
-    self.assertEqual(trajs["tunix_1"].steps[0].step_id, 0)
-    self.assertEqual(trajs["tunix_1"].steps[1].step_id, 1)
+    self.assertEqual(trajs["example_1"].steps[0].step_id, 0)
+    self.assertEqual(trajs["example_1"].steps[1].step_id, 1)
     self.assertIsInstance(
-        trajs["tunix_1"].steps[0], trajectory_types.TunixEnvStep
+        trajs["example_1"].steps[0], trajectory_testing.ExampleEnvStep
     )
     self.assertIsInstance(
-        trajs["tunix_1"].steps[1], trajectory_types.TunixAgentStep
+        trajs["example_1"].steps[1], trajectory_testing.ExampleAgentStep
     )
 
   def test_custom_metadata_and_trajectory_subclass(self) -> None:
@@ -1191,23 +1205,23 @@ class TrajectoryStoreMetadataClsTestCase(
 
   @parameterized.named_parameters(
       (
-          "base_then_tunix",
+          "base_then_example",
           trajectory_testing.METADATA_1,
-          trajectory_testing.TUNIX_METADATA_1,
+          trajectory_testing.EXAMPLE_METADATA_1,
       ),
       (
-          "tunix_then_base",
-          trajectory_testing.TUNIX_METADATA_1,
+          "example_then_base",
+          trajectory_testing.EXAMPLE_METADATA_1,
           trajectory_testing.METADATA_1,
       ),
       (
-          "custom_then_tunix",
+          "custom_then_example",
           CustomMetadata(
               trajectory_id="c_1",
               agent=trajectory_lib.Agent(name="a", version="1.0"),
               custom_tag="tag",
           ),
-          trajectory_testing.TUNIX_METADATA_1,
+          trajectory_testing.EXAMPLE_METADATA_1,
       ),
       (
           "parent_custom_then_child_custom",
@@ -1268,14 +1282,14 @@ class PersistentTrajectoryStoreMetadataClsTestCase(
       self,
   ) -> None:
     """Verifies persistent readers rehydrate subclasses and reject mixed runs."""
-    tunix_writer = self._create_store()
-    tunix_writer.add_step(
-        trajectory_types.TunixEnvStep(
+    example_writer = self._create_store()
+    example_writer.add_step(
+        trajectory_testing.ExampleEnvStep(
             step_id=0, source=trajectory_lib.Source.USER, message="prompt"
         ),
-        trajectory_testing.TUNIX_METADATA_1,
+        trajectory_testing.EXAMPLE_METADATA_1,
     )
-    tunix_writer.flush()
+    example_writer.flush()
 
     base_writer = self._create_store()
     base_writer.add_step(
@@ -1285,11 +1299,12 @@ class PersistentTrajectoryStoreMetadataClsTestCase(
     base_writer.flush()
 
     reader = self._create_store()
+    example_id = "t_example"
     base_id = trajectory_testing.TRAJECTORY_ID_1
-    read_meta = reader.get_trajectories_metadata(["t_atif"])["t_atif"]
-    self.assertEqual(read_meta, trajectory_testing.TUNIX_METADATA_1)
-    read_traj = reader.get_trajectories(["t_atif"])["t_atif"]
-    self.assertIsInstance(read_traj, trajectory_types.TunixTrajectory)
+    read_meta = reader.get_trajectories_metadata([example_id])[example_id]
+    self.assertEqual(read_meta, trajectory_testing.EXAMPLE_METADATA_1)
+    read_traj = reader.get_trajectories([example_id])[example_id]
+    self.assertIsInstance(read_traj, trajectory_testing.ExampleTrajectory)
 
     with self.assertRaisesRegex(TypeError, "is bound to metadata type"):
       reader.get_trajectories_metadata([base_id])
@@ -1362,7 +1377,7 @@ class TrajectoryStoreConfigTestCase(
 
   @parameterized.named_parameters(
       ("base", trajectory_lib.TrajectoryMetadata),
-      ("tunix", trajectory_types.TunixTrajectoryMetadata),
+      ("example", trajectory_testing.ExampleTrajectoryMetadata),
       ("custom", CustomMetadata),
       ("extended_custom", ExtendedCustomMetadata),
       ("optional_only", OptionalOnlyMetadata),

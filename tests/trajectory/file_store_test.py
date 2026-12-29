@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Unit tests for FileTrajectoryStore file layout and on-disk write behavior."""
 
 from collections.abc import Callable, Iterator, Sequence
@@ -23,9 +37,9 @@ from tunix.trajectory import async_writer
 from tunix.trajectory import file_store
 from tunix.trajectory import store
 from tunix.trajectory import store_testing
+from tunix.trajectory import telemetry_testing
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
-from tunix.trajectory import trajectory_types
 
 # How long a file read in the parallel read tests waits for the reads that
 # should run at the same time as it.
@@ -308,24 +322,24 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     filtered_s = file_store.FileTrajectoryStore(
         root_dir=self.tmp_dir,
         run_id="filtered_run",
-        exclude_step_arrays=["assistant_tokens", "logprobs"],
+        exclude_step_arrays=["tokens", "scores"],
     )
     self.addCleanup(filtered_s.close)
-    step = trajectory_testing.TUNIX_AGENT_STEP_1
-    meta = trajectory_testing.TUNIX_METADATA_1
+    step = trajectory_testing.EXAMPLE_AGENT_STEP_1
+    meta = trajectory_testing.EXAMPLE_METADATA_1
 
-    filtered_s.add_step(trajectory_testing.TUNIX_ENV_STEP_0, meta)
+    filtered_s.add_step(trajectory_testing.EXAMPLE_ENV_STEP_0, meta)
     filtered_s.add_step(step, meta)
     filtered_s.flush()
 
     traj = filtered_s.get_trajectories([meta.trajectory_id])[meta.trajectory_id]
     written_step = traj.steps[1]
-    self.assertIsNone(written_step.assistant_tokens)
-    self.assertIsNone(written_step.logprobs)
-    self.assertEqual(list(written_step.assistant_masks), [1, 1])
+    self.assertIsNone(written_step.tokens)
+    self.assertIsNone(written_step.scores)
+    self.assertEqual(list(written_step.masks), [1, 1])
     # The caller's step is unchanged.
-    self.assertIsNotNone(step.assistant_tokens)
-    self.assertIsNotNone(step.logprobs)
+    self.assertIsNotNone(step.tokens)
+    self.assertIsNotNone(step.scores)
 
   def test_exclude_step_arrays_round_trips_through_config(self) -> None:
     """Verifies exclude_step_arrays is restored by from_config/to_config."""
@@ -364,8 +378,8 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
     with self.assertRaisesRegex(ValueError, r"Unsupported.*'message'"):
       unbound_s.add_step(
-          trajectory_testing.TUNIX_ENV_STEP_0,
-          trajectory_testing.TUNIX_METADATA_1,
+          trajectory_testing.EXAMPLE_ENV_STEP_0,
+          trajectory_testing.EXAMPLE_METADATA_1,
       )
 
   def test_exclude_step_arrays_rejects_string(self) -> None:
@@ -375,33 +389,31 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
           root_dir=self.tmp_dir, exclude_step_arrays="logprobs"
       )
 
-  def test_exclude_step_arrays_with_copy_step_drops_prefill_arrays(
+  def test_exclude_step_arrays_with_copy_step_drops_companion_fields(
       self,
   ) -> None:
-    """Verifies prefill companions are dropped and copy_step still applies."""
+    """Verifies companion scalars are dropped and copy_step still applies."""
     filtered_s = file_store.FileTrajectoryStore(
         root_dir=self.tmp_dir,
-        run_id="prefill_run",
+        run_id="routing_run",
         copy_step=True,
-        exclude_step_arrays=["prefill_routed_experts"],
+        exclude_step_arrays=["routing_ids"],
     )
     self.addCleanup(filtered_s.close)
-    step = trajectory_testing.TUNIX_AGENT_STEP_1
-    meta = trajectory_testing.TUNIX_METADATA_1
+    step = trajectory_testing.EXAMPLE_AGENT_STEP_1
+    meta = trajectory_testing.EXAMPLE_METADATA_1
 
-    filtered_s.add_step(trajectory_testing.TUNIX_ENV_STEP_0, meta)
+    filtered_s.add_step(trajectory_testing.EXAMPLE_ENV_STEP_0, meta)
     filtered_s.add_step(step, meta)
     filtered_s.flush()
 
     traj = filtered_s.get_trajectories([meta.trajectory_id])[meta.trajectory_id]
     written_step = traj.steps[1]
-    self.assertIsNone(written_step.prefill_routed_experts)
-    self.assertIsNone(written_step.prefill_start)
-    self.assertIsNone(written_step.prefill_num_context)
-    self.assertEqual(
-        list(written_step.assistant_tokens), list(step.assistant_tokens)
-    )
-    self.assertIsNotNone(step.prefill_routed_experts)
+    self.assertIsNone(written_step.routing_ids)
+    self.assertIsNone(written_step.routing_start)
+    self.assertIsNone(written_step.routing_count)
+    self.assertEqual(list(written_step.tokens), list(step.tokens))
+    self.assertIsNotNone(step.routing_ids)
 
   def test_root_dir_with_run_id(self) -> None:
     """Verifies root_dir is scoped under root_dir / run_id when run_id is provided."""
@@ -883,7 +895,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies strict=False clips at a corrupt .json step file without mutating disk."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="corrupt_json_traj",
         session_id="sess_corrupt_json",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
@@ -903,7 +915,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     trajs = self.file_s.get_trajectories(["corrupt_json_traj"], strict=False)
 
     traj = trajs["corrupt_json_traj"]
-    self.assertIsInstance(traj, trajectory_types.TunixTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.ExampleTrajectory)
     self.assertEqual([s.step_id for s in traj.steps], [0])
     self.assertEqual([s.message for s in traj.steps], ["step 1"])
     self.assertIsNone(traj.status)
@@ -920,7 +932,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies strict=False salvages valid lines from corrupt or empty .jsonl chunks."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="corrupt_chunk_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -966,7 +978,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a corrupt step_XXXXXX.json revision evicts the stale chunk step."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="corrupt_revision_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -999,7 +1011,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a revision file gone after listing evicts its chunk step."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="missing_revision_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1049,7 +1061,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a last step file gone after listing clears the outcome."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="missing_tail_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1096,7 +1108,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies a step file cut inside a UTF-8 character is a corrupt step."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="torn_json_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1134,7 +1146,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self,
   ) -> None:
     """Verifies strict=False keeps chunk lines before a torn UTF-8 character."""
-    meta = trajectory_types.TunixTrajectoryMetadata(
+    meta = trajectory_testing.ExampleTrajectoryMetadata(
         trajectory_id="torn_chunk_traj",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         status="SUCCEEDED",
@@ -1355,16 +1367,16 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
   @parameterized.named_parameters(
       (
           "agent_step",
-          trajectory_types.TunixAgentStep(
+          trajectory_testing.ExampleAgentStep(
               step_id=0,
               source=trajectory_lib.Source.AGENT,
               message="agent turn",
-              policy_version=7,
+              version=7,
           ),
       ),
       (
           "env_step",
-          trajectory_types.TunixEnvStep(
+          trajectory_testing.ExampleEnvStep(
               step_id=0,
               source=trajectory_lib.Source.USER,
               message="env turn",
@@ -1372,10 +1384,10 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
           ),
       ),
   )
-  def test_tunix_step_filename_matches_projected_atif_step_id(
+  def test_example_step_filename_matches_projected_atif_step_id(
       self, step: trajectory_lib.Step
   ) -> None:
-    """Verifies 0-indexed Tunix steps are written to their 1-indexed ATIF path."""
+    """Verifies 0-indexed steps are written to their 1-indexed ATIF path."""
     self.file_s.add_step(step, trajectory_testing.METADATA_1)
     self.file_s.flush()
 
@@ -1388,16 +1400,16 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     )
     self.assertEqual(saved_step.step_id, 1)
 
-  def test_tunix_step_sequence_writes_distinct_offset_files(self) -> None:
-    """Verifies a mixed Tunix step sequence maps each step_id to step_id + 1."""
+  def test_example_step_sequence_writes_distinct_offset_files(self) -> None:
+    """Verifies a mixed step sequence maps each step_id to step_id + 1."""
     steps = [
-        trajectory_types.TunixEnvStep(
+        trajectory_testing.ExampleEnvStep(
             step_id=0, source=trajectory_lib.Source.USER, message="prompt"
         ),
-        trajectory_types.TunixAgentStep(
+        trajectory_testing.ExampleAgentStep(
             step_id=1, source=trajectory_lib.Source.AGENT, message="answer"
         ),
-        trajectory_types.TunixEnvStep(
+        trajectory_testing.ExampleEnvStep(
             step_id=4, source=trajectory_lib.Source.USER, message="feedback"
         ),
     ]
@@ -1420,13 +1432,13 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
   def test_writes_compact_json_files(self) -> None:
     """Verifies metadata and step files hold compact, unindented JSON."""
-    step = trajectory_types.TunixAgentStep(
+    step = trajectory_testing.ExampleAgentStep(
         step_id=0,
         source=trajectory_lib.Source.AGENT,
         message="agent turn",
-        assistant_tokens=[11, 12, 13],
-        assistant_masks=[1, 1, 1],
-        logprobs=[-0.5, -0.25, -0.125],
+        tokens=[11, 12, 13],
+        masks=[1, 1, 1],
+        scores=[-0.5, -0.25, -0.125],
     )
     self.file_s.add_step(step, trajectory_testing.METADATA_1)
     self.file_s.flush()
@@ -3647,7 +3659,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self.assertEqual(traj.notes, meta.notes)
 
   def test_telemetry_records_caller_stalls_write_latency_and_bytes(self):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
 
     root_dir = self.create_tempdir().full_path
     file_s = file_store.FileTrajectoryStore(
@@ -3679,7 +3691,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     self.assertGreater(telemetry.bytes_written["metrics"], 0)
 
   def test_telemetry_lost_tasks_counts_retryable_and_replay_failures(self):
-    telemetry = trajectory_testing.RecordingTelemetry()
+    telemetry = telemetry_testing.RecordingTelemetry()
 
     # 1. Retryable error on a 2-task trajectory batch counts both tasks as lost.
     writer = file_store._AsyncFileWriter(telemetry=telemetry)

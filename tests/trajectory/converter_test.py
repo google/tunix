@@ -25,6 +25,30 @@ from tunix.trajectory import converter
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
+
+
+class _AgentStepTestCase(parameterized.TestCase):
+  """Base TestCase for `agent_types.Step` dataclass comparisons."""
+
+  def assertStepEqual(
+      self,
+      actual: agent_types.Step,
+      expected: agent_types.Step,
+      msg: str | None = None,
+  ) -> None:
+    """Asserts that two `agent_types.Step` instances are equal."""
+    self.assertIsInstance(actual, agent_types.Step, msg=msg)
+    self.assertIsInstance(expected, agent_types.Step, msg=msg)
+    for field in dataclasses.fields(actual):
+      v1 = getattr(actual, field.name)
+      v2 = getattr(expected, field.name)
+      if isinstance(v1, np.ndarray) or isinstance(v2, np.ndarray):
+        np.testing.assert_array_equal(
+            v1, v2, err_msg=msg or f"Field '{field.name}' mismatch"
+        )
+      else:
+        self.assertEqual(v1, v2, msg=msg or f"Field '{field.name}' mismatch")
 
 
 class CreateAgentStepTest(trajectory_testing.TrajectoryTestCase):
@@ -662,7 +686,7 @@ class CreateTaskStepTest(parameterized.TestCase):
     self.assertIsNone(step)
 
 
-class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
+class ToTunixStepTest(_AgentStepTestCase):
 
   def test_to_tunix_step_none_returns_empty_step(self):
     dto_step = converter.to_tunix_step(None, None)
@@ -1137,7 +1161,7 @@ class ToTunixStepTest(trajectory_testing.TrajectoryTestCase):
       self.assertStepEqual(restored, orig_step)
 
 
-class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
+class ToTunixTrajectoryTest(_AgentStepTestCase):
 
   def test_to_tunix_trajectory_empty(self):
     traj = trajectory_types.TunixTrajectory(
@@ -1546,32 +1570,32 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
       self,
   ):
     rl_trajectory = converter.to_tunix_trajectory(
-        trajectory_testing.PAIRED_ATIF_TRAJECTORY
+        trajectory_types_testing.PAIRED_ATIF_TRAJECTORY
     )
 
     self.assertEqual(
         rl_trajectory.reward,
-        trajectory_testing.PAIRED_TUNIX_TRAJECTORY.total_reward,
+        trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.total_reward,
     )
     self.assertEqual(
         rl_trajectory.status, agent_types.TrajectoryStatus.SUCCEEDED
     )
     self.assertEqual(
         rl_trajectory.env_time,
-        trajectory_testing.PAIRED_TUNIX_TRAJECTORY.env_time,
+        trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.env_time,
     )
     self.assertEqual(
         rl_trajectory.reward_time,
-        trajectory_testing.PAIRED_TUNIX_TRAJECTORY.reward_time,
+        trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.reward_time,
     )
 
   def test_to_tunix_trajectory_on_base_atif_trajectory_rehydrates_steps(self):
     prompt_step, agent_step, trailing_env_step = (
-        trajectory_testing.PAIRED_TUNIX_TRAJECTORY.steps
+        trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.steps
     )
 
     rl_trajectory = converter.to_tunix_trajectory(
-        trajectory_testing.PAIRED_ATIF_TRAJECTORY
+        trajectory_types_testing.PAIRED_ATIF_TRAJECTORY
     )
 
     self.assertEqual(rl_trajectory.task, {"prompts": [prompt_step.message]})
@@ -1590,27 +1614,27 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
       self,
   ) -> None:
     prompt_step, agent_step, trailing_env_step = (
-        trajectory_testing.PAIRED_TUNIX_TRAJECTORY.steps
+        trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.steps
     )
 
     rl_trajectory = converter.to_tunix_trajectory(
-        trajectory_testing.PAIRED_ATIF_TRAJECTORY.to_json_dict()
+        trajectory_types_testing.PAIRED_ATIF_TRAJECTORY.to_json_dict()
     )
 
     self.assertEqual(
         rl_trajectory.reward,
-        trajectory_testing.PAIRED_TUNIX_TRAJECTORY.total_reward,
+        trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.total_reward,
     )
     self.assertEqual(
         rl_trajectory.status, agent_types.TrajectoryStatus.SUCCEEDED
     )
     self.assertEqual(
         rl_trajectory.env_time,
-        trajectory_testing.PAIRED_TUNIX_TRAJECTORY.env_time,
+        trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.env_time,
     )
     self.assertEqual(
         rl_trajectory.reward_time,
-        trajectory_testing.PAIRED_TUNIX_TRAJECTORY.reward_time,
+        trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.reward_time,
     )
     self.assertEqual(rl_trajectory.task, {"prompts": [prompt_step.message]})
     (paired_step,) = rl_trajectory.steps
@@ -1627,10 +1651,10 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
   def test_to_tunix_trajectory_on_empty_steps_atif_json_dict_unpacks_extensions(
       self,
   ) -> None:
-    empty_tunix = trajectory_testing.PAIRED_TUNIX_TRAJECTORY.model_copy(
+    empty_tunix = trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY.model_copy(
         update={"steps": [], "masked_out": True}
     )
-    atif_dict = trajectory_testing.to_atif_trajectory(
+    atif_dict = trajectory_types_testing.to_atif_trajectory(
         empty_tunix
     ).to_json_dict()
 
@@ -1688,6 +1712,216 @@ class ToTunixTrajectoryTest(trajectory_testing.TrajectoryTestCase):
     self.assertLen(tunix_traj.steps, 2)
     self.assertAlmostEqual(tunix_traj.steps[0].mc_return, 3.25)
     self.assertAlmostEqual(tunix_traj.steps[1].mc_return, 2.5)
+
+  def test_to_tunix_trajectory_multi_turn_conversion(self):
+    # 1. Create a mock trajectory metadata via create_trajectory_metadata()
+    class MockRolloutRequest:
+      prompt_id = "prompt_123"
+      group_index = 0
+      metadata = {"req_key": "req_val"}
+
+    class MockAgent:
+      name = "multi_turn_agent"
+      version = "2.0"
+      trajectory = agent_types.Trajectory(
+          reward=4.5,
+          env_time={"init": 0.1, "step": 0.6},
+          reward_time={"eval": 0.25},
+      )
+
+    meta = converter.create_trajectory_metadata(
+        traj_id="traj_multi_turn_test",
+        request=MockRolloutRequest(),
+        agent=MockAgent(),
+        target_policy_versions=[1, 2, 3],
+        status="SUCCEEDED",
+        extra={"custom_extra": "custom_val"},
+    )
+
+    # 2. Add the first step to it via calling create_task_step (step_id = 0)
+    step_0 = converter.create_task_step("Solve task step by step")
+    self.assertIsNotNone(step_0)
+    self.assertEqual(step_0.step_id, 0)
+    self.assertEqual(step_0.source, trajectory_lib.Source.USER)
+
+    # 3. Add Tunix turn 0 (tunix_step_id=0) agent step -> converted step_id = 1
+    mock_agent_step_1 = agent_types.Step(
+        model_response="Action 1 response",
+        thought="Thought 1",
+        action=agent_types.Action(
+            action={
+                "id": "call_1",
+                "name": "tool_1",
+                "arguments": {"arg1": "val1"},
+            }
+        ),
+        assistant_tokens=np.array([101, 102]),
+        assistant_masks=np.array([1, 1]),
+        logprobs=np.array([-0.1, -0.2]),
+        mc_return=1.0,
+        info={"trace_1": "abc"},
+    )
+    step_1 = converter.create_agent_step(mock_agent_step_1, tunix_step_id=0)
+    self.assertIsNotNone(step_1)
+    self.assertEqual(step_1.step_id, 1)
+
+    # 4. Add Tunix turn 0 (tunix_step_id=0) env step -> converted step_id = 2
+    mock_env_step_1 = agent_types.Step(
+        observation="Observation 1 result",
+        reward=0.5,
+        done=False,
+        env_tokens=np.array([201]),
+        env_masks=np.array([1]),
+        info={"env_meta_1": "val1"},
+    )
+    step_2 = converter.create_env_step(mock_env_step_1, tunix_step_id=0)
+    self.assertIsNotNone(step_2)
+    self.assertEqual(step_2.step_id, 2)
+
+    # 5. Add Tunix turn 1 (tunix_step_id=1) agent step -> converted step_id = 3
+    mock_agent_step_2 = agent_types.Step(
+        model_response="Action 2 response",
+        thought="Thought 2",
+        action=agent_types.Action(
+            action={
+                "id": "call_2",
+                "name": "tool_2",
+                "arguments": {"arg2": "val2"},
+            }
+        ),
+        assistant_tokens=np.array([103, 104]),
+        assistant_masks=np.array([1, 1]),
+        logprobs=np.array([-0.3, -0.4]),
+        mc_return=2.0,
+        info={"trace_2": "def"},
+    )
+    step_3 = converter.create_agent_step(mock_agent_step_2, tunix_step_id=1)
+    self.assertIsNotNone(step_3)
+    self.assertEqual(step_3.step_id, 3)
+
+    # 6. Add Tunix turn 1 (tunix_step_id=1) env step -> converted step_id = 4
+    mock_env_step_2 = agent_types.Step(
+        observation="Observation 2 result",
+        reward=1.0,
+        done=False,
+        env_tokens=np.array([202]),
+        env_masks=np.array([1]),
+        info={"env_meta_2": "val2"},
+    )
+    step_4 = converter.create_env_step(mock_env_step_2, tunix_step_id=1)
+    self.assertIsNotNone(step_4)
+    self.assertEqual(step_4.step_id, 4)
+
+    # 7. Add Tunix turn 2 (tunix_step_id=2) agent step -> converted step_id = 5
+    mock_agent_step_3 = agent_types.Step(
+        model_response="Action 3 response",
+        thought="Thought 3",
+        action=None,
+        assistant_tokens=np.array([105, 106]),
+        assistant_masks=np.array([1, 1]),
+        logprobs=np.array([-0.5, -0.6]),
+        mc_return=3.0,
+        info={"trace_3": "ghi"},
+    )
+    step_5 = converter.create_agent_step(mock_agent_step_3, tunix_step_id=2)
+    self.assertIsNotNone(step_5)
+    self.assertEqual(step_5.step_id, 5)
+
+    # 8. Add Tunix turn 2 (tunix_step_id=2) env step -> converted step_id = 6
+    mock_env_step_3 = agent_types.Step(
+        observation="Observation 3 result",
+        reward=3.0,
+        done=True,
+        env_tokens=np.array([203]),
+        env_masks=np.array([1]),
+        info={"env_meta_3": "val3"},
+    )
+    step_6 = converter.create_env_step(mock_env_step_3, tunix_step_id=2)
+    self.assertIsNotNone(step_6)
+    self.assertEqual(step_6.step_id, 6)
+
+    traj = trajectory_types.TunixTrajectory(
+        **meta.model_dump(),
+        steps=[step_0, step_1, step_2, step_3, step_4, step_5, step_6],
+    )
+
+    # 9. Call to_tunix_trajectory to convert the trajectory
+    converted_traj = converter.to_tunix_trajectory(traj)
+
+    # 10. Verify received trajectory
+    # a) Trajectory task should have the same prompt as Step #0
+    self.assertEqual(
+        converted_traj.task, {"prompts": ["Solve task step by step"]}
+    )
+    self.assertEqual(converted_traj.task["prompts"][0], traj.steps[0].message)
+
+    # b) Step #0 contains (3) and (4)
+    self.assertLen(converted_traj.steps, 3)
+    expected_step_0 = converter.to_tunix_step(
+        agent_step=step_1, env_step=step_2
+    )
+    expected_step_0.mc_return = 4.5
+    self.assertStepEqual(converted_traj.steps[0], expected_step_0)
+    self.assertEqual(
+        converted_traj.steps[0].model_response, "Action 1 response"
+    )
+    self.assertEqual(converted_traj.steps[0].thought, "Thought 1")
+    self.assertEqual(
+        converted_traj.steps[0].action,
+        agent_types.Action(
+            action={
+                "id": "call_1",
+                "name": "tool_1",
+                "arguments": {"arg1": "val1"},
+            }
+        ),
+    )
+    self.assertEqual(
+        converted_traj.steps[0].observation, "Observation 1 result"
+    )
+    self.assertEqual(converted_traj.steps[0].reward, 0.5)
+    self.assertFalse(converted_traj.steps[0].done)
+    self.assertEqual(converted_traj.steps[0].mc_return, 4.5)
+    np.testing.assert_array_equal(
+        converted_traj.steps[0].assistant_tokens, np.array([101, 102])
+    )
+    np.testing.assert_array_equal(
+        converted_traj.steps[0].assistant_masks, np.array([1, 1])
+    )
+    np.testing.assert_array_equal(
+        converted_traj.steps[0].logprobs, np.array([-0.1, -0.2])
+    )
+    np.testing.assert_array_equal(
+        converted_traj.steps[0].env_tokens, np.array([201])
+    )
+    np.testing.assert_array_equal(
+        converted_traj.steps[0].env_masks, np.array([1])
+    )
+    self.assertEqual(
+        converted_traj.steps[0].info,
+        {"trace_1": "abc", "env_meta_1": "val1"},
+    )
+
+    # c) Step #1 contains (5) and (6)
+    expected_step_1 = converter.to_tunix_step(
+        agent_step=step_3, env_step=step_4
+    )
+    expected_step_1.mc_return = 4.0
+    self.assertStepEqual(converted_traj.steps[1], expected_step_1)
+    self.assertEqual(
+        converted_traj.steps[1].model_response, "Action 2 response"
+    )
+    self.assertEqual(converted_traj.steps[1].thought, "Thought 2")
+    self.assertEqual(
+        converted_traj.steps[1].action,
+        agent_types.Action(
+            action={
+                "id": "call_2",
+                "name": "tool_2",
+                "arguments": {"arg2": "val2"},
+            }
+        ),
+    )
 
 
 class CreateTrajectoryMetadataTest(parameterized.TestCase):

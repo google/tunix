@@ -28,7 +28,7 @@ from tunix.trajectory import file_store
 from tunix.trajectory import in_memory_store
 from tunix.trajectory import store
 from tunix.trajectory import trajectory as trajectory_lib
-from tunix.trajectory import trajectory_testing
+from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer import run_explorer
 from tunix.trajectory.explorer.commands import find
 from tunix.trajectory.explorer.commands import ping
@@ -315,7 +315,7 @@ class RunCliTest(absltest.TestCase):
     # A Tunix trajectory read back from a file store must still be a Tunix
     # trajectory, or its diagnostics would not apply.
     root_dir = self.create_tempdir().full_path
-    trajectory = trajectory_testing.PAIRED_TUNIX_TRAJECTORY
+    trajectory = trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY
     _write_run(root_dir, trajectory)
 
     stdout = io.StringIO()
@@ -346,7 +346,7 @@ class RunCliTest(absltest.TestCase):
     # `find` filters on `prompt_id` before loading steps, which needs the
     # metadata read back from the file store to be Tunix metadata too.
     root_dir = self.create_tempdir().full_path
-    _write_run(root_dir, trajectory_testing.PAIRED_TUNIX_TRAJECTORY)
+    _write_run(root_dir, trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY)
 
     stdout = io.StringIO()
     with contextlib.redirect_stdout(stdout):
@@ -375,7 +375,7 @@ class RunCliTest(absltest.TestCase):
     root_dir = self.create_tempdir().full_path
     _write_run(
         root_dir,
-        *trajectory_testing.make_prompt_group([1.0, 0.0, 1.0]),
+        *trajectory_types_testing.make_prompt_group([1.0, 0.0, 1.0]),
         metrics={
             "traj_p1_g0": trajectory_lib.TrajectoryMetrics(
                 extra={"advantage": 0.5}
@@ -418,7 +418,8 @@ class DamagedRunTest(parameterized.TestCase):
     super().setUp()
     self.root_dir = self.create_tempdir().full_path
     _write_run(
-        self.root_dir, *trajectory_testing.make_prompt_group([1.0, 0.0, 1.0])
+        self.root_dir,
+        *trajectory_types_testing.make_prompt_group([1.0, 0.0, 1.0]),
     )
     run = file_store.FileTrajectoryStore(self.root_dir, run_id="my_run")
     self.addCleanup(run.close)

@@ -27,6 +27,7 @@ from tunix.trajectory import store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 from tunix.trajectory import trajectory_types
+from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer.commands import loading
 from tunix.trajectory.explorer.commands import summary
 from tunix.trajectory.explorer.commands import testing
@@ -35,9 +36,9 @@ from tunix.trajectory.explorer.diagnostics import tunix_diagnostics
 
 _NO_OUTCOME_TRAJECTORY_1 = trajectory_testing.TRAJECTORY_1
 _NO_OUTCOME_TRAJECTORY_2 = trajectory_testing.TRAJECTORY_2
-_TOOL_CALLING_TRAJECTORY = trajectory_testing.PAIRED_ATIF_TRAJECTORY
-_SUCCEEDED_TRAJECTORY = trajectory_testing.PAIRED_TUNIX_TRAJECTORY
-_ROLLOUT_TRAJECTORY = trajectory_testing.TUNIX_ROLLOUT_TRAJECTORY
+_TOOL_CALLING_TRAJECTORY = trajectory_types_testing.PAIRED_ATIF_TRAJECTORY
+_SUCCEEDED_TRAJECTORY = trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY
+_ROLLOUT_TRAJECTORY = trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY
 _TUNIX_DIAGNOSTICS = (tunix_diagnostics.TunixDiagnostics(),)
 
 
@@ -345,7 +346,7 @@ class SummaryTest(absltest.TestCase):
         # The last rollout of a prompt group of 3, so that the group
         # statistics are computed too.
         mem_store = testing.create_store(
-            trajectories=trajectory_testing.make_prompt_group(
+            trajectories=trajectory_types_testing.make_prompt_group(
                 [1.0, 0.0, reward]
             )
         )
