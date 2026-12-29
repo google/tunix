@@ -305,6 +305,20 @@ def get_per_token_logps(
   return per_token_logps
 
 
+def make_packed_causal_attn_mask(segment_ids: jax.Array) -> jax.Array:
+  """Creates a causal attention mask that keeps packed segments separate.
+
+  Args:
+    segment_ids: `[B, L]` segment identifiers, with 0 marking padding.
+
+  Returns:
+    Boolean `[B, L, L]` mask that is True where a query token may attend to a
+    key token: the key is in the same segment and is not a later token.
+  """
+  same_segment = segment_ids[:, :, None] == segment_ids[:, None, :]
+  return jnp.tril(same_segment)
+
+
 # TODO(abheesht): This is computed 4 times - twice in `compute_per_token_logps`
 # and twice in `compute_score`. We can factor this out and compute it just once.
 @functools.partial(jax.jit, static_argnames=("pad_id", "eos_id"))
@@ -346,7 +360,9 @@ def process_ids(
       raise ValueError(
           "segment_positions must be explicitly provided for packed sequences. "
       )
-    attn_mask = None  # Relies on segment_ids inside the model
+    # Relies on segment_ids inside the model. Callers must pass
+    # `make_packed_causal_attn_mask` to models that do not accept segment_ids.
+    attn_mask = None
     # Packed callers supply their own segment_ids that already separate
     # distinct documents in the buffer; no need for an additional padding
     # mask here.
@@ -705,6 +721,10 @@ def compute_per_token_logps(
             jnp.where(row_all_zero, 1, seg_arr[..., 0])
         )
       model_kwargs["segment_ids"] = seg_arr
+  elif segment_ids is not None:
+    # Without this mask, packed sequences would attend to each other and to
+    # later tokens.
+    model_kwargs["attention_mask"] = make_packed_causal_attn_mask(segment_ids)
   if images is not None:
     model_kwargs["images"] = images
   # Router replay. `forced_routed_experts` is the model-side name (MaxText's
@@ -1511,6 +1531,8 @@ def compute_score(
   model_kwargs = {"positions": calculated_positions, "cache": None}
   if has_segment_ids and segment_ids is not None:
     model_kwargs["segment_ids"] = segment_ids
+  elif segment_ids is not None:
+    model_kwargs["attention_mask"] = make_packed_causal_attn_mask(segment_ids)
   else:
     model_kwargs["attention_mask"] = attn_mask
     if has_segment_ids and input_seg_ids is not None:
