@@ -796,7 +796,9 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
     chunked = algo_core.grpo_loss_fn(
         self.model, drifted_ex, sc_cfg, 0, -1, compute_logps_chunk_size=2
     )
-    self.assertAlmostEqual(float(out.aux_metrics['is_ratio/mean']), 1.0)
+    self.assertAlmostEqual(
+        float(out.aux_metrics['is_ratio/mean'].compute()), 1.0
+    )
     self.assertAlmostEqual(float(out.aux_metrics['ppo_kl'].compute()), 0.0)
     self.assertGreater(
         float(
@@ -1644,6 +1646,89 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
     np.testing.assert_allclose(
         float(out.aux_metrics['pg_clipfrac_lower'].compute()), 0.5, rtol=1e-5
     )
+
+  def test_empty_mask_microbatch_diagnostics_do_not_bias_step_reduction(self):
+    lp = self.trainer_logp
+    old_logps = jnp.array(
+        [
+            [lp - 0.1, lp + 0.2, lp - 0.1],
+            [lp + 0.3, lp - 0.2, lp],
+        ],
+        dtype=jnp.float32,
+    )
+    active_ex = self._example(
+        advantages=jnp.array([1.0, -1.0], dtype=jnp.float32),
+        old_per_token_logps=old_logps,
+    )
+    empty_ex = self._example(
+        completion_mask=jnp.zeros((2, 3), dtype=jnp.float32),
+        advantages=jnp.zeros((2,), dtype=jnp.float32),
+        old_per_token_logps=old_logps,
+    )
+    cfg = self._config(sampler_is='token', sampler_is_threshold=2.0)
+
+    out_active = algo_core.grpo_loss_fn(
+        self.model, active_ex, cfg, pad_id=0, eos_id=-1
+    )
+    out_empty = algo_core.grpo_loss_fn(
+        self.model, empty_ex, cfg, pad_id=0, eos_id=-1
+    )
+
+    for key in (
+        'reduced_pg_loss',
+        'is_ratio/mean',
+        'log_ratio/abs_mean',
+        'pg_loss/unclipped_mean',
+        'pg_loss/clipped_mean',
+    ):
+      with self.subTest(mean_key=key):
+        active_metric = out_active.aux_metrics[key]
+        empty_metric = out_empty.aux_metrics[key]
+        self.assertIsInstance(active_metric, sft_utils.WeightedMetric)
+        self.assertIsInstance(empty_metric, sft_utils.WeightedMetric)
+        self.assertEqual(float(empty_metric.denominator), 0.0)
+        self.assertEqual(float(empty_metric.unreduced_sum), 0.0)
+        expected = float(active_metric.compute())
+        self.assertAlmostEqual(
+            float(common.global_weighted_mean([active_metric, empty_metric])),
+            expected,
+            places=6,
+        )
+        stacked = sft_utils.WeightedMetric(
+            unreduced_sum=jnp.array([
+                active_metric.unreduced_sum,
+                empty_metric.unreduced_sum,
+            ]),
+            denominator=jnp.array([
+                active_metric.denominator,
+                empty_metric.denominator,
+            ]),
+            min_denom=1.0,
+        )
+        stacked_val = metrics_logger.extract_scalar(stacked)
+        self.assertIsNotNone(stacked_val)
+        self.assertAlmostEqual(stacked_val, expected, places=6)
+
+    for key in ('is_ratio/min', 'rollout_corr/is_weight_min'):
+      with self.subTest(min_key=key):
+        active_min = float(out_active.aux_metrics[key])
+        empty_min = float(out_empty.aux_metrics[key])
+        self.assertGreater(active_min, 0.0)
+        self.assertTrue(np.isnan(empty_min))
+        reducer = metrics_logger.default_scalar_reducer(key)
+        self.assertIs(reducer, np.nanmin)
+        reduced = metrics_logger.extract_scalar(
+            np.array([active_min, empty_min], dtype=np.float32),
+            aggregation_fn=reducer,
+        )
+        self.assertIsNotNone(reduced)
+        self.assertAlmostEqual(reduced, active_min, places=6)
+        self.assertIsNone(
+            metrics_logger.extract_scalar(
+                np.array([empty_min, empty_min], dtype=np.float32),
+                aggregation_fn=reducer,
+            )
+        )
 
 
 if __name__ == '__main__':

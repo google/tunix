@@ -134,6 +134,7 @@ def create_trainer_payloads(
     rewards: Sequence[float] | np.ndarray,
     *,
     algo_config: algorithm_config.AlgorithmConfig,
+    mask_tied_groups: bool = True,
 ) -> list[datatypes.RLTrainerPayload]:
   """Packages one prompt group of scored trajectories into trainer payloads.
 
@@ -146,13 +147,23 @@ def create_trainer_payloads(
       attached as `old_per_token_logps`; `score_centering` attaches the first
       `score_centering_top_k` sampler top-k ids and log probs; the
       `routed_experts_*` fields control how captured MoE routing is encoded.
+    mask_tied_groups: When True (default), clears `valid_mask` for tied-reward
+      groups when `advantage_estimator != "gae"` and `algo_config.beta == 0.0`.
+      Callers that add a per-token loss signal after payload creation (such as
+      positive-coefficient on-policy distillation) should pass False.
 
   Returns:
     One unbatched `RLTrainerPayload` per trajectory, in `group` order. Invalid
     trajectories (`TrajectoryItem.is_valid` is False or a non-finite reward) get
     a zero advantage and a zeroed `completion_mask`, so they neither shape the
     group baseline nor contribute to the loss, while the static `[G]` batch
-    dimension is kept.
+    dimension is kept. For group-relative estimators when `mask_tied_groups` is
+    True and `algo_config.beta == 0.0`, tied-reward (zero-variance) groups
+    (`advantages.tied_rewards`) also get zeroed `completion_mask` and
+    `advantages` (and `routed_experts_ref=None`) so they do not inflate
+    `token-mean` / `sequence-mean-token-mean` loss denominators
+    (`force_compute_kl` with `beta == 0.0` remains a logging-only flag and still
+    masks tied groups).
   """
   r = np.asarray(rewards, dtype=np.float32).reshape(-1)
   if r.shape[0] != len(group):
@@ -175,10 +186,18 @@ def create_trainer_payloads(
   else:
     # A sample std / leave-one-out baseline needs at least
     # `MIN_VALID_TRAJECTORIES_FOR_ADVANTAGE` valid peers per prompt group, so
-    # a group below that threshold trains on nothing at all.
-    if (
-        int(np.sum(valid_mask))
-        < rl_advantages.MIN_VALID_TRAJECTORIES_FOR_ADVANTAGE
+    # a group below that threshold trains on nothing at all. Tied-reward groups
+    # also carry no group-relative signal (and small float32 ties can still
+    # produce nonzero GRPO advantages via `std + 1e-6`), so clear them unless
+    # `algo_config.beta != 0.0` or `mask_tied_groups` is False (so KL penalty
+    # and OPD teacher signal still see tied groups, while `force_compute_kl`
+    # with `beta == 0.0` stays logging-only over non-tied groups).
+    if int(np.sum(valid_mask)) < (
+        rl_advantages.MIN_VALID_TRAJECTORIES_FOR_ADVANTAGE
+    ) or (
+        mask_tied_groups
+        and algo_config.beta == 0.0
+        and rl_advantages.tied_rewards(r, valid_mask)
     ):
       valid_mask[:] = False
     advantage_estimator = function_registry.get_advantage_estimator(
@@ -204,14 +223,14 @@ def create_trainer_payloads(
     p_arr, c_arr, act_arr = _extract_tokens_and_masks(item)
     if not valid_mask[i]:
       # While collector-filtered rollouts (`overlong_filter=True`) already
-      # arrive with zeroed `conversation_masks`, a degenerate group (`< 2`
-      # valid peers) also clears `valid_mask` for its lone healthy survivor.
+      # arrive with zeroed `conversation_masks`, degenerate (`< 2` valid peers)
+      # and tied-reward (when `beta == 0.0`) groups also clear `valid_mask`.
       # Zeroing `act_arr` here keeps the static `[G]` batch dimension for
-      # `BatchAssembler` while preventing that survivor's tokens from
-      # inflating the `token-mean` loss denominator or contributing KL loss.
+      # `BatchAssembler` while preventing those tokens from inflating the
+      # `token-mean` loss denominator or contributing KL loss.
       act_arr = np.zeros_like(act_arr)
     # Custom estimators are not required to honor `valid_mask`, so the zero
-    # advantage for invalid trajectories is enforced here.
+    # advantage for invalid trajectories and tied groups is enforced here.
     adv_val = float(advs[i]) if valid_mask[i] else 0.0
     old_logps = None
     if algo_config.use_rollout_logps:

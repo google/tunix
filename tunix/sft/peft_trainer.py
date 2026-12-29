@@ -841,6 +841,14 @@ class PeftTrainer:
           values.append(v)
     return metrics_buffer
 
+  def _aux_metric_reducer(
+      self, name: str, metric: _MetricValue
+  ) -> _MetricReducer:
+    """Selects the cross-microbatch reducer for a buffered auxiliary metric."""
+    if utils.is_weighted_metric(metric):
+      return utils.weighted_metric_mean
+    return sft_metrics_logger.default_scalar_reducer(name)
+
   def _write_train_metrics(self):
     """Writes previous buffered train metrics."""
     if self._prev_buffered_train_metrics is None:
@@ -881,18 +889,21 @@ class PeftTrainer:
           ):
             return op(v)
           v = [x.compute() for x in v]
-      return op(_to_np_array(v))
+      arr = _to_np_array(v)
+      if op is np.nanmin:
+        return sft_metrics_logger.extract_scalar(arr, aggregation_fn=op)
+      return op(arr)
+
+    additional_metrics = {}
+    for k, (v, op) in metrics_buffer.additional_metrics.items():
+      val = _apply_op(v, op)
+      if val is not None:
+        additional_metrics[k] = val
 
     self._log_metrics(
         loss=metrics_buffer.loss,
         step=metrics_buffer.step,
-        additional_metrics={
-            k: _apply_op(v, op)
-            for k, (
-                v,
-                op,
-            ) in metrics_buffer.additional_metrics.items()
-        },
+        additional_metrics=additional_metrics,
     )
 
   @contextlib.contextmanager
@@ -1099,7 +1110,7 @@ class PeftTrainer:
         post_process_aux = aux
         if isinstance(aux, utils.LossOutput):
           additional_metrics.update({
-              name: (metric, utils.metric_reducer(metric))
+              name: (metric, self._aux_metric_reducer(name, metric))
               for name, metric in aux.aux_metrics.items()
           })
           post_process_aux = aux.aux_metrics
@@ -1252,7 +1263,7 @@ class PeftTrainer:
         if isinstance(aux, utils.LossOutput):
           uses_weighted_loss = True
           additional_metrics = {
-              name: (metric, utils.metric_reducer(metric))
+              name: (metric, self._aux_metric_reducer(name, metric))
               for name, metric in aux.aux_metrics.items()
           }
           post_process_aux = aux.aux_metrics

@@ -22,6 +22,7 @@ import tempfile
 import types
 from typing import Any, Tuple
 from unittest import mock
+import warnings
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
@@ -1959,7 +1960,7 @@ class V1ParityTest(parameterized.TestCase):
     )
 
     self.assertIs(buf.additional_metrics['logp_diff_max'][1], np.max)
-    self.assertIs(buf.additional_metrics['weight_min'][1], np.min)
+    self.assertIs(buf.additional_metrics['weight_min'][1], np.nanmin)
     self.assertIs(buf.additional_metrics['masked_count'][1], np.sum)
     self.assertIs(buf.additional_metrics['loss_aux'][1], np.mean)
     self.assertIs(
@@ -1970,6 +1971,44 @@ class V1ParityTest(parameterized.TestCase):
         buf.additional_metrics['weighted/count'][1],
         sft_utils.weighted_metric_mean,
     )
+
+  def test_write_metrics_nanmin_skips_all_nan_without_warning(self):
+    model = tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    trainer = self._make_trainer_v2(model, accum_steps=2)
+    buf = peft_trainer_v2.MetricsBuffer(
+        step=1,
+        losses=[jnp.array(1.0)],
+        additional_metrics={
+            'is_ratio/min': (
+                [jnp.array(0.8, jnp.float32), jnp.array(jnp.nan, jnp.float32)],
+                np.nanmin,
+            ),
+            'rollout_corr/is_weight_min': (
+                [
+                    jnp.array(jnp.nan, jnp.float32),
+                    jnp.array(jnp.nan, jnp.float32),
+                ],
+                np.nanmin,
+            ),
+        },
+    )
+
+    with (
+        mock.patch.object(trainer, '_log_metrics') as log_metrics,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+      warnings.simplefilter('always')
+      trainer._write_metrics(buf)
+
+    self.assertEmpty(
+        [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    )
+    logged = log_metrics.call_args.kwargs['additional_metrics']
+    self.assertAlmostEqual(float(logged['is_ratio/min']), 0.8, places=5)
+    self.assertNotIn('rollout_corr/is_weight_min', logged)
+    written = trainer.get_metrics().scalar_metrics
+    self.assertAlmostEqual(float(written['is_ratio/min']), 0.8, places=5)
+    self.assertNotIn('rollout_corr/is_weight_min', written)
 
   @parameterized.named_parameters(
       dict(

@@ -7,6 +7,7 @@ import tempfile
 import types
 from unittest import mock
 
+import warnings
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -258,12 +259,12 @@ class MetricLoggerTest(parameterized.TestCase):
       dict(
           testcase_name="suffix_underscore_min",
           name="rollout_corr/is_weight_min",
-          expected=np.min,
+          expected=np.nanmin,
       ),
       dict(
           testcase_name="suffix_slash_min",
           name="is_ratio/min",
-          expected=np.min,
+          expected=np.nanmin,
       ),
       dict(
           testcase_name="suffix_underscore_count",
@@ -323,6 +324,27 @@ class MetricLoggerTest(parameterized.TestCase):
     self.assertIsNone(metrics_logger.extract_scalar(np.array([])))
     self.assertIsNone(
         metrics_logger.extract_scalar(np.array([]), aggregation_fn=np.max)
+    )
+
+  def test_extract_scalar_nanmin_skips_nans_and_returns_none_when_all_nan(
+      self,
+  ):
+    val = metrics_logger.extract_scalar(
+        np.array([0.95, np.nan, 0.88], dtype=np.float32),
+        aggregation_fn=np.nanmin,
+    )
+    self.assertIsNotNone(val)
+    self.assertAlmostEqual(val, 0.88, places=6)
+    with warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter("always")
+      self.assertIsNone(
+          metrics_logger.extract_scalar(
+              np.array([np.nan, np.nan], dtype=np.float32),
+              aggregation_fn=np.nanmin,
+          )
+      )
+    self.assertEmpty(
+        [w for w in caught if issubclass(w.category, RuntimeWarning)]
     )
 
   def test_extract_scalar_weighted_metric_reduces_globally_not_by_microbatch(

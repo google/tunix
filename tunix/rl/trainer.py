@@ -20,6 +20,7 @@ from flax import nnx
 import optax
 from tunix.common import datatypes
 from tunix.sft import peft_trainer
+from tunix.sft import utils as sft_utils
 from typing_extensions import override
 from tunix.perf import trace as perf_trace
 from tunix.perf.experimental import tracer as perf_tracer_lib
@@ -74,50 +75,44 @@ class Trainer(peft_trainer.PeftTrainer):
   def restored_global_step(self) -> int:
     return self._restored_custom_metadata.get("global_step", 0)
 
-  # TODO(tsbao): On the `LossOutput` path, `PeftTrainer.train` and `_run_eval`
-  # pre-buffer every key in `aux.aux_metrics` with `utils.metric_reducer`
-  # (`np.mean` for scalars) before `_post_process_{train,eval}_step` runs, so
-  # registered `np.max`/`np.min`/`np.sum` reducers are dropped and values are
-  # appended twice. Let `PeftTrainer` consult an overridable reducer hook
-  # (`self.rl_metrics_to_log.get(name)`) and skip re-appending pre-buffered
-  # `LossOutput` keys.
   @override
-  def _post_process_train_step(self, aux: Any) -> None:
-    assert self._buffered_train_metrics is not None
+  def _aux_metric_reducer(
+      self, name: str, metric: Any
+  ) -> Callable[[Any], Any]:
+    if sft_utils.is_weighted_metric(metric):
+      return super()._aux_metric_reducer(name, metric)
+    return self.rl_metrics_to_log.get(
+        name, super()._aux_metric_reducer(name, metric)
+    )
+
+  def _buffer_rl_metrics(
+      self,
+      metrics_buffer: Optional[peft_trainer.MetricsBuffer],
+      aux: Any,
+  ) -> None:
+    assert metrics_buffer is not None
     aux_dict = getattr(aux, "aux_metrics", aux)
     if aux_dict is None:
       return
+    metrics = metrics_buffer.additional_metrics
     for metric_name, op in self.rl_metrics_to_log.items():
-      if isinstance(aux_dict, dict) and metric_name not in aux_dict:
+      if isinstance(aux_dict, Mapping) and metric_name not in aux_dict:
         continue
-      if metric_name not in self._buffered_train_metrics.additional_metrics:
-        self._buffered_train_metrics.additional_metrics[metric_name] = (
-            [aux_dict[metric_name]],
-            op,
-        )
-      else:
-        self._buffered_train_metrics.additional_metrics[metric_name][0].append(
-            aux_dict[metric_name]
-        )
+      if metric_name not in metrics:
+        metrics[metric_name] = ([aux_dict[metric_name]], op)
+      elif not (
+          metrics_buffer.losses
+          and len(metrics[metric_name][0]) >= len(metrics_buffer.losses)
+      ):
+        metrics[metric_name][0].append(aux_dict[metric_name])
+
+  @override
+  def _post_process_train_step(self, aux: Any) -> None:
+    self._buffer_rl_metrics(self._buffered_train_metrics, aux)
 
   @override
   def _post_process_eval_step(self, aux: Any) -> None:
-    assert self._buffered_eval_metrics is not None
-    aux_dict = getattr(aux, "aux_metrics", aux)
-    if aux_dict is None:
-      return
-    for metric_name, op in self.rl_metrics_to_log.items():
-      if isinstance(aux_dict, dict) and metric_name not in aux_dict:
-        continue
-      if metric_name not in self._buffered_eval_metrics.additional_metrics:
-        self._buffered_eval_metrics.additional_metrics[metric_name] = (
-            [aux_dict[metric_name]],
-            op,
-        )
-      else:
-        self._buffered_eval_metrics.additional_metrics[metric_name][0].append(
-            aux_dict[metric_name]
-        )
+    self._buffer_rl_metrics(self._buffered_eval_metrics, aux)
 
   def _get_additional_tqdm_metrics(self) -> list[str]:
     metrics = set()

@@ -20,6 +20,7 @@ import os
 import tempfile
 from typing import Any, Tuple
 from unittest import mock
+import warnings
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
@@ -958,6 +959,113 @@ class PeftTrainerTest(parameterized.TestCase):
     self.assertEqual(additional_metrics['empty'], 0)
     self.assertEqual(additional_metrics['fallback'], 2.0)
     self.assertEqual(additional_metrics['weighted'], 2.0)
+
+  def test_write_metrics_and_loss_output_handle_nanmin(self):
+    config = peft_trainer.TrainingConfig(
+        eval_every_n_steps=100,
+        max_steps=100,
+        gradient_accumulation_steps=2,
+    )
+    model = tc.ToyTransformer(config=tc.ModelConfig(), rngs=nnx.Rngs(0))
+    trainer = peft_trainer.PeftTrainer(model, optax.sgd(1e-3), config)
+    edge_buffer = peft_trainer.MetricsBuffer(
+        step=0,
+        losses=[jnp.array(1.0)],
+        additional_metrics={
+            'is_ratio/min': (
+                [jnp.array(0.8, jnp.float32), jnp.array(jnp.nan, jnp.float32)],
+                np.nanmin,
+            ),
+            'rollout_corr/is_weight_min': (
+                [
+                    jnp.array(jnp.nan, jnp.float32),
+                    jnp.array(jnp.nan, jnp.float32),
+                ],
+                np.nanmin,
+            ),
+        },
+    )
+    with (
+        mock.patch.object(trainer, '_log_metrics') as log_metrics,
+        warnings.catch_warnings(record=True) as caught,
+    ):
+      warnings.simplefilter('always')
+      trainer._write_metrics(edge_buffer)
+
+    self.assertEmpty(
+        [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    )
+    logged = log_metrics.call_args.kwargs['additional_metrics']
+    self.assertAlmostEqual(float(logged['is_ratio/min']), 0.8, places=5)
+    self.assertNotIn('rollout_corr/is_weight_min', logged)
+
+    def mixed_loss_fn(
+        model: nnx.Module,
+        input_tokens: jax.Array,
+        input_mask: jax.Array,
+        positions: jax.Array,
+        attention_mask: jax.Array,
+        images: jax.Array | None = None,
+    ) -> utils.LossOutput:
+      del model, input_mask, positions, attention_mask, images
+      is_min = jnp.where(
+          jnp.any(input_tokens == 0),
+          jnp.array(0.8, dtype=jnp.float32),
+          jnp.array(jnp.nan, dtype=jnp.float32),
+      )
+      return utils.LossOutput(
+          primary_loss=utils.WeightedMetric(
+              jnp.array(2.0, dtype=jnp.float32),
+              jnp.array(2.0, dtype=jnp.float32),
+          ),
+          aux_metrics={'is_ratio/min': is_min},
+      )
+
+    def all_nan_loss_fn(
+        model: nnx.Module,
+        input_tokens: jax.Array,
+        input_mask: jax.Array,
+        positions: jax.Array,
+        attention_mask: jax.Array,
+        images: jax.Array | None = None,
+    ) -> utils.LossOutput:
+      del model, input_tokens, input_mask, positions, attention_mask, images
+      return utils.LossOutput(
+          primary_loss=utils.WeightedMetric(
+              jnp.array(2.0, dtype=jnp.float32),
+              jnp.array(2.0, dtype=jnp.float32),
+          ),
+          aux_metrics={'is_ratio/min': jnp.array(jnp.nan, dtype=jnp.float32)},
+      )
+
+    mixed_trainer = (
+        peft_trainer.PeftTrainer(model, optax.sgd(1e-3), config)
+        .with_gen_model_input_fn(dummy_gen_model_input_fn)
+        .with_loss_fn(mixed_loss_fn)
+    )
+    mixed_trainer.train(self.train_ds)
+    self.assertAlmostEqual(
+        mixed_trainer.metrics_logger.get_metric('', 'is_ratio/min', 'train'),
+        0.8,
+        places=5,
+    )
+
+    all_nan_trainer = (
+        peft_trainer.PeftTrainer(model, optax.sgd(1e-3), config)
+        .with_gen_model_input_fn(dummy_gen_model_input_fn)
+        .with_loss_fn(all_nan_loss_fn)
+    )
+    with warnings.catch_warnings(record=True) as caught:
+      warnings.simplefilter('always')
+      all_nan_trainer.train(self.train_ds)
+    self.assertEmpty(
+        [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    )
+    self.assertFalse(
+        all_nan_trainer.metrics_logger.metric_exists(
+            '', 'is_ratio/min', 'train'
+        )
+    )
 
   def test_loss_output_gradient_scaling(self):
     # _train_step accumulates grad(unreduced_sum) with the metric's denominator

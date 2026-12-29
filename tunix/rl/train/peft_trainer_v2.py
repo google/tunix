@@ -1219,13 +1219,19 @@ class PeftTrainer(abstract_trainer.AbstractTrainer):
         weighted = [utils.is_weighted_metric(x) for x in v]
         if any(weighted) and not all(weighted):
           raise TypeError("metrics must not mix weighted and scalar values")
-      return op(_to_np_array(v))
+        if all(weighted):
+          return op(v)
+      arr = _to_np_array(v)
+      if op is np.nanmin:
+        return sft_metrics_logger.extract_scalar(arr, aggregation_fn=op)
+      return op(arr)
 
     loss = metrics_buffer.loss
-    additional_metrics = {
-        k: _apply_op(v, op)
-        for k, (v, op) in metrics_buffer.additional_metrics.items()
-    }
+    additional_metrics = {}
+    for k, (v, op) in metrics_buffer.additional_metrics.items():
+      val = _apply_op(v, op)
+      if val is not None:
+        additional_metrics[k] = val
     self._log_metrics(
         loss=loss,
         step=metrics_buffer.step,

@@ -739,21 +739,45 @@ def grpo_loss_fn(
       segment_ids=segment_ids,
       num_segments=num_segments,
   )
+  has_valid = jnp.any(active_mask)
+  reduced_pg_loss = sft_utils.WeightedMetric(
+      jnp.where(has_valid, reduced_pg_loss, 0.0).astype(jnp.float32),
+      has_valid.astype(jnp.float32),
+      min_denom=1.0,
+  )
   total_loss = (
       unreduced_pg_loss  # KL added below when beta != 0; feeds gradient
   )
   # Per-token diagnostics — log only over assistant tokens (completion_mask).
-  has_valid = jnp.any(active_mask)
-  is_ratio_mean = masked_mean(is_ratio, active_mask)
+  active_denom = jnp.sum(active_mask.astype(jnp.float32))
+  is_ratio_mean = sft_utils.WeightedMetric(
+      jnp.sum(jnp.where(active_mask, is_ratio, 0.0)).astype(jnp.float32),
+      active_denom,
+      min_denom=1.0,
+  )
   is_ratio_max = jnp.max(jnp.where(active_mask, is_ratio, 0.0))
   is_ratio_min = jnp.where(
       has_valid,
       jnp.min(jnp.where(active_mask, is_ratio, jnp.inf)),
-      0.0,
+      jnp.nan,
   )
-  log_ratio_abs_mean = masked_mean(jnp.abs(seq_importance_ratio), active_mask)
-  pg_loss_1_mean = masked_mean(pg_loss_1, active_mask)
-  pg_loss_2_mean = masked_mean(pg_loss_2, active_mask)
+  log_ratio_abs_mean = sft_utils.WeightedMetric(
+      jnp.sum(
+          jnp.where(active_mask, jnp.abs(seq_importance_ratio), 0.0)
+      ).astype(jnp.float32),
+      active_denom,
+      min_denom=1.0,
+  )
+  pg_loss_1_mean = sft_utils.WeightedMetric(
+      jnp.sum(jnp.where(active_mask, pg_loss_1, 0.0)).astype(jnp.float32),
+      active_denom,
+      min_denom=1.0,
+  )
+  pg_loss_2_mean = sft_utils.WeightedMetric(
+      jnp.sum(jnp.where(active_mask, pg_loss_2, 0.0)).astype(jnp.float32),
+      active_denom,
+      min_denom=1.0,
+  )
   aux: dict[str, jax.Array | sft_utils.WeightedMetric] = {
       "kl": sft_utils.WeightedMetric(jnp.array(0.0), jnp.array(1.0)),
       "kl_loss": sft_utils.WeightedMetric(jnp.array(0.0), jnp.array(1.0)),
@@ -782,7 +806,7 @@ def grpo_loss_fn(
     aux["rollout_corr/is_weight_min"] = jnp.where(
         has_valid,
         jnp.min(jnp.where(active_mask, safe_sis, jnp.inf)),  # pyrefly: ignore[unbound-name]
-        0.0,
+        jnp.nan,
     )
   else:
     aux["rollout_corr/is_weight_mean"] = sft_utils.WeightedMetric(
