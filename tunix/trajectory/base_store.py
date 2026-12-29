@@ -15,8 +15,8 @@
 """Base protocols and abstract class defining Trajectory Store interfaces."""
 
 import abc
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, ClassVar, Protocol, Self, TypeVar, cast, get_args, get_origin, runtime_checkable
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from typing import Any, ClassVar, Final, Protocol, Self, TypeVar, cast, get_args, get_origin, runtime_checkable
 
 from absl import logging
 import pydantic
@@ -100,6 +100,75 @@ class TrajectoryMetricsNotFoundError(KeyError):
     self.trajectory_id = trajectory_id
 
 
+ATTEMPT_EPOCH_RADIX: Final[int] = 1_000_000
+ORCH_EPOCH_LIMIT: Final[int] = 9_000_000_000
+
+
+def _validate_attempt_int(
+    value: Any, *, name: str, min_value: int, max_exclusive: int
+) -> int:
+  """Validates a non-bool integer within `[min_value, max_exclusive)`."""
+  if isinstance(value, bool) or not isinstance(value, int):
+    raise TypeError(
+        f"{name} must be an int, got {type(value).__name__} ({value!r})."
+    )
+  if not (min_value <= value < max_exclusive):
+    raise ValueError(
+        f"{name} must be in [{min_value}, {max_exclusive}), got {value}."
+    )
+  return value
+
+
+def encode_attempt(orch_epoch: int, rollout_attempt: int) -> int:
+  """Packs `(orch_epoch, rollout_attempt)` into a 1-based store attempt ID.
+
+  Enforces `0 <= orch_epoch < ORCH_EPOCH_LIMIT` and
+  `0 <= rollout_attempt < ATTEMPT_EPOCH_RADIX` so `rollout_attempt` can never
+  overflow into `orch_epoch + 1`, and returns
+  `orch_epoch * ATTEMPT_EPOCH_RADIX + rollout_attempt + 1` (strictly monotonic,
+  bijective over `>= 1`, and `< 2**53`).
+
+  Args:
+    orch_epoch: Non-negative orchestrator lifecycle epoch.
+    rollout_attempt: Non-negative per-trajectory retry counter within the epoch.
+
+  Returns:
+    Positive 1-based integer attempt ID for trajectory storage.
+  """
+  epoch = _validate_attempt_int(
+      orch_epoch, name="orch_epoch", min_value=0, max_exclusive=ORCH_EPOCH_LIMIT
+  )
+  attempt = _validate_attempt_int(
+      rollout_attempt,
+      name="rollout_attempt",
+      min_value=0,
+      max_exclusive=ATTEMPT_EPOCH_RADIX,
+  )
+  return epoch * ATTEMPT_EPOCH_RADIX + attempt + 1
+
+
+def decode_attempt(attempt: int) -> tuple[int, int]:
+  """Unpacks a 1-based store attempt ID into `(orch_epoch, rollout_attempt)`."""
+  packed = _validate_attempt_int(
+      attempt,
+      name="attempt",
+      min_value=1,
+      max_exclusive=ORCH_EPOCH_LIMIT * ATTEMPT_EPOCH_RADIX + 1,
+  )
+  return divmod(packed - 1, ATTEMPT_EPOCH_RADIX)
+
+
+class AttemptCollisionError(ValueError):
+  """Raised when `resume_attempt` collides with an existing `(traj_id, attempt)`."""
+
+  def __init__(self, trajectory_id: str, attempt: int) -> None:
+    super().__init__(
+        f"Attempt {attempt} already exists for trajectory '{trajectory_id}'."
+    )
+    self.trajectory_id = trajectory_id
+    self.attempt = attempt
+
+
 # ==============================================================================
 # Protocols (Structural Interfaces)
 # ==============================================================================
@@ -141,6 +210,7 @@ class TrajectoryReader(Protocol[MetadataT]):
       *,
       ignore_missing: bool = False,
       strict: bool = True,
+      attempt: int | None = None,
   ) -> dict[str, trajectory_lib.Trajectory[Any]]:
     """Retrieves full trajectories for a sequence of trajectory IDs.
 
@@ -153,6 +223,8 @@ class TrajectoryReader(Protocol[MetadataT]):
         instead of raising ValidationError, and resets completion fields
         (`status = None`, `total_reward = None`) and sets `is_incomplete` on the
         returned Trajectory while preserving lineage metadata.
+      attempt: Optional exact integer attempt ID to load instead of the highest
+        valid attempt.
 
     Returns:
       A dictionary mapping trajectory IDs to full Trajectory objects for the
@@ -515,6 +587,113 @@ class TrajectoryStore(
     """
     raise NotImplementedError(
         f"{type(self).__name__} does not implement get_trajectories_metrics."
+    )
+
+  def allocate_orch_epoch(self, run_id: str = "default") -> int:
+    """Atomically allocates and returns the next run-level orchestrator epoch.
+
+    Returns 0 for a brand-new run with no prior trajectories, 1 when legacy
+    trajectories exist without a persisted epoch, and `latest + 1` thereafter.
+
+    Args:
+      run_id: Run identifier scoping the monotonic orchestrator epoch counter.
+
+    Returns:
+      Newly allocated non-negative integer orchestrator epoch.
+    """
+    del run_id
+    raise NotImplementedError(
+        f"{type(self).__name__} does not implement allocate_orch_epoch."
+    )
+
+  def get_latest_orch_epoch(self, run_id: str = "default") -> int | None:
+    """Returns the latest persisted orchestrator epoch for `run_id`, or None.
+
+    Args:
+      run_id: Run identifier scoping the orchestrator epoch counter.
+
+    Returns:
+      Latest allocated epoch integer, or `None` if never allocated.
+    """
+    del run_id
+    raise NotImplementedError(
+        f"{type(self).__name__} does not implement get_latest_orch_epoch."
+    )
+
+  def resume_attempt(
+      self,
+      metadata: MetadataT,
+      *,
+      parent_attempt: int | None = None,
+      keep_steps: int = 0,
+  ) -> None:
+    """Synchronously commits a new attempt with frozen ancestor step caps.
+
+    Atomically rejects duplicate `(metadata.trajectory_id, metadata.attempt)`
+    writes by raising `AttemptCollisionError`. When `parent_attempt` is given
+    and `keep_steps > 0`, ancestor caps are loaded strictly from
+    `parent_attempt` (never by scanning the highest attempt).
+
+    Args:
+      metadata: Metadata for the new attempt being opened.
+      parent_attempt: Exact ancestor attempt ID read during recovery, or `None`
+        on a clean reset.
+      keep_steps: Number of leading steps (`len(prefix)`) retained from
+        `parent_attempt` (must be `0` when `parent_attempt is None`).
+
+    Raises:
+      AttemptCollisionError: If `(metadata.trajectory_id, metadata.attempt)`
+        already exists.
+    """
+    del metadata, parent_attempt, keep_steps
+    raise NotImplementedError(
+        f"{type(self).__name__} does not implement resume_attempt."
+    )
+
+  def get_attempt_ids(self, trajectory_id: str) -> list[int]:
+    """Returns all stored integer attempt IDs for `trajectory_id`, sorted ascending.
+
+    Args:
+      trajectory_id: Trajectory identifier to inspect.
+
+    Returns:
+      Ascending list of stored attempt IDs (empty if `trajectory_id` is absent).
+    """
+    del trajectory_id
+    raise NotImplementedError(
+        f"{type(self).__name__} does not implement get_attempt_ids."
+    )
+
+  def get_active_written_trajectories(
+      self,
+      *,
+      run_id: str | None = None,
+      exclude_prompt_ids: Collection[str] | None = None,
+      exclude_traj_ids: Collection[str] | None = None,
+  ) -> dict[str, MetadataT]:
+    """Returns latest-attempt metadata for written trajectories minus exclusions.
+
+    Reads metadata only (without loading step payloads) so startup recovery can
+    partition completed vs. incomplete trajectories from metadata fields alone.
+    Committed or permanently dropped trajectories are excluded via the
+    caller-supplied `exclude_prompt_ids` (matched against `prompt_id` on
+    metadata subclasses that expose it) and `exclude_traj_ids` filters; this
+    method performs no status-based filtering itself.
+
+    Args:
+      run_id: Optional run identifier scoping the query. Single-run stores
+        return an empty mapping if `run_id` does not match the store's bound
+        run.
+      exclude_prompt_ids: Optional prompt IDs to omit from results.
+      exclude_traj_ids: Optional trajectory IDs to omit from results.
+
+    Returns:
+      Mapping from `trajectory_id` to its highest-attempt metadata.
+    """
+    del run_id, exclude_prompt_ids, exclude_traj_ids
+    raise NotImplementedError(
+        f"{type(self).__name__} does not implement"
+        " get_active_written_trajectories."
     )
 
   @classmethod

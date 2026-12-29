@@ -464,6 +464,50 @@ class TunixTrajectoryMetadata(trajectory_lib.TrajectoryMetadata):
       default=None,
       description="Timing information for reward operations.",
   )
+  final_reward: float | None = pydantic.Field(
+      default=None,
+      description=(
+          "Terminal reward computed by `env.final_reward_fn` and folded into"
+          " the last step on rehydration so emitted steps are never upserted."
+      ),
+  )
+  step_min_policy_version: int | None = pydantic.Field(
+      default=None,
+      description=(
+          "Minimum policy version observed across persisted agent steps in"
+          " this trajectory attempt, for O(1) metadata startup filtering."
+      ),
+  )
+  step_max_policy_version: int | None = pydantic.Field(
+      default=None,
+      description=(
+          "Maximum policy version observed across persisted agent steps in"
+          " this trajectory attempt, for O(1) metadata startup filtering."
+      ),
+  )
+  env_handle: trajectory_lib.MetadataDict = pydantic.Field(
+      default=None,
+      description=(
+          "Opaque environment/sandbox identity recorded for recovery ladder"
+          " takeover (serialized under `_tunix_extensions`)."
+      ),
+  )
+
+  def _reset_incomplete_outcome(
+      self,
+      trajectory: trajectory_lib.Trajectory[Any],
+      *,
+      num_input_steps: int,
+      is_incomplete: bool,
+  ) -> None:
+    """Clears completion fields, including `final_reward`, when incomplete."""
+    super()._reset_incomplete_outcome(
+        trajectory,
+        num_input_steps=num_input_steps,
+        is_incomplete=is_incomplete,
+    )
+    if trajectory.is_incomplete and isinstance(trajectory, TunixTrajectory):
+      trajectory.final_reward = None
 
   def create_trajectory(
       self,

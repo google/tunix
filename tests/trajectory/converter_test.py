@@ -1889,6 +1889,81 @@ class UpdateTrajectoryMetadataTest(parameterized.TestCase):
     converter.update_trajectory_metadata(metadata=meta, policy_version=1)
     self.assertEqual(meta.final_metrics, final_metrics)
 
+  def test_update_trajectory_metadata_does_not_derive_step_policy_version_bounds(
+      self,
+  ):
+    meta = trajectory_types.TunixTrajectoryMetadata(
+        trajectory_id="traj_pv_bounds",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+        target_policy_versions=[1],
+    )
+    converter.update_trajectory_metadata(
+        metadata=meta, target_policy_versions=[1, 5]
+    )
+    self.assertEqual(meta.target_policy_versions, [1, 5])
+    self.assertIsNone(meta.step_min_policy_version)
+    self.assertIsNone(meta.step_max_policy_version)
+
+    # Pre-existing persisted step bounds are not overwritten by requested
+    # target_policy_versions.
+    meta.step_min_policy_version = 2
+    meta.step_max_policy_version = 3
+    converter.update_trajectory_metadata(metadata=meta, policy_version=9)
+    self.assertEqual(meta.target_policy_versions, [1, 5, 9])
+    self.assertEqual(meta.step_min_policy_version, 2)
+    self.assertEqual(meta.step_max_policy_version, 3)
+
+  def test_update_trajectory_metadata_sets_and_preserves_env_handle(self):
+    meta = trajectory_types.TunixTrajectoryMetadata(
+        trajectory_id="traj_env_handle",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+    )
+    self.assertIsNone(meta.env_handle)
+
+    source_handle = {"claim_uid": "sb-1", "lease_expires_at": 1234.5}
+    converter.update_trajectory_metadata(
+        metadata=meta, env_handle=source_handle
+    )
+    source_handle["claim_uid"] = "mutated"
+    self.assertEqual(
+        meta.env_handle, {"claim_uid": "sb-1", "lease_expires_at": 1234.5}
+    )
+
+    # Omitting env_handle preserves the existing persisted handle.
+    converter.update_trajectory_metadata(metadata=meta, policy_version=2)
+    self.assertEqual(
+        meta.env_handle, {"claim_uid": "sb-1", "lease_expires_at": 1234.5}
+    )
+
+    # Round-trips under `_tunix_extensions` in ATIF metadata.
+    atif_meta = meta.to_atif_metadata()
+    self.assertEqual(
+        atif_meta.extra[trajectory_types.TUNIX_EXTENSIONS_KEY]["env_handle"],
+        {"claim_uid": "sb-1", "lease_expires_at": 1234.5},
+    )
+
+    # Base TrajectoryMetadata rejects non-None env_handle upfront before
+    # mutating any fields, while env_handle=None remains a no-op.
+    base_meta = trajectory_lib.TrajectoryMetadata(
+        trajectory_id="traj_base_env_handle",
+        agent=trajectory_lib.Agent(name="agent", version="1.0"),
+        status="RUNNING",
+        extra={"existing": "v"},
+    )
+    converter.update_trajectory_metadata(metadata=base_meta, env_handle=None)
+    with self.assertRaisesRegex(
+        TypeError,
+        r"env_handle requires TunixTrajectoryMetadata, got TrajectoryMetadata",
+    ):
+      converter.update_trajectory_metadata(
+          metadata=base_meta,
+          status="SUCCEEDED",
+          extra={"should_not_apply": True},
+          env_handle={"claim_uid": "sb-base"},
+      )
+    self.assertEqual(base_meta.status, "RUNNING")
+    self.assertEqual(base_meta.extra, {"existing": "v"})
+
 
 class ComputeFinalMetricsTest(parameterized.TestCase):
 
@@ -2025,6 +2100,175 @@ class ComputeFinalMetricsTest(parameterized.TestCase):
             total_steps=2,
         ),
     )
+
+  def test_create_and_update_metadata_strips_lineage_and_propagates_attempt(
+      self,
+  ):
+    class _Req:
+      prompt_id = "p1"
+      group_index = 2
+      metadata = {"lineage": object(), "keep": "yes"}
+
+    req = _Req()
+    meta = converter.create_trajectory_metadata(
+        traj_id="t1", request=req, attempt=1_000_003
+    )
+    self.assertEqual(meta.attempt, 1_000_003)
+    self.assertEqual(meta.extra, {"keep": "yes"})
+    # Caller's request.metadata was not mutated.
+    self.assertIn("lineage", req.metadata)
+
+    converter.update_trajectory_metadata(
+        metadata=meta,
+        extra={"lineage": object()},
+        final_reward=0.5,
+    )
+    self.assertEqual(meta.extra, {"keep": "yes"})
+    self.assertEqual(meta.final_reward, 0.5)
+    # Serializes under `_tunix_extensions` in ATIF v1.7 metadata.
+    atif_meta = meta.to_atif_metadata()
+    self.assertEqual(
+        atif_meta.extra[trajectory_types.TUNIX_EXTENSIONS_KEY]["final_reward"],
+        0.5,
+    )
+
+  def test_to_tunix_trajectory_restores_final_reward_from_metadata(self):
+    stored = trajectory_types.TunixTrajectory(
+        trajectory_id="t_final_rew",
+        agent=trajectory_lib.Agent(name="a", version="1"),
+        status="SUCCEEDED",
+        total_reward=3.5,
+        gamma=0.5,
+        final_reward=0.5,
+        steps=[
+            trajectory_types.TunixEnvStep(
+                step_id=0, source=trajectory_lib.Source.USER, message="hi"
+            ),
+            trajectory_types.TunixAgentStep(
+                step_id=1, source=trajectory_lib.Source.AGENT, message="a0"
+            ),
+            trajectory_types.TunixEnvStep(
+                step_id=2,
+                source=trajectory_lib.Source.SYSTEM,
+                message="o0",
+                reward=1.0,
+            ),
+            trajectory_types.TunixAgentStep(
+                step_id=3, source=trajectory_lib.Source.AGENT, message="a1"
+            ),
+            trajectory_types.TunixEnvStep(
+                step_id=4,
+                source=trajectory_lib.Source.SYSTEM,
+                message="o1",
+                reward=2.0,
+                done=True,
+            ),
+        ],
+    )
+    restored = converter.to_tunix_trajectory(stored)
+    self.assertEqual([s.reward for s in restored.steps], [1.0, 2.5])
+    self.assertEqual([s.mc_return for s in restored.steps], [2.25, 2.5])
+    self.assertEqual(restored.reward, 3.5)
+
+  def test_update_trajectory_metadata_positional_final_metrics_and_base_error(
+      self,
+  ):
+    meta = trajectory_types.TunixTrajectoryMetadata(
+        trajectory_id="traj_pos",
+        agent=trajectory_lib.Agent(name="a", version="1.0"),
+    )
+    fm = trajectory_lib.FinalMetrics(
+        total_prompt_tokens=3, total_completion_tokens=4, total_steps=1
+    )
+    # 10th positional argument remains `final_metrics`.
+    converter.update_trajectory_metadata(
+        meta, None, None, None, None, None, None, None, None, fm
+    )
+    self.assertEqual(meta.final_metrics, fm)
+    self.assertIsNone(meta.final_reward)
+
+    base_meta = trajectory_lib.TrajectoryMetadata(
+        trajectory_id="traj_base",
+        agent=trajectory_lib.Agent(name="a", version="1.0"),
+        status="RUNNING",
+    )
+    with self.assertRaisesRegex(TypeError, "TunixTrajectoryMetadata"):
+      converter.update_trajectory_metadata(
+          metadata=base_meta, status="SUCCEEDED", final_reward=0.5
+      )
+    # Validation must fail before mutating any metadata field in place.
+    self.assertEqual(base_meta.status, "RUNNING")
+
+  def test_strict_false_incomplete_trajectory_does_not_apply_final_reward(self):
+    # Engine-faithful total_steps=2 (2 agent turns -> 1 + 2*2 = 5 ATIF steps).
+    meta = trajectory_types.TunixTrajectoryMetadata(
+        trajectory_id="t_incomplete_rew",
+        agent=trajectory_lib.Agent(name="a", version="1"),
+        status="SUCCEEDED",
+        total_reward=3.5,
+        gamma=1.0,
+        final_reward=0.5,
+        final_metrics=trajectory_lib.FinalMetrics(total_steps=2),
+    )
+    steps = [
+        trajectory_types.TunixEnvStep(
+            step_id=0, source=trajectory_lib.Source.USER, message="hi"
+        ),
+        trajectory_types.TunixAgentStep(
+            step_id=1, source=trajectory_lib.Source.AGENT, message="a0"
+        ),
+        trajectory_types.TunixEnvStep(
+            step_id=2,
+            source=trajectory_lib.Source.SYSTEM,
+            message="o0",
+            reward=1.0,
+        ),
+        trajectory_types.TunixAgentStep(
+            step_id=3, source=trajectory_lib.Source.AGENT, message="a1"
+        ),
+    ]
+    # Missing terminal env step (step_id=4): trailing agent step is unpaired, so
+    # final_reward must not be applied.
+    missing_env = meta.create_trajectory(steps, strict=False)
+    restored_missing_env = converter.to_tunix_trajectory(missing_env)
+    self.assertEqual([s.reward for s in restored_missing_env.steps], [1.0, 0.0])
+    self.assertEqual(
+        [s.mc_return for s in restored_missing_env.steps], [1.0, 0.0]
+    )
+
+    # Missing whole turn 1 (steps 3 & 4): len(dto_steps)=1 < total_steps=2, so
+    # final_reward must not be applied onto turn 0.
+    missing_turn = meta.create_trajectory(steps[:3], strict=False)
+    restored_missing_turn = converter.to_tunix_trajectory(missing_turn)
+    self.assertEqual([s.reward for s in restored_missing_turn.steps], [1.0])
+    self.assertEqual([s.mc_return for s in restored_missing_turn.steps], [1.0])
+
+    # Gap-induced is_incomplete=True clears final_reward on TunixTrajectory too.
+    gapped_steps = [
+        *steps[:3],
+        trajectory_types.TunixEnvStep(
+            step_id=4, source=trajectory_lib.Source.SYSTEM, message="o1"
+        ),
+    ]
+    incomplete = meta.create_trajectory(gapped_steps, strict=False)
+    self.assertTrue(incomplete.is_incomplete)
+    self.assertIsNone(incomplete.final_reward)
+    restored_gapped = converter.to_tunix_trajectory(incomplete)
+    self.assertEqual([s.reward for s in restored_gapped.steps], [1.0])
+    self.assertEqual([s.mc_return for s in restored_gapped.steps], [1.0])
+
+    # Also guard direct pre-built incomplete Trajectory inputs where
+    # final_reward was still populated on metadata.
+    raw_incomplete = trajectory_types.TunixTrajectory(
+        trajectory_id="t_incomplete_raw",
+        agent=trajectory_lib.Agent(name="a", version="1"),
+        final_reward=0.5,
+        steps=steps[:3],
+    )
+    object.__setattr__(raw_incomplete, "_is_incomplete", True)
+    restored_raw = converter.to_tunix_trajectory(raw_incomplete)
+    self.assertEqual([s.reward for s in restored_raw.steps], [1.0])
+    self.assertEqual([s.mc_return for s in restored_raw.steps], [1.0])
 
 
 if __name__ == "__main__":

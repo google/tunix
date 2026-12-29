@@ -1888,6 +1888,59 @@ class ClusterOrchestratorFaultToleranceOtelTest(parameterized.TestCase):
     )
     self.assertEmpty(otel_testing.collect_metrics(self.reader))
 
+  def test_resolve_trajectory_store_and_run_id_validation_and_fallbacks(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      # Injected FileTrajectoryStore without run_id raises on to_config() /
+      # to_redacted_config(); full ClusterOrchestrator construction and worker
+      # verification with explicit run_id still succeed cleanly.
+      no_run_store = file_store.FileTrajectoryStore(
+          epath.Path(tmpdir) / "no_run"
+      )
+      orch = _trajectory_store_orchestrator(
+          trajectory_store=no_run_store, run_id="explicit_run"
+      )
+      self.addCleanup(orch.shutdown)
+      self.assertIs(orch.trajectory_store, no_run_store)
+      self.assertEqual(orch._run_id, "explicit_run")  # pylint: disable=protected-access
+      orch._verify_rollout_trajectory_store_configs([])  # pylint: disable=protected-access
+      with self.assertRaisesRegex(ValueError, "does not match"):
+        orch._verify_rollout_trajectory_store_configs([  # pylint: disable=protected-access
+            datatypes.WorkerInfo(
+                worker_id="rollout-0",
+                roles=[datatypes.Role.ROLLOUT.value],
+                resources={
+                    "trajectory_store_config": {
+                        "backend": "file",
+                        "root_dir": tmpdir,
+                        "run_id": "other",
+                    }
+                },
+            )
+        ])
+
+      # Injected store with configured run_id: None inherits it; conflicting
+      # explicit run_id raises ValueError.
+      scoped_store = file_store.FileTrajectoryStore(
+          epath.Path(tmpdir) / "scoped",
+          run_id="store_run",
+      )
+      _, inherited = orchestrator._resolve_trajectory_store_and_run_id(  # pylint: disable=protected-access
+          scoped_store, None, None
+      )
+      self.assertEqual(inherited, "store_run")
+      with self.assertRaisesRegex(ValueError, "Conflicting run_id"):
+        orchestrator._resolve_trajectory_store_and_run_id(  # pylint: disable=protected-access
+            scoped_store, None, "other_run"
+        )
+
+      # Conflicting trajectory_store_config['run_id'] raises ValueError.
+      with self.assertRaisesRegex(ValueError, "Conflicting run_id"):
+        orchestrator._resolve_trajectory_store_and_run_id(  # pylint: disable=protected-access
+            None,
+            {"backend": "file", "root_dir": tmpdir, "run_id": "cfg_run"},
+            "other_run",
+        )
+
 
 if __name__ == "__main__":
   absltest.main()

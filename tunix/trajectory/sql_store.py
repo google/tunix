@@ -1136,6 +1136,7 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
       *,
       ignore_missing: bool = False,
       strict: bool = True,
+      attempt: int | None = None,
   ) -> dict[str, trajectory_lib.Trajectory[Any]]:
     """Retrieves full trajectories for a sequence of trajectory IDs.
 
@@ -1148,6 +1149,8 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
         instead of raising ValidationError, and resets completion fields
         (`status = None`, `total_reward = None`) and sets `is_incomplete` on the
         returned Trajectory while preserving lineage metadata.
+      attempt: Optional exact integer attempt ID to load. Not yet supported on
+        `SqlTrajectoryStore`.
 
     Returns:
       A dictionary mapping trajectory IDs to full Trajectory objects for the
@@ -1158,7 +1161,12 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
         requested trajectory ID does not exist.
       pydantic.ValidationError: If `strict` is True and steps contain gaps or
         fail model validation.
+      NotImplementedError: If `attempt` is not None.
     """
+    if attempt is not None:
+      raise NotImplementedError(
+          f"{type(self).__name__} does not yet support explicit attempt reads."
+      )
     if not trajectory_ids:
       return {}
 
