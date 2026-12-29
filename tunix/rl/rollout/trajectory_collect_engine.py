@@ -51,7 +51,7 @@ from tunix.rl.agentic.trajectory import tito_stream
 from tunix.rl.agentic import utils
 from tunix.rl.common import packing
 from tunix.rl.rollout import base_rollout
-from tunix.trajectory import base_store as store_lib
+from tunix.trajectory import client as store_lib
 from tunix.trajectory import converter as converter_lib
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_types

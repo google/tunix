@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Testing utilities, fixtures, and example subclasses for trajectory tests."""
+"""Testing utilities, fixtures, and custom subclasses for trajectory tests."""
 
 from __future__ import annotations
 
@@ -31,9 +31,9 @@ TEST_TIMESTAMP: Final[datetime.datetime] = datetime.datetime(
 )
 TRAJECTORY_ID_1: Final[str] = "traj_1001"
 TRAJECTORY_ID_2: Final[str] = "traj_1002"
-EXAMPLE_EXTENSIONS_KEY: Final[str] = "_example_extensions"
+CUSTOM_EXTENSIONS_KEY: Final[str] = "_custom_trajectory_extensions"
 
-_EXAMPLE_STEP_MODEL_CONFIG: Final[pydantic.ConfigDict] = pydantic.ConfigDict(
+_CUSTOM_STEP_MODEL_CONFIG: Final[pydantic.ConfigDict] = pydantic.ConfigDict(
     arbitrary_types_allowed=True,
     extra="forbid",
     ser_json_inf_nan="strings",
@@ -97,12 +97,12 @@ class TrajectoryTestCase(parameterized.TestCase):
 
 
 # Generic 0-indexed ATIF subclasses for store and writer tests.
-class ExampleAgentStep(trajectory_lib.Step):
+class CustomAgentStep(trajectory_lib.Step):
   """Generic 0-indexed agent step subclass for store and writer tests."""
 
-  model_config = _EXAMPLE_STEP_MODEL_CONFIG
+  model_config = _CUSTOM_STEP_MODEL_CONFIG
 
-  EXTENSIONS_KEY: ClassVar[str] = EXAMPLE_EXTENSIONS_KEY
+  EXTENSIONS_KEY: ClassVar[str] = CUSTOM_EXTENSIONS_KEY
   EXCLUDABLE_ARRAY_FIELDS: ClassVar[frozenset[str]] = frozenset({
       "tokens",
       "masks",
@@ -123,7 +123,7 @@ class ExampleAgentStep(trajectory_lib.Step):
   routing_count: int | None = None
 
   @pydantic.model_validator(mode="after")
-  def validate_example_agent_step(self) -> ExampleAgentStep:
+  def validate_custom_agent_step(self) -> CustomAgentStep:
     """Validates that companion routing fields are all None or all set."""
     routing_fields = (self.routing_ids, self.routing_start, self.routing_count)
     if any(x is not None for x in routing_fields) and not all(
@@ -149,16 +149,16 @@ class ExampleAgentStep(trajectory_lib.Step):
   def from_atif_step(
       cls, step: trajectory_lib.Step, step_id_offset: int = 1
   ) -> Self:
-    """Rehydrates a 1-indexed ATIF Step into a 0-indexed ExampleAgentStep."""
+    """Rehydrates a 1-indexed ATIF Step into a 0-indexed CustomAgentStep."""
     return super().from_atif_step(step, step_id_offset=step_id_offset)
 
 
-class ExampleEnvStep(trajectory_lib.Step):
+class CustomEnvStep(trajectory_lib.Step):
   """Generic 0-indexed environment step subclass for store and writer tests."""
 
-  model_config = _EXAMPLE_STEP_MODEL_CONFIG
+  model_config = _CUSTOM_STEP_MODEL_CONFIG
 
-  EXTENSIONS_KEY: ClassVar[str] = EXAMPLE_EXTENSIONS_KEY
+  EXTENSIONS_KEY: ClassVar[str] = CUSTOM_EXTENSIONS_KEY
   EXCLUDABLE_ARRAY_FIELDS: ClassVar[frozenset[str]] = frozenset({
       "env_tokens",
       "env_masks",
@@ -177,32 +177,32 @@ class ExampleEnvStep(trajectory_lib.Step):
   def from_atif_step(
       cls, step: trajectory_lib.Step, step_id_offset: int = 1
   ) -> Self:
-    """Rehydrates a 1-indexed ATIF Step into a 0-indexed ExampleEnvStep."""
+    """Rehydrates a 1-indexed ATIF Step into a 0-indexed CustomEnvStep."""
     return super().from_atif_step(step, step_id_offset=step_id_offset)
 
 
-def _upcast_example_step(
+def _upcast_custom_step(
     step: trajectory_lib.Step,
-) -> ExampleAgentStep | ExampleEnvStep:
-  """Rehydrates a 1-indexed ATIF Step into the example subclass by source."""
-  if isinstance(step, (ExampleAgentStep, ExampleEnvStep)):
+) -> CustomAgentStep | CustomEnvStep:
+  """Rehydrates a 1-indexed ATIF Step into the custom subclass by source."""
+  if isinstance(step, (CustomAgentStep, CustomEnvStep)):
     return step
   match step.source:
     case trajectory_lib.Source.AGENT:
-      return ExampleAgentStep.from_atif_step(step)
+      return CustomAgentStep.from_atif_step(step)
     case trajectory_lib.Source.USER | trajectory_lib.Source.SYSTEM:
-      return ExampleEnvStep.from_atif_step(step)
+      return CustomEnvStep.from_atif_step(step)
     case _:
       raise ValueError(f"Unsupported step source: {step.source}")
 
 
-class ExampleTrajectoryMetadata(trajectory_lib.TrajectoryMetadata):
+class CustomTrajectoryMetadata(trajectory_lib.TrajectoryMetadata):
   """Generic metadata subclass extending base ATIF TrajectoryMetadata."""
 
-  EXTENSIONS_KEY: ClassVar[str] = EXAMPLE_EXTENSIONS_KEY
+  EXTENSIONS_KEY: ClassVar[str] = CUSTOM_EXTENSIONS_KEY
   STEP_CLASSES: ClassVar[tuple[type[trajectory_lib.Step], ...]] = (
-      ExampleAgentStep,
-      ExampleEnvStep,
+      CustomAgentStep,
+      CustomEnvStep,
   )
 
   prompt_id: str | None = None
@@ -221,34 +221,34 @@ class ExampleTrajectoryMetadata(trajectory_lib.TrajectoryMetadata):
       *,
       strict: bool = True,
       is_incomplete: bool = False,
-  ) -> ExampleTrajectory:
-    """Creates an ExampleTrajectory, rehydrating 1-indexed ATIF inputs."""
+  ) -> CustomTrajectory:
+    """Creates a CustomTrajectory, rehydrating 1-indexed ATIF inputs."""
     return self._create_paired_trajectory(
-        ExampleTrajectory,
+        CustomTrajectory,
         steps,
         subagent_trajectories,
-        step_rehydrator=_upcast_example_step,
-        subagent_rehydrator=ExampleTrajectory.from_atif_trajectory,
+        step_rehydrator=_upcast_custom_step,
+        subagent_rehydrator=CustomTrajectory.from_atif_trajectory,
         strict=strict,
         is_incomplete=is_incomplete,
     )
 
 
-class ExampleTrajectory(
-    ExampleTrajectoryMetadata,
-    trajectory_lib.Trajectory[ExampleAgentStep | ExampleEnvStep],
+class CustomTrajectory(
+    CustomTrajectoryMetadata,
+    trajectory_lib.Trajectory[CustomAgentStep | CustomEnvStep],
 ):
   """Generic paired trajectory subclass with 0-indexed steps."""
 
   STEP_ID_START: ClassVar[int] = 0
   # Redeclare to satisfy Pydantic 2 when subclassing parameterized
   # `Trajectory[StepT]` across modules without re-exporting `Trajectory`.
-  subagent_trajectories: list[ExampleTrajectory] | None = None
+  subagent_trajectories: list[CustomTrajectory] | None = None
 
-  def get_metadata(self) -> ExampleTrajectoryMetadata:
+  def get_metadata(self) -> CustomTrajectoryMetadata:
     """Returns metadata without steps or subagent trajectories."""
     data = self.model_dump(exclude={"steps", "subagent_trajectories"})
-    return ExampleTrajectoryMetadata(**data)
+    return CustomTrajectoryMetadata(**data)
 
   @classmethod
   def from_atif_trajectory(
@@ -256,12 +256,12 @@ class ExampleTrajectory(
       atif_trajectory: trajectory_lib.Trajectory[Any],
       *,
       strict: bool = True,
-  ) -> ExampleTrajectory:
-    """Rehydrates a 1-indexed ATIF Trajectory into an ExampleTrajectory."""
+  ) -> CustomTrajectory:
+    """Rehydrates a 1-indexed ATIF Trajectory into a CustomTrajectory."""
     if isinstance(atif_trajectory, cls):
       return atif_trajectory
 
-    return ExampleTrajectoryMetadata.from_atif_metadata(
+    return CustomTrajectoryMetadata.from_atif_metadata(
         atif_trajectory
     ).create_trajectory(
         steps=atif_trajectory.steps,
@@ -331,12 +331,12 @@ TRAJECTORY_2: Final[trajectory_lib.Trajectory] = trajectory_lib.Trajectory(
     steps=[STEP_2_1, STEP_2_2, STEP_2_3, STEP_2_4, STEP_2_5],
 )
 
-# Example subclass fixtures (metadata, steps, then trajectories).
-EXAMPLE_METADATA_1: Final[ExampleTrajectoryMetadata] = (
-    ExampleTrajectoryMetadata(
+# Custom subclass fixtures (metadata, steps, then trajectories).
+CUSTOM_METADATA_1: Final[CustomTrajectoryMetadata] = (
+    CustomTrajectoryMetadata(
         schema_version="ATIF-v1.7",
         session_id="sess_01",
-        trajectory_id="t_example",
+        trajectory_id="t_custom",
         agent=trajectory_lib.Agent(
             name="agent_v1",
             version="1.0",
@@ -365,7 +365,7 @@ EXAMPLE_METADATA_1: Final[ExampleTrajectoryMetadata] = (
         timings={"step_0": 0.05},
     )
 )
-EXAMPLE_ENV_STEP_0: Final[ExampleEnvStep] = ExampleEnvStep(
+CUSTOM_ENV_STEP_0: Final[CustomEnvStep] = CustomEnvStep(
     step_id=0,
     timestamp=TEST_TIMESTAMP,
     source=trajectory_lib.Source.USER,
@@ -394,7 +394,7 @@ EXAMPLE_ENV_STEP_0: Final[ExampleEnvStep] = ExampleEnvStep(
     env_tokens=np.array([1, 2]),
     env_masks=np.array([1, 1]),
 )
-EXAMPLE_AGENT_STEP_1: Final[ExampleAgentStep] = ExampleAgentStep(
+CUSTOM_AGENT_STEP_1: Final[CustomAgentStep] = CustomAgentStep(
     step_id=1,
     timestamp=TEST_TIMESTAMP,
     source=trajectory_lib.Source.AGENT,
@@ -447,14 +447,14 @@ EXAMPLE_AGENT_STEP_1: Final[ExampleAgentStep] = ExampleAgentStep(
     routing_start=0,
     routing_count=1,
 )
-EXAMPLE_ENV_STEP_2: Final[ExampleEnvStep] = EXAMPLE_ENV_STEP_0.model_copy(
+CUSTOM_ENV_STEP_2: Final[CustomEnvStep] = CUSTOM_ENV_STEP_0.model_copy(
     update={"step_id": 2, "reward": 1.0, "done": True}
 )
-EXAMPLE_TRAJECTORY_1: Final[ExampleTrajectory] = ExampleTrajectory(
-    **EXAMPLE_METADATA_1.model_dump(),
-    steps=[EXAMPLE_ENV_STEP_0, EXAMPLE_AGENT_STEP_1],
+CUSTOM_TRAJECTORY_1: Final[CustomTrajectory] = CustomTrajectory(
+    **CUSTOM_METADATA_1.model_dump(),
+    steps=[CUSTOM_ENV_STEP_0, CUSTOM_AGENT_STEP_1],
 )
-PAIRED_EXAMPLE_TRAJECTORY: Final[ExampleTrajectory] = ExampleTrajectory(
-    **EXAMPLE_METADATA_1.model_dump(),
-    steps=[EXAMPLE_ENV_STEP_0, EXAMPLE_AGENT_STEP_1, EXAMPLE_ENV_STEP_2],
+PAIRED_CUSTOM_TRAJECTORY: Final[CustomTrajectory] = CustomTrajectory(
+    **CUSTOM_METADATA_1.model_dump(),
+    steps=[CUSTOM_ENV_STEP_0, CUSTOM_AGENT_STEP_1, CUSTOM_ENV_STEP_2],
 )

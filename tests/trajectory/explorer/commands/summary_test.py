@@ -23,7 +23,7 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
-from tunix.trajectory import store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 from tunix.trajectory import trajectory_types
@@ -52,7 +52,7 @@ def _rollout(
 
 
 class MixedSchemaReader(
-    store.TrajectoryReader[trajectory_lib.TrajectoryMetadata]
+    trajectory_client.TrajectoryReader[trajectory_lib.TrajectoryMetadata]
 ):
   """Reads the given trajectories, which may be of several schemas.
 

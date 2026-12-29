@@ -1,8 +1,8 @@
 from typing import Any
 
 from absl.testing import absltest
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import in_memory_store
-from tunix.trajectory import store
 from tunix.trajectory import store_testing
 from tunix.trajectory import trajectory as trajectory_lib
 
@@ -20,7 +20,7 @@ class InMemoryTrajectoryReaderTest(store_testing.TrajectoryReaderTestCase):
           ]
           | None
       ) = None,
-  ) -> store.TrajectoryReader:
+  ) -> trajectory_client.TrajectoryReader:
     mem_store = in_memory_store.InMemoryTrajectoryStore()
     if initial_data:
       for meta, steps in initial_data:
@@ -37,7 +37,9 @@ class InMemoryTrajectoryWriterTest(store_testing.TrajectoryWriterTestCase):
 
   def _create_reader_and_writer(
       self,
-  ) -> tuple[store.TrajectoryReader, store.TrajectoryWriter]:
+  ) -> tuple[
+      trajectory_client.TrajectoryReader, trajectory_client.TrajectoryWriter
+  ]:
     mem_store = in_memory_store.InMemoryTrajectoryStore()
     return mem_store, mem_store
 
@@ -126,7 +128,7 @@ class InMemoryTrajectoryStoreMetadataClsTest(
 ):
   """Contract tests for InMemoryTrajectoryStore metadata_cls handling."""
 
-  def _create_store(self) -> store.TrajectoryStore[Any]:
+  def _create_store(self) -> trajectory_client.TrajectoryStore[Any]:
     return in_memory_store.InMemoryTrajectoryStore()
 
 

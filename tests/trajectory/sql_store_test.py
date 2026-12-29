@@ -32,11 +32,12 @@ import pydantic
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from tunix.trajectory import async_writer
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import db_engine
 from tunix.trajectory import schema
 from tunix.trajectory import schema_testing
 from tunix.trajectory import sql_store
-from tunix.trajectory import store
+from tunix.trajectory import store as store_module
 from tunix.trajectory import store_testing
 from tunix.trajectory import telemetry as telemetry_lib
 from tunix.trajectory import telemetry_testing
@@ -266,7 +267,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
   def test_resolve_status_with_stated_status_returns_status_as_is(
       self,
   ) -> None:
-    atif_metadata = trajectory_testing.EXAMPLE_METADATA_1.to_atif_metadata()
+    atif_metadata = trajectory_testing.CUSTOM_METADATA_1.to_atif_metadata()
     self.assertEqual(
         sql_store._resolve_status(atif_metadata),
         "SUCCEEDED",
@@ -297,7 +298,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
     metadata = trajectory_testing.METADATA_1.model_copy(
         update={
             "extra": {
-                trajectory_testing.EXAMPLE_EXTENSIONS_KEY: {
+                trajectory_testing.CUSTOM_EXTENSIONS_KEY: {
                     "status": "  SUCCEEDED  "
                 }
             }
@@ -499,12 +500,12 @@ class SqlStoreWriterTest(parameterized.TestCase):
       self,
   ) -> None:
     writer = self._create_writer()
-    original = trajectory_testing.ExampleTrajectoryMetadata(
+    original = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="traj_up",
         agent=trajectory_testing.METADATA_1.agent,
         status="RUNNING",
     )
-    updated = trajectory_testing.ExampleTrajectoryMetadata(
+    updated = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="traj_up",
         agent=trajectory_testing.METADATA_1.agent,
         status="SUCCEEDED",
@@ -554,7 +555,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
     writer = self._create_writer()
     writer.enqueue_write(
         run_id="preserve_run",
-        metadata=trajectory_testing.ExampleTrajectoryMetadata(
+        metadata=trajectory_testing.CustomTrajectoryMetadata(
             trajectory_id="traj_preserve",
             agent=trajectory_testing.METADATA_1.agent,
             status="SUCCEEDED",
@@ -617,7 +618,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
       self,
   ) -> None:
     writer = self._create_writer()
-    running_metadata = trajectory_testing.ExampleTrajectoryMetadata(
+    running_metadata = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id=trajectory_testing.TRAJECTORY_ID_2,
         agent=trajectory_testing.METADATA_2.agent,
         status="RUNNING",
@@ -729,7 +730,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
       self,
   ) -> None:
     writer = self._create_writer(max_cached_trajectories=0)
-    metadata = trajectory_testing.ExampleTrajectoryMetadata(
+    metadata = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="traj_sql_where",
         agent=trajectory_testing.METADATA_1.agent,
         status="RUNNING",
@@ -1078,7 +1079,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
   @parameterized.named_parameters(
       (
           "preserves_db_status_when_batch_omits_status",
-          trajectory_testing.ExampleTrajectoryMetadata(
+          trajectory_testing.CustomTrajectoryMetadata(
               trajectory_id="traj_status",
               agent=trajectory_testing.METADATA_1.agent,
               status="SUCCEEDED",
@@ -1099,13 +1100,13 @@ class SqlStoreWriterTest(parameterized.TestCase):
       (
           "overrides_earlier_batch_status_with_latest_stated_status",
           None,
-          trajectory_testing.ExampleTrajectoryMetadata(
+          trajectory_testing.CustomTrajectoryMetadata(
               trajectory_id="traj_status",
               agent=trajectory_testing.METADATA_1.agent,
               status="RUNNING",
               notes="v1 running",
           ),
-          trajectory_testing.ExampleTrajectoryMetadata(
+          trajectory_testing.CustomTrajectoryMetadata(
               trajectory_id="traj_status",
               agent=trajectory_testing.METADATA_1.agent,
               status="FAILED",
@@ -1117,7 +1118,7 @@ class SqlStoreWriterTest(parameterized.TestCase):
       (
           "preserves_earlier_batch_status_when_trailing_task_omits_status",
           None,
-          trajectory_testing.ExampleTrajectoryMetadata(
+          trajectory_testing.CustomTrajectoryMetadata(
               trajectory_id="traj_status",
               agent=trajectory_testing.METADATA_1.agent,
               status="RUNNING",
@@ -1815,10 +1816,10 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
         exclude_step_arrays=["tokens", "scores"],
     )
     self.addCleanup(store_inst.close)
-    step = trajectory_testing.EXAMPLE_AGENT_STEP_1
-    meta = trajectory_testing.EXAMPLE_METADATA_1
+    step = trajectory_testing.CUSTOM_AGENT_STEP_1
+    meta = trajectory_testing.CUSTOM_METADATA_1
 
-    store_inst.add_step(trajectory_testing.EXAMPLE_ENV_STEP_0, meta)
+    store_inst.add_step(trajectory_testing.CUSTOM_ENV_STEP_0, meta)
     store_inst.add_step(step, meta)
     store_inst.flush()
 
@@ -1855,8 +1856,8 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
 
     with self.assertRaisesRegex(ValueError, r"Unsupported.*'message'"):
       store_inst.add_step(
-          trajectory_testing.EXAMPLE_ENV_STEP_0,
-          trajectory_testing.EXAMPLE_METADATA_1,
+          trajectory_testing.CUSTOM_ENV_STEP_0,
+          trajectory_testing.CUSTOM_METADATA_1,
       )
 
   def test_exclude_step_arrays_rejects_string(self) -> None:
@@ -2219,55 +2220,55 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(recovered.steps[0].message, "Initial message")
     self.assertEqual(recovered.steps[0].extra, {"notes": "initial note"})
 
-  def test_get_trajectories_metadata_rehydrates_example_and_orders_by_creation(
+  def test_get_trajectories_metadata_rehydrates_custom_and_orders_by_creation(
       self,
   ) -> None:
     store_inst = self._create_store(run_id="meta_reader_run")
-    example_meta_2 = trajectory_testing.EXAMPLE_METADATA_1.model_copy(
-        update={"trajectory_id": "t_example_2"}
+    custom_meta_2 = trajectory_testing.CUSTOM_METADATA_1.model_copy(
+        update={"trajectory_id": "t_custom_2"}
     )
-    store_inst.update_metadata(trajectory_testing.EXAMPLE_METADATA_1)
-    store_inst.update_metadata(example_meta_2)
+    store_inst.update_metadata(trajectory_testing.CUSTOM_METADATA_1)
+    store_inst.update_metadata(custom_meta_2)
     store_inst.flush()
 
     metas = store_inst.get_trajectories_metadata()
     self.assertEqual(
         metas,
         {
-            trajectory_testing.EXAMPLE_METADATA_1.trajectory_id: (
-                trajectory_testing.EXAMPLE_METADATA_1
+            trajectory_testing.CUSTOM_METADATA_1.trajectory_id: (
+                trajectory_testing.CUSTOM_METADATA_1
             ),
-            "t_example_2": example_meta_2,
+            "t_custom_2": custom_meta_2,
         },
     )
     self.assertEqual(
         list(metas.keys()),
-        [trajectory_testing.EXAMPLE_METADATA_1.trajectory_id, "t_example_2"],
+        [trajectory_testing.CUSTOM_METADATA_1.trajectory_id, "t_custom_2"],
     )
 
-  def test_get_trajectories_orders_and_rehydrates_example_steps(
+  def test_get_trajectories_orders_and_rehydrates_custom_steps(
       self,
   ) -> None:
     store_inst = self._create_store(run_id="trajs_reader_run")
-    example_meta = trajectory_testing.PAIRED_EXAMPLE_TRAJECTORY.get_metadata()
+    custom_meta = trajectory_testing.PAIRED_CUSTOM_TRAJECTORY.get_metadata()
     # Log steps out of step_id order (step 2, then step 0, then step 1).
-    store_inst.add_step(trajectory_testing.EXAMPLE_ENV_STEP_2, example_meta)
-    store_inst.add_step(trajectory_testing.EXAMPLE_ENV_STEP_0, example_meta)
-    store_inst.add_step(trajectory_testing.EXAMPLE_AGENT_STEP_1, example_meta)
+    store_inst.add_step(trajectory_testing.CUSTOM_ENV_STEP_2, custom_meta)
+    store_inst.add_step(trajectory_testing.CUSTOM_ENV_STEP_0, custom_meta)
+    store_inst.add_step(trajectory_testing.CUSTOM_AGENT_STEP_1, custom_meta)
     store_inst.flush()
 
-    trajectory = store_inst.get_trajectories([example_meta.trajectory_id])[
-        example_meta.trajectory_id
+    trajectory = store_inst.get_trajectories([custom_meta.trajectory_id])[
+        custom_meta.trajectory_id
     ]
     self.assertTrajectoryEqual(
-        trajectory, trajectory_testing.PAIRED_EXAMPLE_TRAJECTORY
+        trajectory, trajectory_testing.PAIRED_CUSTOM_TRAJECTORY
     )
 
   def test_get_trajectories_strict_false_clips_at_corrupt_step_row_in_database(
       self,
   ) -> None:
     store_inst = self._create_store(run_id="corrupt_step_sql_run")
-    meta = trajectory_testing.ExampleTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="sql_corrupt_traj",
         session_id="sess_sql_corrupt",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
@@ -2297,7 +2298,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     traj = store_inst.get_trajectories(["sql_corrupt_traj"], strict=False)[
         "sql_corrupt_traj"
     ]
-    self.assertIsInstance(traj, trajectory_testing.ExampleTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.CustomTrajectory)
     self.assertEqual([s.step_id for s in traj.steps], [0])
     self.assertEqual([s.message for s in traj.steps], ["sql step 1"])
     self.assertIsNone(traj.status)
@@ -2313,7 +2314,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
       self,
   ) -> None:
     store_inst = self._create_store(run_id="corrupt_json_sql_run")
-    meta = trajectory_testing.ExampleTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="sql_corrupt_json_traj",
         session_id="sess_sql_corrupt_json",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
@@ -2433,7 +2434,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
       self,
   ) -> None:
     store_inst = self._create_store(run_id="nonfinite_floats_run")
-    meta = trajectory_testing.ExampleTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="traj_nonfinite",
         agent=trajectory_lib.Agent(name="agent", version="1.0"),
         total_reward=float("nan"),
@@ -2444,7 +2445,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
             "finite": 1.25,
         },
     )
-    agent_step = trajectory_testing.ExampleAgentStep(
+    agent_step = trajectory_testing.CustomAgentStep(
         step_id=0,
         source=trajectory_lib.Source.AGENT,
         message="assistant reply",
@@ -2456,7 +2457,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
         ),
         extra={"step_inf": float("inf")},
     )
-    env_step = trajectory_testing.ExampleEnvStep(
+    env_step = trajectory_testing.CustomEnvStep(
         step_id=1,
         source=trajectory_lib.Source.USER,
         message="env obs",
@@ -2527,7 +2528,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     recovered = store_inst.get_trajectories(["traj_nonfinite"], strict=True)[
         "traj_nonfinite"
     ]
-    self.assertIsInstance(recovered, trajectory_testing.ExampleTrajectory)
+    self.assertIsInstance(recovered, trajectory_testing.CustomTrajectory)
     self.assertIsNotNone(recovered.total_reward)
     self.assertTrue(math.isnan(recovered.total_reward))
     self.assertEqual(recovered.gamma, float("inf"))
@@ -2537,7 +2538,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     )
     self.assertEqual(len(recovered.steps), 2)
     recovered_agent = recovered.steps[0]
-    self.assertIsInstance(recovered_agent, trajectory_testing.ExampleAgentStep)
+    self.assertIsInstance(recovered_agent, trajectory_testing.CustomAgentStep)
     self.assertIsNotNone(recovered_agent.scores)
     self.assertEqual(recovered_agent.scores[0], -0.5)
     self.assertEqual(recovered_agent.scores[1], float("-inf"))
@@ -2550,7 +2551,7 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(recovered_agent.metrics.extra, {"metric_nan": None})
     self.assertEqual(recovered_agent.extra, {"step_inf": None})
     recovered_env = recovered.steps[1]
-    self.assertIsInstance(recovered_env, trajectory_testing.ExampleEnvStep)
+    self.assertIsInstance(recovered_env, trajectory_testing.CustomEnvStep)
     self.assertIsNotNone(recovered_env.reward)
     self.assertTrue(math.isnan(recovered_env.reward))
 
@@ -2747,18 +2748,20 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
         },
     )
     with self.assertRaisesRegex(
-        store.TrajectoryMetadataNotFoundError,
+        trajectory_client.TrajectoryMetadataNotFoundError,
         trajectory_testing.TRAJECTORY_ID_2,
     ):
       store_run_1.get_trajectories_metadata(
           [trajectory_testing.TRAJECTORY_ID_2]
       )
     with self.assertRaisesRegex(
-        store.TrajectoryNotFoundError, trajectory_testing.TRAJECTORY_ID_2
+        trajectory_client.TrajectoryNotFoundError,
+        trajectory_testing.TRAJECTORY_ID_2,
     ):
       store_run_1.get_trajectories([trajectory_testing.TRAJECTORY_ID_2])
     with self.assertRaisesRegex(
-        store.TrajectoryMetricsNotFoundError, trajectory_testing.TRAJECTORY_ID_2
+        trajectory_client.TrajectoryMetricsNotFoundError,
+        trajectory_testing.TRAJECTORY_ID_2,
     ):
       store_run_1.get_trajectories_metrics([trajectory_testing.TRAJECTORY_ID_2])
 
@@ -3026,7 +3029,7 @@ class SqlTrajectoryReaderContractTest(store_testing.TrajectoryReaderTestCase):
           ]
           | None
       ) = None,
-  ) -> store.TrajectoryReader:
+  ) -> trajectory_client.TrajectoryReader:
     db_path = os.path.join(self.create_tempdir().full_path, "store.db")
     sql_s = sql_store.SqlTrajectoryStore(
         db_url=f"sqlite:///{db_path}",
@@ -3048,7 +3051,9 @@ class SqlTrajectoryWriterContractTest(store_testing.TrajectoryWriterTestCase):
 
   def _create_reader_and_writer(
       self,
-  ) -> tuple[store.TrajectoryReader, store.TrajectoryWriter]:
+  ) -> tuple[
+      trajectory_client.TrajectoryReader, trajectory_client.TrajectoryWriter
+  ]:
     db_path = os.path.join(self.create_tempdir().full_path, "store.db")
     sql_s = sql_store.SqlTrajectoryStore(
         db_url=f"sqlite:///{db_path}",
@@ -3068,7 +3073,7 @@ class SqlTrajectoryStoreMetadataClsTest(
     db_path = os.path.join(self.create_tempdir().full_path, "store.db")
     self._db_url = f"sqlite:///{db_path}"
 
-  def _create_store(self) -> store.TrajectoryStore[Any]:
+  def _create_store(self) -> trajectory_client.TrajectoryStore[Any]:
     sql_s = sql_store.SqlTrajectoryStore(
         db_url=self._db_url,
         run_id="metadata_cls_run",
@@ -3087,6 +3092,68 @@ class SqlTrajectoryStoreConfigTest(store_testing.TrajectoryStoreConfigTestCase):
         "db_url": f"sqlite:///{db_path}",
         "run_id": "run_1",
     }
+
+  def test_from_config_scopes_by_run_id(self) -> None:
+    built = trajectory_client.TrajectoryStore.from_config(self._create_config())
+    self.assertIsInstance(built, sql_store.SqlTrajectoryStore)
+    if not isinstance(built, sql_store.SqlTrajectoryStore):
+      self.fail("Expected SqlTrajectoryStore instance.")
+    self.addCleanup(built.close)
+    self.assertEqual(built.run_id, "run_1")
+
+  @parameterized.named_parameters(
+      ("empty_db_url", {"db_url": ""}, "db_url"),
+      ("missing_run_id", {"run_id": None}, "run_id"),
+  )
+  def test_from_config_missing_required_field_raises(
+      self, overrides: dict[str, Any], expected_regex: str
+  ) -> None:
+    config = {**self._create_config(), **overrides}
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      trajectory_client.TrajectoryStore.from_config(config)
+
+  @parameterized.named_parameters(
+      ("empty_string", ""),
+      ("false_bool", False),
+  )
+  def test_from_config_rejects_falsy_non_collection_exclusions(
+      self, value: Any
+  ) -> None:
+    class _CustomStore(
+        trajectory_client.TrajectoryStore[
+            trajectory_testing.CustomTrajectoryMetadata
+        ]
+    ):
+      pass
+
+    config = {**self._create_config(), "exclude_step_arrays": value}
+    with self.assertRaisesRegex(TypeError, r"collection of field names"):
+      trajectory_client.TrajectoryStore.from_config(config)
+    with self.assertRaisesRegex(TypeError, r"collection of field names"):
+      _CustomStore.from_config(config)
+
+  def test_from_config_treats_none_exclusions_as_default(self) -> None:
+    built = self._build_store(
+        {**self._create_config(), "exclude_step_arrays": None}
+    )
+    self.assertEqual(built.exclude_step_arrays, frozenset())
+    self.assertNotIn("exclude_step_arrays", built.to_config())
+
+  def test_unbound_from_config_rejects_unsupported_exclusions_on_first_write(
+      self,
+  ) -> None:
+    built = self._build_store(
+        {**self._create_config(), "exclude_step_arrays": ["scores", "message"]}
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r"bound to CustomTrajectoryMetadata: Unsupported.*'message'",
+    ):
+      built.add_step(
+          trajectory_testing.CUSTOM_ENV_STEP_0,
+          trajectory_testing.CUSTOM_METADATA_1,
+      )
+    self.assertIsNone(built.bound_metadata_cls)
 
   def test_from_config_round_trip_reads_the_same_data(self) -> None:
     original = self._build_store(self._create_config())
@@ -3252,6 +3319,41 @@ class SqlTrajectoryStoreConfigTest(store_testing.TrajectoryStoreConfigTestCase):
 
     self.assertEqual(telemetry.lost_tasks["write_error"], 3)
     self.assertEqual(telemetry.tasks_written, 0)
+
+
+class StoreEntryPointTest(absltest.TestCase):
+  """Tests the public `store` entry point and SQL store generic contracts."""
+
+  def test_store_exports_exact_symbols(self) -> None:
+    expected = {"SqlTrajectoryStore"}
+    self.assertCountEqual(store_module.__all__, expected)
+    public_names = {
+        name for name in vars(store_module) if not name.startswith("_")
+    }
+    self.assertEqual(public_names, expected)
+    self.assertIs(
+        store_module.SqlTrajectoryStore, sql_store.SqlTrajectoryStore
+    )
+
+  def test_sql_store_generic_parameters_and_protocols(self) -> None:
+    self.assertEqual(
+        sql_store.SqlTrajectoryStore.__parameters__,
+        (sql_store.MetadataT,),
+    )
+    self.assertIsNotNone(
+        sql_store.SqlTrajectoryStore[
+            trajectory_testing.CustomTrajectoryMetadata
+        ]
+    )
+    db_path = os.path.join(self.create_tempdir().full_path, "store.db")
+    sql_s = sql_store.SqlTrajectoryStore(
+        run_id="run_1",
+        db_url=f"sqlite:///{db_path}",
+    )
+    self.addCleanup(sql_s.close)
+    self.assertIsInstance(sql_s, trajectory_client.TrajectoryStore)
+    self.assertIsInstance(sql_s, trajectory_client.TrajectoryReader)
+    self.assertIsInstance(sql_s, trajectory_client.TrajectoryWriter)
 
 
 if __name__ == "__main__":

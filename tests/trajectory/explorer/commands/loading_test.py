@@ -23,7 +23,7 @@ from unittest import mock
 import weakref
 
 from absl.testing import absltest
-from tunix.trajectory import store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
 from tunix.trajectory import trajectory_types_testing
@@ -50,7 +50,7 @@ class LoadTrajectoriesTest(absltest.TestCase):
 
   def _load(
       self,
-      reader: store.TrajectoryReader,
+      reader: trajectory_client.TrajectoryReader,
       trajectory_ids: Sequence[str],
   ) -> tuple[list[trajectory_lib.Trajectory[Any]], str]:
     stderr = io.StringIO()

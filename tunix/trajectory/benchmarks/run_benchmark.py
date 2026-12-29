@@ -11,10 +11,14 @@ from etils import eapp
 from etils import epath
 import simple_parsing
 import termcolor
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import db_engine
-from tunix.trajectory import store as store_lib
+from tunix.trajectory import store as _store_lib
 from tunix.trajectory.benchmarks import benchmark_lib
 from tunix.trajectory.benchmarks import data_generator
+
+# Register the SQL backend in `TrajectoryStore._REGISTRY` for `--store=sql`.
+_SQL_BACKEND = _store_lib.SqlTrajectoryStore
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -262,7 +266,10 @@ def _managed_stores(
     store_config: StoreConfig,
     num_writers: int = 1,
 ) -> Iterator[
-    tuple[store_lib.TrajectoryStore, list[store_lib.TrajectoryStore]]
+    tuple[
+        trajectory_client.TrajectoryStore,
+        list[trajectory_client.TrajectoryStore],
+    ]
 ]:
   """Builds a primary reader store and `num_writers` writer instances.
 
@@ -287,7 +294,7 @@ def _managed_stores(
     with contextlib.ExitStack() as stack:
       writers = []
       for _ in range(num_writers):
-        store = store_lib.TrajectoryStore.from_config(backend_config)
+        store = trajectory_client.TrajectoryStore.from_config(backend_config)
         if store is None:
           raise ValueError(
               f"Store config for backend {backend_config['backend']!r} built no"
@@ -303,7 +310,7 @@ def _managed_stores(
 @contextlib.contextmanager
 def _managed_store(
     store_config: StoreConfig,
-) -> Iterator[store_lib.TrajectoryStore]:
+) -> Iterator[trajectory_client.TrajectoryStore]:
   """Builds a single store via `TrajectoryStore.from_config`, then tears it down."""
   with _managed_stores(store_config, num_writers=1) as (store, _):
     yield store

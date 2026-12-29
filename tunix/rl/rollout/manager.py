@@ -34,7 +34,7 @@ from tunix.rl.infra.worker import traffic_controller as traffic_controller_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import episode_runner as episode_runner_lib
 from tunix.rl.rollout import sampler as sampler_lib
-from tunix.trajectory import base_store as store
+from tunix.trajectory import client as store
 from tunix.trajectory import trajectory_types
 
 TrajectoryOrError = Union[

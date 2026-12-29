@@ -35,7 +35,7 @@ from absl import flags
 from etils import epath
 import pydantic
 import simple_parsing
-from tunix.trajectory import store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory.explorer import commands
 from tunix.trajectory.explorer.commands import base
 from tunix.trajectory.explorer.commands import ping
@@ -169,7 +169,9 @@ def parse_args(argv: Sequence[str] | None = None) -> ExplorerConfig:
   return args.config
 
 
-def get_reader(config: ExplorerConfig) -> store.TrajectoryStore[Any]:
+def get_reader(
+    config: ExplorerConfig,
+) -> trajectory_client.TrajectoryStore[Any]:
   """Opens the store described by the parsed flags.
 
   Args:
@@ -183,7 +185,9 @@ def get_reader(config: ExplorerConfig) -> store.TrajectoryStore[Any]:
       target run directory does not exist.
   """
   backend_config = config.store.build_store_config()
-  trajectory_store = store.TrajectoryStore.from_config(backend_config)
+  trajectory_store = trajectory_client.TrajectoryStore.from_config(
+      backend_config
+  )
   if trajectory_store is None:
     raise ValueError(f"Store config {backend_config} built no store.")
   return trajectory_store

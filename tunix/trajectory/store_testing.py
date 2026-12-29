@@ -19,10 +19,9 @@ import random
 from typing import Any, ClassVar, cast
 
 from absl.testing import parameterized
-from tunix.trajectory import store
+from tunix.trajectory import base_store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_testing
-from tunix.trajectory import trajectory_types
 
 # `trajectory.py` uses `from __future__ import annotations`, so the field
 # annotations of `Trajectory` are strings naming these symbols. Parametrizing
@@ -84,7 +83,7 @@ class TrajectoryReaderTestCase(
           ]
           | None
       ) = None,
-  ) -> store.TrajectoryReader:
+  ) -> base_store.TrajectoryReader:
     """Factory method to create and populate a TrajectoryReader instance for each test."""
 
   def setUp(self) -> None:
@@ -185,7 +184,7 @@ class TrajectoryReaderTestCase(
     """Tests that querying explicit IDs on an empty store raises TrajectoryMetadataNotFoundError."""
     empty_reader = self._create_reader(initial_data=None)
     with self.assertRaisesRegex(
-        store.TrajectoryMetadataNotFoundError,
+        base_store.TrajectoryMetadataNotFoundError,
         f"Trajectory metadata for ID '{trajectory_ids[0]}' not found.",
     ):
       empty_reader.get_trajectories_metadata(trajectory_ids)
@@ -202,7 +201,7 @@ class TrajectoryReaderTestCase(
   ) -> None:
     """Tests that passing a non-existent trajectory ID raises TrajectoryMetadataNotFoundError."""
     with self.assertRaisesRegex(
-        store.TrajectoryMetadataNotFoundError,
+        base_store.TrajectoryMetadataNotFoundError,
         "Trajectory metadata for ID 'non_existent_id' not found.",
     ):
       self.reader.get_trajectories_metadata(trajectory_ids)
@@ -265,7 +264,7 @@ class TrajectoryReaderTestCase(
   def test_get_trajectories_not_found(self, trajectory_ids: list[str]) -> None:
     """Tests that loading a non-existent trajectory ID raises TrajectoryNotFoundError."""
     with self.assertRaisesRegex(
-        store.TrajectoryNotFoundError,
+        base_store.TrajectoryNotFoundError,
         "Trajectory with ID 'non_existent_id' not found.",
     ):
       self.reader.get_trajectories(trajectory_ids)
@@ -341,7 +340,7 @@ class TrajectoryReaderTestCase(
       self,
   ) -> None:
     """Tests that strict=False returns a complete trajectory unchanged."""
-    meta = trajectory_testing.ExampleTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="complete_traj",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status="SUCCEEDED",
@@ -362,9 +361,9 @@ class TrajectoryReaderTestCase(
 
   @parameterized.named_parameters(
       (
-          "example_metadata",
-          trajectory_testing.ExampleTrajectoryMetadata,
-          trajectory_testing.ExampleTrajectory,
+          "custom_trajectory_metadata",
+          trajectory_testing.CustomTrajectoryMetadata,
+          trajectory_testing.CustomTrajectory,
           [0, 1],
       ),
       (
@@ -419,7 +418,7 @@ class TrajectoryReaderTestCase(
       self,
   ) -> None:
     """Tests that strict=False returns empty steps when initial step misses."""
-    meta = trajectory_testing.ExampleTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="head_truncated_traj",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status="COMPLETED",
@@ -435,7 +434,7 @@ class TrajectoryReaderTestCase(
 
     trajs = reader.get_trajectories(["head_truncated_traj"], strict=False)
     traj = trajs["head_truncated_traj"]
-    self.assertIsInstance(traj, trajectory_testing.ExampleTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.CustomTrajectory)
     self.assertEmpty(traj.steps)
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
@@ -444,7 +443,7 @@ class TrajectoryReaderTestCase(
       self,
   ) -> None:
     """Tests that strict=False resets completion when len(steps) < total_steps."""
-    meta = trajectory_testing.ExampleTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="tail_truncated_traj",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status="SUCCEEDED",
@@ -457,7 +456,7 @@ class TrajectoryReaderTestCase(
 
     trajs = reader.get_trajectories(["tail_truncated_traj"], strict=False)
     traj = trajs["tail_truncated_traj"]
-    self.assertIsInstance(traj, trajectory_testing.ExampleTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.CustomTrajectory)
     self.assertEqual([s.step_id for s in traj.steps], [0, 1])
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
@@ -467,7 +466,7 @@ class TrajectoryReaderTestCase(
       self,
   ) -> None:
     """Tests that strict=False resets completion when all steps are missing."""
-    meta = trajectory_testing.ExampleTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="zero_steps_traj",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status="SUCCEEDED",
@@ -478,7 +477,7 @@ class TrajectoryReaderTestCase(
 
     trajs = reader.get_trajectories(["zero_steps_traj"], strict=False)
     traj = trajs["zero_steps_traj"]
-    self.assertIsInstance(traj, trajectory_testing.ExampleTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.CustomTrajectory)
     self.assertEmpty(traj.steps)
     self.assertIsNone(traj.status)
     self.assertIsNone(traj.total_reward)
@@ -487,7 +486,7 @@ class TrajectoryReaderTestCase(
       self,
   ) -> None:
     """Tests that strict=False skips steps with corrupt subclass extensions."""
-    meta = trajectory_testing.ExampleTrajectoryMetadata(
+    meta = trajectory_testing.CustomTrajectoryMetadata(
         trajectory_id="corrupt_ext_traj",
         agent=trajectory_lib.Agent(name="test_agent", version="1.0"),
         status="SUCCEEDED",
@@ -499,7 +498,7 @@ class TrajectoryReaderTestCase(
         source=trajectory_lib.Source.AGENT,
         message="step 2",
         extra={
-            trajectory_testing.EXAMPLE_EXTENSIONS_KEY: {
+            trajectory_testing.CUSTOM_EXTENSIONS_KEY: {
                 "routing_start": -5,
                 "routing_count": 0,
                 "routing_ids": {
@@ -520,7 +519,7 @@ class TrajectoryReaderTestCase(
 
     trajs = reader.get_trajectories(["corrupt_ext_traj"], strict=False)
     traj = trajs["corrupt_ext_traj"]
-    self.assertIsInstance(traj, trajectory_testing.ExampleTrajectory)
+    self.assertIsInstance(traj, trajectory_testing.CustomTrajectory)
     self.assertEqual([s.step_id for s in traj.steps], [0])
     self.assertEqual([s.message for s in traj.steps], ["step 1"])
     self.assertIsNone(traj.status)
@@ -529,7 +528,7 @@ class TrajectoryReaderTestCase(
   def _create_reader_with_many_trajectories(
       self,
   ) -> tuple[
-      store.TrajectoryReader,
+      base_store.TrajectoryReader,
       list[str],
       dict[
           str,
@@ -616,7 +615,7 @@ class TrajectoryWriterTestCase(
   @abc.abstractmethod
   def _create_reader_and_writer(
       self,
-  ) -> tuple[store.TrajectoryReader, store.TrajectoryWriter]:
+  ) -> tuple[base_store.TrajectoryReader, base_store.TrajectoryWriter]:
     """Factory method to create a TrajectoryReader and matching TrajectoryWriter for each test."""
 
   def setUp(self) -> None:
@@ -909,7 +908,7 @@ class TrajectoryWriterTestCase(
     """Verifies that passing a Trajectory instance as metadata raises TypeError."""
     for traj in (
         trajectory_testing.TRAJECTORY_1,
-        trajectory_testing.EXAMPLE_TRAJECTORY_1,
+        trajectory_testing.CUSTOM_TRAJECTORY_1,
     ):
       with self.assertRaisesRegex(
           TypeError, "Expected a TrajectoryMetadata instance"
@@ -922,9 +921,10 @@ class TrajectoryWriterTestCase(
 
   def _skip_if_metrics_not_implemented(self) -> None:
     if (
-        type(self.writer).update_metrics is store.TrajectoryStore.update_metrics
+        type(self.writer).update_metrics
+        is base_store.TrajectoryStore.update_metrics
         or type(self.reader).get_trajectories_metrics
-        is store.TrajectoryStore.get_trajectories_metrics
+        is base_store.TrajectoryStore.get_trajectories_metrics
     ):
       self.skipTest(
           f"{type(self.writer).__name__} does not implement TrajectoryMetrics"
@@ -1049,7 +1049,7 @@ class TrajectoryWriterTestCase(
     self.writer.update_metrics(trajectory_testing.TRAJECTORY_ID_1, metrics_1)
     self.writer.flush()
 
-    with self.assertRaises(store.TrajectoryMetricsNotFoundError) as ctx:
+    with self.assertRaises(base_store.TrajectoryMetricsNotFoundError) as ctx:
       self.reader.get_trajectories_metrics(["missing_id_1", "missing_id_2"])
     self.assertEqual(ctx.exception.trajectory_id, "missing_id_1")
 
@@ -1103,46 +1103,48 @@ class TrajectoryStoreMetadataClsTestCase(
   """
 
   @abc.abstractmethod
-  def _create_store(self) -> store.TrajectoryStore[Any]:
+  def _create_store(self) -> base_store.TrajectoryStore[Any]:
     """Creates a TrajectoryStore instance."""
 
-  def test_example_trajectory_with_step_zero(self) -> None:
-    """Verifies storing and retrieving 0-indexed example metadata and steps."""
-    example_store = self._create_store()
-    meta = trajectory_testing.ExampleTrajectoryMetadata(
-        trajectory_id="example_1",
+  def test_custom_trajectory_with_step_zero(self) -> None:
+    """Verifies storing and retrieving 0-indexed custom metadata and steps."""
+    custom_store = self._create_store()
+    meta = trajectory_testing.CustomTrajectoryMetadata(
+        trajectory_id="custom_trajectory_1",
         agent=trajectory_lib.Agent(name="a1", version="1.0"),
         status="RUNNING",
     )
-    step0 = trajectory_testing.ExampleEnvStep(
+    step0 = trajectory_testing.CustomEnvStep(
         step_id=0, source=trajectory_lib.Source.USER, message="prompt"
     )
-    step1 = trajectory_testing.ExampleAgentStep(
+    step1 = trajectory_testing.CustomAgentStep(
         step_id=1, source=trajectory_lib.Source.AGENT, message="response"
     )
-    example_store.add_step(step0, meta)
-    example_store.add_step(step1, meta)
-    example_store.flush()
+    custom_store.add_step(step0, meta)
+    custom_store.add_step(step1, meta)
+    custom_store.flush()
 
-    metas = example_store.get_trajectories_metadata(["example_1"])
+    metas = custom_store.get_trajectories_metadata(["custom_trajectory_1"])
     self.assertLen(metas, 1)
     self.assertIsInstance(
-        metas["example_1"], trajectory_testing.ExampleTrajectoryMetadata
+        metas["custom_trajectory_1"],
+        trajectory_testing.CustomTrajectoryMetadata,
     )
-    self.assertEqual(metas["example_1"].status, "RUNNING")
+    self.assertEqual(metas["custom_trajectory_1"].status, "RUNNING")
 
-    trajs = example_store.get_trajectories(["example_1"])
+    trajs = custom_store.get_trajectories(["custom_trajectory_1"])
     self.assertLen(trajs, 1)
     self.assertIsInstance(
-        trajs["example_1"], trajectory_testing.ExampleTrajectory
+        trajs["custom_trajectory_1"], trajectory_testing.CustomTrajectory
     )
-    self.assertEqual(trajs["example_1"].steps[0].step_id, 0)
-    self.assertEqual(trajs["example_1"].steps[1].step_id, 1)
+    self.assertEqual(trajs["custom_trajectory_1"].steps[0].step_id, 0)
+    self.assertEqual(trajs["custom_trajectory_1"].steps[1].step_id, 1)
     self.assertIsInstance(
-        trajs["example_1"].steps[0], trajectory_testing.ExampleEnvStep
+        trajs["custom_trajectory_1"].steps[0], trajectory_testing.CustomEnvStep
     )
     self.assertIsInstance(
-        trajs["example_1"].steps[1], trajectory_testing.ExampleAgentStep
+        trajs["custom_trajectory_1"].steps[1],
+        trajectory_testing.CustomAgentStep,
     )
 
   def test_custom_metadata_and_trajectory_subclass(self) -> None:
@@ -1205,23 +1207,23 @@ class TrajectoryStoreMetadataClsTestCase(
 
   @parameterized.named_parameters(
       (
-          "base_then_example",
+          "base_then_custom_trajectory",
           trajectory_testing.METADATA_1,
-          trajectory_testing.EXAMPLE_METADATA_1,
+          trajectory_testing.CUSTOM_METADATA_1,
       ),
       (
-          "example_then_base",
-          trajectory_testing.EXAMPLE_METADATA_1,
+          "custom_trajectory_then_base",
+          trajectory_testing.CUSTOM_METADATA_1,
           trajectory_testing.METADATA_1,
       ),
       (
-          "custom_then_example",
+          "custom_metadata_then_custom_trajectory",
           CustomMetadata(
               trajectory_id="c_1",
               agent=trajectory_lib.Agent(name="a", version="1.0"),
               custom_tag="tag",
           ),
-          trajectory_testing.EXAMPLE_METADATA_1,
+          trajectory_testing.CUSTOM_METADATA_1,
       ),
       (
           "parent_custom_then_child_custom",
@@ -1282,14 +1284,14 @@ class PersistentTrajectoryStoreMetadataClsTestCase(
       self,
   ) -> None:
     """Verifies persistent readers rehydrate subclasses and reject mixed runs."""
-    example_writer = self._create_store()
-    example_writer.add_step(
-        trajectory_testing.ExampleEnvStep(
+    custom_writer = self._create_store()
+    custom_writer.add_step(
+        trajectory_testing.CustomEnvStep(
             step_id=0, source=trajectory_lib.Source.USER, message="prompt"
         ),
-        trajectory_testing.EXAMPLE_METADATA_1,
+        trajectory_testing.CUSTOM_METADATA_1,
     )
-    example_writer.flush()
+    custom_writer.flush()
 
     base_writer = self._create_store()
     base_writer.add_step(
@@ -1299,12 +1301,12 @@ class PersistentTrajectoryStoreMetadataClsTestCase(
     base_writer.flush()
 
     reader = self._create_store()
-    example_id = "t_example"
+    custom_id = "t_custom"
     base_id = trajectory_testing.TRAJECTORY_ID_1
-    read_meta = reader.get_trajectories_metadata([example_id])[example_id]
-    self.assertEqual(read_meta, trajectory_testing.EXAMPLE_METADATA_1)
-    read_traj = reader.get_trajectories([example_id])[example_id]
-    self.assertIsInstance(read_traj, trajectory_testing.ExampleTrajectory)
+    read_meta = reader.get_trajectories_metadata([custom_id])[custom_id]
+    self.assertEqual(read_meta, trajectory_testing.CUSTOM_METADATA_1)
+    read_traj = reader.get_trajectories([custom_id])[custom_id]
+    self.assertIsInstance(read_traj, trajectory_testing.CustomTrajectory)
 
     with self.assertRaisesRegex(TypeError, "is bound to metadata type"):
       reader.get_trajectories_metadata([base_id])
@@ -1353,8 +1355,8 @@ class TrajectoryStoreConfigTestCase(
   def _create_config(self) -> dict[str, Any]:
     """Returns a secret-free config dict that selects this backend."""
 
-  def _build_store(self, config: dict[str, Any]) -> store.TrajectoryStore:
-    built = store.TrajectoryStore.from_config(config)
+  def _build_store(self, config: dict[str, Any]) -> base_store.TrajectoryStore:
+    built = base_store.TrajectoryStore.from_config(config)
     if built is None:
       self.fail("from_config returned None for an enabled config.")
     self.addCleanup(built.close)
@@ -1377,7 +1379,7 @@ class TrajectoryStoreConfigTestCase(
 
   @parameterized.named_parameters(
       ("base", trajectory_lib.TrajectoryMetadata),
-      ("example", trajectory_testing.ExampleTrajectoryMetadata),
+      ("custom_trajectory", trajectory_testing.CustomTrajectoryMetadata),
       ("custom", CustomMetadata),
       ("extended_custom", ExtendedCustomMetadata),
       ("optional_only", OptionalOnlyMetadata),
@@ -1405,19 +1407,21 @@ class TrajectoryStoreConfigTestCase(
     meta = rebuilt.get_trajectories_metadata(["config_meta_1"])["config_meta_1"]
     self.assertIs(type(meta), metadata_cls)
 
-  def test_tunix_trajectory_store_from_config_binds_tunix_metadata(
+  def test_bound_trajectory_store_from_config_binds_metadata(
       self,
   ) -> None:
-    """Verifies TunixTrajectoryStore.from_config binds TunixTrajectoryMetadata."""
+    """Verifies a bound TrajectoryStore subclass binds its metadata type."""
+
+    class BoundCustomStore(base_store.TrajectoryStore[CustomMetadata]):
+      """TrajectoryStore bound to CustomMetadata for contract testing."""
+
     config = self._create_config()
-    built = store.TunixTrajectoryStore.from_config(config)
+    built = BoundCustomStore.from_config(config)
     if built is None:
       self.fail("from_config returned None for an enabled config.")
     self.addCleanup(built.close)
 
-    self.assertIs(
-        built.bound_metadata_cls, trajectory_types.TunixTrajectoryMetadata
-    )
+    self.assertIs(built.bound_metadata_cls, CustomMetadata)
     with self.assertRaisesRegex(TypeError, "is bound to metadata type"):
       built.update_metadata(cast(Any, trajectory_testing.METADATA_1))
 

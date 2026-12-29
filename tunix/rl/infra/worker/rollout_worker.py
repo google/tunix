@@ -39,8 +39,8 @@ from tunix.rl.infra.worker import staging_buffer as staging_buffer_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
-from tunix.trajectory import store as trajectory_store_lib
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_store as trajectory_store_lib
 from tunix.trajectory import trajectory_types
 
 if TYPE_CHECKING:
@@ -55,11 +55,11 @@ class RolloutConfig(base_rollout.RolloutConfig):
   Attributes:
     trajectory_store_config: Trajectory Store configuration for this worker
       process, or None to run without a store. See
-      `store.TrajectoryStore.from_config`. The worker builds the store from this
-      config and passes it to its RolloutManager, so rollout steps are written
-      by this process. Must match what the orchestrator was given: for the file
-      backend it is the shared root_dir and run_id that make these writes
-      visible to the orchestrator's reads.
+      `client.TrajectoryStore.from_config`. The worker builds the store from
+      this config and passes it to its RolloutManager, so rollout steps are
+      written by this process. Must match what the orchestrator was given: for
+      the file backend it is the shared root_dir and run_id that make these
+      writes visible to the orchestrator's reads.
     drain_timeout_s: Soft drain window (seconds) in `pre_weight_sync` when
       `partial_rollout` is False before remaining stragglers are paused.
   """
@@ -156,7 +156,7 @@ class RolloutWorker(abstract_worker.Worker):
     agent_factory = registry.AGENT_REGISTRY.get(agent_name)
     # Built at most once per process: this __init__ runs exactly once per
     # RolloutWorker instance, so there is no separate guard against
-    # constructing the store twice. See store.TrajectoryStore.from_config.
+    # constructing the store twice. See client.TrajectoryStore.from_config.
     self._trajectory_store = (
         trajectory_store_lib.TunixTrajectoryStore.from_config(
             config.trajectory_store_config

@@ -322,17 +322,17 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
 
   def test_write_task_deep_copies_on_init_and_projects_on_worker(self) -> None:
     writer = self._create_writer(copy_step=True)
-    meta = trajectory_testing.EXAMPLE_METADATA_1.model_copy(deep=True)
-    step = trajectory_testing.EXAMPLE_AGENT_STEP_1.model_copy(deep=True)
+    meta = trajectory_testing.CUSTOM_METADATA_1.model_copy(deep=True)
+    step = trajectory_testing.CUSTOM_AGENT_STEP_1.model_copy(deep=True)
     task = _TestWriteTask(metadata=meta, step=step)
 
     # WriteTask deep-copies metadata on init; _enqueue deep-copies step when
     # writer.copy_step is True.
     self.assertIsNot(task.metadata, meta)
     self.assertIs(
-        type(task.metadata), trajectory_testing.ExampleTrajectoryMetadata
+        type(task.metadata), trajectory_testing.CustomTrajectoryMetadata
     )
-    self.assertEqual(task.metadata, trajectory_testing.EXAMPLE_METADATA_1)
+    self.assertEqual(task.metadata, trajectory_testing.CUSTOM_METADATA_1)
     writer._enqueue(task)
 
     # Mutate base ATIF containers after enqueue.
@@ -345,7 +345,7 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     step.metrics.prompt_token_ids.extend([101, 202, 303])
     step.extra["user_key"] = "mutated_step"
 
-    # Mutate subclass containers (packed into EXAMPLE_EXTENSIONS_KEY).
+    # Mutate subclass containers (packed into CUSTOM_EXTENSIONS_KEY).
     meta.target_versions.extend([4, 5, 6])
     meta.hyperparams["temperature"] = 1.5
     meta.timings["step_0"] = 12.3
@@ -363,18 +363,18 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     )
     self.assertEqual(
         processed_task.metadata,
-        trajectory_testing.EXAMPLE_METADATA_1.to_atif_metadata(),
+        trajectory_testing.CUSTOM_METADATA_1.to_atif_metadata(),
     )
     self.assertIs(type(processed_task.step), trajectory_lib.Step)
     self.assertEqual(
         processed_task.step,
-        trajectory_testing.EXAMPLE_AGENT_STEP_1.to_atif_step(),
+        trajectory_testing.CUSTOM_AGENT_STEP_1.to_atif_step(),
     )
 
   def test_write_task_zero_copy_step_by_default(self) -> None:
     writer = self._create_writer()
-    meta = trajectory_testing.EXAMPLE_METADATA_1.model_copy(deep=True)
-    step = trajectory_testing.EXAMPLE_AGENT_STEP_1.model_copy(deep=True)
+    meta = trajectory_testing.CUSTOM_METADATA_1.model_copy(deep=True)
+    step = trajectory_testing.CUSTOM_AGENT_STEP_1.model_copy(deep=True)
     task = _TestWriteTask(metadata=meta, step=step)
 
     # By default, step is not copied (zero-copy handover to avoid GIL cost).
@@ -390,10 +390,10 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     processed_task = writer.processed_tasks[0]
     self.assertEqual(
         processed_task.step,
-        trajectory_testing.EXAMPLE_AGENT_STEP_1.to_atif_step(),
+        trajectory_testing.CUSTOM_AGENT_STEP_1.to_atif_step(),
     )
     # Worker ATIF projection replaces task.step without mutating caller's step.
-    self.assertStepEqual(step, trajectory_testing.EXAMPLE_AGENT_STEP_1)
+    self.assertStepEqual(step, trajectory_testing.CUSTOM_AGENT_STEP_1)
 
   def test_writer_copy_step_property(self) -> None:
     writer_default = self._create_writer()
@@ -969,8 +969,8 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     # the byte watermark so both subsequent steps and small metadata drop.
     writer = self._create_writer(max_queue_size=100, max_queue_bytes=16_000)
 
-    def make_heavy_step(step_id: int) -> trajectory_testing.ExampleAgentStep:
-      return trajectory_testing.ExampleAgentStep(
+    def make_heavy_step(step_id: int) -> trajectory_testing.CustomAgentStep:
+      return trajectory_testing.CustomAgentStep(
           step_id=step_id,
           source=trajectory_lib.Source.AGENT,
           message="ok",
@@ -1017,7 +1017,7 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
   def test_enqueue_excluded_step_arrays_do_not_count_toward_byte_budget(
       self,
   ) -> None:
-    heavy_step = trajectory_testing.ExampleAgentStep(
+    heavy_step = trajectory_testing.CustomAgentStep(
         step_id=2,
         source=trajectory_lib.Source.AGENT,
         message="ok",
@@ -1055,7 +1055,7 @@ class AsyncWriterTest(trajectory_testing.TrajectoryTestCase):
     # reasoning + 4,000 observation + 4,096 ndarray (1024*4) + 3,200 Python
     # list (100 * 32) = 14,844 bytes. Also includes content=None to pin the
     # None-content guard.
-    array_step = trajectory_testing.ExampleAgentStep(
+    array_step = trajectory_testing.CustomAgentStep(
         step_id=2,
         source=trajectory_lib.Source.AGENT,
         message="m" * 1000,
@@ -1206,11 +1206,11 @@ class StepArrayFilteringTest(trajectory_testing.TrajectoryTestCase):
       self,
   ) -> None:
     writer = self._create_writer(exclude_step_arrays=["tokens", "scores"])
-    step = trajectory_testing.EXAMPLE_AGENT_STEP_1.model_copy(deep=True)
+    step = trajectory_testing.CUSTOM_AGENT_STEP_1.model_copy(deep=True)
 
     writer._enqueue(
         _TestWriteTask(
-            metadata=trajectory_testing.EXAMPLE_METADATA_1, step=step
+            metadata=trajectory_testing.CUSTOM_METADATA_1, step=step
         )
     )
     writer.flush()
@@ -1219,19 +1219,19 @@ class StepArrayFilteringTest(trajectory_testing.TrajectoryTestCase):
     processed_task = writer.processed_tasks[0]
     self.assertEqual(
         processed_task.step,
-        trajectory_testing.EXAMPLE_AGENT_STEP_1.without_excluded_fields(
+        trajectory_testing.CUSTOM_AGENT_STEP_1.without_excluded_fields(
             frozenset({"tokens", "scores"})
         ).to_atif_step(),
     )
-    self.assertStepEqual(step, trajectory_testing.EXAMPLE_AGENT_STEP_1)
+    self.assertStepEqual(step, trajectory_testing.CUSTOM_AGENT_STEP_1)
 
   def test_enqueue_filters_before_deep_copy(self) -> None:
     writer = self._create_writer(
         copy_step=True, exclude_step_arrays=["tokens", "scores"]
     )
     task = _TestWriteTask(
-        metadata=trajectory_testing.EXAMPLE_METADATA_1,
-        step=trajectory_testing.EXAMPLE_AGENT_STEP_1,
+        metadata=trajectory_testing.CUSTOM_METADATA_1,
+        step=trajectory_testing.CUSTOM_AGENT_STEP_1,
     )
 
     with mock.patch.object(
@@ -1247,7 +1247,7 @@ class StepArrayFilteringTest(trajectory_testing.TrajectoryTestCase):
     self.assertIsNone(copied_step.tokens)
     self.assertIsNone(copied_step.scores)
     self.assertIsNotNone(copied_step.masks)
-    self.assertIsNotNone(trajectory_testing.EXAMPLE_AGENT_STEP_1.tokens)
+    self.assertIsNotNone(trajectory_testing.CUSTOM_AGENT_STEP_1.tokens)
 
 
 class AsyncWriterShutdownHookTest(parameterized.TestCase):
@@ -2262,7 +2262,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
     writer = _TestAsyncWriter(telemetry=telemetry)
     self.addCleanup(writer.close)
     arr = np.zeros(32, dtype=np.int32)
-    step = trajectory_testing.ExampleAgentStep(
+    step = trajectory_testing.CustomAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="hello",
@@ -2290,7 +2290,7 @@ class AsyncWriterBatchingTest(trajectory_testing.TrajectoryTestCase):
         async_writer._BASE_TASK_OVERHEAD_BYTES,
     )
     arr = np.zeros(32, dtype=np.int32)
-    step = trajectory_testing.ExampleAgentStep(
+    step = trajectory_testing.CustomAgentStep(
         step_id=1,
         source=trajectory_lib.Source.AGENT,
         message="hello",

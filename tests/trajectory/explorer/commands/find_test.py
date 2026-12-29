@@ -23,7 +23,7 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import numpy as np
-from tunix.trajectory import store
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import trajectory_types
 from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer.commands import find
@@ -230,7 +230,9 @@ class FindTest(parameterized.TestCase):
   def test_an_invalid_condition_exits_2_before_any_read(
       self, condition: str, error: str
   ) -> None:
-    reader = mock.create_autospec(store.TrajectoryReader, instance=True)
+    reader = mock.create_autospec(
+        trajectory_client.TrajectoryReader, instance=True
+    )
     stderr = io.StringIO()
     with contextlib.redirect_stderr(stderr):
       exit_code, out = testing.execute_command(

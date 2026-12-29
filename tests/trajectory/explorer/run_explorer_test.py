@@ -24,9 +24,9 @@ import warnings
 from absl.testing import absltest
 from absl.testing import parameterized
 from etils import epath
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import file_store
 from tunix.trajectory import in_memory_store
-from tunix.trajectory import store
 from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer import run_explorer
@@ -62,7 +62,7 @@ def _write_run(
     *trajectories: The trajectories to write.
     metrics: The metrics to write, by trajectory ID.
   """
-  writer = store.TrajectoryStore.from_config(
+  writer = trajectory_client.TrajectoryStore.from_config(
       {"backend": "file", "root_dir": root_dir, "run_id": "my_run"}
   )
   assert writer is not None
