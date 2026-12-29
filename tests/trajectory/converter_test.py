@@ -2026,6 +2026,75 @@ class ComputeFinalMetricsTest(parameterized.TestCase):
         ),
     )
 
+  def test_create_and_update_metadata_strips_lineage_and_propagates_attempt(
+      self,
+  ):
+    class _Req:
+      prompt_id = "p1"
+      group_index = 2
+      metadata = {"lineage": object(), "keep": "yes"}
+
+    req = _Req()
+    meta = converter.create_trajectory_metadata(
+        traj_id="t1", request=req, attempt=1_000_003
+    )
+    self.assertEqual(meta.attempt, 1_000_003)
+    self.assertEqual(meta.extra, {"keep": "yes"})
+    # Caller's request.metadata was not mutated.
+    self.assertIn("lineage", req.metadata)
+
+    converter.update_trajectory_metadata(
+        metadata=meta,
+        extra={"lineage": object()},
+        final_reward=0.5,
+    )
+    self.assertEqual(meta.extra, {"keep": "yes"})
+    self.assertEqual(meta.final_reward, 0.5)
+    # Serializes under `_tunix_extensions` in ATIF v1.7 metadata.
+    atif_meta = meta.to_atif_metadata()
+    self.assertEqual(
+        atif_meta.extra[trajectory_types.TUNIX_EXTENSIONS_KEY]["final_reward"],
+        0.5,
+    )
+
+  def test_to_tunix_trajectory_restores_final_reward_from_metadata(self):
+    stored = trajectory_types.TunixTrajectory(
+        trajectory_id="t_final_rew",
+        agent=trajectory_lib.Agent(name="a", version="1"),
+        status="SUCCEEDED",
+        total_reward=3.5,
+        gamma=0.5,
+        final_reward=0.5,
+        steps=[
+            trajectory_types.TunixEnvStep(
+                step_id=0, source=trajectory_lib.Source.USER, message="hi"
+            ),
+            trajectory_types.TunixAgentStep(
+                step_id=1, source=trajectory_lib.Source.AGENT, message="a0"
+            ),
+            trajectory_types.TunixEnvStep(
+                step_id=2,
+                source=trajectory_lib.Source.SYSTEM,
+                message="o0",
+                reward=1.0,
+            ),
+            trajectory_types.TunixAgentStep(
+                step_id=3, source=trajectory_lib.Source.AGENT, message="a1"
+            ),
+            trajectory_types.TunixEnvStep(
+                step_id=4,
+                source=trajectory_lib.Source.SYSTEM,
+                message="o1",
+                reward=2.0,
+                done=True,
+            ),
+        ],
+    )
+    restored = converter.to_tunix_trajectory(stored)
+    self.assertEqual([s.reward for s in restored.steps], [1.0, 2.5])
+    self.assertEqual([s.mc_return for s in restored.steps], [2.25, 2.5])
+    self.assertEqual(restored.reward, 3.5)
+
 
 if __name__ == "__main__":
   absltest.main()

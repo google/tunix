@@ -208,7 +208,9 @@ class WorkerRegistryTest(absltest.TestCase):
       })
       registry.register_from_hostname("host", 0, meta, rpc_timeout_s=120.0)
       mock_from_address.assert_called_with(
-          f"grpc://host:{port}", rpc_timeout_s=120.0
+          f"grpc://host:{port}",
+          rpc_timeout_s=120.0,
+          expected_instance_id=None,
       )
       self.assertEqual(
           registry.status(wid), worker_registry.AdmissionStatus.REGISTERED

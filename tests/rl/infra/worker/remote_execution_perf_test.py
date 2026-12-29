@@ -750,23 +750,25 @@ class RemoteExecutionPerfTest(absltest.TestCase):
             await asyncio.sleep(0.010)
 
         async def _dispatch_and_poll(
-            idx: int, hdl: remote_execution.GrpcRemoteActorHandle
+            idx: int, hdl: remote_execution.GrpcRemoteActorHandle, tag: str
         ) -> dict[str, Any]:
-          req_id = await hdl.dispatch_task(f"req_{idx}", "generate_large", idx)
-          self.assertEqual(req_id, f"req_{idx}")
+          req_id = await hdl.dispatch_task(
+              f"req_{idx}_{tag}", "generate_large", idx
+          )
+          self.assertEqual(req_id, f"req_{idx}_{tag}")
           resp = await hdl.poll_responses(timeout_s=300.0)
           assert resp is not None
           return resp.unwrap()
 
         await asyncio.gather(
-            *[_dispatch_and_poll(i, h) for i, h in enumerate(handles)]
+            *[_dispatch_and_poll(i, h, "warmup") for i, h in enumerate(handles)]
         )
         monitor = EventLoopLagMonitor()
         monitor.start()
         ping_task = asyncio.create_task(_control_pinger())
         t0 = time.perf_counter()
         results = await asyncio.gather(
-            *[_dispatch_and_poll(i, h) for i, h in enumerate(handles)]
+            *[_dispatch_and_poll(i, h, "timed") for i, h in enumerate(handles)]
         )
         wall_ms = (time.perf_counter() - t0) * 1000.0
         stop_pings = True
@@ -1068,13 +1070,20 @@ class RemoteExecutionPerfTest(absltest.TestCase):
           )
 
           # --- W6B: 4x Rollout -> Orchestrator Concurrent Pull + Pings ---
+          dispatch_seq = 0
+
           async def _dispatch_and_poll(
-              idx: int, hdl: remote_execution.GrpcRemoteActorHandle
+              idx: int,
+              hdl: remote_execution.GrpcRemoteActorHandle,
           ) -> dict[str, Any]:
+            nonlocal dispatch_seq
+            seq = dispatch_seq
+            dispatch_seq += 1
+            expected_id = f"req_{idx}_{seq}"
             req_id = await hdl.dispatch_task(
-                f"req_{idx}", "generate_large", idx
+                expected_id, "generate_large", idx
             )
-            self.assertEqual(req_id, f"req_{idx}")
+            self.assertEqual(req_id, expected_id)
             resp = await hdl.poll_responses(timeout_s=300.0)
             assert resp is not None
             return resp.unwrap()

@@ -39,7 +39,9 @@ import concurrent.futures
 import contextlib
 import contextvars
 import functools
+import hashlib
 import inspect
+import math
 import pickle
 import signal
 import threading
@@ -89,8 +91,14 @@ set_bulk_lz4_enabled = network.set_bulk_lz4_enabled
 
 _BULK_CAPABILITY_METADATA = (("x-tunix-bulk", "1"),)
 _POLL_ACK_METADATA_KEY = "x-tunix-poll-ack"
+_EXPECTED_INSTANCE_ID_METADATA_KEY = "x-tunix-expected-instance-id"
+_INSTANCE_MISMATCH_ERROR_PREFIX = "TUNIX_INSTANCE_MISMATCH:"
+# Must be >= FaultToleranceConfig's default poll_retry_budget_s (60.0s) so an
+# in-place retry racing a completed response is treated as an idempotent no-op.
+DEFAULT_COMPLETED_REQUEST_TTL_S: float = 60.0
 OFFLOAD_TO_THREAD_ATTR = "_tunix_offload_to_thread"
 _F = TypeVar("_F", bound=Callable[..., Any])
+_monotonic: Callable[[], float] = time.monotonic
 
 
 def offload_to_thread(fn: _F) -> _F:
@@ -109,6 +117,10 @@ def should_offload_to_thread(method: Callable[..., Any]) -> bool:
 
 class TransientTransportError(ConnectionError):
   """Raised when a remote transport operation fails with a retryable status."""
+
+
+class InstanceMismatchError(ConnectionError):
+  """Raised when a worker's `instance_id` does not match `expected_instance_id`."""
 
 
 class ClosedActorError(RuntimeError):
@@ -197,17 +209,57 @@ def _running_loop() -> Optional["asyncio.AbstractEventLoop"]:
     return None
 
 
+def _get_metadata_value(context: Any, key: str) -> Optional[str]:
+  """Returns the first string metadata value for `key` on `context`, or None."""
+  inv_meta = context.invocation_metadata() if context is not None else None
+  for k, val in inv_meta or ():
+    if k == key and isinstance(val, str):
+      return val
+  return None
+
+
 def _client_supports_bulk(context: Any) -> bool:
   """Returns True if the gRPC caller advertised bulk transport support."""
-  if context is None:
-    return False
-  inv_meta = context.invocation_metadata()
-  if not inv_meta:
-    return False
-  for key, val in inv_meta:
-    if key == "x-tunix-bulk" and val == "1":
-      return True
-  return False
+  return _get_metadata_value(context, "x-tunix-bulk") == "1"
+
+
+def _request_payload_digest(
+    request: "ExecutionRequest", *, allow_unpicklable: bool = False
+) -> Optional[bytes]:
+  """Returns a SHA-256 digest of `(method_name, args, kwargs)`."""
+  hasher = hashlib.sha256()
+  buffers: list[pickle.PickleBuffer] = []
+  try:
+    header = cloudpickle.dumps(
+        (request.method_name, request.args, request.kwargs),
+        protocol=5,
+        buffer_callback=buffers.append,
+    )
+  except (TypeError, pickle.PickleError):
+    if allow_unpicklable:
+      return None
+    raise
+  hasher.update(len(header).to_bytes(8, "little"))
+  hasher.update(header)
+  try:
+    for buf in buffers:
+      try:
+        raw = buf.raw()
+      except BufferError:
+        with memoryview(buf) as view:
+          data = view.tobytes()
+        hasher.update(len(data).to_bytes(8, "little"))
+        hasher.update(data)
+      else:
+        try:
+          hasher.update(raw.nbytes.to_bytes(8, "little"))
+          hasher.update(raw)
+        finally:
+          raw.release()
+  finally:
+    for buf in buffers:
+      buf.release()
+  return hasher.digest()
 
 
 class ExecutionRequest:
@@ -455,15 +507,38 @@ class RemoteExecutionServer(abc.ABC):
 
   _RUN_SYNC_METHODS_OFF_LOOP: bool = False
 
-  def __init__(self, instance: Optional[Any] = None):
+  def __init__(
+      self,
+      instance: Optional[Any] = None,
+      *,
+      completed_request_ttl_s: float = DEFAULT_COMPLETED_REQUEST_TTL_S,
+  ):
+    if (
+        isinstance(completed_request_ttl_s, bool)
+        or not isinstance(completed_request_ttl_s, (int, float))
+        or not math.isfinite(completed_request_ttl_s)
+        or completed_request_ttl_s < 0.0
+    ):
+      raise ValueError(
+          "completed_request_ttl_s must be a finite float >= 0.0, got"
+          f" {completed_request_ttl_s!r}."
+      )
     self._instance: Optional[Any] = instance
+    self._server_instance_id: str = uuid.uuid4().hex
     self._response_queue: Optional[asyncio.Queue[ExecutionResponse]] = None
     self._request_counter: int = 0
+    self._completed_request_ttl_s: float = float(completed_request_ttl_s)
     # Request IDs accepted by `dispatch_task` whose response has not yet been
-    # delivered to a poller, mapped to their execution task; a duplicate
-    # dispatch of one of these (a client retry after a lost ACK) is
+    # delivered to a poller, mapped to `(task, payload_digest)`; a duplicate
+    # dispatch with the same payload (a client retry after a lost ACK) is
     # acknowledged without executing it again.
-    self._in_flight_requests: Dict[str, asyncio.Task[None]] = {}
+    self._in_flight_requests: Dict[
+        str, Tuple[asyncio.Task[None], Optional[bytes]]
+    ] = {}
+    # Insertion-ordered TTL cache of recently completed request IDs mapped to
+    # `(expires_at, payload_digest)` so late same-payload retries are no-ops
+    # while cross-payload request_id reuse fails loudly.
+    self._completed_requests: Dict[str, Tuple[float, Optional[bytes]]] = {}
     self._background_tasks: set[asyncio.Task[Any]] = set()
     self._sync_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
     self._sync_executor_lock = threading.Lock()
@@ -500,6 +575,45 @@ class RemoteExecutionServer(abc.ABC):
           "[RemoteExecutionServer] before_execute hook failed for method %r.",
           request.method_name,
       )
+
+  @property
+  def instance_id(self) -> str:
+    """Returns the bound worker's `instance_id`, or this server's ID."""
+    bound_id = getattr(self._instance, "instance_id", "")
+    return (
+        bound_id
+        if isinstance(bound_id, str) and bound_id
+        else self._server_instance_id
+    )
+
+  def _check_expected_instance_id(
+      self, expected_instance_id: Optional[str]
+  ) -> None:
+    if expected_instance_id and expected_instance_id != self.instance_id:
+      raise InstanceMismatchError(
+          f"Worker instance_id mismatch: expected {expected_instance_id!r},"
+          f" got {self.instance_id!r}."
+      )
+
+  def _prune_completed_requests(self, now: float) -> None:
+    while self._completed_requests:
+      oldest_id, (expires_at, _) = next(iter(self._completed_requests.items()))
+      if expires_at > now:
+        break
+      del self._completed_requests[oldest_id]
+
+  def _record_completed_request(
+      self, req_id: str, digest: Optional[bytes]
+  ) -> None:
+    if self._completed_request_ttl_s <= 0.0:
+      return
+    now = _monotonic()
+    self._prune_completed_requests(now)
+    self._completed_requests.pop(req_id, None)
+    self._completed_requests[req_id] = (
+        now + self._completed_request_ttl_s,
+        digest,
+    )
 
   def _get_sync_executor(self) -> concurrent.futures.ThreadPoolExecutor:
     with self._sync_executor_lock:
@@ -541,21 +655,55 @@ class RemoteExecutionServer(abc.ABC):
       self._response_queue = asyncio.Queue()
     return self._response_queue
 
-  async def dispatch_task(self, request: ExecutionRequest) -> str:
+  async def dispatch_task(
+      self,
+      request: ExecutionRequest,
+      *,
+      expected_instance_id: Optional[str] = None,
+      _payload_digest: Optional[bytes] = None,
+  ) -> str:
     """Dispatches task execution asynchronously on server and returns task ACK ID."""
+    self._check_expected_instance_id(expected_instance_id)
     if not request.request_id:
       self._request_counter += 1
       request.request_id = f"task_{self._request_counter}"
     req_id = request.request_id
-    if req_id in self._in_flight_requests:
+    digest = (
+        _payload_digest
+        if _payload_digest is not None
+        else _request_payload_digest(request, allow_unpicklable=True)
+    )
+    in_flight = self._in_flight_requests.get(req_id)
+    found = in_flight is not None
+    existing_digest = in_flight[1] if in_flight is not None else None
+    if not found and self._completed_requests:
+      self._prune_completed_requests(_monotonic())
+      cached = self._completed_requests.get(req_id)
+      if cached is not None:
+        found = True
+        existing_digest = cached[1]
+    if found:
+      if (
+          digest is not None
+          and existing_digest is not None
+          and existing_digest != digest
+      ):
+        logging.error(
+            "[RemoteExecutionServer] Rejecting request_id=%r reuse with a"
+            " different payload.",
+            req_id,
+        )
+        raise ValueError(
+            f"request_id={req_id!r} was already dispatched with a different"
+            " payload; use a unique request_id per attempt."
+        )
       logging.debug(
-          "[RemoteExecutionServer] Deduplicating in-flight dispatch for"
-          " request_id=%s",
+          "[RemoteExecutionServer] Deduplicating dispatch for request_id=%s",
           req_id,
       )
       return req_id
     task = asyncio.create_task(self._run_and_enqueue(request))
-    self._in_flight_requests[req_id] = task
+    self._in_flight_requests[req_id] = (task, digest)
     self._background_tasks.add(task)
     task.add_done_callback(self._background_tasks.discard)
     task.add_done_callback(
@@ -567,13 +715,14 @@ class RemoteExecutionServer(abc.ABC):
       self, req_id: str, task: asyncio.Task[None]
   ) -> None:
     """Forgets `req_id` if its task ended without enqueuing a response."""
+    entry = self._in_flight_requests.get(req_id)
     if task.cancelled():
-      if self._in_flight_requests.get(req_id) is task:
+      if entry is not None and entry[0] is task:
         self._in_flight_requests.pop(req_id, None)
       return
     exc = task.exception()
     if exc is not None:
-      if self._in_flight_requests.get(req_id) is task:
+      if entry is not None and entry[0] is task:
         self._in_flight_requests.pop(req_id, None)
       logging.error(
           "[RemoteExecutionServer] Task %s failed without a response: %r",
@@ -616,12 +765,19 @@ class RemoteExecutionServer(abc.ABC):
       return None
 
   async def poll_response(
-      self, timeout_s: float = LONG_POLL_TIMEOUT_S
+      self,
+      timeout_s: float = LONG_POLL_TIMEOUT_S,
+      *,
+      expected_instance_id: Optional[str] = None,
   ) -> Optional[ExecutionResponse]:
     """Long-polls server-side response queue for completed task results."""
+    self._check_expected_instance_id(expected_instance_id)
     response = await self._dequeue_response(timeout_s=timeout_s)
     if response is not None and response.request_id:
-      self._in_flight_requests.pop(response.request_id, None)
+      entry = self._in_flight_requests.pop(response.request_id, None)
+      self._record_completed_request(
+          response.request_id, entry[1] if entry is not None else None
+      )
     return response
 
   def register_instance(self, instance: Any) -> None:
@@ -768,6 +924,7 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
       enable_bulk_transport: bool = True,
       bulk_port: int = 0,
       bulk_hosts: Optional[Sequence[str]] = None,
+      completed_request_ttl_s: float = DEFAULT_COMPLETED_REQUEST_TTL_S,
   ):
     """Initializes the gRPC remote execution server.
 
@@ -783,6 +940,8 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
         this machine to advertise via `GetBulkPort` for multi-NIC TCP striping.
         All entries must route to this server instance. Cannot be specified when
         `enable_bulk_transport=False`.
+      completed_request_ttl_s: TTL in seconds for caching completed request IDs
+        so late same-payload retries are idempotent no-ops (`0.0` disables).
     """
     if not enable_bulk_transport and bulk_hosts is not None:
       raise ValueError(
@@ -794,7 +953,7 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
         bulk_hosts, allow_empty=bulk_hosts is None
     )
     # pylint: enable=protected-access
-    super().__init__(instance)
+    super().__init__(instance, completed_request_ttl_s=completed_request_ttl_s)
     self._server: Optional[Any] = None
     self._serve_loop: Optional[Any] = None
     self._bulk_server: Optional[network._BulkTransferServer] = None  # pylint: disable=protected-access
@@ -814,12 +973,13 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
       response: ExecutionResponse,
       orig_task: Optional[asyncio.Task[None]],
   ) -> None:
-    if (
-        orig_task is not None
-        and response.request_id
-        and self._in_flight_requests.get(response.request_id) is orig_task
-    ):
+    """Releases an in-flight request ID and records it in the TTL cache."""
+    if orig_task is None or not response.request_id:
+      return
+    entry = self._in_flight_requests.get(response.request_id)
+    if entry is not None and entry[0] is orig_task:
       self._in_flight_requests.pop(response.request_id, None)
+      self._record_completed_request(response.request_id, entry[1])
 
   def _pop_unacked(self, ack_id: int) -> None:
     popped = self._unacked_responses.pop(ack_id, None)
@@ -833,17 +993,13 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
 
   def _ack_from_context(self, context: Any) -> None:
     """Drops an acknowledged poll response carried in RPC metadata."""
-    if context is None or not self._unacked_responses:
+    if not self._unacked_responses:
       return
-    inv_meta = context.invocation_metadata()
-    if not inv_meta:
-      return
-    for key, val in inv_meta:
-      if key == _POLL_ACK_METADATA_KEY and isinstance(val, str):
-        client_id, sep, ack_str = val.partition(":")
-        if sep and client_id == self._poll_client_id:
-          self._pop_unacked(int(ack_str))
-        return
+    val = _get_metadata_value(context, _POLL_ACK_METADATA_KEY)
+    if val is not None:
+      client_id, sep, ack_str = val.partition(":")
+      if sep and client_id == self._poll_client_id:
+        self._pop_unacked(int(ack_str))
 
   async def _handle_get_bulk_port(
       self, request_bytes: bytes, context: Any
@@ -857,11 +1013,11 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
     )
     return network._encode_bulk_port_response(bulk_port, self._bulk_hosts)  # pylint: disable=protected-access
 
-  async def _abort_failed_precondition(
-      self, context: Any, exc: Exception
+  async def _abort_rpc(
+      self, context: Any, status_name: str, message: str, exc: Exception
   ) -> NoReturn:
     if context is not None and _grpc_lib is not None:
-      await context.abort(_grpc_lib.StatusCode.FAILED_PRECONDITION, str(exc))
+      await context.abort(getattr(_grpc_lib.StatusCode, status_name), message)
     raise exc
 
   async def _handle_execute(
@@ -876,7 +1032,7 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
       response = await self.execute_request(request)
       del request
     except network._BulkTransportError as exc:  # pylint: disable=protected-access
-      await self._abort_failed_precondition(context, exc)
+      await self._abort_rpc(context, "FAILED_PRECONDITION", str(exc), exc)
     except Exception as e:  # pylint: disable=broad-exception-caught
       response = ExecutionResponse(
           error_message=str(e),
@@ -891,18 +1047,45 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
       yield chunk
     del response
 
+  async def _check_context_instance_id(self, context: Any) -> Optional[str]:
+    """Validates `x-tunix-expected-instance-id` metadata, aborting on mismatch."""
+    expected_instance_id = _get_metadata_value(
+        context, _EXPECTED_INSTANCE_ID_METADATA_KEY
+    )
+    try:
+      self._check_expected_instance_id(expected_instance_id)
+    except InstanceMismatchError as exc:
+      await self._abort_rpc(
+          context, "ABORTED", f"{_INSTANCE_MISMATCH_ERROR_PREFIX}{exc}", exc
+      )
+    return expected_instance_id
+
   async def _handle_dispatch_task(
       self, request_iterator: AsyncIterator[bytes], context: Any
   ) -> bytes:
     """Handles client-streaming task dispatch and returns the task ACK ID."""
+    expected_instance_id = await self._check_context_instance_id(context)
     self._ack_from_context(context)
     try:
       request = await ExecutionRequest.deserialize_async_chunks(
           request_iterator, bulk_server=self._bulk_server
       )
+      digest = await asyncio.get_running_loop().run_in_executor(
+          network._SERDE_EXECUTOR, _request_payload_digest, request  # pylint: disable=protected-access
+      )
+      request_id = await self.dispatch_task(
+          request,
+          expected_instance_id=expected_instance_id,
+          _payload_digest=digest,
+      )
     except network._BulkTransportError as exc:  # pylint: disable=protected-access
-      await self._abort_failed_precondition(context, exc)
-    request_id = await self.dispatch_task(request)
+      await self._abort_rpc(context, "FAILED_PRECONDITION", str(exc), exc)
+    except InstanceMismatchError as exc:
+      await self._abort_rpc(
+          context, "ABORTED", f"{_INSTANCE_MISMATCH_ERROR_PREFIX}{exc}", exc
+      )
+    except ValueError as exc:
+      await self._abort_rpc(context, "INVALID_ARGUMENT", str(exc), exc)
     return cloudpickle.dumps(request_id)
 
   async def _handle_poll_responses(
@@ -925,6 +1108,7 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
     Yields:
       Serialized byte chunks for at most one `ExecutionResponse`.
     """
+    await self._check_context_instance_id(context)
     timeout_s, client_id, ack_id = (
         cloudpickle.loads(request_bytes)  # pylint: disable=g-unsafe-pickle-load
         if request_bytes
@@ -944,10 +1128,8 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
       if client_id != self._poll_client_id:
         self._get_response_queue().put_nowait(response)
         return
-      orig_task = (
-          self._in_flight_requests.get(response.request_id)
-          if response.request_id
-          else None
+      orig_task, _ = self._in_flight_requests.get(
+          response.request_id or "", (None, None)
       )
       self._next_ack_id += 1
       response.ack_id = self._next_ack_id
@@ -964,8 +1146,9 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
           bulk_server=self._bulk_server if use_bulk else None,
       ):
         yield chunk
-      # Release `_in_flight_requests` once streamed so reused `request_id`s can
-      # execute again while `_unacked_responses` retains the payload until ACK.
+      # Move `request_id` from `_in_flight_requests` into the TTL
+      # `_completed_requests` cache while `_unacked_responses` retains the
+      # payload until ACK.
       self._release_in_flight(response, orig_task)
     finally:
       network._dec_active_poll_rpcs()
@@ -1061,6 +1244,7 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
         task.cancel()
       self._unacked_responses.clear()
       self._in_flight_requests.clear()
+      self._completed_requests.clear()
       self._shutdown_sync_executor(wait=True, cancel_futures=True)
       if self._bulk_server is not None:
         self._bulk_server.stop()
@@ -1081,6 +1265,7 @@ class GrpcRemoteExecutionServer(RemoteExecutionServer):
       await asyncio.gather(*tasks, return_exceptions=True)
     self._unacked_responses.clear()
     self._in_flight_requests.clear()
+    self._completed_requests.clear()
     await self._drain_sync_executor_async(cancel_futures=True)
     if self._bulk_server is not None:
       bulk_srv = self._bulk_server
@@ -1165,6 +1350,7 @@ class ActorHandle(abc.ABC):
   """Stateful 1-to-1 routing handle targeting a specific remote worker instance."""
 
   _closed: bool = False
+  _expected_instance_id: Optional[str] = None
 
   @classmethod
   def from_address(
@@ -1176,6 +1362,7 @@ class ActorHandle(abc.ABC):
       max_message_bytes: int = network._MAX_MESSAGE_BYTES,  # pylint: disable=protected-access
       enable_bulk_transport: bool = True,
       bulk_hosts: Optional[Sequence[str]] = None,
+      expected_instance_id: Optional[str] = None,
   ) -> "ActorHandle":
     """Instantiates a remote actor handle targeting the specified string URI.
 
@@ -1193,6 +1380,8 @@ class ActorHandle(abc.ABC):
         instance. Reachable hosts discovered during the initial TCP probe are
         cached until the bulk port is invalidated. Cannot be specified when
         `enable_bulk_transport=False`.
+      expected_instance_id: Optional worker incarnation ID sent on
+        `dispatch_task` and `poll_responses` to reject restarted workers.
 
     Returns:
       An `ActorHandle` instance targeting `target_address`.
@@ -1205,6 +1394,7 @@ class ActorHandle(abc.ABC):
           max_message_bytes=max_message_bytes,
           enable_bulk_transport=enable_bulk_transport,
           bulk_hosts=bulk_hosts,
+          expected_instance_id=expected_instance_id,
       )
     return RemoteActorHandle(target_address=target_address)
 
@@ -1332,6 +1522,7 @@ class GrpcRemoteActorHandle(RemoteActorHandle):
       max_message_bytes: int = network._MAX_MESSAGE_BYTES,  # pylint: disable=protected-access
       enable_bulk_transport: bool = True,
       bulk_hosts: Optional[Sequence[str]] = None,
+      expected_instance_id: Optional[str] = None,
   ):
     """Initializes a gRPC actor handle targeting `target_address`.
 
@@ -1347,6 +1538,8 @@ class GrpcRemoteActorHandle(RemoteActorHandle):
         server-advertised `bulk_hosts` and the host extracted from
         `target_address`. All entries must route to the same remote server
         instance. Cannot be specified when `enable_bulk_transport=False`.
+      expected_instance_id: Optional worker incarnation ID sent on
+        `dispatch_task` and `poll_responses` to reject restarted workers.
 
     Raises:
       RuntimeError: If `grpc` is not installed or available.
@@ -1420,13 +1613,28 @@ class GrpcRemoteActorHandle(RemoteActorHandle):
     self._client_id: str = uuid.uuid4().hex
     # Server `ack_id` of the last polled response; see `_handle_poll_responses`.
     self._last_ack_id: Optional[int] = None
+    self._expected_instance_id: Optional[str] = expected_instance_id or None
 
-  def _call_metadata(self, *, bulk: bool) -> Tuple[Tuple[str, str], ...]:
-    base = _BULK_CAPABILITY_METADATA if bulk else ()
-    ack_id = self._last_ack_id
-    if ack_id is None:
-      return base
-    return (*base, (_POLL_ACK_METADATA_KEY, f"{self._client_id}:{ack_id}"))
+  def _call_metadata(
+      self,
+      *,
+      bulk: bool,
+      include_ack: bool = True,
+      include_instance_id: bool = False,
+  ) -> Tuple[Tuple[str, str], ...]:
+    """Builds per-RPC metadata headers for bulk, poll-ACK, and instance ID."""
+    items: List[Tuple[str, str]] = (
+        list(_BULK_CAPABILITY_METADATA) if bulk else []
+    )
+    if include_ack and self._last_ack_id is not None:
+      items.append(
+          (_POLL_ACK_METADATA_KEY, f"{self._client_id}:{self._last_ack_id}")
+      )
+    if include_instance_id and self._expected_instance_id is not None:
+      items.append(
+          (_EXPECTED_INSTANCE_ID_METADATA_KEY, self._expected_instance_id)
+      )
+    return tuple(items)
 
   def _raise_if_closed(self) -> None:
     if self._closed:
@@ -1743,6 +1951,33 @@ class GrpcRemoteActorHandle(RemoteActorHandle):
       )
       self._invalidate_bulk_port()
 
+  def _raise_mapped_grpc_error(
+      self, exc: BaseException, *, include_precondition: bool = True
+  ) -> None:
+    """Maps structured gRPC status codes to typed transport/value errors."""
+    if not (
+        _grpc_lib is not None
+        and _grpc_aio_lib is not None
+        and isinstance(exc, _grpc_aio_lib.AioRpcError)
+    ):
+      return
+    code = exc.code()
+    details = exc.details() or ""
+    if (
+        include_precondition
+        and code == _grpc_lib.StatusCode.FAILED_PRECONDITION
+    ):
+      self._invalidate_bulk_port()
+      raise ConnectionError(str(exc.details())) from exc
+    if code == _grpc_lib.StatusCode.ABORTED and details.startswith(
+        _INSTANCE_MISMATCH_ERROR_PREFIX
+    ):
+      raise InstanceMismatchError(
+          details.removeprefix(_INSTANCE_MISMATCH_ERROR_PREFIX)
+      ) from exc
+    if code == _grpc_lib.StatusCode.INVALID_ARGUMENT:
+      raise ValueError(details or str(exc)) from exc
+
   def _handle_rpc_exception(
       self,
       exc: BaseException,
@@ -1753,17 +1988,13 @@ class GrpcRemoteActorHandle(RemoteActorHandle):
       curr_task = asyncio.current_task()
       if curr_task is not None and curr_task.cancelling() > 0:
         raise exc
+    # Server-authoritative rejections (instance mismatch / invalid reuse) take
+    # precedence over secondary bulk-push socket errors caused by the abort.
+    self._raise_mapped_grpc_error(exc, include_precondition=False)
     if push_tracker.error is not None:
       self._invalidate_bulk_port()
       raise push_tracker.error from exc
-    if (
-        _grpc_lib is not None
-        and _grpc_aio_lib is not None
-        and isinstance(exc, _grpc_aio_lib.AioRpcError)
-        and exc.code() == _grpc_lib.StatusCode.FAILED_PRECONDITION
-    ):
-      self._invalidate_bulk_port()
-      raise ConnectionError(str(exc.details())) from exc
+    self._raise_mapped_grpc_error(exc, include_precondition=True)
     if isinstance(exc, network._BulkTransportError):  # pylint: disable=protected-access
       self._invalidate_bulk_port()
     raise exc
@@ -2055,7 +2286,7 @@ class GrpcRemoteActorHandle(RemoteActorHandle):
         need_port_for_response=False,
     )
     call_kwargs: Dict[str, Any] = {"timeout": self._rpc_timeout_s}
-    metadata = self._call_metadata(bulk=False)
+    metadata = self._call_metadata(bulk=False, include_instance_id=True)
     if metadata:
       call_kwargs["metadata"] = metadata
     call: Any = None
@@ -2088,8 +2319,11 @@ class GrpcRemoteActorHandle(RemoteActorHandle):
       )
     bulk_port = await self._ensure_bulk_port(get_bulk_port_rpc)
     call_kwargs: Dict[str, Any] = {"timeout": self._rpc_timeout_s}
-    if bulk_port > 0:
-      call_kwargs["metadata"] = _BULK_CAPABILITY_METADATA
+    metadata = self._call_metadata(
+        bulk=bulk_port > 0, include_ack=False, include_instance_id=True
+    )
+    if metadata:
+      call_kwargs["metadata"] = metadata
     self._raise_if_closed()
     call = poll_rpc(
         (timeout_s, self._client_id, self._last_ack_id), **call_kwargs
@@ -2206,8 +2440,14 @@ class GrpcRemoteActorHandle(RemoteActorHandle):
 class InProcessActorHandle(ActorHandle):
   """ActorHandle bridging calls directly to an in-process RemoteExecutionServer."""
 
-  def __init__(self, server: RemoteExecutionServer):
+  def __init__(
+      self,
+      server: RemoteExecutionServer,
+      *,
+      expected_instance_id: Optional[str] = None,
+  ):
     self.server = server
+    self._expected_instance_id = expected_instance_id or None
 
   def submit(self, method_name: Optional[str] = None, *args, **kwargs) -> Any:
     """Executes method synchronously or raises runtime error if coroutine required."""
@@ -2253,13 +2493,17 @@ class InProcessActorHandle(ActorHandle):
     request = ExecutionRequest(
         request_id=request_id, method_name=method_name, args=args, kwargs=kwargs
     )
-    return await self.server.dispatch_task(request)
+    return await self.server.dispatch_task(
+        request, expected_instance_id=self._expected_instance_id
+    )
 
   async def poll_responses(
       self, timeout_s: float = LONG_POLL_TIMEOUT_S
   ) -> Optional[ExecutionResponse]:
     """Long-polls bound server's response queue for completed results."""
-    return await self.server.poll_response(timeout_s=timeout_s)
+    return await self.server.poll_response(
+        timeout_s=timeout_s, expected_instance_id=self._expected_instance_id
+    )
 
   async def _run_async(self, request: ExecutionRequest) -> Any:
     response = await self.server.execute_request(request)

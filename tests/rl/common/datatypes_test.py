@@ -20,6 +20,7 @@ import time
 from typing import Any
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import cloudpickle
 import numpy as np
 from tunix.common import datatypes as common_datatypes
@@ -92,6 +93,9 @@ def _rollout_request_dto() -> datatypes.RolloutRequest:
       group_index=1,
       max_turns=5,
       target_policy_version=3,
+      orch_epoch=1,
+      rollout_attempt=2,
+      resume=True,
       metadata={"env": "math"},
   )
 
@@ -111,7 +115,11 @@ class WireSerializationTest(absltest.TestCase):
     self.assertEqual(
         restored.target_policy_version, original.target_policy_version
     )
+    self.assertEqual(restored.orch_epoch, original.orch_epoch)
+    self.assertEqual(restored.rollout_attempt, original.rollout_attempt)
+    self.assertEqual(restored.resume, original.resume)
     self.assertEqual(restored.metadata, original.metadata)
+    rpc_utils.validate_wire_safe(restored)
 
   def test_train_request_round_trips_through_cloudpickle(self):
     payload = datatypes.RLTrainerPayload(
@@ -144,6 +152,7 @@ class WireSerializationTest(absltest.TestCase):
 
     self.assertEqual(restored.request_id, original.request_id)
     self.assertEqual(restored.status, original.status)
+    self.assertEqual(restored.outcome, original.outcome)
     self.assertEqual(restored.metadata, original.metadata)
     self.assertIsNone(restored.error)
     self.assertIsNotNone(restored.payload)
@@ -178,6 +187,7 @@ class WireSerializationTest(absltest.TestCase):
     restored = cloudpickle.loads(cloudpickle.dumps(result))
 
     self.assertEqual(restored.status, "TIMEOUT")
+    self.assertIs(restored.outcome, datatypes.RolloutOutcome.FAILED)
     self.assertEqual(restored.error.error_type, "TimeoutError")
     self.assertTrue(restored.error.retryable)
     self.assertIsNone(restored.payload)
@@ -772,6 +782,159 @@ class AllocatedChipsTest(absltest.TestCase):
       with self.subTest(bad=bad):
         with self.assertRaises(TypeError):
           datatypes.validate_allocated_chips(bad)
+
+
+class RolloutAttemptAndOutcomeTest(parameterized.TestCase):
+
+  def test_rollout_request_attempt_defaults(self):
+    default_req = datatypes.RolloutRequest(prompt_id="p0")
+    self.assertEqual(default_req.orch_epoch, 0)
+    self.assertEqual(default_req.rollout_attempt, 0)
+    self.assertFalse(default_req.resume)
+
+  def test_rollout_request_custom_attempt_and_resume(self):
+    req_custom = datatypes.RolloutRequest(
+        prompt_id="p1",
+        orch_epoch=2,
+        rollout_attempt=3,
+        resume=True,
+    )
+    self.assertEqual(req_custom.orch_epoch, 2)
+    self.assertEqual(req_custom.rollout_attempt, 3)
+    self.assertTrue(req_custom.resume)
+
+  @parameterized.named_parameters(
+      ("epoch_bool_true", "orch_epoch", True),
+      ("epoch_bool_false", "orch_epoch", False),
+      ("epoch_float", "orch_epoch", 1.0),
+      ("epoch_str", "orch_epoch", "0"),
+      ("epoch_none", "orch_epoch", None),
+      ("attempt_bool_true", "rollout_attempt", True),
+      ("attempt_bool_false", "rollout_attempt", False),
+      ("attempt_float", "rollout_attempt", 1.0),
+      ("attempt_str", "rollout_attempt", "0"),
+      ("attempt_none", "rollout_attempt", None),
+  )
+  def test_rollout_request_rejects_non_int_attempt_fields(
+      self, field_name: str, bad_value: Any
+  ):
+    with self.assertRaisesRegex(TypeError, f"RolloutRequest.{field_name}"):
+      datatypes.RolloutRequest(prompt_id="p0", **{field_name: bad_value})
+
+  @parameterized.named_parameters(
+      ("epoch_neg_one", "orch_epoch", -1),
+      ("attempt_neg_one", "rollout_attempt", -1),
+  )
+  def test_rollout_request_rejects_negative_attempt_fields(
+      self, field_name: str, bad_value: Any
+  ):
+    with self.assertRaisesRegex(ValueError, f"RolloutRequest.{field_name}"):
+      datatypes.RolloutRequest(prompt_id="p0", **{field_name: bad_value})
+
+  @parameterized.named_parameters(
+      ("int_zero", 0),
+      ("int_one", 1),
+      ("str_true", "true"),
+      ("none_val", None),
+  )
+  def test_rollout_request_rejects_invalid_resume(self, bad_resume: Any):
+    with self.assertRaisesRegex(TypeError, "RolloutRequest.resume"):
+      datatypes.RolloutRequest(prompt_id="p0", resume=bad_resume)
+
+  def test_weight_sync_request_min_policy_version_default_and_round_trip(self):
+    default_sync = datatypes.WeightSyncRequest(policy_version=0)
+    self.assertIsNone(default_sync.min_policy_version)
+
+    # Negative min_policy_version is valid (e.g. step 0 minus max_staleness).
+    sync_req = datatypes.WeightSyncRequest(
+        policy_version=0, min_policy_version=-2
+    )
+    self.assertEqual(sync_req.min_policy_version, -2)
+    rpc_utils.validate_wire_safe(sync_req)
+    restored = cloudpickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        cloudpickle.dumps(sync_req)
+    )
+    self.assertEqual(restored.min_policy_version, -2)
+
+  @parameterized.named_parameters(
+      ("bool_true", True),
+      ("bool_false", False),
+      ("float_val", 1.5),
+      ("str_val", "0"),
+  )
+  def test_weight_sync_request_rejects_invalid_min_policy_version(
+      self, bad_min_pv: Any
+  ):
+    with self.assertRaisesRegex(
+        TypeError, "WeightSyncRequest.min_policy_version"
+    ):
+      datatypes.WeightSyncRequest(
+          policy_version=0, min_policy_version=bad_min_pv
+      )
+
+  def test_rollout_outcome_enum_values_and_default(self):
+    self.assertEqual(
+        [m.value for m in datatypes.RolloutOutcome],
+        ["OK", "SUPERSEDED", "ATTEMPT_COLLISION", "FAILED"],
+    )
+    default_resp = datatypes.RolloutResponse(request_id="r0")
+    self.assertIs(default_resp.outcome, datatypes.RolloutOutcome.OK)
+
+  @parameterized.named_parameters(
+      ("ok", datatypes.RolloutOutcome.OK),
+      ("superseded", datatypes.RolloutOutcome.SUPERSEDED),
+      ("attempt_collision", datatypes.RolloutOutcome.ATTEMPT_COLLISION),
+      ("failed", datatypes.RolloutOutcome.FAILED),
+  )
+  def test_rollout_response_outcome_wire_safe_round_trip(
+      self, outcome: datatypes.RolloutOutcome
+  ):
+    resp = datatypes.RolloutResponse(request_id="r1", outcome=outcome)
+    rpc_utils.validate_wire_safe(resp)
+    restored = cloudpickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        cloudpickle.dumps(resp)
+    )
+    self.assertIs(restored.outcome, outcome)
+
+  @parameterized.named_parameters(
+      ("raw_str", "OK"),
+      ("none_val", None),
+      ("int_val", 1),
+  )
+  def test_rollout_response_rejects_invalid_outcome_type(
+      self, bad_outcome: Any
+  ):
+    with self.assertRaisesRegex(TypeError, "RolloutResponse.outcome"):
+      datatypes.RolloutResponse(request_id="r2", outcome=bad_outcome)
+
+  def test_rollout_response_error_defaults_outcome_to_failed_and_round_trips(
+      self,
+  ):
+    err = datatypes.ErrorInfo(error_type="RuntimeError", message="boom")
+    resp = datatypes.RolloutResponse(request_id="r3", status="ERROR", error=err)
+    self.assertIs(resp.outcome, datatypes.RolloutOutcome.FAILED)
+    rpc_utils.validate_wire_safe(resp)
+    restored = cloudpickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        cloudpickle.dumps(resp)
+    )
+    self.assertIs(restored.outcome, datatypes.RolloutOutcome.FAILED)
+
+  def test_rollout_response_rejects_explicit_ok_outcome_with_error(self):
+    err = datatypes.ErrorInfo(error_type="RuntimeError", message="boom")
+    with self.assertRaisesRegex(ValueError, "outcome=RolloutOutcome.OK"):
+      datatypes.RolloutResponse(
+          request_id="r3",
+          status="ERROR",
+          outcome=datatypes.RolloutOutcome.OK,
+          error=err,
+      )
+    failed = datatypes.RolloutResponse(
+        request_id="r3",
+        status="ERROR",
+        outcome=datatypes.RolloutOutcome.FAILED,
+        error=err,
+    )
+    self.assertIs(failed.outcome, datatypes.RolloutOutcome.FAILED)
 
 
 if __name__ == "__main__":
