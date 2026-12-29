@@ -64,8 +64,8 @@ class PeftPipeline(config.HyperParameters):
     def gen_model_input_fn(x: peft_trainer.TrainingInput):
       pad_mask = x.input_tokens != 0
 
-      positions = utils.build_positions_from_mask(pad_mask)
-      attention_mask = utils.make_causal_attn_mask(pad_mask)
+      positions = utils.build_positions_from_mask(pad_mask)  # pyrefly: ignore[bad-argument-type]
+      attention_mask = utils.make_causal_attn_mask(pad_mask)  # pyrefly: ignore[bad-argument-type]
       return {
           'input_tokens': x.input_tokens,
           'input_mask': x.input_mask,

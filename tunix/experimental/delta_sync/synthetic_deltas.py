@@ -65,7 +65,7 @@ def generate(
   del weights
   # Flipping low mantissa bits always changes a value and keeps it finite.
   nudges = rng.integers(1, 0x7F, size=shape, dtype=np.uint16, endpoint=True)
-  changed = rng.random(shape, dtype=np.float32) < row_rates
+  changed = rng.random(shape, dtype=np.float32) < row_rates  # pyrefly: ignore[unsupported-operation]
   return old, np.where(changed, old ^ nudges, old)
 
 
