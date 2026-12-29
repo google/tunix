@@ -41,12 +41,18 @@ class InferenceWorker:
       completion_tokens: jax.Array,
       pad_id: int,
       eos_id: int,
+      token_mask: jax.Array | None = None,
   ) -> jax.Array:
     reward_model = self._models.get("reward")
     if reward_model is None:
       raise ValueError("Reward model is not available.")
     return common.compute_score(
-        reward_model, prompt_tokens, completion_tokens, pad_id, eos_id
+        reward_model,
+        prompt_tokens,
+        completion_tokens,
+        pad_id,
+        eos_id,
+        token_mask=token_mask,
     )
 
   def get_ref_per_token_logps(
@@ -83,7 +89,9 @@ class InferenceWorker:
       completion_tokens: jax.Array,
       pad_id: int,
       eos_id: int,
+      token_mask: jax.Array | None = None,
   ) -> jax.Array:
+    """Computes per-token values from the critic model."""
     graphdef, state = self._model_states.get("critic")  # pyrefly: ignore[not-iterable]
     critic_model = nnx.merge(graphdef, state)
     if critic_model is None:
@@ -94,6 +102,7 @@ class InferenceWorker:
         completion_tokens,
         pad_id,
         eos_id,
+        token_mask=token_mask,
     )
 
   def get_model(self, role: str) -> nnx.Module:

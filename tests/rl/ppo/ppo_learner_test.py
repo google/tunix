@@ -15,6 +15,7 @@
 # import itertools
 # from typing_extensions import override
 import os
+from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
@@ -23,6 +24,7 @@ from grain import python as grain
 import jax
 from jax.interpreters import pxla
 import jax.numpy as jnp
+import numpy as np
 import optax
 from tunix.rl import rl_cluster as rl_engine_lib
 from tunix.rl import utils
@@ -681,6 +683,237 @@ class PPOLearnerTest(parameterized.TestCase):
         'PPOLearner does not yet support the per-host learner',
     ):
       learner._init_per_host_learner([], None)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='reward_fn', use_reward_model=False),
+      dict(testcase_name='reward_model', use_reward_model=True),
+  )
+  def test_completion_mask_and_eos_reward_when_pad_equals_eos(
+      self, use_reward_model
+  ):
+    vocab = tc.MockVocab()
+    model = tc.ToyTransformer(
+        config=tc.ModelConfig(vocab_size=vocab.GetPieceSize()), rngs=nnx.Rngs(0)
+    )
+    ref_model = tc.ToyTransformer(
+        config=tc.ModelConfig(vocab_size=vocab.GetPieceSize()), rngs=nnx.Rngs(0)
+    )
+    value_model = utils.create_critic_model(model)
+    reward_model = (
+        utils.create_critic_model(model) if use_reward_model else None
+    )
+    mesh = pxla.thread_resources.env.physical_mesh
+    role_to_mesh = {
+        rl_engine_lib.Role.ACTOR: mesh,
+        rl_engine_lib.Role.CRITIC: mesh,
+        rl_engine_lib.Role.REFERENCE: mesh,
+        rl_engine_lib.Role.ROLLOUT: mesh,
+    }
+    if use_reward_model:
+      role_to_mesh[rl_engine_lib.Role.REWARD] = mesh
+    cluster_config = rl_engine_lib.ClusterConfig(
+        role_to_mesh=role_to_mesh,
+        rollout_engine='vanilla',
+        offload_to_cpu=False,
+        training_config=rl_engine_lib.RLTrainingConfig(
+            actor_optimizer=optax.sgd(1e-3),
+            critic_optimizer=optax.sgd(1e-3),
+            eval_every_n_steps=12,
+            max_steps=10,
+        ),
+        rollout_config=base_rollout.RolloutConfig(
+            max_tokens_to_generate=6,
+            max_prompt_length=5,
+            kv_cache_size=64,
+        ),
+    )
+    rl_engine = rl_engine_lib.RLEngine(
+        actor=model,
+        critic=value_model,
+        reference=ref_model,
+        reward=reward_model,
+        tokenizer=vocab,
+        cluster_config=cluster_config,
+    )
+
+    pad_eos = 2
+    prompt_tokens = np.array(
+        [[2, 2, 3, 2, 4], [2, 3, 4, 2, 5]], dtype=np.int32
+    )
+    prompt_lengths = np.array([3, 4], dtype=np.int32)
+    completion_tokens = [
+        np.array([5, 6, pad_eos], dtype=np.int32),
+        np.array([5, 6, 7, 8, pad_eos], dtype=np.int32),
+    ]
+    rollout_output = base_rollout.RolloutOutput(
+        text=['a', 'b'],
+        logits=None,
+        tokens=completion_tokens,
+        left_padded_prompt_tokens=prompt_tokens,
+        logprobs=None,
+        prompt_lengths=prompt_lengths,
+    )
+
+    captured_masks = {}
+
+    def fake_ref_logps(
+        prompt_tokens,
+        completion_tokens,
+        pad_id,
+        eos_id,
+        micro_batch_size=None,
+        token_mask=None,
+    ):
+      del prompt_tokens, pad_id, eos_id, micro_batch_size
+      captured_masks['ref'] = token_mask
+      return jnp.zeros(completion_tokens.shape, dtype=jnp.float32)
+
+    def fake_old_logps(
+        prompt_tokens,
+        completion_tokens,
+        micro_batch_size=None,
+        token_mask=None,
+    ):
+      del prompt_tokens, micro_batch_size
+      captured_masks['old'] = token_mask
+      return jnp.zeros(completion_tokens.shape, dtype=jnp.float32)
+
+    def fake_values(
+        prompt_tokens,
+        completion_tokens,
+        pad_id,
+        eos_id,
+        token_mask=None,
+    ):
+      del pad_id, eos_id
+      captured_masks['values'] = token_mask
+      total_len = prompt_tokens.shape[1] + completion_tokens.shape[1]
+      return jnp.zeros((prompt_tokens.shape[0], total_len), dtype=jnp.float32)
+
+    def fake_rewards(
+        prompt_tokens,
+        completion_tokens,
+        pad_id,
+        eos_id,
+        token_mask=None,
+    ):
+      del pad_id, eos_id
+      captured_masks['rewards'] = token_mask
+      prompt_len = prompt_tokens.shape[1]
+      total_len = prompt_len + completion_tokens.shape[1]
+      # Put sentinel scores at non-EOS positions so only true eos_idx [2, 4]
+      # yields [10.0, 20.0].
+      scores = np.full(
+          (prompt_tokens.shape[0], total_len), 999.0, dtype=np.float32
+      )
+      scores[0, prompt_len + 2] = 10.0
+      scores[1, prompt_len + 4] = 20.0
+      return jnp.asarray(scores)
+
+    self.enter_context(
+        mock.patch.object(
+            rl_engine, 'generate', autospec=True, return_value=rollout_output
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine.rollout, 'pad_id', autospec=True, return_value=pad_eos
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine.rollout, 'eos_id', autospec=True, return_value=pad_eos
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine,
+            'get_ref_per_token_logps',
+            autospec=True,
+            side_effect=fake_ref_logps,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine,
+            'get_old_per_token_logps',
+            autospec=True,
+            side_effect=fake_old_logps,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            rl_engine, 'get_values', autospec=True, side_effect=fake_values
+        )
+    )
+    if use_reward_model:
+      self.enter_context(
+          mock.patch.object(
+              rl_engine,
+              'get_rewards',
+              autospec=True,
+              side_effect=fake_rewards,
+          )
+      )
+
+    ppo_learner = ppo_lib.PPOLearner(
+        rl_engine=rl_engine,
+        reward_fns=(
+            None
+            if use_reward_model
+            else (lambda completions, **kwargs: [10.0, 20.0])
+        ),
+        algo_config=ppo_lib.PPOConfig(
+            beta=0.1,
+            gamma=1.0,
+            gae_lambda=1.0,
+        ),
+    )
+    train_example = ppo_learner._generate_and_compute_advantage({
+        'prompts': np.array(['p0', 'p1']),
+        'answer': np.array(['a0', 'a1']),
+    })
+
+    expected_prompt_mask = np.array(
+        [[False, False, True, True, True], [False, True, True, True, True]]
+    )
+    expected_completion_mask = np.array([
+        [True, True, True, False, False, False],
+        [True, True, True, True, True, False],
+    ])
+    expected_token_mask = np.concatenate(
+        [expected_prompt_mask, expected_completion_mask], axis=-1
+    )
+
+    np.testing.assert_array_equal(
+        np.asarray(train_example.prompt_mask, dtype=bool), expected_prompt_mask
+    )
+    np.testing.assert_array_equal(
+        np.asarray(train_example.completion_mask, dtype=bool),
+        expected_completion_mask,
+    )
+    self.assertIsNotNone(train_example.completion_attention_mask)
+    np.testing.assert_array_equal(
+        np.asarray(train_example.completion_attention_mask, dtype=bool),
+        expected_completion_mask,
+    )
+    # With gamma=1, gae_lambda=1, zero values/KL, return at EOS index equals
+    # the terminal reward, and index after EOS is 0.
+    self.assertIsNotNone(train_example.returns)
+    returns = np.asarray(train_example.returns)
+    np.testing.assert_allclose(returns[0], [10.0, 10.0, 10.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(returns[1], [20.0, 20.0, 20.0, 20.0, 20.0, 0.0])
+    expected_calls = (
+        ('ref', 'old', 'values', 'rewards')
+        if use_reward_model
+        else ('ref', 'old', 'values')
+    )
+    for name in expected_calls:
+      self.assertIn(name, captured_masks)
+      self.assertIsNotNone(captured_masks[name])
+      np.testing.assert_array_equal(
+          np.asarray(captured_masks[name], dtype=bool), expected_token_mask
+      )
 
 
 if __name__ == '__main__':

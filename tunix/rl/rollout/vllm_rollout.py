@@ -175,8 +175,11 @@ class VllmRollout(base_rollout.BaseRollout):
       self,
       prompt_tokens: jax.Array,
       completion_tokens: jax.Array,
+      *,
+      token_mask: jax.Array | None = None,
   ) -> jax.Array:
     """Returns per-token log probabilities from the rollout policy."""
+    del prompt_tokens, completion_tokens, token_mask
     if self.output.logprobs is None:
       return jax.numpy.empty((0,))
     return jax.numpy.array(self.output.logprobs)

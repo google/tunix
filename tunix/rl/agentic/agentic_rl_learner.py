@@ -71,9 +71,6 @@ MetricFn = Callable[..., rl_engine_lib.MetricsT]
 class TrainExample(common.TrainExample):
   policy_version: np.ndarray | None = None
 
-  # Includes environment/template tokens; distinct from sampled-token loss mask.
-  completion_attention_mask: jax.Array | None = None
-
 
 # What training consumes of a group: its train examples, or the group itself
 # when the consumer converts it.

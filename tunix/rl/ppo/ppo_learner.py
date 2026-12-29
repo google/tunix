@@ -228,8 +228,14 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
 
     batch_size = padded_completion_ids.shape[0]
     logits_to_keep = padded_completion_ids.shape[1]
-    prompt_mask = (prompt_ids != pad_value).astype("int32")
-    completion_mask = np.not_equal(padded_completion_ids, pad_value)
+    prompt_mask, completion_mask, token_mask = common.build_rollout_token_masks(
+        prompt_ids=prompt_ids,
+        completion_lengths=[len(t) for t in rollout_output.tokens],
+        completion_width=logits_to_keep,
+        pad_id=pad_value,
+        prompt_lengths=rollout_output.prompt_lengths,
+    )
+    prompt_mask = prompt_mask.astype(jnp.int32)
 
     # Convert completion_ids and completion_mask to jax arrays
     jax_completion_ids = jnp.array(padded_completion_ids)
@@ -249,6 +255,7 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
           pad_id=pad_value,
           eos_id=eos_value,
           micro_batch_size=self._compute_logps_micro_batch_size,
+          token_mask=token_mask,
       )
     else:
       ref_per_token_logps = None
@@ -261,6 +268,7 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
         prompt_tokens=prompt_ids,
         completion_tokens=jax_completion_ids,
         micro_batch_size=self._compute_logps_micro_batch_size,
+        token_mask=token_mask,
     )
 
     # ===== Value computation ======
@@ -270,6 +278,7 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
         completion_tokens=jax_completion_ids,
         pad_id=pad_value,
         eos_id=eos_value,
+        token_mask=token_mask,
     )
     # `values` start from the last *prompt* token. Shape: `[B, T]`.
     values = values[:, -logits_to_keep - 1 : -1]
@@ -283,6 +292,7 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
           completion_tokens=jax_completion_ids,
           pad_id=pad_value,
           eos_id=eos_value,
+          token_mask=token_mask,
       )[:, -logits_to_keep:]
       # We use the score corresponding to the last non-padding token.
       jax_last_token_scores = scores[jnp.arange(batch_size), eos_idx]
@@ -441,6 +451,7 @@ class PPOLearner(rl_learner.RLLearner[PPOConfig]):
         prompt_mask=prompt_mask,
         completion_ids=jax_completion_ids,
         completion_mask=jax_completion_mask,
+        completion_attention_mask=jax_completion_mask,
         ref_per_token_logps=ref_per_token_logps,
         advantages=advantages,
         returns=returns,

@@ -142,6 +142,11 @@ class TrainExample:
   sampler_agreement_applied: bool = flax.struct.field(
       default=False, pytree_node=False
   )
+  # Valid completion positions by length, distinct from sampled-token loss mask.
+  # Keeps real tokens equal to pad_id (such as EOS when pad_id == eos_id) and
+  # multi-turn environment/template tokens in attention context. None on packed
+  # batches where segment_ids bounds rows.
+  completion_attention_mask: ArrayType | None = None
 
   def to_jax_array(self) -> "TrainExample":
     """Returns a copy of the batch with all array fields moved to JAX array."""
@@ -1526,6 +1531,49 @@ def compute_score(
     per_token_scores = jax.lax.stop_gradient(per_token_scores)
 
   return per_token_scores
+
+
+def build_rollout_token_masks(
+    prompt_ids: jax.Array,
+    completion_lengths: Sequence[int],
+    completion_width: int,
+    pad_id: int,
+    prompt_lengths: np.ndarray | Sequence[int] | None = None,
+) -> tuple[jax.Array, np.ndarray, jax.Array]:
+  """Builds length-based prompt, completion, and full token validity masks.
+
+  Uses unpadded sequence lengths rather than `token_id != pad_id` so real tokens
+  equal to `pad_id` (such as EOS when `pad_id == eos_id`) remain valid in loss,
+  attention, and terminal reward placement.
+
+  Args:
+    prompt_ids: Left-padded prompt token IDs with shape `[B, P]`.
+    completion_lengths: Unpadded completion length for each row (length `B`).
+    completion_width: Padded completion width `C`.
+    pad_id: Pad token ID used as a fallback when `prompt_lengths` is None.
+    prompt_lengths: Optional unpadded prompt lengths (length `B`).
+
+  Returns:
+    `(prompt_mask, completion_mask, token_mask)` where `prompt_mask` is a
+    `[B, P]` bool `jax.Array`, `completion_mask` is a `[B, C]` bool
+    `np.ndarray`, and `token_mask` is a `[B, P + C]` bool `jax.Array`.
+  """
+  prompt_width = prompt_ids.shape[1]
+  if prompt_lengths is not None:
+    lengths = np.asarray(prompt_lengths, dtype=np.int32)
+    prompt_mask = jnp.asarray(
+        np.arange(prompt_width)[None, :] >= (prompt_width - lengths[:, None])
+    )
+  else:
+    prompt_mask = prompt_ids != pad_id
+  comp_lengths = np.asarray(completion_lengths, dtype=np.int32)
+  completion_mask = (
+      np.arange(completion_width)[None, :] < comp_lengths[:, None]
+  )
+  token_mask = jnp.concatenate(
+      [prompt_mask.astype(jnp.bool_), jnp.asarray(completion_mask)], axis=-1
+  )
+  return prompt_mask, completion_mask, token_mask
 
 
 def np_make_completion_mask(

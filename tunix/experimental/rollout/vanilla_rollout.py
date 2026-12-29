@@ -121,6 +121,8 @@ class VanillaRollout(base_rollout.BaseRollout):
       self,
       prompt_tokens: jax.Array,
       completion_tokens: jax.Array,
+      *,
+      token_mask: jax.Array | None = None,
   ) -> jax.Array:
     """Returns per-token log probabilities from the rollout policy."""
     return common.compute_per_token_logps(  # pytype: disable=bad-return-type
@@ -131,6 +133,7 @@ class VanillaRollout(base_rollout.BaseRollout):
         pad_id=self.pad_id(),
         eos_id=self.eos_id(),
         stop_gradient=True,
+        token_mask=token_mask,
     )
 
   def update_params(

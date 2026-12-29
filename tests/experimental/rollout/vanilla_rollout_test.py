@@ -306,6 +306,79 @@ class VanillaRolloutTest(parameterized.TestCase):
     output = rollout.generate(['1 2 3'], _rollout_config())
     self.assertEqual(output.tokens[0].tolist(), _expected_tokens([1, 2, 3]))
 
+  def test_get_per_token_logps_forwards_token_mask_when_pad_equals_eos(self):
+    class _PositionLogitModel(nnx.Module):
+
+      def __init__(self):
+        self.config = testing_utils.PagedSumConfig(dtype=jnp.float32)
+        self.scale = nnx.Param(jnp.array(4.0, dtype=jnp.float32))
+
+      def cache_geometries(self):
+        return dict(testing_utils.GEOMETRIES)
+
+      @property
+      def num_embed(self):
+        return 8
+
+      def __call__(self, x, positions=None, cache=None, attention_mask=None):
+        del x, attention_mask
+        return self.scale[...] * jax.nn.one_hot(positions, 8), cache
+
+    class _PadEqualsEosTokenizer(testing_utils.WhitespaceTokenizer):
+
+      def pad_id(self) -> int:
+        return 2
+
+      def eos_id(self) -> int:
+        return 2
+
+    class _DistinctPadTokenizer(testing_utils.WhitespaceTokenizer):
+
+      def pad_id(self) -> int:
+        return 0
+
+      def eos_id(self) -> int:
+        return 2
+
+    rollout_pad2 = vanilla_rollout.VanillaRollout(
+        _PositionLogitModel(),
+        _PadEqualsEosTokenizer(),
+        rollout_config=_rollout_config(rollout_vanilla_v2_server_mode=False),
+        mesh=testing_utils.mesh(),
+        max_model_len=_MAX_MODEL_LEN,
+    )
+    self.addCleanup(rollout_pad2.close)
+    rollout_pad0 = vanilla_rollout.VanillaRollout(
+        _PositionLogitModel(),
+        _DistinctPadTokenizer(),
+        rollout_config=_rollout_config(rollout_vanilla_v2_server_mode=False),
+        mesh=testing_utils.mesh(),
+        max_model_len=_MAX_MODEL_LEN,
+    )
+    self.addCleanup(rollout_pad0.close)
+
+    prompt_pad2 = jnp.array([[2, 3, 2, 4]], dtype=jnp.int32)
+    comp_pad2 = jnp.array([[5, 3, 2, 2]], dtype=jnp.int32)
+    prompt_pad0 = jnp.array([[0, 3, 2, 4]], dtype=jnp.int32)
+    comp_pad0 = jnp.array([[5, 3, 2, 0]], dtype=jnp.int32)
+    token_mask = jnp.array([[False, True, True, True, True, True, True, False]])
+
+    logps_with_mask = rollout_pad2.get_per_token_logps(
+        prompt_pad2, comp_pad2, token_mask=token_mask
+    )
+    logps_without_mask = rollout_pad2.get_per_token_logps(
+        prompt_pad2, comp_pad2
+    )
+    logps_ground_truth = rollout_pad0.get_per_token_logps(
+        prompt_pad0, comp_pad0
+    )
+    np.testing.assert_allclose(
+        logps_with_mask[:, :3], logps_ground_truth[:, :3], atol=1e-5
+    )
+    self.assertFalse(
+        np.allclose(logps_with_mask[:, :3], logps_without_mask[:, :3])
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

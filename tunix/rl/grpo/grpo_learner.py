@@ -214,13 +214,18 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
         completion_width=rollout_config.max_tokens_to_generate,
     )
 
-    # Assemble masks
-    prompt_mask = prompt_ids != pad_value
-    completion_mask = np.not_equal(padded_completion_ids, pad_value)
+    prompt_mask, completion_mask, token_mask = common.build_rollout_token_masks(
+        prompt_ids=prompt_ids,
+        completion_lengths=[len(t) for t in rollout_output.tokens],
+        completion_width=padded_completion_ids.shape[1],
+        pad_id=pad_value,
+        prompt_lengths=rollout_output.prompt_lengths,
+    )
 
     # Convert completion_ids and completion_mask to jax arrays
     jax_completion_ids = jnp.array(padded_completion_ids)
     jax_completion_mask = jnp.array(completion_mask)
+    completion_attention_mask = jax_completion_mask
     compute_logps_micro_batch_size = (
         self._compute_logps_micro_batch_size * self.algo_config.num_generations
         if self._compute_logps_micro_batch_size
@@ -241,6 +246,7 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
             pad_id=pad_value,
             eos_id=eos_value,
             micro_batch_size=compute_logps_micro_batch_size,
+            token_mask=token_mask,
         )
         interval.device_end([ref_per_token_logps])
         interval_v2.async_end([ref_per_token_logps])
@@ -288,6 +294,7 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
             pad_id=pad_value,
             eos_id=eos_value,
             micro_batch_size=compute_logps_micro_batch_size,
+            token_mask=token_mask,
         )
         interval.device_end([trainer_per_token_logps])
         interval_v2.async_end([trainer_per_token_logps])
@@ -400,6 +407,7 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
         prompt_mask=prompt_mask,
         completion_ids=jax_completion_ids,
         completion_mask=jax_completion_mask,
+        completion_attention_mask=completion_attention_mask,
         ref_per_token_logps=ref_per_token_logps,
         advantages=jax.device_put(advantages),
         old_per_token_logps=old_per_token_logps,

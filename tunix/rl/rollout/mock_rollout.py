@@ -299,6 +299,8 @@ class MockRollout(base_rollout.BaseRollout):
       prompt_tokens: jax.Array,
       completion_tokens: jax.Array,
       completion_mask: jax.Array | None = None,
+      *,
+      token_mask: jax.Array | None = None,
   ) -> jax.Array:
     """Returns mock per-token log probabilities.
 
@@ -306,11 +308,13 @@ class MockRollout(base_rollout.BaseRollout):
       prompt_tokens: The tokens of the input prompts.
       completion_tokens: The generated completion tokens.
       completion_mask: An optional mask indicating valid completion tokens.
+      token_mask: An optional `[B, P + C]` valid token mask.
 
     Returns:
       A zero-filled array of shape (batch_size, length) representing mock
       log probabilities.
     """
+    del prompt_tokens, completion_mask, token_mask
     batch_size, length = completion_tokens.shape
     # Use numpy to keep it on host memory.
     return np.zeros((batch_size, length), dtype=np.float32)  # pyrefly: ignore[bad-return]

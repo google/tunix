@@ -2649,6 +2649,49 @@ class ScoreCenteringTest(parameterized.TestCase):
     np.testing.assert_allclose(full_chk, full_ref, atol=1e-5)
     np.testing.assert_allclose(full_chk_topk, full_ref_topk, atol=1e-5)
 
+  def test_build_rollout_token_masks_preserves_pad_valued_tokens(self):
+    # pad_id == eos_id == 2: prompt has an interior 2 and completions end with 2
+    prompt_ids = jnp.array([[2, 2, 3, 2, 4], [2, 3, 4, 2, 5]], dtype=jnp.int32)
+    prompt_mask, completion_mask, token_mask = common.build_rollout_token_masks(
+        prompt_ids=prompt_ids,
+        completion_lengths=[3, 5],
+        completion_width=6,
+        pad_id=2,
+        prompt_lengths=np.array([3, 4], dtype=np.int32),
+    )
+    expected_prompt = np.array([
+        [False, False, True, True, True],
+        [False, True, True, True, True],
+    ])
+    expected_completion = np.array([
+        [True, True, True, False, False, False],
+        [True, True, True, True, True, False],
+    ])
+    np.testing.assert_array_equal(np.asarray(prompt_mask), expected_prompt)
+    np.testing.assert_array_equal(completion_mask, expected_completion)
+    np.testing.assert_array_equal(
+        np.asarray(token_mask),
+        np.concatenate([expected_prompt, expected_completion], axis=-1),
+    )
+
+    # Without prompt_lengths, prompt_mask falls back to prompt_ids != pad_id
+    # while completion_mask still uses completion_lengths.
+    fallback_prompt_ids = jnp.array(
+        [[0, 0, 3, 4, 5], [0, 3, 4, 5, 6]], dtype=jnp.int32
+    )
+    fb_prompt, fb_comp, fb_token = common.build_rollout_token_masks(
+        prompt_ids=fallback_prompt_ids,
+        completion_lengths=[3, 5],
+        completion_width=6,
+        pad_id=0,
+    )
+    np.testing.assert_array_equal(np.asarray(fb_prompt), expected_prompt)
+    np.testing.assert_array_equal(fb_comp, expected_completion)
+    np.testing.assert_array_equal(
+        np.asarray(fb_token),
+        np.concatenate([expected_prompt, expected_completion], axis=-1),
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

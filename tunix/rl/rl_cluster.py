@@ -1874,6 +1874,7 @@ class RLEngine:
       prompt_tokens: jax.Array,
       completion_tokens: jax.Array,
       micro_batch_size: int | None = None,
+      token_mask: jax.Array | None = None,
   ) -> jax.Array:
     """Gets the per-token logps of the current policy model."""
     batch_size = prompt_tokens.shape[0]
@@ -1891,12 +1892,21 @@ class RLEngine:
       for batch_slice in rl_utils.chunk_slices_by_size(
           stop=batch_size, step=micro_batch_size
       ):
-        outs.append(
-            self.rollout.get_per_token_logps(
-                prompt_tokens[batch_slice],
-                completion_tokens[batch_slice],
-            )
-        )
+        if token_mask is None:
+          outs.append(
+              self.rollout.get_per_token_logps(
+                  prompt_tokens[batch_slice],
+                  completion_tokens[batch_slice],
+              )
+          )
+        else:
+          outs.append(
+              self.rollout.get_per_token_logps(
+                  prompt_tokens[batch_slice],
+                  completion_tokens[batch_slice],
+                  token_mask=token_mask[batch_slice],
+              )
+          )
       per_token_logps = jnp.concatenate(outs, axis=0)
       model = self.rollout.model()
       self._maybe_offload_model_to_cpu(model, Role.ROLLOUT)
@@ -2111,6 +2121,7 @@ class RLEngine:
       completion_tokens: jax.Array,
       pad_id: int,
       eos_id: int,
+      token_mask: jax.Array | None = None,
   ) -> jax.Array:
     """Gets the critic's values of a batch.
 
@@ -2119,14 +2130,22 @@ class RLEngine:
     """
 
     def compute(
-        prompt_tokens: jax.Array, completion_tokens: jax.Array
+        prompt_tokens: jax.Array,
+        completion_tokens: jax.Array,
+        token_mask: jax.Array | None = None,
     ) -> jax.Array:
       return self.inference_worker.get_values(
-          prompt_tokens, completion_tokens, pad_id, eos_id
+          prompt_tokens,
+          completion_tokens,
+          pad_id,
+          eos_id,
+          token_mask=token_mask,
       )
 
     with self._get_mesh_and_logical_axis_rules_cm(Role.CRITIC):
-      return self._score_rows(compute, prompt_tokens, completion_tokens)
+      return self._score_rows(
+          compute, prompt_tokens, completion_tokens, token_mask=token_mask
+      )
 
   def get_rewards(
       self,
@@ -2134,6 +2153,7 @@ class RLEngine:
       completion_tokens: jax.Array,
       pad_id: int,
       eos_id: int,
+      token_mask: jax.Array | None = None,
   ) -> jax.Array:
     """Gets the reward model's scores of a batch.
 
@@ -2142,20 +2162,29 @@ class RLEngine:
     """
 
     def compute(
-        prompt_tokens: jax.Array, completion_tokens: jax.Array
+        prompt_tokens: jax.Array,
+        completion_tokens: jax.Array,
+        token_mask: jax.Array | None = None,
     ) -> jax.Array:
       return self.inference_worker.get_rewards(
-          prompt_tokens, completion_tokens, pad_id, eos_id
+          prompt_tokens,
+          completion_tokens,
+          pad_id,
+          eos_id,
+          token_mask=token_mask,
       )
 
     with self._get_mesh_and_logical_axis_rules_cm(Role.REWARD):
-      return self._score_rows(compute, prompt_tokens, completion_tokens)
+      return self._score_rows(
+          compute, prompt_tokens, completion_tokens, token_mask=token_mask
+      )
 
   def _score_rows(
       self,
       compute_fn: Callable[..., jax.Array],
       prompt_tokens: jax.Array,
       completion_tokens: jax.Array,
+      token_mask: jax.Array | None = None,
   ) -> jax.Array:
     """Runs a scoring pass on a batch in the current role's mesh context.
 
@@ -2166,23 +2195,28 @@ class RLEngine:
     (`_compute_chunked_logps`, in one chunk).
 
     Args:
-      compute_fn: Called with `prompt_tokens` and `completion_tokens` keyword
-        arguments; returns one score (or one score per token) per row.
+      compute_fn: Called with `prompt_tokens`, `completion_tokens`, and optional
+        `token_mask` keyword arguments; returns one score (or one score per
+        token) per row.
       prompt_tokens: The prompt tokens of the batch.
       completion_tokens: The completion tokens of the batch.
+      token_mask: Optional explicit `[B, P + C]` valid token mask.
 
     Returns:
       The scores of this process's rows.
     """
     if not self.is_host_local_rollout:
       return compute_fn(
-          prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
+          prompt_tokens=prompt_tokens,
+          completion_tokens=completion_tokens,
+          token_mask=token_mask,
       )
     return self._compute_chunked_logps(
         compute_fn,
         prompt_tokens.shape[0],
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
+        token_mask=token_mask,
     )
 
   def get_rollout_config(self, mode: Mode) -> base_rollout.RolloutConfig:
