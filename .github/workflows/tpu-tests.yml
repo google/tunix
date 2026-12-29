@@ -118,10 +118,12 @@ jobs:
       - name: Install tunix dependencies
         run: |
           uv pip install --python "$(which python3)" "scikit-build-core>=0.10" "nanobind>=2.5.0" cmake ninja
-          uv pip install --python "$(which python3)" --no-build-isolation -e ".[tpu,test]"
+          # TODO(b/601560466): Remove numpy<2.6 caps once candidate/tpu ships
+          # TensorFlow with the NumPy 2.6 np.issubdtype tf_export wrapper fix.
+          uv pip install --python "$(which python3)" --no-build-isolation -e ".[tpu,test]" "numpy<2.6"
           # candidate/tpu pre-installs a stale/incomplete tensorflow-datasets;
           # upgrade and reinstall from PyPI (plus undeclared `six`) for gsm8k/mtnt.
-          uv pip install --python "$(which python3)" --upgrade --reinstall-package tensorflow-datasets tensorflow-datasets six
+          uv pip install --python "$(which python3)" --upgrade --reinstall-package tensorflow-datasets tensorflow-datasets six "numpy<2.6"
 
       - name: Verify TPU availability
         run: |
