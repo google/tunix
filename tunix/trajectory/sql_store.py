@@ -958,6 +958,20 @@ class SqlTrajectoryStore(store.TrajectoryStore[MetadataT]):
     """Returns the configured run identifier."""
     return self._run_id
 
+  @telemetry_lib.timed_store_call("read")
+  def run_exists(self) -> bool:
+    """Returns True if a write has registered this store's run in the database.
+
+    Raises:
+      sqlalchemy.exc.SQLAlchemyError: If the database cannot be queried, e.g.
+        because it has no Trajectory Store tables.
+    """
+    statement = sa.select(schema.RUNS_TABLE.c.run_id).where(
+        schema.RUNS_TABLE.c.run_id == self._run_id
+    )
+    with self._engine.connect() as conn:
+      return conn.execute(statement).first() is not None
+
   @telemetry_lib.timed_store_call("enqueue")
   def add_step(
       self,

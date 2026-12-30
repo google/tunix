@@ -596,7 +596,7 @@ class GenericTypeParametersTest(absltest.TestCase):
     self.assertIn("t1", str(err))
     self.assertIsInstance(err, KeyError)
 
-  def test_base_trajectory_store_unimplemented_metrics_methods_raise(
+  def test_base_trajectory_store_unimplemented_optional_methods_raise(
       self,
   ) -> None:
     """Verifies that TrajectoryStore base methods raise NotImplementedError."""
@@ -641,6 +641,8 @@ class GenericTypeParametersTest(absltest.TestCase):
         s.update_metrics("t1", trajectory_lib.TrajectoryMetrics(extra={}))
       with self.assertRaises(NotImplementedError):
         s.get_trajectories_metrics()
+      with self.assertRaises(NotImplementedError):
+        s.run_exists()
     finally:
       store_lib.TrajectoryStore._REGISTRY.pop("minimal", None)
 

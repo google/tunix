@@ -2718,6 +2718,25 @@ class SqlTrajectoryStoreTest(trajectory_testing.TrajectoryTestCase):
     self.assertEqual(all_metrics, {"traj_m1": metrics_1, "traj_m2": metrics_2})
     self.assertEqual(filtered_metrics, {"traj_m1": metrics_1})
 
+  def test_run_exists_is_false_for_unwritten_sibling_run(self) -> None:
+    written = self._create_store(run_id="run_1")
+    written.add_step(trajectory_testing.STEP_1_1, trajectory_testing.METADATA_1)
+    written.flush()
+
+    self.assertTrue(written.run_exists())
+    self.assertFalse(self._create_store(run_id="run_2").run_exists())
+
+  def test_run_exists_on_uninitialized_database_raises(self) -> None:
+    store_inst = sql_store.SqlTrajectoryStore(
+        db_url=self.db_url,
+        run_id="no_init_run",
+        auto_init=False,
+    )
+    self.addCleanup(store_inst.close)
+
+    with self.assertRaisesRegex(sa.exc.SQLAlchemyError, r"no such table"):
+      store_inst.run_exists()
+
   def test_reader_methods_isolate_trajectories_across_runs(self) -> None:
     store_run_1 = self._create_store(run_id="run_1")
     store_run_1.add_step(
@@ -3302,11 +3321,12 @@ class SqlTrajectoryStoreConfigTest(store_testing.TrajectoryStoreConfigTestCase):
     sql_s.get_trajectories_metadata([trajectory_testing.TRAJECTORY_ID_1])
     sql_s.get_trajectories([trajectory_testing.TRAJECTORY_ID_1])
     sql_s.get_trajectories_metrics([trajectory_testing.TRAJECTORY_ID_1])
+    sql_s.run_exists()
     sql_s.close()
 
     self.assertEqual(telemetry.caller_ops["enqueue"], 3)
     self.assertEqual(telemetry.caller_ops["flush"], 1)
-    self.assertEqual(telemetry.caller_ops["read"], 3)
+    self.assertEqual(telemetry.caller_ops["read"], 4)
     self.assertEqual(telemetry.caller_ops["close"], 1)
     self.assertGreaterEqual(telemetry.write_count, 1)
     self.assertEqual(telemetry.tasks_written, 3)

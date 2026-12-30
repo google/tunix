@@ -1106,6 +1106,14 @@ class TrajectoryStoreMetadataClsTestCase(
   def _create_store(self) -> base_store.TrajectoryStore[Any]:
     """Creates a TrajectoryStore instance."""
 
+  def test_run_exists_once_written(self) -> None:
+    """Verifies a store reports its run as existing after writing to it."""
+    written = self._create_store()
+    written.add_step(trajectory_testing.STEP_1_1, trajectory_testing.METADATA_1)
+    written.flush()
+
+    self.assertTrue(written.run_exists())
+
   def test_custom_trajectory_with_step_zero(self) -> None:
     """Verifies storing and retrieving 0-indexed custom metadata and steps."""
     custom_store = self._create_store()
@@ -1279,6 +1287,16 @@ class PersistentTrajectoryStoreMetadataClsTestCase(
   so only backends that persist to base ATIF and rehydrate on read can open a
   second store against the same run.
   """
+
+  def test_run_does_not_exist_until_written(self) -> None:
+    """Verifies another store on the run sees it only once it is written."""
+    writer = self._create_store()
+    self.assertFalse(self._create_store().run_exists())
+
+    writer.add_step(trajectory_testing.STEP_1_1, trajectory_testing.METADATA_1)
+    writer.flush()
+
+    self.assertTrue(self._create_store().run_exists())
 
   def test_persistent_store_reads_subclass_and_rejects_mixed_stored_types(
       self,
