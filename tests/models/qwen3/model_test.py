@@ -27,6 +27,7 @@ from jax.interpreters import pxla
 import jax.numpy as jnp
 import jax.sharding as shd
 import numpy as np
+import qwix
 from tunix.common import datatypes
 from tunix.experimental.generate import configs as generate_configs
 from tunix.experimental.generate import testing_utils
@@ -571,6 +572,245 @@ class Qwen3PagedAttentionTest(parameterized.TestCase):
       attn(x, pos, cache=None, attn_mask=None)
     with self.assertRaisesRegex(ValueError, "Tokamax flash attention"):
       attn(x[:, :1], pos[:, :1], cache=None, attn_mask=None)
+
+
+_QWEN3_LINEAR_REGEX = (
+    r".*(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)"
+)
+
+
+class Qwen3QwixQuantizationTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(testcase_name="none", remat_config=qwen3_model.RematConfig.NONE),
+      dict(testcase_name="block", remat_config=qwen3_model.RematConfig.BLOCK),
+      dict(
+          testcase_name="decoder", remat_config=qwen3_model.RematConfig.DECODER
+      ),
+  )
+  def test_qwix_qlora_nf4_train_step(
+      self, remat_config: qwen3_model.RematConfig
+  ):
+    # Qwix requires RematConfig.NONE during apply_lora_to_model so
+    # jax.checkpoint does not wrap modules during quantization
+    # (cf. cli/utils/model.py).
+    model = _make_randomized_qwen3(num_layers=1)
+    lora_provider = qwix.LoraProvider([
+        qwix.LoraRule(
+            module_path=_QWEN3_LINEAR_REGEX,
+            rank=4,
+            alpha=2.0,
+            weight_qtype="nf4",
+            tile_size=16,
+        )
+    ])
+    lora_model = qwix.apply_lora_to_model(
+        model, lora_provider, rngs=nnx.Rngs(0), **model.get_model_input()
+    )
+    self.assertEmpty(lora_provider.get_unused_rules())
+    lora_model.config = dataclasses.replace(
+        lora_model.config, remat_config=remat_config
+    )
+    for layer in lora_model.layers:
+      layer.config = dataclasses.replace(
+          layer.config, remat_config=remat_config
+      )
+      layer.attn.config = dataclasses.replace(
+          layer.attn.config, remat_config=remat_config
+      )
+      layer.mlp.config = dataclasses.replace(
+          layer.mlp.config, remat_config=remat_config
+      )
+
+    attn_key = jax.tree_util.DictKey("attn")
+    qvalue_key = jax.tree_util.DictKey("qvalue")
+    qvalues = [
+        (path, v)
+        for path, v in jax.tree_util.tree_leaves_with_path(
+            nnx.to_pure_dict(nnx.state(lora_model, nnx.Param))
+        )
+        if path[-1] == qvalue_key
+    ]
+    self.assertLen(qvalues, 7)
+    self.assertLen([v for path, v in qvalues if attn_key in path], 4)
+    self.assertTrue(all(v.dtype == jnp.uint4 for _, v in qvalues))
+    self.assertLen(jax.tree.leaves(nnx.state(lora_model, nnx.LoRAParam)), 14)
+
+    tokens = jax.random.randint(
+        jax.random.PRNGKey(0), (2, 4), 0, model.config.vocab_size
+    )
+    positions = jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32), (2, 4))
+    attn_mask = jnp.broadcast_to(
+        jnp.tril(jnp.ones((4, 4), dtype=jnp.bool_))[None, ...], (2, 4, 4)
+    )
+
+    @nnx.jit
+    def train_step(m, tok, pos, mask):
+      def loss_fn(model_in):
+        logits, _ = model_in(
+            tok, positions=pos, cache=None, attention_mask=mask
+        )
+        return jnp.mean(logits)
+
+      return nnx.value_and_grad(
+          loss_fn, argnums=nnx.DiffState(0, nnx.LoRAParam)
+      )(m)
+
+    loss, grads = train_step(lora_model, tokens, positions, attn_mask)
+    self.assertTrue(jnp.isfinite(loss))
+    grad_items = jax.tree_util.tree_leaves_with_path(nnx.to_pure_dict(grads))
+    self.assertLen(grad_items, 14)
+    self.assertTrue(all(jnp.all(jnp.isfinite(g)) for _, g in grad_items))
+    attn_grads = [g for path, g in grad_items if attn_key in path]
+    self.assertLen(attn_grads, 8)
+    self.assertTrue(any(jnp.any(g != 0) for g in attn_grads))
+
+  def test_qwix_ptq_int4_forward(self):
+    model = _make_randomized_qwen3(num_layers=1)
+    prefill_tokens = jax.random.randint(
+        jax.random.PRNGKey(0), (2, 4), 0, model.config.vocab_size
+    )
+    prefill_pos = jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32), (2, 4))
+    prefill_mask = jnp.broadcast_to(
+        jnp.tril(jnp.ones((4, 4), dtype=jnp.bool_))[None, ...], (2, 4, 4)
+    )
+    float_prefill_logits, _ = nnx.jit(
+        lambda m, tok, pos, mask: m(
+            tok, positions=pos, cache=None, attention_mask=mask
+        )
+    )(model, prefill_tokens, prefill_pos, prefill_mask)
+
+    ptq_provider = qwix.PtqProvider([
+        qwix.QuantizationRule(
+            module_path=_QWEN3_LINEAR_REGEX,
+            weight_qtype="int4",
+            tile_size=None,
+        )
+    ])
+    ptq_model = qwix.quantize_model(
+        model, ptq_provider, **model.get_model_input()
+    )
+    self.assertEmpty(ptq_provider.get_unused_rules())
+
+    attn_key = jax.tree_util.DictKey("attn")
+    qvalue_key = jax.tree_util.DictKey("qvalue")
+    qvalues = [
+        (path, v)
+        for path, v in jax.tree_util.tree_leaves_with_path(
+            nnx.to_pure_dict(nnx.state(ptq_model, nnx.Param))
+        )
+        if path[-1] == qvalue_key
+    ]
+    self.assertLen(qvalues, 7)
+    self.assertLen([v for path, v in qvalues if attn_key in path], 4)
+    self.assertTrue(all(v.dtype == jnp.int4 for _, v in qvalues))
+    self.assertTrue(all(jnp.any(v != 0) for _, v in qvalues))
+
+    prefill_logits, _ = nnx.jit(
+        lambda m, tok, pos, mask: m(
+            tok, positions=pos, cache=None, attention_mask=mask
+        )
+    )(ptq_model, prefill_tokens, prefill_pos, prefill_mask)
+    self.assertEqual(prefill_logits.shape, (2, 4, model.config.vocab_size))
+    self.assertTrue(jnp.all(jnp.isfinite(prefill_logits)))
+    prefill_rel_err = float(
+        jnp.linalg.norm(prefill_logits - float_prefill_logits)
+        / jnp.linalg.norm(float_prefill_logits)
+    )
+    self.assertLess(prefill_rel_err, 0.15)
+
+    cache = ptq_model.init_cache(2, 4, jnp.float32)
+    decode_tokens = prefill_tokens[:, :1]
+    decode_pos = jnp.zeros((2, 1), dtype=jnp.int32)
+    decode_mask = jnp.broadcast_to(
+        (jnp.arange(4) <= 0)[None, None, :], (2, 1, 4)
+    )
+    decode_logits, new_cache = nnx.jit(
+        lambda m, tok, pos, c, mask: m(
+            tok, positions=pos, cache=c, attention_mask=mask
+        )
+    )(ptq_model, decode_tokens, decode_pos, cache, decode_mask)
+    self.assertEqual(decode_logits.shape, (2, 1, model.config.vocab_size))
+    self.assertTrue(jnp.all(jnp.isfinite(decode_logits)))
+    np.testing.assert_allclose(
+        decode_logits, prefill_logits[:, :1], rtol=1e-4, atol=1e-4
+    )
+    self.assertIsNotNone(new_cache)
+    np.testing.assert_array_equal(
+        new_cache["layer_0"]["end_index"], jnp.ones((2,), dtype=jnp.int32)
+    )
+
+  def test_einsum_mixed_precision_dtype_cast(self):
+    cases = (
+        ("BTD,DNH->BTNH", (32, 4, 16), (2, 4, 32)),
+        ("BTNH,NHD->BTD", (4, 16, 32), (2, 4, 4, 16)),
+    )
+    for einsum_str, weight_shape, input_shape in cases:
+      with self.subTest(einsum_str=einsum_str):
+        einsum = qwen3_model.Einsum(
+            einsum_str=einsum_str,
+            shape=weight_shape,
+            rngs=nnx.Rngs(0),
+            sharding=(None, None, None),
+            dtype=jnp.bfloat16,
+            param_dtype=jnp.float32,
+        )
+        x = jax.random.normal(
+            jax.random.PRNGKey(1), input_shape, dtype=jnp.float32
+        )
+        self.assertEqual(einsum.w.value.dtype, jnp.float32)
+
+        plain_out = einsum(x)
+        self.assertEqual(plain_out.dtype, jnp.bfloat16)
+        self.assertTrue(jnp.all(jnp.isfinite(plain_out)))
+        plain_f32 = np.asarray(plain_out, dtype=np.float32)
+
+        lora_provider = qwix.LoraProvider([
+            qwix.LoraRule(
+                module_path=".*",
+                rank=4,
+                alpha=2.0,
+                weight_qtype="nf4",
+                tile_size=16,
+            )
+        ])
+        qlora_einsum = qwix.apply_lora_to_model(
+            einsum, lora_provider, x, rngs=nnx.Rngs(0)
+        )
+        qlora_out = nnx.jit(lambda m, inp: m(inp))(qlora_einsum, x)
+        self.assertEqual(qlora_out.dtype, jnp.bfloat16)
+        self.assertTrue(jnp.all(jnp.isfinite(qlora_out)))
+        qlora_rel_err = float(
+            np.linalg.norm(np.asarray(qlora_out, dtype=np.float32) - plain_f32)
+            / np.linalg.norm(plain_f32)
+        )
+        self.assertLess(qlora_rel_err, 0.15)
+
+        ptq_provider = qwix.PtqProvider([
+            qwix.QuantizationRule(
+                module_path=".*",
+                weight_qtype="int4",
+                tile_size=None,
+            )
+        ])
+        ptq_einsum = nnx.eval_shape(
+            lambda e=einsum, p=ptq_provider, inp=x: qwix.quantize_model(
+                e, p, inp
+            )
+        )
+        quantized_params = qwix.quantize_params(
+            nnx.to_pure_dict(nnx.state(einsum, nnx.Param)), ptq_einsum
+        )
+        nnx.update(ptq_einsum, quantized_params)
+        self.assertEqual(ptq_einsum.w.dtype, jnp.float32)
+        ptq_out = nnx.jit(lambda m, inp: m(inp))(ptq_einsum, x)
+        self.assertEqual(ptq_out.dtype, jnp.bfloat16)
+        self.assertTrue(jnp.all(jnp.isfinite(ptq_out)))
+        ptq_rel_err = float(
+            np.linalg.norm(np.asarray(ptq_out, dtype=np.float32) - plain_f32)
+            / np.linalg.norm(plain_f32)
+        )
+        self.assertLess(ptq_rel_err, 0.15)
 
 
 if __name__ == "__main__":
