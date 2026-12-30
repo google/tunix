@@ -620,6 +620,31 @@ def score_group(
   return rewards, log_metrics
 
 
+def _record_optimizer_step_metrics(
+    step_result: Any,
+    minibatch_prep_lags: list[float | None],
+    trainer_data_waits: list[tuple[float, float | None]],
+    current_metrics: Any,
+) -> Any:
+  """Records microbatch data-wait lags and returns the latest trainer metrics."""
+  prep_lags = list(minibatch_prep_lags)
+  minibatch_prep_lags.clear()
+  if not isinstance(step_result, dict):
+    return current_metrics
+  trainer_metrics = step_result.get("metrics")
+  if not isinstance(trainer_metrics, datatypes.MetricsBuffer):
+    return trainer_metrics
+  waits = trainer_metrics.microbatch_data_waits
+  if len(waits) == len(prep_lags):
+    trainer_data_waits.extend(
+        (idle_s, None if lag_s is None else min(idle_s, lag_s))
+        for idle_s, lag_s in zip(waits, prep_lags)
+    )
+  else:
+    trainer_data_waits.extend((idle_s, None) for idle_s in waits)
+  return trainer_metrics
+
+
 class RLProgram(abc.ABC):
   """Base class for multi-stage DAG workflows."""
 
@@ -2488,39 +2513,14 @@ class StandardRLProgram(RLProgram):
         all_step_items: list[datatypes.TrajectoryItem] = []
         had_scored_items = False
         groups_consumed = 0
-        checkpoint_saved = False
-        final_minibatch_completed = False
+        has_unapplied_grads = False
         drop_snapshot: _FilteredDropSnapshot | None = None
-
-        async def _maybe_save_checkpoint() -> None:
-          nonlocal checkpoint_saved
-          optimizer_step = self.step + 1
-          if (
-              isinstance(step_result, dict)
-              and step_result.get("train_step") is not None
-          ):
-            optimizer_step = int(step_result["train_step"])
-          with self._time_phase(step_times, "checkpoint"):
-            await self.engine.save_checkpoint(
-                role=datatypes.Role.ACTOR,
-                metadata={
-                    "step": optimizer_step,
-                    "global_step": self.step + 1,
-                    "policy_version": self.trainer_policy_version + 1,
-                    "num_rollouts": num_rollouts,
-                    "num_microbatches": num_microbatches,
-                    **self.dispatch_window.checkpoint_metadata(
-                        uncommitted_groups
-                    ),
-                },
-            )
-          checkpoint_saved = True
 
         async def _prepare_and_enqueue_train(
             mb: batch_assembly.AssembledBatch,
             mb_rollout_ready_mono: float | None,
         ) -> None:
-          nonlocal num_microbatches
+          nonlocal num_microbatches, has_unapplied_grads
           batch = mb.payload
           batch_lineage_meta = (
               self._lineage_metadata(batch.metadata)
@@ -2588,6 +2588,7 @@ class StandardRLProgram(RLProgram):
               if mb_rollout_ready_mono is None
               else max(0.0, time.monotonic() - mb_rollout_ready_mono)
           )
+          has_unapplied_grads = not is_final_batch
           pending_trains.append(
               asyncio.create_task(
                   self._timed_train_step(batch, apply_optimizer=is_final_batch)
@@ -2674,35 +2675,12 @@ class StandardRLProgram(RLProgram):
               await _prepare_and_enqueue_train(mb, rollout_ready_mono)
               del mb
               await _drain_pending_trains()
-              if isinstance(step_result, dict):
-                trainer_metrics = step_result.get("metrics")
-                if isinstance(trainer_metrics, datatypes.MetricsBuffer):
-                  waits = trainer_metrics.microbatch_data_waits
-                  if len(waits) == len(minibatch_prep_lags):
-                    trainer_data_waits.extend(
-                        (idle_s, None if lag_s is None else min(idle_s, lag_s))
-                        for idle_s, lag_s in zip(waits, minibatch_prep_lags)
-                    )
-                  else:
-                    trainer_data_waits.extend(
-                        (idle_s, None) for idle_s in waits
-                    )
-              minibatch_prep_lags.clear()
-              final_minibatch_completed = True
-              # TODO(tunix-dev): Configurable checkpointing frequency. Today we
-              # checkpoint at the same frequency as the weight update.
-              # Save only at a resumable full-batch boundary. An optimizer step
-              # can occur earlier when a full batch contains multiple mini
-              # batches, but the dataset resume cursor advances in full batches.
-              # TODO(tunix-dev): For now any failures in save_checkpoint will
-              # abort the entire program. Make it configurable on whether to
-              # fail or continue.
-              full_batch_complete = (
-                  groups_consumed >= self.full_batch_size
-                  or not had_scored_items
+              trainer_metrics = _record_optimizer_step_metrics(
+                  step_result,
+                  minibatch_prep_lags,
+                  trainer_data_waits,
+                  trainer_metrics,
               )
-              if full_batch_complete:
-                await _maybe_save_checkpoint()
             else:
               pending_prep = asyncio.create_task(
                   _prepare_and_enqueue_train(mb, rollout_ready_mono)
@@ -2720,8 +2698,52 @@ class StandardRLProgram(RLProgram):
 
         await _drain_pending_prep()
         await _drain_pending_trains()
-        if not checkpoint_saved and final_minibatch_completed:
-          await _maybe_save_checkpoint()
+        if has_unapplied_grads:
+          # Triggers only when dataset exhaustion leaves the assembler buffer
+          # empty after trailing microbatches emitted with is_final_batch=False;
+          # normal full steps end on is_final_batch=True and bypass this path.
+          # Flushing via apply_optimizer avoids holding back a microbatch and
+          # stalling trainer overlap on every normal step.
+          with self._time_phase(step_times, "policy_training"):
+            step_result = await self.engine.apply_optimizer(
+                role=datatypes.Role.ACTOR
+            )
+          trainer_metrics = _record_optimizer_step_metrics(
+              step_result,
+              minibatch_prep_lags,
+              trainer_data_waits,
+              trainer_metrics,
+          )
+        if num_microbatches > 0:
+          # TODO(tunix-dev): Configurable checkpointing frequency. Today we
+          # checkpoint at the same frequency as the weight update.
+          # Save only at a resumable full-batch boundary (or dataset EOF). An
+          # optimizer step can occur earlier when a full batch contains multiple
+          # mini batches, but the dataset resume cursor advances in full
+          # batches.
+          # TODO(tunix-dev): For now any failures in save_checkpoint will
+          # abort the entire program. Make it configurable on whether to fail
+          # or continue.
+          optimizer_step = self.step + 1
+          if (
+              isinstance(step_result, dict)
+              and step_result.get("train_step") is not None
+          ):
+            optimizer_step = int(step_result["train_step"])
+          with self._time_phase(step_times, "checkpoint"):
+            await self.engine.save_checkpoint(
+                role=datatypes.Role.ACTOR,
+                metadata={
+                    "step": optimizer_step,
+                    "global_step": self.step + 1,
+                    "policy_version": self.trainer_policy_version + 1,
+                    "num_rollouts": num_rollouts,
+                    "num_microbatches": num_microbatches,
+                    **self.dispatch_window.checkpoint_metadata(
+                        uncommitted_groups
+                    ),
+                },
+            )
 
         if not all_step_items:
           dropped_invalid = drop_snapshot.groups_by_reason.get(

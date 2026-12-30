@@ -187,6 +187,27 @@ class AbstractRLEngine(Protocol):
     """
     ...
 
+  async def apply_optimizer(
+      self,
+      role: datatypes.Role = datatypes.Role.ACTOR,
+  ) -> Any:
+    """Applies already-accumulated gradients without running `fwd_bwd`.
+
+    Used when a finite dataset ends after one or more
+    `train_step(..., apply_optimizer=False)` calls have accumulated gradients
+    on the trainer worker and no trailing microbatch remains to carry
+    `apply_optimizer=True`. Implementations MUST ensure that all prior
+    in-flight `fwd_bwd` calls for `role` have completed before `update` is
+    invoked.
+
+    Args:
+      role: Target trainer worker role to update.
+
+    Returns:
+      Engine-specific update result containing `train_step` and `metrics`.
+    """
+    ...
+
   # TODO: b/552087289 - Generalize get_metrics to support querying metrics
   # across all worker roles (trainer, rollout, critique) or worker pools.
   async def get_metrics(
