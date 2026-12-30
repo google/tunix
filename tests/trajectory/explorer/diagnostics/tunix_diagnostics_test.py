@@ -380,6 +380,28 @@ class TunixDiagnosticsTest(parameterized.TestCase):
         expected,
     )
 
+  def test_null_logprobs_of_a_stored_list_count_as_non_finite(self) -> None:
+    atif_json = json.loads(
+        trajectory_types_testing.PAIRED_ATIF_TRAJECTORY.model_dump_json()
+    )
+    agent_step = atif_json["steps"][1]
+    agent_step["extra"][trajectory_types.TUNIX_EXTENSIONS_KEY].update(
+        assistant_tokens=[10, 20, 30],
+        assistant_masks=[1, 1, 1],
+        logprobs=[-0.1, None, -0.2],
+    )
+
+    trajectory = trajectory_types.TunixTrajectory.from_atif_trajectory(
+        trajectory_lib.Trajectory.model_validate_json(json.dumps(atif_json)),
+        strict=False,
+    )
+    values = self.diagnostics.extract(trajectory)
+
+    self.assertFalse(trajectory.is_incomplete)
+    self.assertLen(trajectory.steps, 3)
+    self.assertEqual(values["logp_tokens"], 2)
+    self.assertEqual(values["nonfinite_logp"], 1)
+
   def test_run_logprobs_weigh_rollouts_by_their_finite_logprobs(self) -> None:
     logprobs = _run_summary(
         # 3 finite logprobs of -1, then 1 of -4 next to a NaN.
