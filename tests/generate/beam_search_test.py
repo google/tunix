@@ -325,6 +325,32 @@ class BeamSearchTest(absltest.TestCase):
     self.assertFalse(done[0])
     self.assertFalse(done[1])
 
+  def test_finalize_keeps_the_logits_sequence_and_vocab_axes(self) -> None:
+    batch_size, beam_size, seq_length, vocab_size = 2, 3, 5, 7
+    state = beam_search_lib._BeamSearchSamplingState(
+        scores=jnp.zeros((batch_size, beam_size), dtype=jnp.float32),
+        initialized=True,
+    )
+    token_buffer = jnp.arange(
+        batch_size * beam_size * seq_length, dtype=jnp.int32
+    ).reshape((batch_size * beam_size, seq_length))
+    logits_buffer = jnp.arange(
+        batch_size * beam_size * seq_length * vocab_size, dtype=jnp.float32
+    ).reshape((batch_size * beam_size, seq_length, vocab_size))
+
+    out = beam_search_lib.finalize_beam_search_state(
+        state, token_buffer, logits_buffer
+    )
+
+    self.assertEqual(
+        out['logits_buffer'].shape, (batch_size, seq_length, vocab_size)
+    )
+    # The top beam of each batch row is the first of its beam_size rows.
+    for b in range(batch_size):
+      self.assertTrue(
+          jnp.array_equal(out['logits_buffer'][b], logits_buffer[b * beam_size])
+      )
+
 
 if __name__ == '__main__':
   absltest.main()
