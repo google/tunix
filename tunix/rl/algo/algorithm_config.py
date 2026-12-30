@@ -439,8 +439,14 @@ class GRPOConfig(AlgorithmConfig):
     beta: The coefficient for the KL divergence penalty (𝛽) in the GRPO loss
       function. This term prevents policy updates from deviating too far from
       the reference model. A value of 0.0 means no KL penalty is applied.
-    kl_loss_mode: The divergence mode used for KL penalty estimation. Default:
-      `kl`.
+    kl_loss_mode: The divergence mode used for the differentiable KL penalty
+      slot in the GRPO loss (`"low_var_kl"`, `"mse_kl"`, or `"kl"`). Default:
+      `"low_var_kl"` (Schulman's k3 estimator `(r - 1) - log r`), which pulls
+      the policy toward the reference model while keeping the logged KL unbiased
+      when unclipped; set `kl_clamp_value` to bound `exp(diff)` outliers. Note
+      that `"kl"` (k1, `logp - ref_logp`) has a constant per-token gradient
+      independent of `ref_per_token_logps` (zero expected on-policy gradient)
+      when added directly to the differentiable loss.
     epsilon: Epsilon value for clipping (𝜀 in GRPO loss in paper). Similar to
       PPO, it ensures stable updates.
     epsilon_high: Epsilon value for upper bound clipping.
@@ -487,7 +493,7 @@ class GRPOConfig(AlgorithmConfig):
   num_generations: int = 2
   num_iterations: int = 1
   beta: float = 0.04
-  kl_loss_mode: str = "kl"
+  kl_loss_mode: str = "low_var_kl"
   epsilon: float = 0.2
   epsilon_high: float | None = None
   epsilon_c: float | None = None

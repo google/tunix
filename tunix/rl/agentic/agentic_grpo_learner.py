@@ -72,7 +72,13 @@ class GRPOConfig(agentic_rl_learner.AgenticRLConfig):
     num_generations: Number of samples per prompt (G in the paper). Must be > 1.
     num_iterations: Number of GRPO iterations per batch (μ in the paper).
     beta: KL penalty coefficient.
-    kl_loss_mode: Method for computing the KL loss.
+    kl_loss_mode: Method for computing the differentiable KL penalty in the GRPO
+      loss (`"low_var_kl"`, `"mse_kl"`, or `"kl"`). Default: `"low_var_kl"`
+      (Schulman's k3 estimator), which pulls the policy toward the reference
+      model while `"kl"` (k1, `logp - ref_logp`) has a constant per-token
+      gradient independent of `ref_per_token_logps` (zero expected on-policy
+      gradient) in the differentiable loss slot. Set `kl_clamp_value` to bound
+      `exp(diff)` outliers.
     force_compute_kl: Whether to force compute KL divergence for logging even
       when it would normally be skipped (e.g., when beta is 0.0).
     epsilon: PPO-style clipping epsilon.
@@ -104,7 +110,7 @@ class GRPOConfig(agentic_rl_learner.AgenticRLConfig):
   num_generations: int = 2
   num_iterations: int = 1
   beta: float = 0.04
-  kl_loss_mode: str = "kl"
+  kl_loss_mode: str = "low_var_kl"
   force_compute_kl: bool = False
   epsilon: float = 0.2
   system_prompt: str = ""

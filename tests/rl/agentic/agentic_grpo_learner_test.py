@@ -353,6 +353,9 @@ class AgenticGrpoLearnerTest(parameterized.TestCase):
     self.assertEqual(prompt_ids, [0, 0, 1, 1])
 
   def test_grpo_config_validation(self):
+    self.assertEqual(
+        agentic_grpo_learner.GRPOConfig().kl_loss_mode, "low_var_kl"
+    )
     with self.assertRaisesRegex(
         ValueError, "num_generations must be greater than 1"
     ):

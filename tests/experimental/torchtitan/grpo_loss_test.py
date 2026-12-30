@@ -1631,6 +1631,44 @@ class GRPOLossParityTest(parameterized.TestCase):
     self.assertEqual(e_logps.shape, (2, 0))
     self.assertEqual(e_ent.shape, (2, 0))
 
+  def test_compute_kl_divergence_default_matches_tunix_low_var_kl(self):
+    logps_np = np.array([[-1.0, -2.0, -0.5]], dtype=np.float32)
+    ref_same_np = logps_np.copy()
+    ref_diff_np = np.array([[-3.0, -0.2, -4.0]], dtype=np.float32)
+
+    # Default method must match Tunix common.compute_kl_divergence
+    # ("low_var_kl").
+    torch_kl = grpo_loss.compute_kl_divergence(
+        torch.tensor(logps_np), torch.tensor(ref_diff_np)
+    )
+    jax_kl = common.compute_kl_divergence(
+        jnp.asarray(logps_np), jnp.asarray(ref_diff_np)
+    )
+    np.testing.assert_allclose(
+        torch_kl.numpy(), np.asarray(jax_kl), rtol=1e-5, atol=1e-5
+    )
+
+    # Default method has zero gradient at logp == ref and ref-dependent
+    # non-zero gradient away from ref.
+    t_logps_same = torch.tensor(logps_np, requires_grad=True)
+    grpo_loss.compute_kl_divergence(
+        t_logps_same, torch.tensor(ref_same_np)
+    ).sum().backward()
+    assert t_logps_same.grad is not None
+    np.testing.assert_allclose(
+        t_logps_same.grad.numpy(), np.zeros_like(logps_np), atol=1e-6
+    )
+
+    t_logps_diff = torch.tensor(logps_np, requires_grad=True)
+    grpo_loss.compute_kl_divergence(
+        t_logps_diff, torch.tensor(ref_diff_np)
+    ).sum().backward()
+    assert t_logps_diff.grad is not None
+    expected_grad = 1.0 - np.exp(ref_diff_np - logps_np)
+    np.testing.assert_allclose(
+        t_logps_diff.grad.numpy(), expected_grad, rtol=1e-5, atol=1e-5
+    )
+
 
 if __name__ == "__main__":
   absltest.main()

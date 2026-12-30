@@ -930,7 +930,7 @@ def aggregate_per_token_metric(
 def compute_kl_divergence(
     per_token_logps: torch.Tensor,
     ref_per_token_logps: torch.Tensor,
-    method: str = "kl",
+    method: str = "low_var_kl",
     clamp_value: float | None = None,
 ) -> torch.Tensor:
   """Computes per-token KL divergence matching Tunix `common.compute_kl_divergence`.
@@ -938,7 +938,7 @@ def compute_kl_divergence(
   Args:
     per_token_logps: [B, R] policy logps.
     ref_per_token_logps: [B, R] reference logps.
-    method: "kl", "mse_kl", or "low_var_kl".
+    method: "low_var_kl", "mse_kl", or "kl". Defaults to "low_var_kl".
     clamp_value: Optional clamp on divergence.
 
   Returns:

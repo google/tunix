@@ -1645,6 +1645,48 @@ class GrpoLossSequenceLevelControlsTest(absltest.TestCase):
         float(out.aux_metrics['pg_clipfrac_lower'].compute()), 0.5, rtol=1e-5
     )
 
+  def test_grpo_default_kl_loss_mode_pulls_toward_reference(self):
+    from flax import nnx  # pylint: disable=g-import-not-at-top
+
+    cfg = algorithm_config.GRPOConfig(beta=0.1)
+    cfg.temperature = 1.0
+
+    lp = self.trainer_logp
+    zero_adv = jnp.zeros((2,), dtype=jnp.float32)
+
+    def kl_grad_bias(ref_logps):
+      ex = self._example(
+          advantages=zero_adv,
+          ref_per_token_logps=ref_logps,
+          old_per_token_logps=jnp.full((2, 3), lp, dtype=jnp.float32),
+      )
+      return nnx.grad(
+          lambda m: algo_core.grpo_loss_fn(
+              m, ex, cfg, pad_id=0, eos_id=-1
+          ).primary_loss.compute()
+      )(self.model).bias[...]
+
+    # At policy == reference, the KL penalty gradient must vanish.
+    grad_at_ref = kl_grad_bias(jnp.full((2, 3), lp, dtype=jnp.float32))
+    np.testing.assert_allclose(
+        grad_at_ref, jnp.zeros((self.vocab,), dtype=jnp.float32), atol=1e-6
+    )
+
+    # Away from reference, the KL gradient must depend on ref_per_token_logps
+    # and pull the policy log-probabilities toward the reference.
+    grad_ref_higher = kl_grad_bias(
+        jnp.full((2, 3), lp + 1.0, dtype=jnp.float32)
+    )
+    grad_ref_lower = kl_grad_bias(jnp.full((2, 3), lp - 1.0, dtype=jnp.float32))
+    self.assertGreater(float(jnp.linalg.norm(grad_ref_higher)), 1e-3)
+    self.assertGreater(float(jnp.linalg.norm(grad_ref_lower)), 1e-3)
+    self.assertFalse(np.allclose(grad_ref_higher, grad_ref_lower, atol=1e-4))
+    # Active completion tokens are {3, 4, 5, 6, 7}; subtracting grad should
+    # increase their logits when ref > logp and decrease them when ref < logp.
+    for tok in (3, 4, 5, 6, 7):
+      self.assertLess(float(grad_ref_higher[tok]), 0.0)
+      self.assertGreater(float(grad_ref_lower[tok]), 0.0)
+
 
 if __name__ == '__main__':
   absltest.main()
