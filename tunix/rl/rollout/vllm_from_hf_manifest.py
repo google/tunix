@@ -17,6 +17,10 @@
 # TODO(b/583676207): Delegate to `tpu_inference` once it exposes native
 # `HF -> backend` `weight_mapping` manifests (analogous to `vllm-torchtpu` in
 # b/581880626).
+# TODO(b/599846230): Migrate Qwen3 manifest construction to
+# `tunix.weights.vllm_jax.qwen3.build_manifest` (keeping only the live
+# `dst_shapes` prefix/leaf-suffix adapter at the rollout boundary, and updating
+# synthetic unit test fixtures for `head_dim` padding).
 
 from __future__ import annotations
 

@@ -23,6 +23,10 @@ from typing import Any, Protocol, runtime_checkable
 from tunix.models import hf_mapping
 
 
+# TODO(b/599846230): Migrate callers of `Qwen3HfConfig` and
+# `build_from_hf_manifest` to `tunix.weights.vllm_jax.qwen3` and delete this
+# legacy module. Note that `Qwen3ManifestConfig` additionally rejects MoE and
+# GQA-indivisible head counts.
 @runtime_checkable
 class Qwen3HfConfig(Protocol):
   """Minimal Hugging Face Qwen3 config contract."""
