@@ -659,6 +659,7 @@ class Attention(nnx.Module):
           scale=self.scale,
           attn_mask=attn_mask,
           segment_ids=segment_ids,
+          is_causal=attn_mask is None and cache is None,
           mask_value=K_MASK,
       )
 

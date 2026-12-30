@@ -20,6 +20,10 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from tunix.models.gemma import model as gemma_model
+from tunix.models.gemma3 import model as gemma3_model
+from tunix.models.llama3 import model as llama3_model
+from tunix.models.qwen2 import model as qwen2_model
 from tunix.rl.common import sharded_logps_head
 from tunix.rl.common import train_common as common
 from tunix.sft import utils
@@ -27,6 +31,86 @@ from tunix.tests import test_common as tc
 
 jax.config.update("jax_threefry_partitionable", False)
 jax.config.update("jax_default_matmul_precision", "highest")
+
+_VOCAB_SIZE = 32
+
+
+def _create_tiny_model(family: str) -> nnx.Module:
+  """Creates a two-layer model of a real model family with random weights."""
+  dims = dict(
+      num_layers=2,
+      embed_dim=32,
+      hidden_dim=64,
+      num_heads=4,
+      head_dim=8,
+      num_kv_heads=2,
+  )
+  rngs = nnx.Rngs(0)
+  match family:
+    case "llama3":
+      config = llama3_model.ModelConfig(
+          vocab_size=_VOCAB_SIZE, rope_theta=10_000, norm_eps=1e-6, **dims
+      )
+      model = llama3_model.Llama3(config, rngs=rngs)
+    case "qwen2":
+      config = qwen2_model.ModelConfig(
+          vocab_size=_VOCAB_SIZE, rope_theta=10_000, norm_eps=1e-6, **dims
+      )
+      model = qwen2_model.Qwen2(config, rngs=rngs)
+    case "gemma":
+      config = gemma_model.ModelConfig(
+          num_embed=_VOCAB_SIZE,
+          final_logit_softcap=None,
+          use_post_attn_norm=False,
+          use_post_ffw_norm=False,
+          attention_types=(gemma_model.AttentionType.GLOBAL,) * 2,
+          **dims,
+      )
+      model = gemma_model.Gemma(config, rngs=rngs)
+    case "gemma3":
+      config = gemma3_model.ModelConfig(
+          num_embed=_VOCAB_SIZE,
+          sliding_window_size=64,
+          local_base_frequency=10_000,
+          global_base_frequency=1_000_000,
+          **dims,
+      )
+      model = gemma3_model.Gemma3(config, rngs=rngs)
+    case _:
+      raise ValueError(f"Unknown model family: {family}")
+
+  # Some kernels are zero-initialized, which would hide attention differences.
+  graphdef, state = nnx.split(model)
+  leaves, treedef = jax.tree.flatten(state)
+  keys = jax.random.split(jax.random.key(0), len(leaves))
+  leaves = [
+      0.3 * jax.random.normal(key, leaf.shape, jnp.float32)
+      for key, leaf in zip(keys, leaves)
+  ]
+  return nnx.merge(graphdef, jax.tree.unflatten(treedef, leaves))
+
+
+def _pack(sequences: list[np.ndarray], row_len: int) -> dict[str, jax.Array]:
+  """Packs `sequences` into one end-padded row of `row_len` tokens."""
+  num_pads = row_len - sum(len(seq) for seq in sequences)
+  pads = np.zeros(num_pads, np.int32)
+  ids = [np.full(len(seq), i + 1) for i, seq in enumerate(sequences)]
+  positions = [np.arange(len(seq)) for seq in sequences]
+  return dict(
+      prompt_tokens=jnp.zeros((1, 0), jnp.int32),
+      completion_tokens=jnp.asarray(np.concatenate([*sequences, pads]))[None],
+      segment_ids=jnp.asarray(np.concatenate([*ids, pads]))[None],
+      segment_positions=jnp.asarray(np.concatenate([*positions, pads]))[None],
+  )
+
+
+def _random_sequences() -> list[np.ndarray]:
+  rng = np.random.default_rng(0)
+  return [
+      rng.integers(1, _VOCAB_SIZE, size=length, dtype=np.int32)
+      for length in (5, 9, 7)
+  ]
+
 
 def _compute_loss(*args, **kwargs):
   out = getattr(common, "aggregate_loss")(*args, **kwargs)
@@ -979,6 +1063,66 @@ class CommonTest(parameterized.TestCase):
         segment_positions=jnp.arange(4, dtype=jnp.int32),
     )
     self.assertEqual(logps_packed.shape, (1, 4))
+
+  @parameterized.parameters("llama3", "qwen2", "gemma", "gemma3")
+  def test_packed_logps_match_separate_forward_passes(self, family):
+    """Packing must not change the logps of real models.
+
+    `llama3`, `gemma` and `gemma3` do not accept `segment_ids`; `qwen2` does.
+    """
+    graphdef, state = nnx.split(_create_tiny_model(family))
+    sequences = _random_sequences()
+
+    packed_logps = common.compute_per_token_logps(
+        graphdef, state, **_pack(sequences, row_len=24), pad_id=0, eos_id=-1
+    )
+
+    start = 0
+    for seq in sequences:
+      logps = common.compute_per_token_logps(
+          graphdef,
+          state,
+          prompt_tokens=jnp.asarray(seq[None, :1]),
+          completion_tokens=jnp.asarray(seq[None, 1:]),
+          pad_id=0,
+          eos_id=-1,
+      )
+      # A segment's first token has no preceding token to predict it.
+      np.testing.assert_allclose(
+          packed_logps[0, start + 1 : start + len(seq)], logps[0], atol=1e-5
+      )
+      start += len(seq)
+
+  def test_packed_scores_match_separate_forward_passes(self):
+    class ScoreModel(nnx.Module):
+
+      def __init__(self, transformer):
+        self.transformer = transformer
+
+      def __call__(self, *args, **kwargs):
+        logits, _ = self.transformer(*args, **kwargs)
+        return logits[..., :1]
+
+    model = ScoreModel(_create_tiny_model("llama3"))
+    sequences = _random_sequences()
+
+    packed_scores = common.compute_score(
+        model, **_pack(sequences, row_len=24), pad_id=0, eos_id=-1
+    )
+
+    start = 0
+    for seq in sequences:
+      scores = common.compute_score(
+          model,
+          prompt_tokens=jnp.asarray(seq[None, :1]),
+          completion_tokens=jnp.asarray(seq[None, 1:]),
+          pad_id=0,
+          eos_id=-1,
+      )
+      np.testing.assert_allclose(
+          packed_scores[0, start : start + len(seq)], scores[0], atol=1e-5
+      )
+      start += len(seq)
 
   def test_packed_logps_match_unpacked_per_segment(self):
     """Packed segment-aware per-token logps == unpacked per-row logps.
