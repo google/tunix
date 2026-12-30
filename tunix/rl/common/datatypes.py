@@ -24,7 +24,7 @@ import dataclasses
 import enum
 import math
 import time
-from typing import Any, Dict, Protocol, TypeAlias, TypeVar, runtime_checkable
+from typing import Any, Final, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 import uuid
 import numpy as np
 from tunix.common import configs as common_configs
@@ -444,6 +444,13 @@ class RolloutRequest(Request):
     stage_routed_experts: When True, stages encoded `routed_experts` in the
       worker's `RolloutStagingBuffer` and returns a `RoutedExpertsRef` on
       `TrajectoryItem.routed_experts_ref` instead of inline bytes.
+    orch_epoch: Monotonic orchestrator lifecycle epoch allocated on startup
+      (non-negative integer; defaults to `0`).
+    rollout_attempt: Monotonic per-trajectory retry counter within `orch_epoch`
+      incremented on worker-eviction retries and attempt collisions
+      (non-negative integer; defaults to `0`).
+    resume: Whether the rollout worker should check `TrajectoryStore` for a
+      recoverable prior attempt before starting fresh.
   """
 
   prompt: Any = ""
@@ -453,6 +460,9 @@ class RolloutRequest(Request):
   max_response_length: int | None = None
   target_policy_version: int = 0
   stage_routed_experts: bool = False
+  orch_epoch: int = 0
+  rollout_attempt: int = 0
+  resume: bool = False
 
   def __post_init__(self) -> None:
     if self.max_turns is not None:
@@ -471,6 +481,24 @@ class RolloutRequest(Request):
       raise TypeError(
           "RolloutRequest.stage_routed_experts must be a bool, got"
           f" {type(self.stage_routed_experts).__name__}."
+      )
+    for field_name, value in (
+        ("orch_epoch", self.orch_epoch),
+        ("rollout_attempt", self.rollout_attempt),
+    ):
+      if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"RolloutRequest.{field_name} must be an int, got"
+            f" {type(value).__name__} ({value!r})."
+        )
+      if value < 0:
+        raise ValueError(
+            f"RolloutRequest.{field_name} must be >= 0, got {value}."
+        )
+    if not isinstance(self.resume, bool):
+      raise TypeError(
+          "RolloutRequest.resume must be a bool, got"
+          f" {type(self.resume).__name__}."
       )
 
   @property
@@ -532,6 +560,27 @@ class TokenSegment:
         )
 
 
+class RolloutOutcome(str, enum.Enum):
+  """Control-plane execution outcome for a `RolloutRequest`.
+
+  Attributes:
+    OK: Rollout completed (or rehydrated) and returned a usable payload.
+    SUPERSEDED: Worker observed a strictly higher attempt in the store or
+      sandbox lease and aborted without writing.
+    ATTEMPT_COLLISION: Worker observed an equal attempt already present in the
+      store; orchestrator should bump `rollout_attempt` and re-dispatch.
+    FAILED: Rollout terminated with an unrecoverable failure.
+  """
+
+  OK = "OK"
+  SUPERSEDED = "SUPERSEDED"
+  ATTEMPT_COLLISION = "ATTEMPT_COLLISION"
+  FAILED = "FAILED"
+
+
+_OUTCOME_UNSET: Final[object] = object()
+
+
 @dataclasses.dataclass(kw_only=True)
 class RolloutResponse(Response):
   """Serializable result of a rollout generation request carrying a TrajectoryItem payload.
@@ -539,12 +588,31 @@ class RolloutResponse(Response):
   Attributes:
     status: Terminal status name (e.g. "COMPLETED", "ERROR", "TIMEOUT",
       "CANCELLED").
+    outcome: Typed control-plane outcome (`RolloutOutcome`). Defaults to
+      `FAILED` when `error` is set, otherwise `OK`.
     payload: TrajectoryItem carrying episode trajectory, token arrays, masks,
       and metadata.
   """
 
   status: str = "COMPLETED"
+  outcome: RolloutOutcome = cast(RolloutOutcome, _OUTCOME_UNSET)
   payload: TrajectoryItem | None = None
+
+  def __post_init__(self) -> None:
+    if self.outcome is _OUTCOME_UNSET:
+      self.outcome = (
+          RolloutOutcome.FAILED if self.error is not None else RolloutOutcome.OK
+      )
+    if not isinstance(self.outcome, RolloutOutcome):
+      raise TypeError(
+          "RolloutResponse.outcome must be a RolloutOutcome, got"
+          f" {type(self.outcome).__name__} ({self.outcome!r})."
+      )
+    if self.error is not None and self.outcome is RolloutOutcome.OK:
+      raise ValueError(
+          "RolloutResponse cannot have outcome=RolloutOutcome.OK when"
+          " error is set; pass outcome=RolloutOutcome.FAILED."
+      )
 
 
 ##### Weight Sync DTOs #####
@@ -641,6 +709,10 @@ class WeightSyncRequest(Request):
     min_retained_policy_version: Optional lower bound on policy version retained
       in `RolloutStagingBuffer`; entries staged strictly below this version are
       evicted as zombies on `post_weight_sync`.
+    min_policy_version: Optional inclusive lower bound on the oldest policy
+      version allowed when rehydrating or resuming a prior attempt on rollout
+      workers; updated unconditionally on `post_weight_sync` (so a checkpoint
+      rollback can lower it).
     extra_config: Optional backend-specific configuration parameters.
   """
 
@@ -649,6 +721,7 @@ class WeightSyncRequest(Request):
   weights: Any = None
   source_metadata: Any = None
   min_retained_policy_version: int | None = None
+  min_policy_version: int | None = None
   extra_config: dict[str, Any] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self) -> None:
@@ -666,6 +739,14 @@ class WeightSyncRequest(Request):
       raise TypeError(
           "WeightSyncRequest.min_retained_policy_version must be an int or"
           f" None, got {self.min_retained_policy_version!r}."
+      )
+    if self.min_policy_version is not None and (
+        isinstance(self.min_policy_version, bool)
+        or not isinstance(self.min_policy_version, int)
+    ):
+      raise TypeError(
+          "WeightSyncRequest.min_policy_version must be an int or None, got"
+          f" {self.min_policy_version!r}."
       )
 
 
