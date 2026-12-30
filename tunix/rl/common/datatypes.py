@@ -323,14 +323,17 @@ class FaultToleranceConfig:
         startup, so a live worker evicted after exhausting its retry budget does
         not rejoin (sustained pool shrink is bounded by
         `min_active_rollout_workers`).
-      poison_prompts: A prompt that deterministically crashes workers evicts up
-        to `max_task_retries + 1` workers before surfacing the terminal error
-        and aborting the program (as with `enabled=False`).
-    max_task_retries: Maximum number of times an in-flight task is re-dispatched
-      onto surviving workers after a worker failure when `enabled=True`. Because
-      a task is re-dispatched only after its worker is evicted,
-      `max_task_retries` also bounds the number of workers a single request can
-      evict; defaults to `1`.
+      poison_prompts: A prompt that deterministically crashes workers after
+        being accepted evicts up to `max_task_retries + 1` workers before
+        surfacing the terminal error and aborting the program (as with
+        `enabled=False`).
+    max_task_retries: Maximum number of times an accepted in-flight task is
+      re-dispatched onto surviving workers after a worker failure when
+      `enabled=True` (pre-execution dispatch transport/eviction failures reroute
+      onto untried live workers without consuming this budget). Because a task
+      is re-dispatched only after its worker is evicted, `max_task_retries`
+      bounds the number of executing workers a single poison request can evict;
+      defaults to `1`.
     poll_retry_budget_s: Optional override for the maximum wall-clock duration
       in seconds to retry transient `poll_responses` errors (and cap in-place
       `dispatch_task` retry backoff when `enabled=True`) on a rollout worker

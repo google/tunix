@@ -2996,15 +2996,37 @@ class DistributedRLEngineTest(absltest.TestCase):
   def test_fault_tolerance_metrics_reports_fleet_gauges_and_counters(self):
     async def _run():
       registry = worker_registry.WorkerRegistry()
-      for idx in range(3):
+      for idx in range(2):
         bad_handle = MockActorHandle()
-        bad_handle.generate.side_effect = ConnectionError("dispatch failed")
+
+        async def _crash_on_poll(
+            timeout_s: float = remote_execution.LONG_POLL_TIMEOUT_S,
+            *,
+            handle: MockActorHandle = bad_handle,
+        ):
+          del timeout_s
+          while not handle._dispatched_request_ids:
+            await asyncio.sleep(0.005)
+          raise ConnectionError("worker crashed mid-poll")
+
+        bad_handle.poll_responses.side_effect = _crash_on_poll
         registry.register_handle(
             f"bad-{idx}", [datatypes.Role.ROLLOUT], bad_handle
         )
         worker_registry_testing.set_status(
             registry, f"bad-{idx}", worker_registry.AdmissionStatus.ACTIVE
         )
+
+      bad_dispatch_handle = MockActorHandle()
+      bad_dispatch_handle.generate.side_effect = ConnectionError(
+          "dispatch failed"
+      )
+      registry.register_handle(
+          "bad-2", [datatypes.Role.ROLLOUT], bad_dispatch_handle
+      )
+      worker_registry_testing.set_status(
+          registry, "bad-2", worker_registry.AdmissionStatus.ACTIVE
+      )
 
       registry.register_handle(
           "rollout-0", [datatypes.Role.ROLLOUT], self.mock_rollout_1
@@ -3047,14 +3069,18 @@ class DistributedRLEngineTest(absltest.TestCase):
 
       # Drive TaskSession counters with `route_key=0` (selects lexicographically
       # first ACTIVE worker):
-      # 1) `req_fail`: `bad-0` fails (eviction #1) -> retries on `bad-1`
-      #    (retry #1), which also fails (eviction #2) -> terminal failure #1.
-      with self.assertRaises(ConnectionError):
-        await engine._rollout_session.submit(
-            "req_fail", "generate", requests=[], route_key=0
-        )
-      # 2) `req_ok`: `bad-2` fails (eviction #3) -> retries on `rollout-0`
-      #    (retry #2), which accepts dispatch.
+      # 1) `req_fail`: `bad-0` accepts and crashes mid-poll (eviction #1) ->
+      #    retries on `bad-1` (retry #1), which also accepts and crashes
+      #    mid-poll (eviction #2) -> terminal failure #1.
+      await engine._rollout_session.submit(
+          "req_fail", "generate", requests=[], route_key=0
+      )
+      batch = await engine._rollout_session.poll_completed(timeout_s=1.0)
+      self.assertLen(batch, 1)
+      self.assertIsNone(batch[0][0])
+      self.assertIsInstance(batch[0][1], ConnectionError)
+      # 2) `req_ok`: `bad-2` fails dispatch (eviction #3) -> reroutes onto
+      #    `rollout-0` (retry #2), which accepts dispatch.
       await engine._rollout_session.submit(
           "req_ok", "generate", requests=[], route_key=0
       )
