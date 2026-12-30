@@ -23,7 +23,7 @@ import dataclasses
 import inspect
 import threading
 import types
-from typing import Any, List, Optional, TYPE_CHECKING, Union
+from typing import Any, List, Optional, TYPE_CHECKING
 
 from absl import logging
 import numpy as np
@@ -39,7 +39,7 @@ from tunix.rl.infra.worker import staging_buffer as staging_buffer_lib
 from tunix.rl.rollout import base_rollout
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
-from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import client as trajectory_client
 from tunix.trajectory import trajectory_store as trajectory_store_lib
 from tunix.trajectory import trajectory_types
 
@@ -84,11 +84,10 @@ class RolloutConfig(base_rollout.RolloutConfig):
       )
 
 
-TrajectoryOrError = Union[
-    trajectory_lib.Trajectory, trajectory_types.TrajectoryError
-]
+TrajectoryOrError = manager_lib.TrajectoryOrError
 
 WorkerState = datatypes.WorkerState
+
 
 class RolloutWorker(abstract_worker.Worker):
   """Worker wrapper for rollout collection.
@@ -113,6 +112,7 @@ class RolloutWorker(abstract_worker.Worker):
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
       otel_logger_provider: otel_logs_types.LoggerProvider | None = None,
       vllm_stats_reader: otel_metrics.VllmPrometheusStatsReader | None = None,
+      trajectory_store: trajectory_client.TrajectoryStore[Any] | None = None,
   ):
     """Initializes the RolloutWorker.
 
@@ -137,6 +137,8 @@ class RolloutWorker(abstract_worker.Worker):
       vllm_stats_reader: Optional `VllmPrometheusStatsReader` override for
         testing; defaults to `RolloutWorkerOtelMetrics`'s default reader when
         None.
+      trajectory_store: Optional explicit `TrajectoryStore` instance for DI;
+        when None, built from `config.trajectory_store_config`.
     """
     super().__init__()
     self.worker_id = worker_id
@@ -157,11 +159,16 @@ class RolloutWorker(abstract_worker.Worker):
     # Built at most once per process: this __init__ runs exactly once per
     # RolloutWorker instance, so there is no separate guard against
     # constructing the store twice. See client.TrajectoryStore.from_config.
-    self._trajectory_store = (
-        trajectory_store_lib.TunixTrajectoryStore.from_config(
-            config.trajectory_store_config
-        )
-    )
+    if trajectory_store is not None:
+      self._trajectory_store = trajectory_store
+      self._owns_trajectory_store = False
+    else:
+      self._trajectory_store = (
+          trajectory_store_lib.TunixTrajectoryStore.from_config(
+              config.trajectory_store_config
+          )
+      )
+      self._owns_trajectory_store = True
     if self._trajectory_store is not None:
       # Several workers can share one log stream, and absl log lines carry no
       # process identity, so the worker_id is what attributes a reported
@@ -208,7 +215,7 @@ class RolloutWorker(abstract_worker.Worker):
   @property
   def trajectory_store(
       self,
-  ) -> trajectory_store_lib.TunixTrajectoryStore | None:
+  ) -> trajectory_client.TrajectoryStore[Any] | None:
     return self._trajectory_store
 
   @property
@@ -343,7 +350,7 @@ class RolloutWorker(abstract_worker.Worker):
           stack.callback(self._otel.unregister_inflight)
           stack.callback(self._jax_cache_syncer.wait)
           stack.callback(self._staging_buffer.close)
-          if self._trajectory_store is not None:
+          if self._trajectory_store is not None and self._owns_trajectory_store:
             stack.callback(self._trajectory_store.close)
           self.manager.cancel_all()
       except Exception as exc:
@@ -412,7 +419,7 @@ class RolloutWorker(abstract_worker.Worker):
 
   def _to_rollout_response(
       self,
-      item: manager_lib.TrajectoryOrError | datatypes.RolloutResponse,
+      item: manager_lib.TrajectoryOrError,
       request_id: str = "",
       prompt_tokens: np.ndarray | None = None,
   ) -> datatypes.RolloutResponse:
@@ -424,7 +431,7 @@ class RolloutWorker(abstract_worker.Worker):
       self._otel.record_trajectory_error(metadata)
       return datatypes.RolloutResponse(
           request_id=request_id or item.trajectory_id or item.prompt_id,
-          status="ERROR",
+          status=datatypes.RolloutStatus.ERROR,
           error=datatypes.ErrorInfo(
               error_type="TrajectoryError",
               message=str(item.error_message),
@@ -433,6 +440,7 @@ class RolloutWorker(abstract_worker.Worker):
           metadata=metadata,
       )
     if isinstance(item, datatypes.RolloutResponse):
+      self._stamp_worker_lineage(item.metadata)
       return item
     if isinstance(item, datatypes.TrajectoryItem):
       traj, _ = otel_metrics.validate_trajectory_dict(item.traj)
@@ -449,7 +457,7 @@ class RolloutWorker(abstract_worker.Worker):
       self._otel.record_trajectory_item(item)
       return datatypes.RolloutResponse(
           request_id=req_id,
-          status="COMPLETED",
+          status=datatypes.RolloutStatus.COMPLETED,
           payload=item,
           metadata=item.metadata,
       )
@@ -489,13 +497,13 @@ class RolloutWorker(abstract_worker.Worker):
     converted: dict[
         int,
         tuple[
-            manager_lib.TrajectoryOrError | datatypes.RolloutResponse,
+            manager_lib.TrajectoryOrError,
             datatypes.RolloutResponse,
         ],
     ] = {}
 
     def _convert_once(
-        item: manager_lib.TrajectoryOrError | datatypes.RolloutResponse,
+        item: manager_lib.TrajectoryOrError,
     ) -> datatypes.RolloutResponse:
       item_key = id(item)
       if item_key not in converted:

@@ -161,6 +161,69 @@ def _concat_turns_topk(
   return ids, logps
 
 
+def _step_to_stream_turn(idx: int, step: agent_types.Step) -> _StreamTurn:
+  """Converts and validates one resumed `agent_types.Step` into `_StreamTurn`."""
+  if step.assistant_tokens is None or step.assistant_masks is None:
+    raise ValueError(
+        f"Resumed step {idx} is missing assistant_tokens or assistant_masks."
+    )
+  asst_tokens = packing.as_token_ids(step.assistant_tokens)
+  asst_mask = packing.as_token_ids(step.assistant_masks)
+  if asst_tokens.size != asst_mask.size:
+    raise ValueError(
+        f"Resumed step {idx} assistant_masks length {asst_mask.size} != "
+        f"assistant_tokens length {asst_tokens.size}."
+    )
+  logprobs: np.ndarray | None = None
+  if step.logprobs is not None:
+    logprobs = np.asarray(step.logprobs, dtype=np.float32)
+    if logprobs.ndim != 1 or logprobs.size != asst_tokens.size:
+      raise ValueError(
+          f"Resumed step {idx} logprobs shape {logprobs.shape} != "
+          f"({asst_tokens.size},)."
+      )
+  env_tokens: np.ndarray | None = None
+  env_masks: np.ndarray | None = None
+  if step.env_tokens is not None:
+    if step.env_masks is None:
+      raise ValueError(f"Resumed step {idx} has env_tokens without env_masks.")
+    env_tokens = packing.as_token_ids(step.env_tokens)
+    env_masks = packing.as_token_ids(step.env_masks)
+    if env_tokens.size != env_masks.size:
+      raise ValueError(
+          f"Resumed step {idx} env_masks length {env_masks.size} != "
+          f"env_tokens length {env_tokens.size}."
+      )
+    if np.any(env_masks != 0):
+      raise ValueError(
+          f"Resumed step {idx} env_masks must contain only zeros so"
+          " environment/tool tokens do not receive policy-gradient loss."
+      )
+  elif step.env_masks is not None:
+    raise ValueError(f"Resumed step {idx} has env_masks without env_tokens.")
+  if not np.all((asst_mask == 0) | (asst_mask == 1)):
+    raise ValueError(
+        f"Resumed step {idx} assistant_masks must contain only 0/1 values."
+    )
+  sampled_len = int(np.count_nonzero(asst_mask))
+  if not (asst_mask[:sampled_len].all() and not asst_mask[sampled_len:].any()):
+    raise ValueError(
+        f"Resumed step {idx} assistant_masks must be a contiguous prefix of"
+        " 1s followed by 0s."
+    )
+  return _StreamTurn(
+      sampled_len=sampled_len,
+      assistant_tokens=asst_tokens,
+      assistant_masks=asst_mask,
+      logprobs=logprobs,
+      topk_token_ids=None,
+      topk_logprobs=None,
+      policy_version=step.info.get("policy_version") if step.info else None,
+      env_tokens=env_tokens,
+      env_masks=env_masks,
+  )
+
+
 class TitoTokenStream:
   """Pure synchronous SSOT for TITO token continuity and RL tensor assembly.
 
@@ -241,6 +304,45 @@ class TitoTokenStream:
   def routing(self) -> router_replay_assembler.RouterReplayAssembler:
     """Owned MoE Router Replay (R3) assembler for this episode."""
     return self._routing
+
+  def seed_prefix(self, trajectory: agent_types.Trajectory) -> None:
+    """Atomically validates and seeds inherited prompt and completed turns."""
+    if self._turns or self._prompt_tokens is not None:
+      raise ValueError("Cannot seed_prefix on a non-empty TitoTokenStream.")
+    prompt_arr = packing.as_token_ids(trajectory.prompt_tokens)
+    if trajectory.prompt_length is not None:
+      prompt_len = _validate_int_bound(
+          trajectory.prompt_length, name="prompt_length", min_value=1
+      )
+    else:
+      prompt_len = int(prompt_arr.size)
+    if prompt_len <= 0 or prompt_len > int(prompt_arr.size):
+      raise ValueError(
+          f"Resumed trajectory prompt_length ({prompt_len}) must satisfy"
+          f" 0 < prompt_length <= len(prompt_tokens) ({prompt_arr.size})."
+      )
+    turns: list[_StreamTurn] = []
+    response_count = 0
+    last_sampled: int | None = None
+    for idx, step in enumerate(trajectory.steps):
+      turn = _step_to_stream_turn(idx, step)
+      turns.append(turn)
+      response_count += int(turn.assistant_tokens.size)
+      if turn.env_tokens is not None:
+        response_count += int(turn.env_tokens.size)
+      if turn.sampled_len > 0:
+        last_sampled = int(turn.assistant_tokens[turn.sampled_len - 1])
+    # Validate and seed routing before committing stream state so errors never
+    # leave a partially mutated stream behind.
+    self._routing.seed_prefix(
+        trajectory.prompt_routed_experts, trajectory.steps
+    )
+    self._prompt_tokens = prompt_arr
+    self._prompt_length = prompt_len
+    self._turns = turns
+    self._response_token_count = response_count
+    self._last_sampled_token_id = last_sampled
+    self._mutation_version += 1
 
   def remaining_generation_budget(self, extra_tokens: int = 0) -> int | None:
     """Returns remaining token budget for next turn after reserving close tokens."""

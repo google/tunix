@@ -27,11 +27,66 @@ This module defines:
 
 import abc
 import asyncio
+from collections.abc import Sequence
 import dataclasses
+import enum
 from typing import Any, Callable, Dict
 
 
 abstractmethod = abc.abstractmethod
+
+
+class RecoveryOutcome(enum.StrEnum):
+  """Outcome returned by `BaseTaskEnv.recover()`."""
+
+  RECOVERED = "recovered"
+  CLEAN_RESET = "clean_reset"
+  SUPERSEDED = "superseded"
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class RecoverResult:
+  """Result of attempting to recover environment state for a resumed rollout.
+
+  Attributes:
+    outcome: Whether recovery succeeded (`RECOVERED`), fell back to a fresh
+      episode (`CLEAN_RESET`), or observed a higher attempt lease
+      (`SUPERSEDED`).
+    keep_steps: Number of leading steps (`len(prefix)`) retained on recovery
+      (`0` when `outcome != RecoveryOutcome.RECOVERED`).
+    env_handle: Opaque sandbox identity to persist in `metadata.env_handle`
+      (serialized under `_tunix_extensions`), or `None` for stateless
+      environments.
+    rung: Name of the recovery ladder rung that succeeded (for telemetry and
+      diagnostics). Defaults to `outcome.value` when omitted or empty.
+    initial_observation: Optional initial observation already produced by
+      `recover()` on `CLEAN_RESET` (when `None`, callers invoke `env.reset()`).
+    initial_info: Optional info dict paired with `initial_observation`.
+  """
+
+  outcome: RecoveryOutcome
+  keep_steps: int = 0
+  env_handle: Dict[str, Any] | None = None
+  rung: str = ""
+  initial_observation: Any = None
+  initial_info: Dict[str, Any] | None = None
+
+  def __post_init__(self) -> None:
+    if not self.rung:
+      object.__setattr__(self, "rung", self.outcome.value)
+    if (
+        isinstance(self.keep_steps, bool)
+        or not isinstance(self.keep_steps, int)
+        or self.keep_steps < 0
+    ):
+      raise ValueError(
+          f"keep_steps must be an int >= 0, got {self.keep_steps!r}."
+      )
+    if self.outcome != RecoveryOutcome.RECOVERED and self.keep_steps != 0:
+      raise ValueError(
+          f"keep_steps must be 0 when outcome={self.outcome.value!r}, got"
+          f" {self.keep_steps}."
+      )
 
 
 @dataclasses.dataclass
@@ -326,6 +381,75 @@ class BaseTaskEnv(BaseEnv):
     self.step_count = 0
     obs = self._initial_observation()
     return obs, {}
+
+  is_stateless: bool = False
+
+  def recover(
+      self,
+      *,
+      env_handle: Dict[str, Any] | None,
+      steps_prefix: Sequence[Any],
+      own_attempt: int,
+  ) -> RecoverResult:
+    """Recovers environment state from a stored prefix for a resumed attempt.
+
+    Defaults fail-safe to `RecoveryOutcome.CLEAN_RESET` so stateful subclasses
+    that have not overridden `recover()` never silently resume against a fresh
+    or mismatched environment state. Stateless environments opt in by setting
+    `is_stateless = True` to retain the full prefix without acquiring an
+    external sandbox. Stateful or sandboxed environments override this method
+    to walk the hashed recovery ladder (Live Takeover -> Snapshot Restore +
+    Tail Replay -> Full Action Replay -> Clean Reset) and return
+    `RecoveryOutcome.SUPERSEDED` if an in-sandbox lease rejects `own_attempt`.
+
+    Step-count ownership: callers (such as `TrajectoryCollectEngine` prefix
+    hydration) restore `self.step_count` from the hydrated turn count on
+    `RECOVERED`; stateful `recover()` overrides may also set `self.step_count`
+    to match the recovered environment turn count.
+
+    Args:
+      env_handle: Previous attempt's opaque `metadata.env_handle`, or `None`.
+      steps_prefix: Contiguous stored prefix ending on a complete environment
+        step.
+      own_attempt: Monotonic attempt ID of the worker performing recovery.
+
+    Returns:
+      A `RecoverResult` describing the recovered state and retained step count.
+    """
+    del env_handle, own_attempt
+    if self.is_stateless and steps_prefix:
+      return RecoverResult(
+          outcome=RecoveryOutcome.RECOVERED,
+          keep_steps=len(steps_prefix),
+          rung="stateless",
+      )
+    return RecoverResult(
+        outcome=RecoveryOutcome.CLEAN_RESET,
+        keep_steps=0,
+        rung="clean_reset",
+    )
+
+  def sweep_stale_sandboxes(
+      self,
+      *,
+      own_attempt: int,
+      own_env_handle: Dict[str, Any] | None,
+  ) -> int:
+    """Sweeps older sandboxes for this trajectory after durable Stage 3b commit.
+
+    Stateless environments perform no cleanup and return `0`. Sandboxed
+    subclasses override this to list and lease-delete older sandboxes
+    (`attempt < own_attempt`) while excluding `own_env_handle`.
+
+    Args:
+      own_attempt: Durable attempt ID committed in Stage 3b.
+      own_env_handle: Own active sandbox handle to exclude from deletion.
+
+    Returns:
+      Number of stale sandboxes deleted.
+    """
+    del own_attempt, own_env_handle
+    return 0
 
   def step(self, action: Any) -> tuple[Any, float, bool, Dict[str, Any]]:
     """Execute one interaction step in the environment.

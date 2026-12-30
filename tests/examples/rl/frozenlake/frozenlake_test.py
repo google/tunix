@@ -36,6 +36,7 @@ from tunix.examples.rl.frozenlake import data as frozenlake_data
 from tunix.examples.rl.frozenlake import env as frozenlake_env
 from tunix.examples.rl.frozenlake import frozenlake
 from tunix.models import automodel
+from tunix.rl.agentic.agents import agent_types
 from tunix.rl.common import registry
 
 # pylint: enable=g-import-not-at-top
@@ -155,6 +156,39 @@ class FrozenLakeDistTest(absltest.TestCase):
     )
 
     self.assertEqual(action.action, "3")
+    self.assertEqual(agent.trajectory.steps[-1].action, "3")
+
+  def test_agent_hydrate_from_trajectory_resumes_update_from_model(self):
+    agent = frozenlake.FrozenLakeAgent(use_multistep_prompt=False)
+    agent.reset()
+    resume = agent_types.Trajectory(
+        task="Reach goal",
+        steps=[
+            agent_types.Step(
+                observation="S F\nH G", model_response="```Right```"
+            ),
+            agent_types.Step(
+                observation="F P\nH G", model_response="```Down```"
+            ),
+        ],
+    )
+    agent.hydrate_from_trajectory(
+        resume,
+        [
+            {"role": "user", "content": "S F\nH G"},
+            {"role": "assistant", "content": "```Right```"},
+            {"role": "user", "content": "F P\nH G"},
+        ],
+    )
+    self.assertEqual(agent.last_observation, "F P\nH G")
+    self.assertEqual(agent.step, 2)
+    self.assertEqual(agent.chat_completions[0]["role"], "system")
+
+    action = agent.update_from_model("Next move: ```Right```")
+    self.assertEqual(action.action, "3")
+    self.assertEqual(agent.step, 3)
+    self.assertLen(agent.trajectory.steps, 3)
+    self.assertEqual(agent.trajectory.steps[-1].observation, "F P\nH G")
     self.assertEqual(agent.trajectory.steps[-1].action, "3")
 
   def test_qwen3_8b_supported_by_distributed_workers(self):

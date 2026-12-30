@@ -65,6 +65,11 @@ class AbstractRLEngine(Protocol):
     """Metadata mapping from the most recent checkpoint restoration, if any."""
     ...
 
+  @property
+  def run_id(self) -> str:
+    """Run identifier used to scope trajectory-store epochs and queries."""
+    ...
+
   async def dispatch_rollout_requests(
       self,
       requests: Sequence[datatypes.RolloutRequest],
@@ -232,6 +237,8 @@ class AbstractRLEngine(Protocol):
       role: datatypes.Role = datatypes.Role.ACTOR,
       sync_weights: bool = True,
       policy_version: int | None = None,
+      *,
+      min_policy_version: int | None = None,
       **kwargs: Any,
   ) -> int | None:
     """Bootstraps rollout-facing policy state before step 0 dispatch begins."""
@@ -244,6 +251,7 @@ class AbstractRLEngine(Protocol):
       policy_version: int | None = None,
       *,
       min_retained_policy_version: int | None = None,
+      min_policy_version: int | None = None,
       source_prepared: asyncio.Event | None = None,
       **kwargs: Any,
   ) -> int:
@@ -255,9 +263,11 @@ class AbstractRLEngine(Protocol):
       policy_version: Optional explicit target policy version.
       min_retained_policy_version: Optional zombie-eviction floor forwarded to
         rollout workers during `post_weight_sync`.
-      source_prepared: Set once the trainer has staged its weights and may
-        train again while the rest of the sync runs. The sync fails if its
-        transport would read the trainer's live weights after that.
+      min_policy_version: Optional inclusive recovery freshness lower bound
+        forwarded to rollout workers during `post_weight_sync`.
+      source_prepared: Set once the trainer has staged its weights and may train
+        again while the rest of the sync runs. The sync fails if its transport
+        would read the trainer's live weights after that.
       **kwargs: Additional engine-specific sync options.
 
     Returns:
@@ -359,7 +369,9 @@ class AbstractRLEngine(Protocol):
     """
     ...
 
-  async def clear_all_staged_routed_experts(self) -> None:
+  async def clear_all_staged_routed_experts(
+      self, *, reset_liveness_config: bool = True
+  ) -> None:
     """Abandons in-flight rollouts and clears staged routing on workers."""
     ...
 

@@ -24,6 +24,7 @@ import pickle
 import threading
 from typing import Any, Self, TYPE_CHECKING
 
+from tunix.rl import rl_program
 from tunix.rl.algo import algorithm_config
 from tunix.rl.common import datatypes
 from tunix.rl.infra.orchestrator import batch_assembly
@@ -31,11 +32,11 @@ from tunix.rl.infra.orchestrator import orchestrator
 from tunix.rl.infra.worker import remote_execution
 from tunix.rl.infra.worker import rollout_worker as rollout_worker_lib
 from tunix.rl.infra.worker import trainer_worker as trainer_worker_lib
-from tunix.rl import rl_program
 from tunix.rl.weight_sync import weight_sync
 from tunix.rl.weight_sync import weight_sync_coordinator
 from tunix.tests.rl import fault_injection
 from tunix.tests.rl import test_utils
+from tunix.trajectory import base_store
 
 if TYPE_CHECKING:
   from opentelemetry import metrics as otel_api_types  # pylint: disable=g-bad-import-order,g-import-not-at-top
@@ -147,6 +148,10 @@ class FakeClusterHarness:
       response_tokens_per_turn: int | None = None,
       otel_meter_provider: otel_api_types.MeterProvider | None = None,
       allocated_chips_by_role: Mapping[str, int] | None = None,
+      trajectory_store: base_store.TrajectoryStore[Any] | None = None,
+      run_id: str | None = None,
+      env_name: str = "mock_env",
+      env_config: dict[str, Any] | None = None,
   ) -> None:
     self.num_rollout_workers = num_rollout_workers
     self.weight_sync_mode = weight_sync_mode
@@ -198,15 +203,14 @@ class FakeClusterHarness:
         role: datatypes.validate_allocated_chips(chips)
         for role, chips in chips_map.items()
     }
+    self.trajectory_store = trajectory_store
+    self.run_id = run_id
+    self.env_name = env_name
+    self.env_config = dict(env_config or {})
 
     self.injector = fault_injection.FaultInjector()
-    self.orchestrator = orchestrator.ClusterOrchestrator(
-        weight_sync_mode=self.weight_sync_mode,
-        weight_sync_handler=self.weight_sync_handler,
-        weight_sync_timeouts=self.weight_sync_timeouts,
-        fault_tolerance_config=self.fault_tolerance_config,
-        otel_meter_provider=self._otel_meter_provider,
-    )
+    self._extra_orchestrators: list[orchestrator.ClusterOrchestrator] = []
+    self.orchestrator = self._build_orchestrator()
 
     self.servers: dict[str, fault_injection.RunningWorkerServer] = {}
     self.rollout_workers: dict[str, rollout_worker_lib.RolloutWorker] = {}
@@ -223,6 +227,82 @@ class FakeClusterHarness:
     except BaseException:
       self.close()
       raise
+
+  def _build_orchestrator(self) -> orchestrator.ClusterOrchestrator:
+    """Constructs a `ClusterOrchestrator` using this harness's config."""
+    return orchestrator.ClusterOrchestrator(
+        weight_sync_mode=self.weight_sync_mode,
+        weight_sync_handler=self.weight_sync_handler,
+        weight_sync_timeouts=self.weight_sync_timeouts,
+        fault_tolerance_config=self.fault_tolerance_config,
+        otel_meter_provider=self._otel_meter_provider,
+        trajectory_store=self.trajectory_store,
+        run_id=self.run_id,
+    )
+
+  def _register_worker_handle(
+      self,
+      registry: orchestrator.worker_registry.WorkerRegistry,
+      worker_id: str,
+      instance_id: str,
+      service_type: str,
+      port: int,
+  ) -> datatypes.WorkerInfo:
+    """Registers a worker handle with canonical role, chips, and instance fencing."""
+    role = (
+        datatypes.Role.ACTOR
+        if service_type == "trainer"
+        else datatypes.Role.ROLLOUT
+    )
+    resources: dict[str, Any] = {"address": f"localhost:{port}"}
+    allocated_chips = self.allocated_chips_by_role.get(service_type)
+    if allocated_chips is not None:
+      resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = allocated_chips
+    return registry.register_handle(
+        worker_id=worker_id,
+        roles=[role],
+        handle=remote_execution.ActorHandle.from_address(
+            f"grpc://localhost:{port}",
+            rpc_timeout_s=self.rpc_timeout_s,
+            expected_instance_id=instance_id or None,
+        ),
+        instance_id=instance_id,
+        resources=resources,
+        override=True,
+    )
+
+  def spawn_orchestrator(
+      self, *, replace: bool = False
+  ) -> orchestrator.ClusterOrchestrator:
+    """Spawns a new orchestrator bound to all existing worker servers.
+
+    Tracks all spawned orchestrators so `close()` shuts every instance down
+    cleanly without leaking threads or gRPC channels.
+
+    Args:
+      replace: When True, swaps `self.orchestrator` to the newly spawned
+        orchestrator while retaining the prior one for teardown in `close()`.
+
+    Returns:
+      The newly created `ClusterOrchestrator` with all live workers registered.
+    """
+    new_orch = self._build_orchestrator()
+    for wid, running_server in self.servers.items():
+      if wid == "trainer_0":
+        svc = "trainer"
+        inst = self.trainer_worker.instance_id
+      else:
+        svc = "rollout"
+        inst = self.rollout_workers[wid].instance_id
+      self._register_worker_handle(
+          new_orch.registry, wid, inst, svc, running_server.bound_port
+      )
+    if replace:
+      self._extra_orchestrators.append(self.orchestrator)
+      self.orchestrator = new_orch
+    else:
+      self._extra_orchestrators.append(new_orch)
+    return new_orch
 
   def _fake_trainer_kwargs(self) -> dict[str, Any]:
     """Returns optional keyword arguments for `FakeTrainer`."""
@@ -242,12 +322,14 @@ class FakeClusterHarness:
     return rollout_worker_lib.RolloutWorker(
         worker_id=wid,
         sampler=sampler,
-        env_name="mock_env",
+        env_name=self.env_name,
         agent_name="mock_agent",
+        env_config=self.env_config,
         tokenizer=test_utils.MockTokenizer(),
         chat_parser=test_utils.MockChatParser(),
         config=config,
         max_concurrency=self.max_concurrency,
+        trajectory_store=self.trajectory_store,
     )
 
   def _start_and_register_worker_server(
@@ -379,24 +461,12 @@ class FakeClusterHarness:
       payload[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = allocated_chips
     metadata = pickle.dumps(payload)
     if override:
-      role = (
-          datatypes.Role.ACTOR
-          if service_type == "trainer"
-          else datatypes.Role.ROLLOUT
-      )
-      resources: dict[str, Any] = {"address": f"localhost:{port}"}
-      if allocated_chips is not None:
-        resources[datatypes.ALLOCATED_CHIPS_METADATA_KEY] = allocated_chips
-      return self.orchestrator.registry.register_handle(
-          worker_id=worker_id,
-          roles=[role],
-          handle=remote_execution.ActorHandle.from_address(
-              f"grpc://localhost:{port}",
-              rpc_timeout_s=self.rpc_timeout_s,
-          ),
-          instance_id=instance_id,
-          resources=resources,
-          override=True,
+      return self._register_worker_handle(
+          self.orchestrator.registry,
+          worker_id,
+          instance_id,
+          service_type,
+          port,
       )
     return self.orchestrator.registry.register_from_hostname(
         "localhost",
@@ -533,6 +603,7 @@ class FakeClusterHarness:
         max_staleness=max_staleness,
         sync_weights=sync_weights,
         precompile_trainer=precompile_trainer,
+        trajectory_store=self.trajectory_store,
         group_order=group_order,
         on_step_begin=on_step_begin,
         on_step_end=on_step_end,
@@ -555,11 +626,12 @@ class FakeClusterHarness:
     ):
       self.weight_sync_handler.transfer_gate.release()
 
-    # Step 2: Shutdown orchestrator & registry
-    with contextlib.suppress(Exception):
-      self.orchestrator.shutdown()
-    with contextlib.suppress(Exception):
-      self.orchestrator.registry.close()
+    # Step 2: Shutdown orchestrator(s) & registries
+    for orch in (self.orchestrator, *self._extra_orchestrators):
+      with contextlib.suppress(Exception):
+        orch.shutdown()
+      with contextlib.suppress(Exception):
+        orch.registry.close()
 
     # Step 3: Stop all running worker servers
     for server in self.servers.values():

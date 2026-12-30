@@ -653,6 +653,8 @@ class OpenAISessionDriverTest(parameterized.TestCase):
       )
       self.assertIsInstance(driver_item, agent_types.TrajectoryItem)
       assert isinstance(driver_item, agent_types.TrajectoryItem)
+      self.assertIsInstance(collector_item, agent_types.TrajectoryItem)
+      assert isinstance(collector_item, agent_types.TrajectoryItem)
       self.assertEqual(
           set(driver_item.traj.keys()) - {"session_metrics"},
           set(collector_item.traj.keys()),
