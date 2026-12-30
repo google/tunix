@@ -26,6 +26,10 @@ from tunix.trajectory import trajectory_types
 _TUNIX_ONLY_METADATA_FIELDS: Final[frozenset[str]] = frozenset(
     trajectory_types.TunixTrajectoryMetadata.model_fields
 ) - frozenset(trajectory_lib.TrajectoryMetadata.model_fields)
+_NON_PERSISTABLE_EXTRA_KEYS: Final[frozenset[str]] = frozenset({
+    "env_config",
+    "lineage",
+})
 
 
 def _extract_metrics(assistant_tokens: Any) -> trajectory_lib.Metrics | None:
@@ -336,6 +340,36 @@ def to_tunix_step(
   )
 
 
+def _apply_final_reward_and_mc_returns(
+    dto_steps: list[agent_types.Step],
+    metadata_obj: trajectory_types.TunixTrajectoryMetadata,
+    *,
+    is_incomplete: bool = False,
+    trailing_agent_unpaired: bool = False,
+) -> None:
+  """Restores deferred `final_reward` and computes backward MC returns."""
+  if not dto_steps:
+    return
+  expected_turns = (
+      metadata_obj.final_metrics.total_steps
+      if metadata_obj.final_metrics is not None
+      else None
+  )
+  missing_turns = expected_turns is not None and len(dto_steps) < expected_turns
+  if (
+      not is_incomplete
+      and not missing_turns
+      and not trailing_agent_unpaired
+      and metadata_obj.final_reward is not None
+  ):
+    dto_steps[-1].reward += float(metadata_obj.final_reward)
+  gamma = float(metadata_obj.gamma) if metadata_obj.gamma is not None else 1.0
+  g = 0.0
+  for dto_step in reversed(dto_steps):
+    g = dto_step.reward + gamma * g
+    dto_step.mc_return = g
+
+
 def to_tunix_trajectory(
     traj: (
         trajectory_types.TunixTrajectory
@@ -429,12 +463,16 @@ def to_tunix_trajectory(
       converted_step_idx += 1
 
   prompt_routed_experts = _split_prefill_routed_experts(routed_turns)
-
-  gamma = float(metadata_obj.gamma) if metadata_obj.gamma is not None else 1.0
-  g = 0.0
-  for dto_step in reversed(dto_steps):
-    g = dto_step.reward + gamma * g
-    dto_step.mc_return = g
+  trailing_agent_unpaired = (
+      num_converted_steps > 0
+      and traj_obj.steps[-1].source == trajectory_lib.Source.AGENT
+  )
+  _apply_final_reward_and_mc_returns(
+      dto_steps,
+      metadata_obj,
+      is_incomplete=bool(traj_obj.is_incomplete),
+      trailing_agent_unpaired=trailing_agent_unpaired,
+  )
 
   reward = (
       float(metadata_obj.total_reward)
@@ -618,8 +656,7 @@ def compute_final_metrics(
   if trajectory.prompt_length is not None:
     total_prompt_tokens = int(trajectory.prompt_length)
   elif (
-      trajectory.prompt_tokens is not None
-      and len(trajectory.prompt_tokens) > 0
+      trajectory.prompt_tokens is not None and len(trajectory.prompt_tokens) > 0
   ):
     total_prompt_tokens = len(trajectory.prompt_tokens)
 
@@ -629,9 +666,7 @@ def compute_final_metrics(
     if step.assistant_tokens is not None:
       has_completion_tokens = True
       completion_tokens += len(step.assistant_tokens)
-  total_completion_tokens = (
-      completion_tokens if has_completion_tokens else None
-  )
+  total_completion_tokens = completion_tokens if has_completion_tokens else None
 
   return trajectory_lib.FinalMetrics(
       total_prompt_tokens=total_prompt_tokens,
@@ -651,12 +686,14 @@ def create_trajectory_metadata(
     gamma: float | None = None,
     extra: dict[str, Any] | None = None,
     hyperparams: dict[str, Any] | None = None,
+    attempt: int = 1,
 ) -> trajectory_types.TunixTrajectoryMetadata:
   """Constructs TunixTrajectoryMetadata from rollout request and agent state."""
   meta_extra = dict(getattr(request, "metadata", None) or {})
   if extra:
     meta_extra.update(extra)
-  meta_extra.pop("env_config", None)
+  for key in _NON_PERSISTABLE_EXTRA_KEYS:
+    meta_extra.pop(key, None)
 
   if isinstance(agent, trajectory_lib.Agent):
     agent_obj = agent
@@ -681,6 +718,7 @@ def create_trajectory_metadata(
 
   return trajectory_types.TunixTrajectoryMetadata(
       trajectory_id=traj_id,
+      attempt=attempt,
       agent=agent_obj,
       prompt_id=getattr(request, "prompt_id", None),
       group_index=getattr(request, "group_index", 0),
@@ -710,6 +748,8 @@ def update_trajectory_metadata(
     reward_time: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
     final_metrics: trajectory_lib.FinalMetrics | None = None,
+    final_reward: float | None = None,
+    env_handle: dict[str, Any] | None = None,
 ) -> trajectory_lib.TrajectoryMetadata:
   """Updates an existing TrajectoryMetadata with latest agent/trajectory state.
 
@@ -725,10 +765,31 @@ def update_trajectory_metadata(
     extra: Optional dictionary of extra metadata fields to merge.
     final_metrics: Optional episode-level FinalMetrics rollup to set (e.g. from
       `compute_final_metrics` at episode end). Left unchanged when None.
+    final_reward: Optional terminal reward folded into the last step during
+      rehydration (persisted under `_tunix_extensions` on
+      `TunixTrajectoryMetadata`). Raises `TypeError` if provided for a base
+      `TrajectoryMetadata`.
+    env_handle: Optional opaque sandbox handle persisted under
+      `_tunix_extensions` on `TunixTrajectoryMetadata`. Raises `TypeError` if
+      provided for a base `TrajectoryMetadata`.
 
   Returns:
     The updated TrajectoryMetadata instance.
   """
+  if final_reward is not None and not isinstance(
+      metadata, trajectory_types.TunixTrajectoryMetadata
+  ):
+    raise TypeError(
+        "final_reward requires TunixTrajectoryMetadata, got"
+        f" {type(metadata).__name__}."
+    )
+  if env_handle is not None and not isinstance(
+      metadata, trajectory_types.TunixTrajectoryMetadata
+  ):
+    raise TypeError(
+        "env_handle requires TunixTrajectoryMetadata, got"
+        f" {type(metadata).__name__}."
+    )
   traj_obj = getattr(agent, "trajectory", None)
   if status is not None:
     status_str = status.name if hasattr(status, "name") else str(status)
@@ -798,11 +859,20 @@ def update_trajectory_metadata(
       setattr(metadata, "reward_time", reward_time)
 
   if extra:
-    sanitized_extra = {k: v for k, v in extra.items() if k != "env_config"}
+    sanitized_extra = {
+        k: v for k, v in extra.items() if k not in _NON_PERSISTABLE_EXTRA_KEYS
+    }
     if sanitized_extra:
       if metadata.extra is None:
         metadata.extra = {}
       metadata.extra.update(sanitized_extra)
+
+  if final_reward is not None:
+    assert isinstance(metadata, trajectory_types.TunixTrajectoryMetadata)
+    metadata.final_reward = float(final_reward)
+  if env_handle is not None:
+    assert isinstance(metadata, trajectory_types.TunixTrajectoryMetadata)
+    metadata.env_handle = dict(env_handle)
 
   if final_metrics is not None:
     metadata.final_metrics = final_metrics

@@ -216,6 +216,7 @@ class RolloutWorkerTest(parameterized.TestCase):
         },
     )
     resp = self.worker._to_rollout_response(err)
+    self.assertIs(resp.status, datatypes.RolloutStatus.ERROR)
     self.assertEqual(resp.status, "ERROR")
     self.assertEqual(resp.request_id, "err_traj_1")
     self.assertIsNone(resp.payload)

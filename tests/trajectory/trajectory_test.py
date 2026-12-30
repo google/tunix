@@ -4091,5 +4091,89 @@ class EncodeBase64ArrayTest(parameterized.TestCase):
       trajectory.encode_base64_array(np.array([1.0], dtype=float128))
 
 
+class TrajectoryMetadataStoreHooksTest(parameterized.TestCase):
+  """Direct unit tests for `step_ordinal` and `get_prompt_id` on base models."""
+
+  def test_step_ordinal_across_base_zero_indexed_and_one_indexed_subclasses(
+      self,
+  ) -> None:
+    class OneIndexedStep(trajectory.Step):
+      EXTENSIONS_KEY = "_one_indexed_test_extensions"
+      tag: str = "x"
+
+    class OneIndexedMetadata(trajectory.TrajectoryMetadata):
+      EXTENSIONS_KEY = "_one_indexed_test_extensions"
+      STEP_CLASSES = (OneIndexedStep,)
+      label: str = "one"
+
+    try:
+      # Base ATIF Step is always 1-indexed regardless of metadata schema.
+      base_step = trajectory.Step(
+          step_id=3, source=trajectory.Source.USER, message="u3"
+      )
+      self.assertEqual(trajectory.TrajectoryMetadata.step_ordinal(base_step), 3)
+      self.assertEqual(
+          trajectory_testing.CustomTrajectoryMetadata.step_ordinal(base_step), 3
+      )
+      self.assertEqual(OneIndexedMetadata.step_ordinal(base_step), 3)
+
+      # 0-indexed subclass (STEP_ID_START == 0) shifts step_id by +1.
+      custom_step = trajectory_testing.CustomEnvStep(
+          step_id=0, source=trajectory.Source.USER, message="u0"
+      )
+      self.assertEqual(
+          trajectory_testing.CustomTrajectoryMetadata.step_ordinal(custom_step),
+          1,
+      )
+
+      # 1-indexed Step subclass under a 1-indexed metadata schema (default
+      # STEP_ID_START == 1) keeps step_id unchanged (offset == 0, not 1).
+      one_indexed_step = OneIndexedStep(
+          step_id=1, source=trajectory.Source.USER, message="u1"
+      )
+      self.assertEqual(OneIndexedMetadata.step_ordinal(one_indexed_step), 1)
+    finally:
+      trajectory.TrajectoryMetadata._SUBCLASS_FIELDS.pop(
+          OneIndexedMetadata, None
+      )
+      trajectory.TrajectoryMetadata._PAIRED_TRAJECTORY_CLASSES.pop(
+          OneIndexedMetadata, None
+      )
+
+  def test_get_prompt_id_defaults_none_and_requires_explicit_override(
+      self,
+  ) -> None:
+    class UnoverriddenPromptIdMetadata(trajectory.TrajectoryMetadata):
+      EXTENSIONS_KEY = "_unoverridden_prompt_id_extensions"
+      prompt_id: str | None = None
+
+    try:
+      agent = trajectory.Agent(name="agent", version="1.0")
+      base_meta = trajectory.TrajectoryMetadata(
+          trajectory_id="t_base", agent=agent
+      )
+      self.assertIsNone(base_meta.get_prompt_id())
+
+      # Base implementation does not reflect on a field named `prompt_id`.
+      unoverridden = UnoverriddenPromptIdMetadata(
+          trajectory_id="t_unoverridden", agent=agent, prompt_id="p_ignored"
+      )
+      self.assertIsNone(unoverridden.get_prompt_id())
+
+      # Explicit override returns the subclass prompt_id (or None when unset).
+      custom_none = trajectory_testing.CustomTrajectoryMetadata(
+          trajectory_id="t_c_none", agent=agent
+      )
+      self.assertIsNone(custom_none.get_prompt_id())
+      custom_set = trajectory_testing.CustomTrajectoryMetadata(
+          trajectory_id="t_c_set", agent=agent, prompt_id="p_custom"
+      )
+      self.assertEqual(custom_set.get_prompt_id(), "p_custom")
+    finally:
+      trajectory.TrajectoryMetadata._SUBCLASS_FIELDS.pop(
+          UnoverriddenPromptIdMetadata, None
+      )
+
+
 if __name__ == "__main__":
   absltest.main()

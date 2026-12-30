@@ -15,7 +15,8 @@
 """In-memory implementation for Trajectory Store."""
 
 import collections
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+import threading
 from typing import Any, ClassVar, TypeVar
 
 from tunix.trajectory import base_store as store
@@ -42,7 +43,11 @@ def _validate_trajectory_id(trajectory_id: str | None) -> str:
 
 
 class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
-  """In-memory implementation satisfying TrajectoryReader and TrajectoryWriter.
+  """In-memory per-attempt implementation of TrajectoryStore.
+
+  Stores each `(trajectory_id, attempt)` as an independent append-only record
+  with frozen `[ancestor_attempt, step_count]` caps and a run-level monotonic
+  `orch_epoch` counter guarded by a re-entrant lock.
 
   Process-local: the steps written here are visible only to the process that
   wrote them. Configuring this backend for a run whose reader and writer live
@@ -54,9 +59,17 @@ class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
   def __init__(self) -> None:
     """Initializes the InMemoryTrajectoryStore."""
     super().__init__()
-    self._metadata_by_trajectory_id: dict[str, MetadataT] = {}
-    self._steps_by_trajectory_id: dict[str, list[trajectory_lib.Step]] = (
-        collections.defaultdict(list)
+    self._lock = threading.RLock()
+    self._run_id: str | None = None
+    self._orch_epoch: int | None = None
+    self._metadata_by_attempt: dict[str, dict[int, MetadataT]] = (
+        collections.defaultdict(dict)
+    )
+    self._steps_by_attempt: dict[
+        str, dict[int, dict[int, trajectory_lib.Step]]
+    ] = collections.defaultdict(lambda: collections.defaultdict(dict))
+    self._caps_by_attempt: dict[str, dict[int, list[tuple[int, int]]]] = (
+        collections.defaultdict(dict)
     )
     self._metrics_by_trajectory_id: dict[
         str, trajectory_lib.TrajectoryMetrics
@@ -76,13 +89,208 @@ class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
         "backend": self.BACKEND,
     }
 
+  def allocate_orch_epoch(self, run_id: str = "default") -> int:
+    """Atomically allocates the next monotonic run-level orchestrator epoch.
+
+    Returns 0 on an empty store, 1 if legacy trajectories exist without an
+    epoch, and `latest + 1` on subsequent boots. Because an
+    `InMemoryTrajectoryStore` instance holds a single run, passing a different
+    `run_id` after one has been bound raises `ValueError`.
+
+    Args:
+      run_id: Run identifier scoping the counter.
+
+    Returns:
+      The newly allocated integer orchestrator epoch.
+
+    Raises:
+      ValueError: If `run_id` is empty/whitespace or conflicts with an already
+        bound `run_id` on this store instance.
+    """
+    if not run_id or not run_id.strip():
+      raise ValueError("run_id must be non-empty.")
+    with self._lock:
+      if self._run_id is None:
+        self._run_id = run_id
+        has_legacy = any(self._metadata_by_attempt.values())
+        self._orch_epoch = 1 if has_legacy else 0
+      elif self._run_id != run_id:
+        raise ValueError(
+            f"InMemoryTrajectoryStore is bound to run_id={self._run_id!r},"
+            f" got {run_id!r}."
+        )
+      else:
+        assert self._orch_epoch is not None
+        self._orch_epoch += 1
+      return self._orch_epoch
+
+  def get_latest_orch_epoch(self, run_id: str = "default") -> int | None:
+    """Returns the latest allocated orchestrator epoch for `run_id`, or None."""
+    with self._lock:
+      if self._run_id != run_id:
+        return None
+      return self._orch_epoch
+
+  def get_attempt_ids(self, trajectory_id: str) -> list[int]:
+    """Returns all stored integer attempt IDs for `trajectory_id`, ascending."""
+    with self._lock:
+      return sorted(self._metadata_by_attempt.get(trajectory_id, ()))
+
+  def get_attempt_caps(
+      self, trajectory_id: str, attempt: int
+  ) -> list[tuple[int, int]]:
+    """Returns a copy of frozen `(ancestor_attempt, step_count)` caps."""
+    store.decode_attempt(attempt)
+    with self._lock:
+      return list(self._caps_by_attempt.get(trajectory_id, {}).get(attempt, ()))
+
+  def _compute_attempt_caps(
+      self,
+      traj_id: str,
+      parent_attempt: int | None,
+      keep_steps: int,
+  ) -> list[tuple[int, int]]:
+    """Computes frozen sorted `[attempt, step_count]` caps from `parent_attempt`."""
+    if parent_attempt is None:
+      return []
+    parent_meta = self._metadata_by_attempt.get(traj_id, {}).get(parent_attempt)
+    if not isinstance(parent_meta, trajectory_lib.TrajectoryMetadata):
+      raise store.TrajectoryNotFoundError(traj_id)
+    if keep_steps == 0:
+      return []
+    ordinal_fn = parent_meta.step_ordinal
+    parent_caps = self._caps_by_attempt.get(traj_id, {}).get(parent_attempt, [])
+    caps: list[tuple[int, int]] = []
+    prev_cap = 0
+    for anc_attempt, anc_cap in parent_caps:
+      clamped = min(anc_cap, keep_steps)
+      if clamped > prev_cap:
+        caps.append((anc_attempt, clamped))
+        prev_cap = clamped
+    if prev_cap < keep_steps:
+      parent_own = self._steps_by_attempt.get(traj_id, {}).get(
+          parent_attempt, {}
+      )
+      own_ordinals = {ordinal_fn(s) for s in parent_own.values()}
+      if keep_steps - prev_cap > len(own_ordinals):
+        raise ValueError(
+            f"parent_attempt={parent_attempt} for '{traj_id}' cannot back"
+            f" keep_steps={keep_steps}: missing step ordinals"
+            f" (available={prev_cap + len(own_ordinals)})."
+        )
+      missing = [
+          o
+          for o in range(prev_cap + 1, keep_steps + 1)
+          if o not in own_ordinals
+      ]
+      if missing:
+        raise ValueError(
+            f"parent_attempt={parent_attempt} for '{traj_id}' cannot back"
+            f" keep_steps={keep_steps}: missing step ordinals {missing}."
+        )
+      caps.append((parent_attempt, keep_steps))
+    return caps
+
+  def resume_attempt(
+      self,
+      metadata: MetadataT,
+      *,
+      parent_attempt: int | None = None,
+      keep_steps: int = 0,
+  ) -> None:
+    """Atomically opens a new attempt with frozen ancestor caps.
+
+    Args:
+      metadata: Metadata for the new attempt (with `metadata.attempt >= 1`).
+      parent_attempt: Exact ancestor attempt read during recovery, or `None` for
+        a clean reset.
+      keep_steps: Number of leading steps (`len(prefix)`) retained from
+        `parent_attempt` (must be `0` when `parent_attempt is None`).
+
+    Raises:
+      store.AttemptCollisionError: If `(trajectory_id, attempt)` already exists.
+      store.TrajectoryNotFoundError: If `parent_attempt` does not exist.
+      ValueError: If `keep_steps` or `parent_attempt` arguments are invalid, or
+        if `parent_attempt` lacks contiguous steps backing `1..keep_steps`.
+    """
+    with self._lock:
+      self._validate_and_bind_metadata(metadata)
+      store.decode_attempt(metadata.attempt)
+      traj_id = _validate_trajectory_id(metadata.trajectory_id)
+      if (
+          isinstance(keep_steps, bool)
+          or not isinstance(keep_steps, int)
+          or keep_steps < 0
+      ):
+        raise ValueError(f"keep_steps must be an int >= 0, got {keep_steps!r}.")
+      if parent_attempt is None:
+        if keep_steps != 0:
+          raise ValueError("keep_steps must be 0 when parent_attempt is None.")
+      else:
+        store.decode_attempt(parent_attempt)
+        if parent_attempt >= metadata.attempt:
+          raise ValueError(
+              f"parent_attempt ({parent_attempt}) must be < metadata.attempt"
+              f" ({metadata.attempt})."
+          )
+      existing_attempts = self._metadata_by_attempt.get(traj_id)
+      if (
+          existing_attempts is not None
+          and metadata.attempt in existing_attempts
+      ):
+        raise store.AttemptCollisionError(traj_id, metadata.attempt)
+      caps = self._compute_attempt_caps(traj_id, parent_attempt, keep_steps)
+      stored_meta = trajectory_lib.deep_copy(metadata)
+      self._metadata_by_attempt[traj_id][metadata.attempt] = stored_meta
+      self._caps_by_attempt[traj_id][metadata.attempt] = caps
+      # pylint: disable=protected-access
+      # NOMUTANTS -- Skip eager step assembly for no-op base hook.
+      if (
+          getattr(type(stored_meta), "_recompute_step_summaries")
+          is not trajectory_lib.TrajectoryMetadata._recompute_step_summaries
+      ):
+        stored_meta._recompute_step_summaries(
+            self._assemble_attempt_steps(traj_id, metadata.attempt)
+            if caps
+            else ()
+        )
+      # pylint: enable=protected-access
+
+  def _assemble_attempt_steps(
+      self,
+      traj_id: str,
+      attempt: int,
+  ) -> list[trajectory_lib.Step]:
+    """Stitches disjoint ancestor cap slices plus `attempt`'s own steps."""
+    ordinal_fn = self._metadata_by_attempt[traj_id][attempt].step_ordinal
+    caps = self._caps_by_attempt.get(traj_id, {}).get(attempt, [])
+    own_steps = self._steps_by_attempt.get(traj_id, {}).get(attempt, {})
+    if not caps:
+      return [
+          trajectory_lib.deep_copy(s)
+          for s in sorted(own_steps.values(), key=ordinal_fn)
+      ]
+    assembled: list[trajectory_lib.Step] = []
+    prev_cap = 0
+    for anc_attempt, cap in caps:
+      anc_steps = self._steps_by_attempt.get(traj_id, {}).get(anc_attempt, {})
+      for step in sorted(anc_steps.values(), key=ordinal_fn):
+        ordinal = ordinal_fn(step)
+        if prev_cap < ordinal <= cap:
+          assembled.append(trajectory_lib.deep_copy(step))
+      prev_cap = cap
+    for step in sorted(own_steps.values(), key=ordinal_fn):
+      if ordinal_fn(step) > prev_cap:
+        assembled.append(trajectory_lib.deep_copy(step))
+    return assembled
+
   def get_trajectories_metadata(
       self,
       trajectory_ids: Sequence[str] | None = None,
       *,
       ignore_missing: bool = False,
   ) -> dict[str, MetadataT]:
-    """Retrieves metadata for trajectories in the run.
+    """Retrieves highest-attempt metadata for trajectories in the run.
 
     Args:
       trajectory_ids: Optional sequence of unique trajectory identifiers. If
@@ -100,21 +308,57 @@ class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
       store.TrajectoryMetadataNotFoundError: If `ignore_missing` is False and
         any requested trajectory ID does not exist.
     """
-    if trajectory_ids is None:
-      return {
-          traj_id: trajectory_lib.deep_copy(meta)
-          for traj_id, meta in self._metadata_by_trajectory_id.items()
-      }
-    metas: dict[str, MetadataT] = {}
-    for traj_id in trajectory_ids:
-      if traj_id not in self._metadata_by_trajectory_id:
-        if ignore_missing:
-          continue
-        raise store.TrajectoryMetadataNotFoundError(traj_id)
-      metas[traj_id] = trajectory_lib.deep_copy(
-          self._metadata_by_trajectory_id[traj_id]
+    with self._lock:
+      ids = (
+          list(self._metadata_by_attempt)
+          if trajectory_ids is None
+          else trajectory_ids
       )
-    return metas
+      metas: dict[str, MetadataT] = {}
+      for traj_id in ids:
+        attempts = self._metadata_by_attempt.get(traj_id) or {}
+        meta = next(
+            (
+                attempts[a]
+                for a in sorted(attempts, reverse=True)
+                if isinstance(attempts[a], trajectory_lib.TrajectoryMetadata)
+            ),
+            None,
+        )
+        if meta is None:
+          if ignore_missing or trajectory_ids is None:
+            continue
+          raise store.TrajectoryMetadataNotFoundError(traj_id)
+        metas[traj_id] = trajectory_lib.deep_copy(meta)
+      return metas
+
+  def get_active_written_trajectories(
+      self,
+      *,
+      run_id: str | None = None,
+      exclude_prompt_ids: Collection[str] | None = None,
+      exclude_traj_ids: Collection[str] | None = None,
+  ) -> dict[str, MetadataT]:
+    """Returns latest-attempt metadata for written trajectories minus exclusions."""
+    if run_id is not None and not run_id.strip():
+      raise ValueError("run_id must be non-empty when provided.")
+    excluded_prompts = frozenset(exclude_prompt_ids or ())
+    excluded_trajs = frozenset(exclude_traj_ids or ())
+    with self._lock:
+      if (
+          run_id is not None
+          and self._run_id is not None
+          and run_id != self._run_id
+      ):
+        return {}
+      active: dict[str, MetadataT] = {}
+      for traj_id, meta in self.get_trajectories_metadata().items():
+        if traj_id in excluded_trajs:
+          continue
+        if excluded_prompts and meta.get_prompt_id() in excluded_prompts:
+          continue
+        active[traj_id] = meta
+      return active
 
   def get_trajectories(
       self,
@@ -122,18 +366,22 @@ class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
       *,
       ignore_missing: bool = False,
       strict: bool = True,
+      attempt: int | None = None,
   ) -> dict[str, trajectory_lib.Trajectory[Any]]:
     """Retrieves full trajectories for a sequence of trajectory IDs.
+
+    Resolves the highest integer attempt per trajectory when `attempt` is
+    `None`, or loads the exact requested `attempt` when specified.
 
     Args:
       trajectory_ids: Sequence of unique trajectory identifiers to load.
       ignore_missing: If True, trajectory IDs with no stored records are omitted
         from the returned dictionary instead of raising TrajectoryNotFoundError.
-      strict: If False, retains the longest contiguous valid prefix [1..k] for
-        any trajectory with a corrupt step, step-ID gap, or step-count mismatch
-        instead of raising ValidationError, and resets completion fields
-        (`status = None`, `total_reward = None`) and sets `is_incomplete` on the
-        returned Trajectory while preserving lineage metadata.
+      strict: If False, retains the longest contiguous valid prefix, resets
+        completion fields (`status = None`, `total_reward = None`) and sets
+        `is_incomplete` when steps are incomplete.
+      attempt: Optional exact integer attempt ID to inspect instead of the
+        highest attempt.
 
     Returns:
       A dictionary mapping trajectory IDs to full Trajectory objects for the
@@ -141,23 +389,42 @@ class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
 
     Raises:
       store.TrajectoryNotFoundError: If `ignore_missing` is False and any
-        requested trajectory ID does not exist.
+        requested trajectory ID (or `attempt`) does not exist.
+      TypeError: If `attempt` is not an int (e.g. bool).
+      ValueError: If `attempt` is outside the valid encoded attempt range.
       pydantic.ValidationError: If `strict` is True and steps contain gaps or
         fail model validation.
     """
-    result: dict[str, trajectory_lib.Trajectory[Any]] = {}
-    for traj_id in trajectory_ids:
-      if traj_id not in self._metadata_by_trajectory_id:
-        if ignore_missing:
-          continue
-        raise store.TrajectoryNotFoundError(traj_id)
-      meta = self._metadata_by_trajectory_id[traj_id]
-      steps = [
-          trajectory_lib.deep_copy(s)
-          for s in self._steps_by_trajectory_id.get(traj_id, [])
-      ]
-      result[traj_id] = meta.create_trajectory(steps=steps, strict=strict)
-    return result
+    if attempt is not None:
+      store.decode_attempt(attempt)
+    with self._lock:
+      result: dict[str, trajectory_lib.Trajectory[Any]] = {}
+      for traj_id in trajectory_ids:
+        attempts = self._metadata_by_attempt.get(traj_id) or {}
+        if attempt is not None:
+          cand_meta = attempts.get(attempt)
+          target_attempt = (
+              attempt
+              if isinstance(cand_meta, trajectory_lib.TrajectoryMetadata)
+              else None
+          )
+        else:
+          target_attempt = next(
+              (
+                  a
+                  for a in sorted(attempts, reverse=True)
+                  if isinstance(attempts[a], trajectory_lib.TrajectoryMetadata)
+              ),
+              None,
+          )
+        if target_attempt is None:
+          if ignore_missing:
+            continue
+          raise store.TrajectoryNotFoundError(traj_id)
+        meta = attempts[target_attempt]
+        steps = self._assemble_attempt_steps(traj_id, target_attempt)
+        result[traj_id] = meta.create_trajectory(steps=steps, strict=strict)
+      return result
 
   def get_trajectories_metrics(
       self, trajectory_ids: Sequence[str] | None = None
@@ -176,23 +443,27 @@ class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
       store.TrajectoryMetricsNotFoundError: If any requested trajectory ID does
         not exist in the store.
     """
-    if trajectory_ids is None:
-      trajectory_ids = list(self._metrics_by_trajectory_id.keys())
-    result: dict[str, trajectory_lib.TrajectoryMetrics] = {}
-    for traj_id in trajectory_ids:
-      if traj_id not in self._metrics_by_trajectory_id:
-        raise store.TrajectoryMetricsNotFoundError(traj_id)
-      result[traj_id] = trajectory_lib.deep_copy(
-          self._metrics_by_trajectory_id[traj_id]
+    with self._lock:
+      ids = (
+          list(self._metrics_by_trajectory_id)
+          if trajectory_ids is None
+          else trajectory_ids
       )
-    return result
+      result: dict[str, trajectory_lib.TrajectoryMetrics] = {}
+      for traj_id in ids:
+        if traj_id not in self._metrics_by_trajectory_id:
+          raise store.TrajectoryMetricsNotFoundError(traj_id)
+        result[traj_id] = trajectory_lib.deep_copy(
+            self._metrics_by_trajectory_id[traj_id]
+        )
+      return result
 
   def add_step(
       self,
       step: trajectory_lib.Step,
       metadata: MetadataT,
   ) -> None:
-    """Atomically logs a turn step and its trajectory metadata.
+    """Atomically logs a turn step under `(metadata.trajectory_id, attempt)`.
 
     Both `step` and `metadata` are deep copied in memory, so the stored
     trajectory reflects the step as it was at call time and is unaffected by
@@ -200,46 +471,85 @@ class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
 
     Args:
       step: Step object to log.
-      metadata: TrajectoryMetadata containing trajectory_id and run metadata.
+      metadata: TrajectoryMetadata containing trajectory_id and attempt.
 
     Raises:
       TypeError: If metadata is not a TrajectoryMetadata instance or its type
         conflicts with the store's bound metadata type.
       ValueError: If metadata.trajectory_id is empty or None.
     """
-    self.update_metadata(metadata)
-    traj_id = _validate_trajectory_id(metadata.trajectory_id)
-    step_copy = trajectory_lib.deep_copy(step)
-    steps = self._steps_by_trajectory_id[traj_id]
-    for idx, s in enumerate(steps):
-      if s.step_id == step_copy.step_id:
-        steps[idx] = step_copy
-        break
-    else:
-      steps.append(step_copy)
+    with self._lock:
+      self._validate_and_bind_metadata(metadata)
+      store.decode_attempt(metadata.attempt)
+      traj_id = _validate_trajectory_id(metadata.trajectory_id)
+      step_copy = trajectory_lib.deep_copy(step)
+      ordinal = metadata.step_ordinal(step_copy)
+      all_caps = self._caps_by_attempt.get(traj_id, {})
+      caps = all_caps.get(metadata.attempt, [])
+      last_cap = caps[-1][1] if caps else 0
+      if last_cap and ordinal <= last_cap:
+        raise ValueError(
+            f"Cannot write step_id={step_copy.step_id} (ordinal {ordinal})"
+            f" into frozen ancestor prefix (keep_steps={last_cap}) of"
+            f" ({traj_id!r}, attempt={metadata.attempt})."
+        )
+      for desc_caps in all_caps.values():
+        prev_cap = 0
+        for anc_attempt, cap in desc_caps:
+          if anc_attempt == metadata.attempt and prev_cap < ordinal <= cap:
+            raise ValueError(
+                f"Cannot overwrite step_id={step_copy.step_id} (ordinal"
+                f" {ordinal}) of ({traj_id!r}, attempt={metadata.attempt})"
+                " pinned in a descendant frozen prefix."
+            )
+          prev_cap = cap
+      self.update_metadata(metadata)
+      attempt_steps = self._steps_by_attempt[traj_id][metadata.attempt]
+      replaced = ordinal in attempt_steps
+      attempt_steps[ordinal] = step_copy
+      stored_meta = self._metadata_by_attempt[traj_id][metadata.attempt]
+      # pylint: disable=protected-access
+      if replaced:
+        # NOMUTANTS -- Skip eager step assembly for no-op base hook.
+        if (
+            getattr(type(stored_meta), "_recompute_step_summaries")
+            is not trajectory_lib.TrajectoryMetadata._recompute_step_summaries
+        ):
+          stored_meta._recompute_step_summaries(
+              self._assemble_attempt_steps(traj_id, metadata.attempt)
+          )
+      else:
+        stored_meta._record_step_summary(step_copy)
+      # pylint: enable=protected-access
 
   def update_metadata(
       self,
       metadata: MetadataT,
   ) -> None:
-    """Updates (or creates) trajectory metadata.
+    """Updates (or creates) trajectory metadata for `(trajectory_id, attempt)`.
 
     The metadata is deep copied, so later mutations of the caller's object do
     not retroactively change what this store reports.
 
     Args:
-      metadata: TrajectoryMetadata containing trajectory_id and run metadata.
+      metadata: TrajectoryMetadata containing trajectory_id and attempt.
 
     Raises:
       TypeError: If metadata is not a TrajectoryMetadata instance or its type
         conflicts with the store's bound metadata type.
       ValueError: If metadata.trajectory_id is empty or None.
     """
-    self._validate_and_bind_metadata(metadata)
-    traj_id = _validate_trajectory_id(metadata.trajectory_id)
-    self._metadata_by_trajectory_id[traj_id] = trajectory_lib.deep_copy(
-        metadata
-    )
+    with self._lock:
+      self._validate_and_bind_metadata(metadata)
+      store.decode_attempt(metadata.attempt)
+      traj_id = _validate_trajectory_id(metadata.trajectory_id)
+      existing = self._metadata_by_attempt.get(traj_id, {}).get(
+          metadata.attempt
+      )
+      copied = trajectory_lib.deep_copy(metadata)
+      if existing is not None:
+        copied._preserve_store_derived_fields(existing)  # pylint: disable=protected-access
+      self._metadata_by_attempt[traj_id][metadata.attempt] = copied
 
   def update_metrics(
       self,
@@ -266,21 +576,22 @@ class InMemoryTrajectoryStore(store.TrajectoryStore[MetadataT]):
     if not trajectory_id or not trajectory_id.strip():
       raise ValueError("trajectory_id must be non-empty.")
 
-    copied = trajectory_lib.deep_copy(metrics)
-    if trajectory_id in self._metrics_by_trajectory_id:
-      existing = self._metrics_by_trajectory_id[trajectory_id]
-      if existing.extra is None and copied.extra is None:
-        merged_extra = None
+    with self._lock:
+      copied = trajectory_lib.deep_copy(metrics)
+      if trajectory_id in self._metrics_by_trajectory_id:
+        existing = self._metrics_by_trajectory_id[trajectory_id]
+        if existing.extra is None and copied.extra is None:
+          merged_extra = None
+        else:
+          merged_extra = {
+              **(existing.extra or {}),
+              **(copied.extra or {}),
+          }
+        self._metrics_by_trajectory_id[trajectory_id] = existing.model_copy(
+            update={"extra": merged_extra}
+        )
       else:
-        merged_extra = {
-            **(existing.extra or {}),
-            **(copied.extra or {}),
-        }
-      self._metrics_by_trajectory_id[trajectory_id] = existing.model_copy(
-          update={"extra": merged_extra}
-      )
-    else:
-      self._metrics_by_trajectory_id[trajectory_id] = copied
+        self._metrics_by_trajectory_id[trajectory_id] = copied
 
   def flush(self) -> None:
     """Flushes any pending or asynchronous writes to persistent storage."""
