@@ -1,3 +1,17 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """SQL-backed implementation for Trajectory Store."""
 
 from __future__ import annotations
@@ -25,12 +39,9 @@ MetadataT = TypeVar("MetadataT", bound=trajectory_lib.TrajectoryMetadata)
 
 # Maximum number of trajectory metadata entries retained per run in the worker's
 # bounded LRU cache to skip redundant trajectory table upserts across multi-step
-# RL rollouts. In Tunix GRPO/Agentic RL (`agentic_rl_learner.py`), up to
-# `full_batch_size * num_generations` trajectories are inflight per global step.
-# With default `batch_size=128` (`train_deepscaler_nb.py`) and
-# `num_generations=8` (`train_deepswe_nb.py`, `train_frozenlake.py`,
-# `examples/rl/math_gsm8k/gsm8k.yaml`), one rollout step runs 128 * 8 = 1,024
-# trajectories; 4,096 provides 4x headroom across overlapping steps (~4.5 MB
+# RL rollouts. In GRPO and agentic RL runs, up to `batch_size * num_generations`
+# trajectories are inflight per global step (for example, 128 * 8 = 1,024).
+# Retaining 4,096 entries gives 4x headroom across overlapping steps (~4.5 MB
 # RAM).
 _MAX_CACHED_TRAJECTORIES: Final[int] = 4_096
 

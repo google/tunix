@@ -159,8 +159,8 @@ def _make_fsspec_path_cls(
   return _FsspecPath
 
 
-def _make_gfile_error(code: int) -> OSError:
-  err = OSError(f"gfile status {code}")
+def _make_status_os_error(code: int) -> OSError:
+  err = OSError(f"status {code}")
   setattr(err, "status", types.SimpleNamespace(code=code))
   return err
 
@@ -2251,11 +2251,11 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       self.file_s.get_trajectories_metadata()
 
   @parameterized.named_parameters(
-      ("gfile_resource_exhausted", _make_gfile_error(8), True),
-      ("gfile_aborted", _make_gfile_error(10), True),
-      ("gfile_internal", _make_gfile_error(13), True),
-      ("gfile_unavailable", _make_gfile_error(14), True),
-      ("gfile_deadline_exceeded", _make_gfile_error(4), True),
+      ("status_os_resource_exhausted", _make_status_os_error(8), True),
+      ("status_os_aborted", _make_status_os_error(10), True),
+      ("status_os_internal", _make_status_os_error(13), True),
+      ("status_os_unavailable", _make_status_os_error(14), True),
+      ("status_os_deadline_exceeded", _make_status_os_error(4), True),
       ("tf_resource_exhausted", _make_tf_error(8), True),
       ("tf_aborted", _make_tf_error(10), True),
       ("tf_internal", _make_tf_error(13), True),
@@ -2271,8 +2271,8 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       ("http_status_code_429", _FakeStatusCodeError(429), True),
       ("timeout_error", TimeoutError("timed out"), True),
       ("connection_reset_error", ConnectionResetError("reset"), True),
-      ("gfile_not_found", _make_gfile_error(5), False),
-      ("gfile_permission_denied", _make_gfile_error(7), False),
+      ("status_os_not_found", _make_status_os_error(5), False),
+      ("status_os_permission_denied", _make_status_os_error(7), False),
       ("tf_permission_denied", _make_tf_error(7), False),
       ("http_401_unauthorized", _FakeHttpError(401), False),
       ("http_403_forbidden", _FakeHttpError(403), False),
@@ -2337,7 +2337,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
           False,
       ),
       (
-          "gos_error_prefers_status_canonical_code_over_posix_eacces_raw_code",
+          "file_error_prefers_status_canonical_code_over_posix_eacces_raw_code",
           _FakeFileError(
               "permission denied",
               status=_FakeStatusNotOkError(
@@ -2704,7 +2704,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         path_self: epath.Path, *args: Any, **kwargs: Any
     ) -> Any:
       if path_self == failing_chunk_tmp_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       return orig_write_text(path_self, *args, **kwargs)
 
     with (
@@ -2773,7 +2773,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         path_self: epath.Path, *args: Any, **kwargs: Any
     ) -> Any:
       if path_self.parent in failing_dirs:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       return orig_write_text(path_self, *args, **kwargs)
 
     with (
@@ -2867,7 +2867,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         path_self: epath.Path, *args: Any, **kwargs: Any
     ) -> Any:
       if path_self == meta_tmp_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       return orig_write_text(path_self, *args, **kwargs)
 
     with (
@@ -2926,7 +2926,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         path_self: epath.Path, *args: Any, **kwargs: Any
     ) -> Any:
       if path_self == step_2_tmp_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       return orig_write_text(path_self, *args, **kwargs)
 
     with (
@@ -2998,7 +2998,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
     def fail_on_metrics_write(path: epath.Path, text: str) -> None:
       if path == metrics_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       orig_write_text(path, text)
 
     with (
@@ -3104,7 +3104,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
     def fail_on_metadata_write(path: epath.Path, text: str) -> None:
       if path == meta_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       orig_write_text(path, text)
 
     with (
@@ -3153,7 +3153,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
       if batch.trajectory_id == traj_1:
         raise async_writer.RetryableBatchError(
             trajectory_tasks, source_tasks=trajectory_tasks
-        ) from _make_gfile_error(8)
+        ) from _make_status_os_error(8)
       if batch.trajectory_id == traj_2:
         raise RuntimeError("unexpected worker bug")
       orig_write_batch(batch, trajectory_tasks)
@@ -3199,7 +3199,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
     def fail_metadata_after_step_1(path: epath.Path, text: str) -> None:
       if path == meta_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       orig_write_text(path, text)
 
     with (
@@ -3251,7 +3251,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
 
     def fail_on_step_2(path: epath.Path, text: str) -> None:
       if path == step_2_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       orig_write_text(path, text)
 
     with (
@@ -3297,7 +3297,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
         path_self: epath.Path, *args: Any, **kwargs: Any
     ) -> Any:
       if path_self == metrics_tmp_path:
-        raise _make_gfile_error(8)
+        raise _make_status_os_error(8)
       return orig_write_text(path_self, *args, **kwargs)
 
     # Phase 1: unbatched write of step 1 writes step_000001.json.
@@ -3342,7 +3342,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     self.assertEqual(file_s.batching, custom_batch)
 
   @parameterized.named_parameters(
-      dict(testcase_name="gfile_not_found", exc=_make_gfile_error(5)),
+      dict(testcase_name="status_os_not_found", exc=_make_status_os_error(5)),
       dict(testcase_name="tf_not_found", exc=_make_tf_error(5)),
       dict(testcase_name="http_404", exc=_FakeHttpError(404)),
   )
@@ -3398,7 +3398,7 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
             path_cls,
             "iterdir",
             autospec=True,
-            side_effect=_make_gfile_error(5),
+            side_effect=_make_status_os_error(5),
         ),
         mock.patch.object(path_cls, "exists", autospec=True) as mock_exists,
     ):
