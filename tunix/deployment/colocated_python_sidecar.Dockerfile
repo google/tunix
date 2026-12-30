@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # Adds the Pathways colocated Python sidecar to a Tunix image built by
 # `build_docker.sh --maxtext`. Pass the result as `cluster_config.k8s.tunix_image`
 # to run `cluster_config.pathways.trainer.checkpoint_backend: colocated_python`.
