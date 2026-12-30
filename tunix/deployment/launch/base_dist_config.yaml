@@ -312,6 +312,13 @@ agentic_grpo_config:
   max_concurrency: 256
   off_policy_steps: 0
   max_version_span: null
+  # Stagger start-up prompt batches before step 0 completes: batch 1 waits
+  # `initial_dispatch_first_stagger_s` (defaults to
+  # `initial_dispatch_stagger_s`) after batch 0 dispatches, and each later
+  # start-up batch waits `initial_dispatch_stagger_s` after the previous one.
+  # 0 disables start-up staggering.
+  initial_dispatch_stagger_s: 0.0
+  initial_dispatch_first_stagger_s: null
   trajectory_group_order: "trajectory_completion"
   # Drop prompt groups whose rewards tie (zero variance) and sample replacement
   # prompts, as in DAPO's dynamic sampling (https://arxiv.org/abs/2503.14476).

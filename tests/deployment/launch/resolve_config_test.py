@@ -5620,6 +5620,24 @@ class OnPolicyDistillationConfigTest(absltest.TestCase):
               override,
           ])
 
+  def test_initial_dispatch_stagger_validation(self):
+    hp = resolve_config.initialize([
+        "agentic_grpo_config.initial_dispatch_stagger_s=75.0",
+        "agentic_grpo_config.initial_dispatch_first_stagger_s=175.0",
+    ])
+    grpo = hp.config_mapping("agentic_grpo_config")
+    self.assertEqual(grpo["initial_dispatch_stagger_s"], 75.0)
+    self.assertEqual(grpo["initial_dispatch_first_stagger_s"], 175.0)
+    for bad in (
+        "agentic_grpo_config.initial_dispatch_stagger_s=-1",
+        "agentic_grpo_config.initial_dispatch_stagger_s=true",
+        "agentic_grpo_config.initial_dispatch_first_stagger_s=-0.5",
+        "agentic_grpo_config.initial_dispatch_first_stagger_s=false",
+    ):
+      with self.subTest(bad=bad):
+        with self.assertRaises(ValueError):
+          resolve_config.initialize([bad])
+
 
 class HfMappingWeightSyncTest(parameterized.TestCase):
   """Tests for `weight_sync_config.use_hf_mapping` resolution and guards."""

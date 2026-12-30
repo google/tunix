@@ -706,6 +706,8 @@ class StandardRLProgram(RLProgram):
       batch_size: int | None = None,
       max_staleness: int = 0,
       max_version_span: int | None = None,
+      initial_dispatch_stagger_s: float = 0.0,
+      initial_dispatch_first_stagger_s: float | None = None,
       sync_weights: bool = True,
       precompile_trainer: bool = True,
       loss_fn: str | algorithm_config.PolicyLossFn | None = None,
@@ -731,6 +733,15 @@ class StandardRLProgram(RLProgram):
       raise ValueError("max_staleness must be non-negative.")
     if max_version_span is not None and max_version_span < 0:
       raise ValueError("max_version_span must be non-negative.")
+    if initial_dispatch_stagger_s < 0:
+      raise ValueError("initial_dispatch_stagger_s must be non-negative.")
+    if (
+        initial_dispatch_first_stagger_s is not None
+        and initial_dispatch_first_stagger_s < 0
+    ):
+      raise ValueError(
+          "initial_dispatch_first_stagger_s must be non-negative."
+      )
     self.dataset = dataset
     self.max_steps = max_steps
     self.algo_config = algo_config
@@ -890,6 +901,13 @@ class StandardRLProgram(RLProgram):
     self._filtered_drops = _FilteredDropAccumulator()
     self.max_staleness = max_staleness
     self.max_version_span = max_version_span
+    self.initial_dispatch_stagger_s = float(initial_dispatch_stagger_s)
+    self.initial_dispatch_first_stagger_s = (
+        self.initial_dispatch_stagger_s
+        if initial_dispatch_first_stagger_s is None
+        else float(initial_dispatch_first_stagger_s)
+    )
+    self._initial_dispatch_t0: float | None = None
     self.sync_weights = sync_weights
     self.precompile_trainer = precompile_trainer
     self.loss_fn = loss_fn
@@ -1215,9 +1233,47 @@ class StandardRLProgram(RLProgram):
         self.dispatch_window.dataset_skip_count,
     )
 
+  def _initial_dispatch_offset(self, batch_idx: int) -> float:
+    """Seconds after batch 0's first dispatch at which start-up batch is due."""
+    if batch_idx <= 0:
+      return 0.0
+    return (
+        self.initial_dispatch_first_stagger_s
+        + (batch_idx - 1) * self.initial_dispatch_stagger_s
+    )
+
+  async def _hold_initial_stagger(self, batch_idx: int) -> None:
+    """Holds start-up batch `batch_idx` until its staggered dispatch time.
+
+    Batch k (k > 0) is held until `_initial_dispatch_offset(k)` after batch 0
+    first dispatched. No-op when both staggers are 0 or once step 0 completes.
+    """
+    if (
+        self.initial_dispatch_stagger_s <= 0
+        and self.initial_dispatch_first_stagger_s <= 0
+    ) or self.dispatch_window.next_batch > 0:
+      return
+    if batch_idx == 0:
+      if self._initial_dispatch_t0 is None:
+        self._initial_dispatch_t0 = time.monotonic()
+      return
+    if self._initial_dispatch_t0 is None:
+      self._initial_dispatch_t0 = time.monotonic()
+    due = self._initial_dispatch_t0 + self._initial_dispatch_offset(batch_idx)
+    remaining = due - time.monotonic()
+    if remaining > 0:
+      logging.info(
+          "[pipeline] STAGGER holding batch_idx=%d for %.1fs",
+          batch_idx,
+          remaining,
+      )
+      await asyncio.sleep(remaining)
+
   async def _dispatch_wave(self, pending: Sequence[_PendingPrompt]) -> None:
     """Logs, accounts, and dispatches one coalesced wave of admitted prompts."""
     assert self.engine is not None
+    if pending:
+      await self._hold_initial_stagger(int(pending[0][1]["batch_idx"]))
     batch_version = self.policy_version
     next_batch = self.dispatch_window.next_batch
     # One `[pipeline] DISPATCH` line per prompt, logged when its wave is sent.
