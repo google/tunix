@@ -313,32 +313,31 @@ K_MASK = -2.3819763e38  # Set to a large negative number.
 
 
 def _create_sliding_mask(
-    segment_pos: jnp.ndarray,  # [B, seq_len]
-    cache_len: int,
+    query_start: jaxtyping.Array | int,
+    query_len: int,
+    key_len: int,
     sliding_window_size: int,
-):
-  """Helper function to create sliding mask for local attention.
+) -> jaxtyping.Array:
+  """Creates the sliding window mask for local attention.
 
-  It generates the sliding mask based on current segment position, the window
-  is [segment_pos - window, segment_pos + window]
+  The window is measured between slots of the key buffer rather than between
+  RoPE positions: positions skip padding, so in a left-padded row they lag the
+  slots the keys are stored in.
 
   Args:
-    segment_pos: Current segment position of shape [B, seq_len].
-    cache_len: The length of the cache.
+    query_start: Slot of the first query token. This is the cache write index
+      when decoding with a KV cache, and 0 otherwise.
+    query_len: Number of query tokens.
+    key_len: Number of key slots, i.e. the last dimension of the attention mask.
     sliding_window_size: The size of the sliding window.
 
   Returns:
-    The sliding mask of shape [B, seq_len, cache_len].
+    The boolean sliding mask of shape [1, query_len, key_len].
   """
-  cache_positions = jnp.arange(cache_len)
-
-  cache_positions = cache_positions[None, None, :]  # [1, 1, cache_len]
-  segment_pos = segment_pos[:, :, None]  # [B, seq_len, 1]
-
-  # abs_pos - window <= key_abs_pos <= abs_pos + window
-  sliding_mask = cache_positions >= segment_pos - sliding_window_size + 1
-  sliding_mask *= cache_positions <= segment_pos + sliding_window_size - 1
-  return sliding_mask  # [B, seq_len, cache_len]
+  query_slots = query_start + jnp.arange(query_len)
+  key_slots = jnp.arange(key_len)
+  distance = jnp.abs(query_slots[:, None] - key_slots[None, :])
+  return (distance < sliding_window_size)[None, :, :]
 
 
 class Attention(nnx.Module):
@@ -467,8 +466,9 @@ class Attention(nnx.Module):
     else:
       if self.attn_type == AttentionType.LOCAL_SLIDING:
         sliding_mask = _create_sliding_mask(
-            segment_pos,
-            cache_len=attn_mask.shape[-1],
+            query_start=0 if cache is None else cache['end_index'][0],
+            query_len=seq_len,
+            key_len=attn_mask.shape[-1],
             sliding_window_size=self.sliding_window_size,  # pyrefly: ignore[bad-argument-type]
         )
         attn_mask = sliding_mask * attn_mask
