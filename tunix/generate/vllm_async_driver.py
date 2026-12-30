@@ -293,13 +293,23 @@ class VLLMInProcessDriver:
       self._stop_event.wait(self._log_stats_interval_s)
 
   def cancel(self, request_id: str) -> None:
+    """Cancels a queued or in-flight request by id."""
     with self._engine_lock:
       future = self._pending.pop(request_id, None)
-      if future is not None and not future.done():
-        future.cancel()
+      if future is None:
+        return  # Unknown or already resolved.
+      future.cancel()
+      kept = [
+          req
+          for req in self._submission_queue
+          if req["request_id"] != request_id
+      ]
+      if len(kept) < len(self._submission_queue):
+        self._submission_queue = kept
+        if not kept:
+          self._submission_window_start = None
+        return  # Never reached the engine.
       self._llm_engine.abort_request([request_id])
-      if not self._llm_engine.has_unfinished_requests():
-        self._work_event.clear()
 
   def shutdown(self) -> None:
     self.stop()

@@ -44,6 +44,7 @@ from tunix.common import configs
 from tunix.common import datatypes
 from tunix.experimental.rollout import vanilla_rollout as vanilla_rollout_v2
 from tunix.generate import tokenizer_adapter
+from tunix.generate import utils as generate_utils
 from tunix.perf import metrics as perf_metrics
 from tunix.perf import metrics_reduction
 from tunix.perf import trace as perf_trace
@@ -332,6 +333,48 @@ def _profile_scope(
     yield scope
   finally:
     profiler.maybe_deactivate(role_str, future_output=scope.future_output)
+
+
+def _resolve_generate_deadline(
+    rollout: base_rollout.BaseRollout,
+    timeout: float | None,
+) -> float | None:
+  """Validates `timeout` against rollout capabilities and returns deadline."""
+  if timeout is not None and not rollout.supports_generate_timeout:
+    raise ValueError(
+        "timeout is only supported when the rollout backend runs in server"
+        " mode."
+    )
+  return generate_utils.resolve_timeout_deadline(timeout)
+
+
+def _generate_chunk(
+    rollout: base_rollout.BaseRollout,
+    chunk_rows: Sequence[Any],
+    rollout_config: base_rollout.RolloutConfig,
+    *,
+    exact_input: bool,
+    generate_kwargs: Mapping[str, Any],
+    deadline: float | None,
+    timeout: float | None,
+) -> base_rollout.RolloutOutput:
+  """Generates one micro-batch chunk within `deadline`."""
+  chunk_kwargs = dict(generate_kwargs)
+  remaining = generate_utils.remaining_timeout(deadline, timeout)
+  if remaining is not None:
+    chunk_kwargs["timeout"] = remaining
+  if exact_input:
+    return rollout.generate(
+        cast(Any, None),
+        rollout_config,
+        prompt_token_ids=list(chunk_rows),
+        **chunk_kwargs,
+    )
+  return rollout.generate(
+      cast(list[str], list(chunk_rows)),
+      rollout_config,
+      **chunk_kwargs,
+  )
 
 
 class RLEngine:
@@ -1608,6 +1651,7 @@ class RLEngine:
       *,
       prompt_token_ids: Sequence[Sequence[int] | np.ndarray] | None = None,
       route_key: int | str | None = None,
+      timeout: float | None = None,
   ) -> base_rollout.RolloutOutput:
     """Generates text from the given prompts.
 
@@ -1630,10 +1674,16 @@ class RLEngine:
       route_key: Optional key of the prompts' data parallel rank in a
         `vanilla_v2` rollout. Prompts with the same key run in the same rank,
         and so can share its prefix cache. Other rollouts ignore it.
+      timeout: Optional per-call deadline in seconds. Supported only when the
+        rollout backend runs in server mode (`rollout.supports_generate_timeout`
+        is True); cancels pending driver requests and raises `TimeoutError` on
+        expiry.
 
     Returns:
       A `RolloutOutput` object containing the generated text and other info.
     """
+    deadline = _resolve_generate_deadline(self.rollout, timeout)
+
     exact_input = prompt_token_ids is not None
     if exact_input:
       if prompts is not None:
@@ -1699,23 +1749,20 @@ class RLEngine:
             tags=perf_tags,
         ) as span_v2:
           # Only `vanilla_v2` routes prompts to data parallel ranks.
-          generate_kwargs = (
+          generate_kwargs: dict[str, Any] = (
               {"route_key": route_key}
               if self.cluster_config.rollout_engine == "vanilla_v2"
               else {}
           )
           outputs = [
-              self.rollout.generate(
-                  cast(Any, None),
+              _generate_chunk(
+                  self.rollout,
+                  prompt_rows[s],
                   rollout_config,
-                  prompt_token_ids=prompt_rows[s],
-                  **generate_kwargs,
-              )
-              if exact_input
-              else self.rollout.generate(
-                  cast(list[str], prompt_rows[s]),
-                  rollout_config,
-                  **generate_kwargs,
+                  exact_input=exact_input,
+                  generate_kwargs=generate_kwargs,
+                  deadline=deadline,
+                  timeout=timeout,
               )
               for s in rl_utils.chunk_slices_by_size(
                   stop=len(prompt_rows), step=micro_batch_size

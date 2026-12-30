@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import time
 from unittest import mock
 
 from absl.testing import absltest
@@ -304,6 +305,51 @@ class VanillaRolloutTest(parameterized.TestCase):
     rollout.restore_after_training()
 
     output = rollout.generate(['1 2 3'], _rollout_config())
+    self.assertEqual(output.tokens[0].tolist(), _expected_tokens([1, 2, 3]))
+
+  @parameterized.parameters(False, True)
+  def test_supports_generate_timeout_and_forwards_timeout(self, server_mode):
+    rollout = self.make_rollout(server_mode)
+    self.assertEqual(rollout.supports_generate_timeout, server_mode)
+
+    if server_mode:
+      sampler = self.enterContext(
+          mock.patch.object(rollout, '_sampler', wraps=rollout._sampler)
+      )
+      output = rollout.generate(['1 2 3'], _rollout_config(), timeout=60.0)
+      self.assertEqual(output.tokens[0].tolist(), _expected_tokens([1, 2, 3]))
+      self.assertEqual(sampler.call_args.kwargs['timeout'], 60.0)
+    else:
+      with self.assertRaisesRegex(ValueError, 'server mode'):
+        rollout.generate(['1 2 3'], _rollout_config(), timeout=5.0)
+
+  def test_server_mode_timeout_cancels_request_before_release_for_training(
+      self,
+  ):
+    rollout = self.make_rollout(True)
+    driver = rollout._sampler._driver  # pylint: disable=protected-access
+    assert driver is not None
+
+    # Warm up JIT so step 1 runs reliably before the timeout below.
+    rollout.generate(['1 2'], _rollout_config())
+
+    first_step_done, resume_loop = self.enterContext(
+        testing_utils.gate_driver_after_step(driver)
+    )
+
+    with self.assertRaises(TimeoutError):
+      rollout.generate(['1 2 3'], _rollout_config(), timeout=2.0)
+
+    self.assertTrue(first_step_done.is_set())
+    self.assertFalse(rollout._sampler._engine.has_unfinished_requests())  # pylint: disable=protected-access
+
+    rollout.release_for_training(free_weights=False)
+    resume_loop.set()
+    time.sleep(0.05)
+    self.assertTrue(driver.is_running)
+
+    rollout.restore_after_training()
+    output = rollout.generate(['1 2 3'], _rollout_config(), timeout=5.0)
     self.assertEqual(output.tokens[0].tolist(), _expected_tokens([1, 2, 3]))
 
 

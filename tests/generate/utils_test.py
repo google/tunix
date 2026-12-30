@@ -13,17 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from concurrent import futures
 import gc
+import time
+from unittest import mock
 import weakref
 
-from absl.testing import parameterized
 from absl.testing import absltest
+from absl.testing import parameterized
 from flax import nnx
 import jax
 from jax import sharding
 import jax.numpy as jnp
 import numpy as np
-from unittest import mock
 from tunix.generate import utils
 from tunix.utils import reshard
 
@@ -3535,6 +3537,51 @@ class MergeAdditionalConfigTest(absltest.TestCase):
         ),
         {"maxtext_config": None, "kept": 1},
     )
+
+
+class TimeoutHelpersTest(absltest.TestCase):
+
+  def test_wait_for_future_with_deadline_preserves_futures_own_timeout_error(
+      self,
+  ):
+    fut: futures.Future[str] = futures.Future()
+    inner_exc = TimeoutError("backend rpc timed out")
+    fut.set_exception(inner_exc)
+
+    with self.assertRaises(TimeoutError) as ctx:
+      utils.wait_for_future_with_deadline(
+          fut, deadline=time.monotonic() + 5.0, timeout=5.0
+      )
+    self.assertIs(ctx.exception, inner_exc)
+
+  def test_wait_for_future_with_deadline_wraps_wait_timeout_even_if_future_finishes_in_race(
+      self,
+  ):
+    class _RacingFuture(futures.Future):
+
+      def __init__(self, transition: str):
+        super().__init__()
+        self._transition = transition
+
+      def result(self, timeout=None):
+        del timeout
+        if self._transition == "result":
+          self.set_result("late")
+        elif self._transition == "cancel":
+          self.cancel()
+        else:
+          self.set_exception(RuntimeError("late error"))
+        raise TimeoutError()
+
+    for transition in ("result", "cancel", "exception"):
+      with self.subTest(transition=transition):
+        fut = _RacingFuture(transition)
+        with self.assertRaisesRegex(
+            TimeoutError, r"Generation timed out after 1\.5s\."
+        ):
+          utils.wait_for_future_with_deadline(
+              fut, deadline=time.monotonic() + 1.5, timeout=1.5
+          )
 
 
 if __name__ == "__main__":

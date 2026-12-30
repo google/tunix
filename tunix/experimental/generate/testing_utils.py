@@ -14,8 +14,11 @@
 
 """Test helpers that build an `LLMEngine` around a toy transformer."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+import contextlib
 import dataclasses
+import threading
+from typing import Any
 from unittest import mock
 
 from flax import nnx
@@ -271,3 +274,39 @@ def make_request(
       sampling_params=request_lib.SamplingParams(**sampling_kwargs),
       route_key=route_key,
   )
+
+
+@contextlib.contextmanager
+def gate_driver_after_step(
+    driver: Any,
+    *,
+    armed: threading.Event | None = None,
+    gate_timeout_s: float = 60.0,
+) -> Iterator[tuple[threading.Event, threading.Event]]:
+  """Pauses `driver`'s loop after one `_step_engine` call while `armed` is set.
+
+  Args:
+    driver: A `VanillaInProcessDriver` whose `_step_engine` is patched.
+    armed: Optional event that must be set before a step triggers the gate. When
+      None, the first `_step_engine` call triggers the gate.
+    gate_timeout_s: Safety wait cap before releasing the gate automatically.
+
+  Yields:
+    `(step_gated, resume_loop)` events for synchronizing the test with the gate.
+  """
+  step_gated = threading.Event()
+  resume_loop = threading.Event()
+  real_step_engine = driver._step_engine  # pylint: disable=protected-access
+
+  def gated_step_engine():
+    result = real_step_engine()
+    if (armed is None or armed.is_set()) and not step_gated.is_set():
+      step_gated.set()
+      resume_loop.wait(timeout=gate_timeout_s)
+    return result
+
+  with mock.patch.object(driver, '_step_engine', side_effect=gated_step_engine):
+    try:
+      yield step_gated, resume_loop
+    finally:
+      resume_loop.set()

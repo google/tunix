@@ -1591,6 +1591,79 @@ class RlEngineTest(parameterized.TestCase):
     )
     self.assertTrue(all(not x.is_deleted() for x in ref_leaves))
 
+  def test_generate_timeout_validation_and_chunked_forwarding(self):
+    rl_engine = self._create_test_rl_engine(
+        rollout_engine='vanilla',
+        rollout_config=base_rollout.RolloutConfig(
+            max_tokens_to_generate=4,
+            max_prompt_length=16,
+            kv_cache_size=32,
+        ),
+    )
+    self.assertFalse(rl_engine.rollout.supports_generate_timeout)
+    with mock.patch.object(
+        rl_engine, 'maybe_restore_rollout_for_generation'
+    ) as restore_mock:
+      with self.assertRaisesRegex(ValueError, 'server mode'):
+        rl_engine.generate(['hello'], timeout=1.0)
+      restore_mock.assert_not_called()
+
+    # Simulate a server-mode rollout supporting timeout.
+    fake_output = base_rollout.RolloutOutput(
+        text=['ok'],
+        logits=None,
+        tokens=np.zeros((1, 1), dtype=np.int32),
+        left_padded_prompt_tokens=np.zeros((1, 1), dtype=np.int32),
+        logprobs=None,
+    )
+    received_timeouts: list[float] = []
+
+    def fake_generate(prompts, rollout_config, **kwargs):
+      del prompts, rollout_config
+      if 'timeout' in kwargs:
+        received_timeouts.append(kwargs['timeout'])
+      return fake_output
+
+    with (
+        mock.patch.object(
+            type(rl_engine.rollout),
+            'supports_generate_timeout',
+            new_callable=mock.PropertyMock,
+            return_value=True,
+        ),
+        mock.patch.object(
+            rl_engine.rollout, 'generate', side_effect=fake_generate
+        ) as generate_mock,
+    ):
+      with self.assertRaises(TimeoutError):
+        rl_engine.generate(['a', 'b'], micro_batch_size=1, timeout=0.0)
+      with self.assertRaisesRegex(ValueError, 'timeout'):
+        rl_engine.generate(['a', 'b'], micro_batch_size=1, timeout=float('nan'))
+      generate_mock.assert_not_called()
+
+      # Multi-chunk call forwards positive remaining deadline to each chunk.
+      with mock.patch.object(
+          rl_engine_lib.generate_utils.time,
+          'monotonic',
+          side_effect=[100.0, 100.1, 100.4],
+      ):
+        out = rl_engine.generate(['a', 'b'], micro_batch_size=1, timeout=1.0)
+      self.assertEqual(out.text, ['ok', 'ok'])
+      self.assertLen(received_timeouts, 2)
+      self.assertAlmostEqual(received_timeouts[0], 0.9)
+      self.assertAlmostEqual(received_timeouts[1], 0.6)
+
+      # Deadline expiring after chunk 1 raises TimeoutError before chunk 2.
+      received_timeouts.clear()
+      with mock.patch.object(
+          rl_engine_lib.generate_utils.time,
+          'monotonic',
+          side_effect=[200.0, 200.2, 201.5],
+      ):
+        with self.assertRaises(TimeoutError):
+          rl_engine.generate(['a', 'b'], micro_batch_size=1, timeout=1.0)
+      self.assertLen(received_timeouts, 1)
+
 
 class RlEngineTokenInputTest(parameterized.TestCase):
   """Explicit token rows through RLEngine.generate and VllmRollout.generate."""
@@ -1749,6 +1822,30 @@ class RlEngineTokenInputTest(parameterized.TestCase):
     for i, result in enumerate(results, 1):
       np.testing.assert_array_equal(result.tokens[0], [i])
       np.testing.assert_array_equal(result.logprobs[0], [-i])
+
+  @unittest.skipIf(is_run_core, 'Skipping in run_core')
+  def test_vllm_rollout_supports_generate_timeout_and_forwards_timeout(self):
+    from tunix.generate import base_sampler  # pylint: disable=g-import-not-at-top
+    from tunix.rl.rollout import vllm_rollout  # pylint: disable=g-import-not-at-top
+
+    obj = object.__new__(vllm_rollout.VllmRollout)
+    obj._sampler = mock.Mock(
+        return_value=base_sampler.SamplerOutput(
+            text=['x'],
+            logits=None,
+            tokens=[np.array([7])],
+            padded_prompt_tokens=np.array([[0, 3]]),
+            logprobs=[[-0.5]],
+            prompt_lengths=np.array([2]),
+        )
+    )
+    obj._sampler.is_server_mode = False
+    self.assertFalse(obj.supports_generate_timeout)
+    obj._sampler.is_server_mode = True
+    self.assertTrue(obj.supports_generate_timeout)
+
+    obj.generate(['hi'], base_rollout.RolloutConfig(), timeout=3.5)
+    self.assertEqual(obj._sampler.call_args.kwargs['timeout'], 3.5)
 
   @unittest.skipIf(is_run_core, 'Skipping in run_core')
   def test_vllm_rollout_forwards_eos_tokens(self):

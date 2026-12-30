@@ -26,6 +26,7 @@ from itertools import count
 import json
 import os
 import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union, cast, get_args
 
 from absl import logging
@@ -559,6 +560,11 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
     """Resumes the in-process driver loop (no-op in offline LLM mode)."""
     if self._driver is not None:
       self._driver.resume()
+
+  @property
+  def is_server_mode(self) -> bool:
+    """Whether this sampler runs requests through a background driver."""
+    return self._driver is not None
 
   @property
   def is_paused(self) -> bool:
@@ -1224,21 +1230,37 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       *,
       return_logprobs: bool | None = None,
       num_logprobs: int | None = None,
+      deadline: float | None = None,
+      timeout: float | None = None,
   ) -> None:
     """Server mode: decodes each request as its driver future resolves."""
     pool = self._get_postprocess_pool()
     self._postprocessed = None
     pending: Dict[str, concurrent.futures.Future[Any]] = {}
-    for future in concurrent.futures.as_completed(futures):
-      result = future.result()
-      if isinstance(result, RequestOutput):
-        pending[result.request_id] = pool.submit(
-            self._postprocess_request_output,
-            result,
-            return_logprobs=return_logprobs,
-            num_logprobs=num_logprobs,
-        )
-    self._postprocessed = {rid: f.result() for rid, f in pending.items()}
+    try:
+      as_completed_timeout = (
+          None if deadline is None else max(0.0, deadline - time.monotonic())
+      )
+      for future in concurrent.futures.as_completed(
+          futures, timeout=as_completed_timeout
+      ):
+        result = future.result()
+        if isinstance(result, RequestOutput):
+          pending[result.request_id] = pool.submit(
+              self._postprocess_request_output,
+              result,
+              return_logprobs=return_logprobs,
+              num_logprobs=num_logprobs,
+          )
+      self._postprocessed = {
+          rid: utils.wait_for_future_with_deadline(f, deadline, timeout)
+          for rid, f in pending.items()
+      }
+    except BaseException:
+      for f in pending.values():
+        f.cancel()
+      self._postprocessed = None
+      raise
 
   def _generate_offline(
       self,
@@ -1304,6 +1326,35 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
     # vLLM's LLM.generate returns outputs sorted by request id as well.
     return sorted(outputs, key=lambda o: int(o.request_id))
 
+  def _collect_server_outputs(
+      self,
+      futures: List[concurrent.futures.Future[Any]],
+      *,
+      deadline: float | None,
+      timeout: float | None,
+      return_logprobs: bool | None,
+      num_logprobs: int | None,
+  ) -> List[RequestOutput]:
+    """Waits on server-mode driver futures up to `deadline` and checks types."""
+    if self.config.overlap_postprocessing:
+      self._postprocess_as_completed(
+          futures,
+          return_logprobs=return_logprobs,
+          num_logprobs=num_logprobs,
+          deadline=deadline,
+          timeout=timeout,
+      )
+
+    outputs: List[RequestOutput] = []
+    for future in futures:
+      result = utils.wait_for_future_with_deadline(future, deadline, timeout)
+      if not isinstance(result, RequestOutput):
+        raise TypeError(
+            f"Expected RequestOutput from driver, received {type(result)}."
+        )
+      outputs.append(result)
+    return outputs
+
   def _generate_server_mode(
       self,
       prompts: List[TokensPrompt],
@@ -1313,10 +1364,12 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       *,
       return_logprobs: bool | None = None,
       num_logprobs: int | None = None,
+      timeout: float | None = None,
   ) -> List[RequestOutput]:
     """Generate the response in server mode."""
     if self._driver is None:
       raise RuntimeError("vLLM in-process driver is not initialized.")
+    deadline = utils.resolve_timeout_deadline(timeout)
 
     requests = []
     for idx, prompt in enumerate(prompts):
@@ -1334,22 +1387,18 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       })
 
     futures = self._driver.submit_requests(requests)
-    if self.config.overlap_postprocessing:
-      self._postprocess_as_completed(
+    try:
+      return self._collect_server_outputs(
           futures,
+          deadline=deadline,
+          timeout=timeout,
           return_logprobs=return_logprobs,
           num_logprobs=num_logprobs,
       )
-
-    outputs: List[RequestOutput] = []
-    for future in futures:
-      result = future.result()
-      if not isinstance(result, RequestOutput):
-        raise TypeError(
-            f"Expected RequestOutput from driver, received {type(result)}."
-        )
-      outputs.append(result)
-    return outputs
+    except BaseException:
+      for request in requests:
+        self._driver.cancel(request["request_id"])
+      raise
 
   def _eos_token_ids(self) -> List[int]:
     """Returns the token ids that terminate a generation.
@@ -1391,9 +1440,12 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
       prompt_token_ids: Sequence[Sequence[int] | np.ndarray] | None = None,
       return_logprobs: bool | None = None,
       num_logprobs: int | None = None,
+      timeout: float | None = None,
       **kwargs,
   ) -> base_sampler.SamplerOutput:
     """The entry point API for vLLM Sampler"""
+    if self._driver is None and timeout is not None:
+      raise ValueError("timeout is only supported in server mode.")
     eff_return_logprobs, eff_num_logprobs = self._resolve_logprob_options(
         return_logprobs, num_logprobs
     )
@@ -1582,6 +1634,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
           target_sampling_params,
           return_logprobs=eff_return_logprobs,
           num_logprobs=eff_num_logprobs,
+          timeout=timeout,
       )
     else:
       outputs = self._generate_offline(
