@@ -89,6 +89,66 @@ class DbEngineTest(parameterized.TestCase):
         sa.event.contains(engine, "connect", db_engine._set_sqlite_file_pragmas)
     )
 
+  @parameterized.named_parameters(
+      ("uri_true", "true"),
+      ("uri_upper_true", "TRUE"),
+      ("uri_one", "1"),
+      ("uri_yes", "yes"),
+  )
+  def test_create_trajectory_engine_read_only_sqlite_reads_rollback_journal_db(
+      self, uri_value: str
+  ) -> None:
+    db_path = os.path.join(self.create_tempdir().full_path, "rollback.db")
+    writer = sa.create_engine(f"sqlite:///{db_path}")
+    with writer.begin() as conn:
+      conn.exec_driver_sql("CREATE TABLE t (x INTEGER)")
+    writer.dispose()
+
+    engine = db_engine.create_trajectory_engine(
+        db_engine.EngineConfig(
+            url=f"sqlite:///file:{db_path}?mode=ro&uri={uri_value}"
+        )
+    )
+    self.addCleanup(engine.dispose)
+
+    with engine.connect() as conn:
+      count = conn.exec_driver_sql("SELECT count(*) FROM t").scalar()
+    self.assertEqual(count, 0)
+    self.assertEqual(_query_pragma(engine, "journal_mode"), "delete")
+    # Only the file journaling pragmas are skipped; the shared ones still apply.
+    self.assertTrue(
+        sa.event.contains(engine, "connect", db_engine._set_sqlite_pragmas)
+    )
+    self.assertFalse(
+        sa.event.contains(engine, "connect", db_engine._set_sqlite_file_pragmas)
+    )
+
+  @parameterized.named_parameters(
+      ("missing_uri", "sqlite:///file:{db_path}?mode=ro"),
+      ("false_uri", "sqlite:///file:{db_path}?mode=ro&uri=false"),
+      ("missing_file_prefix", "sqlite:///{db_path}?mode=ro&uri=true"),
+      ("missing_uri_and_file_prefix", "sqlite:///{db_path}?mode=ro"),
+      ("uppercase_file_prefix", "sqlite:///FILE:{db_path}?mode=ro&uri=true"),
+      (
+          "four_slashes_before_file",
+          "sqlite:////file:{db_path}?mode=ro&uri=true",
+      ),
+      ("in_memory_without_file_uri", "sqlite:///:memory:?mode=ro&uri=true"),
+      ("repeated_uri", "sqlite:///file:{db_path}?mode=ro&uri=true&uri=true"),
+      ("repeated_mode", "sqlite:///file:{db_path}?mode=ro&mode=ro&uri=true"),
+      ("conflicting_mode", "sqlite:///file:{db_path}?mode=ro&mode=rw&uri=true"),
+  )
+  def test_create_trajectory_engine_read_only_sqlite_rejects_invalid_uri(
+      self, url_template: str
+  ) -> None:
+    tempdir = self.create_tempdir().full_path
+    db_path = os.path.join(tempdir, "store.db")
+    url = url_template.format(db_path=db_path)
+
+    with self.assertRaisesRegex(ValueError, r"Read-only SQLite URLs"):
+      db_engine.create_trajectory_engine(db_engine.EngineConfig(url=url))
+    self.assertEmpty(os.listdir(tempdir))
+
   def test_create_trajectory_engine_file_sqlite_configures_pooling(
       self,
   ) -> None:

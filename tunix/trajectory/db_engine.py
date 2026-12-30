@@ -134,12 +134,51 @@ def _set_sqlite_file_pragmas(
     cursor.close()
 
 
+# Strings SQLAlchemy's pysqlite dialect reads as true for the `uri` option.
+_TRUE_QUERY_VALUES = frozenset({"true", "yes", "on", "y", "t", "1"})
+
+
 def _is_in_memory_sqlite(parsed_url: sa.URL) -> bool:
   """Returns True if the SQLite URL targets an in-memory database."""
   return (
       parsed_url.database in (":memory:", "", None)
       or parsed_url.query.get("mode") == "memory"
   )
+
+
+def _is_read_only_sqlite(parsed_url: sa.URL) -> bool:
+  """Returns True if the SQLite URL opens the database read-only.
+
+  Args:
+    parsed_url: Parsed SQLAlchemy URL for a SQLite database.
+
+  Raises:
+    ValueError: If `mode=ro` is set without a single truthy `uri` option and a
+      `file:` database prefix, or if `mode` is repeated alongside `mode=ro`.
+  """
+  mode = parsed_url.query.get("mode")
+  if isinstance(mode, tuple):
+    if "ro" not in mode:
+      return False
+    raise ValueError(
+        "Read-only SQLite URLs must pass the 'mode' query option at most once,"
+        " such as 'sqlite:///file:/path/to/db.sqlite?mode=ro&uri=true'."
+    )
+  if mode != "ro":
+    return False
+  uri = parsed_url.query.get("uri")
+  database = parsed_url.database or ""
+  if (
+      not isinstance(uri, str)
+      or uri.strip().lower() not in _TRUE_QUERY_VALUES
+      or not database.startswith("file:")
+  ):
+    raise ValueError(
+        "Read-only SQLite URLs with mode=ro require a single truthy 'uri'"
+        " option (e.g. uri=true) and a 'file:' prefix, such as"
+        " 'sqlite:///file:/path/to/db.sqlite?mode=ro&uri=true'."
+    )
+  return True
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -220,8 +259,9 @@ def create_trajectory_engine(config: EngineConfig) -> sa.Engine:
 
   Raises:
     ValueError: If `config.url` is empty/whitespace or specifies an unsupported
-      database dialect, or if `config.pool_kind` is `PoolKind.NULL` for an
-      in-memory SQLite URL.
+      database dialect, if `config.pool_kind` is `PoolKind.NULL` for an
+      in-memory SQLite URL, or if a read-only (`mode=ro`) SQLite URL lacks a
+      single truthy `uri` option or `file:` prefix.
   """
   url = config.url
   if not url or not url.strip():
@@ -242,6 +282,7 @@ def create_trajectory_engine(config: EngineConfig) -> sa.Engine:
     )
 
   if backend == Dialect.SQLITE:
+    is_read_only = _is_read_only_sqlite(parsed_url)
     is_in_memory = _is_in_memory_sqlite(parsed_url)
     if is_in_memory:
       if config.pool_kind == PoolKind.NULL:
@@ -267,7 +308,10 @@ def create_trajectory_engine(config: EngineConfig) -> sa.Engine:
           **_pool_kwargs(config),
       )
     sa.event.listen(engine, "connect", _set_sqlite_pragmas)
-    if not is_in_memory:
+    # Switching to WAL writes to the database file, which a read-only
+    # (`mode=ro`) connection rejects; it reads in whatever journal mode the
+    # file has.
+    if not is_in_memory and not is_read_only:
       sa.event.listen(engine, "connect", _set_sqlite_file_pragmas)
     return engine
 
