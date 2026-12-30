@@ -737,6 +737,61 @@ class FileTrajectoryStoreTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
+      ("get_trajectories", file_store.FileTrajectoryStore.get_trajectories),
+      (
+          "get_trajectories_metadata",
+          file_store.FileTrajectoryStore.get_trajectories_metadata,
+      ),
+  )
+  def test_max_read_workers_raises_how_many_files_are_read_at_once(
+      self, read_method: _ReadMethod
+  ) -> None:
+    """Verifies a read call can read more files at once than by default."""
+    num_files = file_store._MAX_READ_WORKERS + 1
+    trajectory_ids = [f"t{i}" for i in range(num_files)]
+    writer = file_store.FileTrajectoryStore(
+        root_dir=self.tmp_dir, run_id="wide_run"
+    )
+    self.addCleanup(writer.close)
+    for trajectory_id in trajectory_ids:
+      writer.update_metadata(
+          trajectory_testing.METADATA_1.model_copy(
+              update={"trajectory_id": trajectory_id}
+          )
+      )
+    writer.flush()
+    reader = file_store.FileTrajectoryStore.from_config({
+        "backend": "file",
+        "root_dir": str(self.tmp_dir),
+        "run_id": "wide_run",
+        "max_read_workers": num_files,
+    })
+    self.addCleanup(reader.close)
+    # Each metadata read waits for all of them to start, so reading fewer files
+    # at once breaks the barrier.
+    barrier = threading.Barrier(
+        num_files, timeout=_CONCURRENT_READ_TIMEOUT_SECONDS
+    )
+    path_cls = type(self.tmp_dir)
+    orig_read_text = path_cls.read_text
+
+    def read_text_once_all_reads_start(
+        path_self: epath.Path, *args: Any, **kwargs: Any
+    ) -> str:
+      barrier.wait()
+      return orig_read_text(path_self, *args, **kwargs)
+
+    with mock.patch.object(
+        path_cls,
+        "read_text",
+        autospec=True,
+        side_effect=read_text_once_all_reads_start,
+    ):
+      results = read_method(reader, trajectory_ids)
+
+    self.assertEqual(list(results), trajectory_ids)
+
+  @parameterized.named_parameters(
       (
           "get_trajectories",
           file_store.FileTrajectoryStore.get_trajectories,
@@ -4008,6 +4063,54 @@ class FileTrajectoryStoreConfigTest(
     self.assertIsInstance(built_store, file_store.FileTrajectoryStore)
     assert isinstance(built_store, file_store.FileTrajectoryStore)
     self.assertEqual(built_store.copy_step, expected_copy_step)
+
+  def test_max_read_workers_omitted_from_to_config(self) -> None:
+    config = self._create_config()
+    built_store = self._build_store({**config, "max_read_workers": 32})
+    self.assertEqual(built_store.to_config(), config)
+
+  def test_from_config_treats_none_max_read_workers_as_default(self) -> None:
+    config = self._create_config()
+    built_store = self._build_store({**config, "max_read_workers": None})
+    self.assertIsInstance(built_store, file_store.FileTrajectoryStore)
+    assert isinstance(built_store, file_store.FileTrajectoryStore)
+    self.assertEqual(
+        built_store._max_read_workers, file_store._MAX_READ_WORKERS
+    )
+    self.assertEqual(built_store.to_config(), config)
+
+  @parameterized.named_parameters(
+      ("zero", 0),
+      ("negative", -1),
+  )
+  def test_from_config_rejects_non_positive_max_read_workers(
+      self, max_read_workers: int
+  ) -> None:
+    config = {**self._create_config(), "max_read_workers": max_read_workers}
+    with self.assertRaisesRegex(ValueError, "max_read_workers"):
+      self._build_store(config)
+
+  @parameterized.named_parameters(
+      ("bool_false", False),
+      ("bool_true", True),
+      ("float_fractional", 1.5),
+      ("float_whole", 16.0),
+      ("string", "16"),
+  )
+  def test_from_config_rejects_non_int_max_read_workers(
+      self, max_read_workers: Any
+  ) -> None:
+    config = {**self._create_config(), "max_read_workers": max_read_workers}
+    with self.assertRaisesRegex(TypeError, "max_read_workers"):
+      self._build_store(config)
+
+  def test_init_rejects_none_max_read_workers(self) -> None:
+    with self.assertRaisesRegex(TypeError, "max_read_workers"):
+      file_store.FileTrajectoryStore(
+          root_dir=self.create_tempdir().full_path,
+          run_id="run_invalid",
+          max_read_workers=cast(Any, None),
+      )
 
   def test_add_step_zero_copy_handover_by_default(self) -> None:
     class _UncopyableStep(trajectory_lib.Step):

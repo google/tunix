@@ -279,6 +279,13 @@ class GetReaderTest(absltest.TestCase):
       store_config = config.store.build_store_config()
     self.assertEqual(store_config["root_dir"], "runs")
 
+  def test_file_store_reads_more_files_at_once_than_by_default(self) -> None:
+    config = _parse_cmd("--store file --root_dir /data/runs")
+    store_config = config.store.build_store_config()
+    self.assertGreater(
+        store_config["max_read_workers"], file_store._MAX_READ_WORKERS
+    )
+
 
 class RunCliTest(absltest.TestCase):
 

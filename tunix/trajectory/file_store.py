@@ -109,7 +109,7 @@ _RETRYABLE_GCS_STATUS_NAMES: Final[frozenset[str]] = frozenset({
 # `GoogleAPICallError`) when an object or prefix does not exist.
 _NOT_FOUND_STATUS_CODE: Final[int] = 5
 _NOT_FOUND_HTTP_STATUS_CODE: Final[int] = 404
-# Maximum number of threads that each read call uses to access files in
+# Default maximum number of threads that each read call uses to access files in
 # parallel, which hides the per-file latency of remote filesystems such as GCS.
 # Only file access runs on these threads: parsing holds the GIL, so the calling
 # thread parses the files in order while later files are still being read. On a
@@ -1171,6 +1171,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
       copy_step: bool = False,
       exclude_step_arrays: Collection[str] = (),
       telemetry: telemetry_lib.StoreTelemetry | None = None,
+      max_read_workers: int = _MAX_READ_WORKERS,
   ) -> None:
     """Initializes FileTrajectoryStore.
 
@@ -1194,12 +1195,15 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         `from_config`). Defaults to keeping all arrays.
       telemetry: Optional `StoreTelemetry` adapter; when None, uses the
         process-wide factory registered via `telemetry.set_telemetry_factory`.
+      max_read_workers: Maximum number of files that each read call reads at
+        once. A process that mostly reads, such as a command-line tool, can
+        raise it to hide more of the latency of a remote filesystem.
 
     Raises:
-      ValueError: If root_dir is empty, or if run_id is given but cannot be
-        used as a directory name.
+      ValueError: If root_dir is empty, if run_id is given but cannot be used as
+        a directory name, or if max_read_workers is not positive.
       TypeError: If exclude_step_arrays is a single string or contains
-        non-string entries.
+        non-string entries, or if max_read_workers is a bool or not an int.
     """
     super().__init__()
     if not root_dir or not str(root_dir).strip():
@@ -1214,8 +1218,21 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
           f"run_id {run_id!r} contains unsupported characters; only letters,"
           " digits, underscores, and hyphens are allowed."
       )
+    if isinstance(max_read_workers, bool) or not isinstance(
+        max_read_workers, int
+    ):
+      raise TypeError(
+          "max_read_workers must be an int, got"
+          f" {type(max_read_workers).__name__}."
+      )
+    if max_read_workers <= 0:
+      raise ValueError(
+          "max_read_workers must be a positive integer, got"
+          f" {max_read_workers!r}."
+      )
     self._raw_root_dir = epath.Path(root_dir)
     self._run_id = run_id
+    self._max_read_workers = max_read_workers
     self._writer = _AsyncFileWriter(
         batching=batching,
         copy_step=copy_step,
@@ -1238,10 +1255,13 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
 
     Requires "root_dir" and "run_id", with optional boolean "copy_step"
     (defaults to False). Accepts an optional "exclude_step_arrays" list of
-    step array fields to drop before writing.
+    step array fields to drop before writing, and an optional integer
+    "max_read_workers".
 
     Raises:
-      ValueError: If "root_dir" or "run_id" is missing or empty.
+      ValueError: If "root_dir" or "run_id" is missing or empty, or
+        "max_read_workers" is not positive.
+      TypeError: If "max_read_workers" is a bool or not an int.
     Returns:
       A new FileTrajectoryStore.
     """
@@ -1272,13 +1292,19 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
             if (exclude := config.get("exclude_step_arrays")) is None
             else exclude
         ),
+        max_read_workers=(
+            _MAX_READ_WORKERS
+            if (max_read_workers := config.get("max_read_workers")) is None
+            else max_read_workers
+        ),
     )
 
   def to_config(self) -> dict[str, Any]:
     """Returns the config dict that rebuilds an equivalent store.
 
-    Writer-local tuning flags such as `copy_step` are omitted so `to_config()`
-    strictly represents the shared storage location across processes.
+    Tuning of one process, such as `copy_step` and `max_read_workers`, is
+    omitted so `to_config()` strictly represents the shared storage location
+    across processes.
 
     Raises:
       ValueError: If this store was constructed without a run_id.
@@ -1375,7 +1401,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
       yield iter(())
       return
     executor = futures.ThreadPoolExecutor(
-        max_workers=_MAX_READ_WORKERS,
+        max_workers=self._max_read_workers,
         thread_name_prefix=_READ_THREAD_NAME_PREFIX,
     )
     try:
@@ -1546,7 +1572,7 @@ class FileTrajectoryStore(store.TrajectoryStore[MetadataT]):
         interpreter shutdown.
     """
     executor = futures.ThreadPoolExecutor(
-        max_workers=_MAX_READ_WORKERS,
+        max_workers=self._max_read_workers,
         thread_name_prefix=_READ_THREAD_NAME_PREFIX,
     )
     try:

@@ -44,6 +44,11 @@ from tunix.trajectory.explorer.diagnostics import tunix_diagnostics
 
 _PROGRAM_NAME = "trajectory-explore"
 
+# How many files the CLI reads at once. It mostly waits for remote files, so
+# this is higher than the default of the file store, which training jobs also
+# use.
+_MAX_READ_WORKERS = 128
+
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class FileTrajectoryStoreConfig:
@@ -79,6 +84,7 @@ class FileTrajectoryStoreConfig:
         "backend": "file",
         "root_dir": root_dir,
         "run_id": self.run_id,
+        "max_read_workers": _MAX_READ_WORKERS,
     }
 
 
