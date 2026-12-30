@@ -578,6 +578,7 @@ class ArrayFieldValidationTest(parameterized.TestCase):
   @parameterized.named_parameters(
       dict(testcase_name="string", tokens="abc"),
       dict(testcase_name="non_int_element", tokens=[1, "x"]),
+      dict(testcase_name="none_element", tokens=[1, None]),
       dict(testcase_name="numpy_scalar", tokens=np.int32(1)),
   )
   def test_invalid_tokens_raise_validation_error(self, tokens: Any) -> None:
@@ -3055,6 +3056,29 @@ class Base641DArraySerializationTest(parameterized.TestCase):
     self.assertEqual(restored.masks, [1, 1, 0])
     self.assertEqual(restored.scores, [-0.5, -0.25, 0.0])
 
+  def test_from_atif_step_rehydrates_null_in_legacy_float_list_as_nan(
+      self,
+  ) -> None:
+    legacy_atif_step = trajectory.Step.model_validate_json(
+        json.dumps({
+            "step_id": 1,
+            "source": "agent",
+            "message": "legacy",
+            "extra": {
+                trajectory_testing.CustomAgentStep.EXTENSIONS_KEY: {
+                    "scores": [-0.5, None, 0],
+                }
+            },
+        })
+    )
+
+    restored = trajectory_testing.CustomAgentStep.from_atif_step(
+        legacy_atif_step
+    )
+
+    self.assertIsInstance(restored.scores, list)
+    np.testing.assert_array_equal(restored.scores, [-0.5, math.nan, 0.0])
+
   def test_init_exact_scalar_lists_copies_inputs_without_aliasing(self) -> None:
     caller_tokens = [10, 20, 30]
     caller_scores = [-0.5, -0.25, 0.0]
@@ -3072,17 +3096,71 @@ class Base641DArraySerializationTest(parameterized.TestCase):
     self.assertEqual(step.tokens, [10, 20, 30])
     self.assertEqual(step.scores, [-0.5, -0.25, 0.0])
 
-  def test_init_mixed_numeric_list_delegates_to_pydantic_coercion(self) -> None:
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="ints_and_floats",
+          scores=[-1, -0.5],
+          expected=[-1.0, -0.5],
+      ),
+      dict(
+          testcase_name="floats_ints_and_nones",
+          scores=[-0.5, None, 0, -1],
+          expected=[-0.5, math.nan, 0.0, -1.0],
+      ),
+      dict(
+          testcase_name="all_nones",
+          scores=[None, None, None],
+          expected=[math.nan, math.nan, math.nan],
+      ),
+  )
+  def test_init_mixed_numeric_list_validates_into_float_list(
+      self, scores: list[float | int | None], expected: list[float]
+  ) -> None:
     step = trajectory_testing.CustomAgentStep(
         step_id=0,
         source=trajectory.Source.AGENT,
         message="coerced",
-        tokens=[10, 20],
-        scores=[-1, -0.5],
+        scores=scores,
     )
 
-    self.assertEqual(step.scores, [-1.0, -0.5])
-    self.assertTrue(all(isinstance(v, float) for v in step.scores or []))
+    self.assertIsInstance(step.scores, list)
+    self.assertEqual(set(map(type, step.scores)), {float})
+    np.testing.assert_array_equal(step.scores, expected)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="bool", scores=[True, None]),
+      dict(testcase_name="numeric_str", scores=["-0.5", None]),
+      dict(testcase_name="dict", scores=[{}, None]),
+      dict(testcase_name="nested_list", scores=[[-0.5], None]),
+  )
+  def test_init_float_list_with_none_and_invalid_element_raises_error(
+      self, scores: list[Any]
+  ) -> None:
+    with self.assertRaisesRegex(pydantic.ValidationError, "scores"):
+      trajectory_testing.CustomAgentStep(
+          step_id=0,
+          source=trajectory.Source.AGENT,
+          message="invalid",
+          scores=scores,
+      )
+
+  def test_model_dump_float_list_with_none_round_trips_nan_base64_blob(
+      self,
+  ) -> None:
+    step = trajectory_testing.CustomAgentStep(
+        step_id=0,
+        source=trajectory.Source.AGENT,
+        message="nan",
+        scores=[-0.5, None, 0],
+    )
+
+    dumped = step.model_dump(mode="json")
+    restored = trajectory_testing.CustomAgentStep.model_validate(dumped)
+
+    self.assertEqual(dumped["scores"]["shape"], [3])
+    self.assertEqual(dumped["scores"]["dtype"], "float64")
+    self.assertIsInstance(restored.scores, np.ndarray)
+    np.testing.assert_array_equal(restored.scores, [-0.5, math.nan, 0.0])
 
   @parameterized.named_parameters(
       dict(

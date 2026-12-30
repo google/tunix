@@ -709,6 +709,7 @@ class _Array1DCodec:
   dtype_by_name: Mapping[str, np.dtype[Any]]
   default_dtype: np.dtype[Any]
   exact_scalar_types: frozenset[type[object]]
+  coercible_scalar_types: frozenset[type[object]]
   allowed_ndarray_dtypes: Set[str]
 
   def _validate_blob_shape(
@@ -742,7 +743,7 @@ class _Array1DCodec:
       value: Any,
       handler: pydantic.ValidatorFunctionWrapHandler,
   ) -> np.ndarray | list[Any] | None:
-    """Fast-paths None, 1D np.ndarray, base64 blobs, and exact scalar lists."""
+    """Fast-paths None, 1D np.ndarray, base64 blobs, and scalar lists."""
     if value is None:
       return None
     if isinstance(value, np.ndarray):
@@ -754,10 +755,11 @@ class _Array1DCodec:
           dtype_by_name=self.dtype_by_name,
           validate_shape=self._validate_blob_shape,
       )
-    if isinstance(value, list) and self.exact_scalar_types.issuperset(
-        map(type, value)
-    ):
-      return list(value)
+    if isinstance(value, list):
+      if self.exact_scalar_types.issuperset(map(type, value)):
+        return list(value)
+      if self.coercible_scalar_types.issuperset(map(type, value)):
+        return np.asarray(value, dtype=self.default_dtype).tolist()
     return handler(value)
 
   def serialize(
@@ -788,6 +790,7 @@ _INT_1D_CODEC: Final[_Array1DCodec] = _Array1DCodec(
     dtype_by_name=_INT_DTYPE_BY_NAME,
     default_dtype=_DEFAULT_INT_DTYPE,
     exact_scalar_types=frozenset({int}),
+    coercible_scalar_types=frozenset(),
     allowed_ndarray_dtypes=frozenset(_INT_DTYPE_BY_NAME),
 )
 
@@ -796,6 +799,8 @@ _FLOAT_1D_CODEC: Final[_Array1DCodec] = _Array1DCodec(
     dtype_by_name=_FLOAT_DTYPE_BY_NAME,
     default_dtype=_DEFAULT_FLOAT_DTYPE,
     exact_scalar_types=frozenset({float}),
+    # JSON lists hold null for NaN and infinity, which NumPy reads as NaN.
+    coercible_scalar_types=frozenset({float, int, type(None)}),
     allowed_ndarray_dtypes=_NUMERIC_DTYPE_NAMES,
 )
 
