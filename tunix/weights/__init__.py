@@ -17,6 +17,5 @@
 This leaf package is shared across SFT/RL checkpointing, `models/`,
 `generate/`, `rl/rollout/`, `rl/weight_sync/`, and `experimental/torchtitan/`.
 Do not eagerly import JAX, Flax, `models/`, `generate/`, or `rl/` at import
-time (see TODO(b/599846230) to also move stdlib manifest helpers out of
-`tunix.models.hf_mapping` into `tunix.weights`).
+time.
 """

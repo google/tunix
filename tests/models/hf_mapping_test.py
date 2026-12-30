@@ -47,370 +47,11 @@ from tunix.models.qwen3 import model as qwen3_model
 from tunix.models.qwen3 import params as qwen3_params
 from tunix.models.qwen3p5 import model as qwen3p5_model
 from tunix.models.qwen3p5 import params as qwen3p5_params
+from tunix.weights import manifest as weight_manifest
 
 
 class HfMappingTest(absltest.TestCase):
-  """Tests PrimOp schema, inversion, templates, JAX engine, and 7-model loading."""
-
-  def test_all_prim_ops_invert_round_trip(self):
-    manifest = {
-        "schema_version": hf_mapping.SCHEMA_VERSION,
-        "model_type": "test_prim_ops",
-        "rules": [
-            {
-                "source_keys": ["k1"],
-                "target_keys": ["t1"],
-                "ops": [
-                    {"transpose": {"axes": [2, 0, 1]}},
-                    {
-                        "reshape": {
-                            "src_shape": [4, 2, 3],
-                            "dst_shape": [8, 3],
-                        }
-                    },
-                    {"pad": {"axis": 0, "sizes": [8, 2]}},
-                    {"unpad": {"axis": 0, "sizes": [8, 2]}},
-                    {"repeat": {"axis": 1, "times": 2}},
-                    {"unrepeat": {"axis": 1, "times": 2}},
-                    {
-                        "cast": {
-                            "src_dtype": "float32",
-                            "dst_dtype": "bfloat16",
-                        }
-                    },
-                ],
-                "sharding": ["tp", None],
-            },
-            {
-                "source_keys": ["a", "b"],
-                "target_keys": ["ab_concat"],
-                "ops": [{"concat": {"axis": 0, "sizes": [4, 4]}}],
-            },
-            {
-                "source_keys": ["ab_split"],
-                "target_keys": ["s0", "s1"],
-                "ops": [{"split": {"axis": 0, "sizes": [3, 5]}}],
-            },
-            {
-                "source_keys": ["e0", "e1"],
-                "target_keys": ["e_stack"],
-                "ops": [{"stack": {"axis": 0}}],
-            },
-            {
-                "source_keys": ["e_unstack"],
-                "target_keys": ["u0", "u1"],
-                "ops": [{"unstack": {"axis": 0}}],
-            },
-            {
-                "source_keys": ["id_src"],
-                "target_keys": ["id_dst"],
-                "ops": [{"scale": {"factor": 2.0}}],
-            },
-        ],
-        "tied_keys": [["embed", "lm_head"]],
-        "dropped_keys": ["rotary_emb.inv_freq"],
-    }
-    inv = hf_mapping.invert_manifest(manifest)
-    self.assertEqual(inv["tied_keys"], [])
-    self.assertIn("lm_head", inv["dropped_keys"])
-    self.assertNotIn("sharding", inv["rules"][0])
-    round_trip = hf_mapping.invert_manifest(inv)
-    expected_rules = [
-        {k: v for k, v in r.items() if k != "sharding"}
-        for r in manifest["rules"]
-    ]
-    self.assertEqual(round_trip["rules"], expected_rules)
-
-  def test_spec_dataclass_and_parse_manifest(self):
-    spec = hf_mapping.WeightMappingSpec(
-        rules=(
-            hf_mapping.ParamRule(
-                source_keys=("hf.w",),
-                target_keys=("tunix.w",),
-                ops=({"transpose": {"axes": [1, 0]}},),
-                sharding=("tp", None),
-            ),
-            hf_mapping.ParamRule(
-                source_keys=("shared.norm",),
-                target_keys=("shared.norm",),
-                ops=({"scale": {"factor": 2.0}},),
-            ),
-        ),
-        tied_keys=(("embed", "lm_head"),),
-        dropped_keys=("unused",),
-        model_type="test_model",
-    )
-    as_dict = spec.to_dict()
-    self.assertEqual(as_dict["model_type"], "test_model")
-    self.assertTrue(spec.to_json().startswith('{"dropped_keys":'))
-    self.assertEqual(hf_mapping.parse_manifest(spec), as_dict)
-    self.assertEqual(hf_mapping.parse_manifest(spec.to_json()), as_dict)
-    self.assertEqual(
-        hf_mapping.WeightMappingSpec.from_json(spec.to_json()), spec
-    )
-
-    inv = hf_mapping.invert_manifest(spec)
-    self.assertEqual(inv["rules"][0]["source_keys"], ["tunix.w"])
-    self.assertEqual(inv["rules"][0]["target_keys"], ["hf.w"])
-    self.assertEqual(inv["rules"][1]["ops"], [{"scale": {"factor": 0.5}}])
-    self.assertEqual(inv["tied_keys"], [])
-    self.assertIn("lm_head", inv["dropped_keys"])
-
-  def test_generate_manifest_and_template_expansion(self):
-    templates = hf_mapping.render_json_templates(
-        """[
-          {
-            "id": "embed_tokens",
-            "source_pattern": ["model.embed_tokens.weight"],
-            "target_pattern": ["embedder.input_embedding"],
-            "ops": [{"cast": {"src_dtype": "bfloat16", "dst_dtype": "float32"}}]
-          },
-          {
-            "id": "q_proj",
-            "source_pattern": ["model.layers.{i}.self_attn.q_proj.weight"],
-            "target_pattern": ["layers.{i}.attn.q_proj.w"],
-            "ops": [
-              {"transpose": {"axes": [1, 0]}},
-              {"reshape": {"src_shape": [$d, $d], "dst_shape": [$d, $n, $h]}},
-              {"repeat": {"axis": 1, "times": 2}}
-            ]
-          },
-          {
-            "id": "moe_gate_up",
-            "axes": {"i": [1]},
-            "source_pattern": [
-              "model.layers.{i}.mlp.experts.{e}.gate.weight",
-              "model.layers.{i}.mlp.experts.{e}.up.weight"
-            ],
-            "target_pattern": ["layers.{i}.mlp.gate_up_proj"],
-            "ops": [
-              {"concat": {"axis": 1, "sizes": [$s, $s]}},
-              {"stack": {"axis": 0}}
-            ]
-          }
-        ]""",
-        "",
-        d=16,
-        n=4,
-        h=4,
-        s=8,
-    )
-    manifest = hf_mapping.generate_manifest(
-        model_type="generic_moe",
-        template_rules=templates,
-        axes={"i": 2, "e": 2},
-        sharding_rules={"q_proj": ["fsdp", "tp", None]},
-        tied_keys=[("embedder.input_embedding", "lm_head.w")],
-        dropped_keys=["rotary_emb.inv_freq"],
-    )
-    self.assertEqual(manifest["model_type"], "generic_moe")
-    self.assertEqual(
-        manifest["tied_keys"], [["embedder.input_embedding", "lm_head.w"]]
-    )
-    self.assertEqual(manifest["dropped_keys"], ["rotary_emb.inv_freq"])
-    self.assertLen(manifest["rules"], 4)
-    self.assertEqual(
-        manifest["rules"][1]["ops"][1],
-        {"reshape": {"src_shape": [16, 16], "dst_shape": [16, 4, 4]}},
-    )
-    self.assertEqual(manifest["rules"][1]["sharding"], ["fsdp", "tp", None])
-    self.assertEqual(
-        manifest["rules"][3]["source_keys"],
-        [
-            "model.layers.1.mlp.experts.0.gate.weight",
-            "model.layers.1.mlp.experts.0.up.weight",
-            "model.layers.1.mlp.experts.1.gate.weight",
-            "model.layers.1.mlp.experts.1.up.weight",
-        ],
-    )
-    inv = hf_mapping.invert_manifest(manifest)
-    self.assertEqual(inv["tied_keys"], [])
-    self.assertIn("lm_head.w", inv["dropped_keys"])
-    self.assertEqual(
-        hf_mapping.invert_manifest(inv)["rules"],
-        [
-            {k: v for k, v in r.items() if k != "sharding"}
-            for r in manifest["rules"]
-        ],
-    )
-    src_keys = hf_mapping.active_source_keys(manifest)
-    self.assertIn("model.embed_tokens.weight", src_keys)
-    self.assertNotIn("rotary_emb.inv_freq", src_keys)
-    self.assertEqual(
-        hf_mapping.generate_manifest("empty", [])["rules"], []
-    )
-    self.assertEqual(hf_mapping.active_source_keys({"rules": []}), frozenset())
-    dropped_src = hf_mapping.active_source_keys({
-        "rules": [
-            {"source_keys": ["keep.w"], "target_keys": ["k.w"], "ops": []},
-            {"source_keys": ["drop.w"], "target_keys": ["d.w"], "ops": []},
-        ],
-        "dropped_keys": ["drop.w"],
-    })
-    self.assertEqual(dropped_src, frozenset({"keep.w"}))
-
-    # Engine-level variant affixes are template placeholders: one template
-    # expands to any prefix / suffix layout via explicit template vars, and
-    # `lora_mapping_from_manifest` follows the expanded manifest.
-    affix_json = """[
-      {
-        "source_pattern": ["${lm}embed_tokens.weight"],
-        "target_pattern": ["embedder.input_embedding"],
-        "ops": []
-      },
-      {
-        "source_pattern": ["${lm}layers.{i}.experts.gate_up_proj${moe}"],
-        "target_pattern": ["layers.{i}.moe.gating_einsum"],
-        "ops": [{"transpose": {"axes": [1, 0]}}]
-      },
-      {
-        "source_pattern": ["${lm}layers.{i}.self_attn.q_proj.weight"],
-        "target_pattern": ["layers.{i}.attn.q_einsum.w"],
-        "ops": [
-          {"reshape": {"src_shape": [8, 4], "dst_shape": [2, 4, 4]}},
-          {"transpose": {"axes": [0, 2, 1]}}
-        ]
-      },
-      {
-        "source_pattern": ["${lm}layers.{i}.conv.weight"],
-        "target_pattern": ["layers.{i}.conv.kernel"],
-        "ops": [{"transpose": {"axes": [2, 1, 0]}}]
-      },
-      {
-        "source_pattern": ["${lm}layers.{i}.bias"],
-        "target_pattern": ["layers.{i}.bias"],
-        "ops": []
-      }
-    ]"""
-    wrapped_m = hf_mapping.generate_manifest(
-        model_type="affix_test/wrapped",
-        template_rules=hf_mapping.render_json_templates(
-            affix_json, lm="model.language_model.", moe=""
-        ),
-        axes={"i": 1},
-        dropped_keys=["lm_head.weight"],
-    )
-    self.assertEqual(
-        wrapped_m["rules"][0]["source_keys"],
-        ["model.language_model.embed_tokens.weight"],
-    )
-    self.assertEqual(
-        wrapped_m["rules"][1]["source_keys"],
-        ["model.language_model.layers.0.experts.gate_up_proj"],
-    )
-    rewritten_m = hf_mapping.generate_manifest(
-        model_type="affix_test/bare",
-        template_rules=hf_mapping.render_json_templates(
-            affix_json, lm="", moe=".weight"
-        ),
-        axes={"i": 1},
-        dropped_keys=["lm_head.weight"],
-    )
-    self.assertEqual(
-        rewritten_m["rules"][0]["source_keys"], ["embed_tokens.weight"]
-    )
-    self.assertEqual(
-        rewritten_m["rules"][1]["source_keys"],
-        ["layers.0.experts.gate_up_proj.weight"],
-    )
-    self.assertEqual(rewritten_m["dropped_keys"], ["lm_head.weight"])
-    self.assertEqual(rewritten_m["model_type"], "affix_test/bare")
-    # A layout that does not define every affix of the template fails fast.
-    with self.assertRaises(KeyError):
-      hf_mapping.render_json_templates(affix_json, lm="model.")
-    lora_map, lora_tr = hf_mapping.lora_mapping_from_manifest(
-        hf_mapping.invert_manifest(rewritten_m)
-    )
-    self.assertEqual(
-        lora_map["layers.0.attn.q_einsum"], "layers.0.self_attn.q_proj.weight"
-    )
-    self.assertEqual(
-        lora_tr,
-        {"layers.0.self_attn.q_proj.weight": (1, 0)},
-    )
-
-  def test_validation_rejects_invalid_ops_and_rules(self):
-    for op_name, bad_kw in (
-        ("unknown_op", {}),
-        ("stack", {"axis": "0"}),
-        ("stack", {"axis": True}),
-        ("unstack", {"axis": "0"}),
-        ("unstack", {"axis": False}),
-        ("transpose", {"axes": []}),
-        ("transpose", {"axes": [0, 0]}),
-        ("reshape", {"src_shape": [], "dst_shape": []}),
-        ("reshape", {"src_shape": [2], "dst_shape": []}),
-        ("reshape", {"src_shape": [-2, -3], "dst_shape": [6]}),
-        ("reshape", {"src_shape": [6], "dst_shape": [-2, -3]}),
-        ("reshape", {"src_shape": [2, 3], "dst_shape": [2, 2]}),
-        ("concat", {"axis": "0", "sizes": [2, 2]}),
-        ("concat", {"axis": True, "sizes": [2, 2]}),
-        ("concat", {"axis": 0, "sizes": []}),
-        ("concat", {"axis": 0, "sizes": [0, 2]}),
-        ("split", {"axis": "0", "sizes": [2, 2]}),
-        ("split", {"axis": True, "sizes": [2, 2]}),
-        ("split", {"axis": 0, "sizes": []}),
-        ("split", {"axis": 0, "sizes": [0, 2]}),
-        ("pad", {"axis": "0", "sizes": [1, 1]}),
-        ("pad", {"axis": True, "sizes": [1, 1]}),
-        ("pad", {"axis": 0, "sizes": [4]}),
-        ("pad", {"axis": 0, "sizes": [1, -1]}),
-        ("unpad", {"axis": "0", "sizes": [1, 1]}),
-        ("unpad", {"axis": True, "sizes": [1, 1]}),
-        ("unpad", {"axis": 0, "sizes": [4]}),
-        ("unpad", {"axis": 0, "sizes": [1, -1]}),
-        ("repeat", {"axis": "0", "times": 2}),
-        ("repeat", {"axis": True, "times": 2}),
-        ("repeat", {"axis": 0, "times": True}),
-        ("repeat", {"axis": 0, "times": 0}),
-        ("unrepeat", {"axis": "0", "times": 2}),
-        ("unrepeat", {"axis": True, "times": 2}),
-        ("unrepeat", {"axis": 0, "times": False}),
-        ("unrepeat", {"axis": 0, "times": 0}),
-        ("cast", {"src_dtype": "float32", "dst_dtype": ""}),
-        ("scale", {"factor": 0.0}),
-        ("scale", {"factor": float("inf")}),
-        ("scale", {"factor": float("nan")}),
-    ):
-      with self.assertRaises(ValueError):
-        hf_mapping.validate_op(op_name, bad_kw)
-      with self.assertRaises(ValueError):
-        hf_mapping.invert_op(op_name, bad_kw)
-
-    with self.assertRaises(ValueError):
-      hf_mapping.ParamRule(source_keys=(), target_keys=("a",))
-    with self.assertRaises(ValueError):
-      hf_mapping.ParamRule.from_dict(
-          {"source_keys": ["a"], "target_keys": ["b"], "ops": [], "extra": 1}
-      )
-
-    for bad_rule in (
-        {"source_keys": [], "target_keys": ["a"], "ops": []},
-        {"source_keys": "abc", "target_keys": ["a"], "ops": []},
-        {
-            "source_keys": ["a"],
-            "target_keys": ["b"],
-            "ops": [],
-            "sharding": "tp",
-        },
-        {"source_keys": ["a"], "target_keys": ["b"], "ops": "not_a_list"},
-        {"source_keys": ["a"], "target_keys": ["b"], "ops": [{}]},
-        {"source_keys": ["a"], "target_keys": ["b"], "ops": [{"unknown": {}}]},
-    ):
-      with self.assertRaises(ValueError):
-        hf_mapping.validate_rule(bad_rule)
-
-    for bad_manifest in (
-        {"schema_version": "0.0", "rules": []},
-        "[]",
-        "123",
-        {"rules": [], "dropped_keys": "abc"},
-        {"rules": [], "tied_keys": ["ab"]},
-        {"rules": "not_a_list"},
-        {"rules": [{"source_keys": [], "target_keys": ["a"], "ops": []}]},
-    ):
-      with self.assertRaises(ValueError):
-        hf_mapping.parse_manifest(bad_manifest)
+  """Tests JAX/host execution engines and 7-model checkpoint round-trips."""
 
   def test_all_prim_ops_forward_and_inverse_numeric_round_trip(self):
     src = {
@@ -2219,6 +1860,28 @@ class HfMappingTest(absltest.TestCase):
     )
     lora_map, lora_tr = hf_mapping.lora_mapping_from_manifest(g3_to_hf)
     self.assertEqual(
+        lora_map["layers.0.attn.q_einsum"],
+        "model.layers.0.self_attn.q_proj.weight",
+    )
+    self.assertEqual(lora_tr["model.layers.0.self_attn.q_proj.weight"], (1, 0))
+    self.assertNotIn("embedder", lora_map)
+    conv_map, conv_tr = hf_mapping.lora_mapping_from_manifest({
+        "rules": [
+            {
+                "source_keys": ["layers.0.conv.kernel"],
+                "target_keys": ["c.w"],
+                "ops": [{"transpose": {"axes": [2, 1, 0]}}],
+            },
+            {
+                "source_keys": ["layers.0.bias"],
+                "target_keys": ["b"],
+                "ops": [],
+            },
+        ],
+    })
+    self.assertEqual(conv_map, {"layers.0.conv": "c.w"})
+    self.assertEmpty(conv_tr)
+    self.assertEqual(
         lora_map["layers.0.attn.kv_einsum.0"],
         "model.layers.0.self_attn.k_proj.weight",
     )
@@ -2784,6 +2447,31 @@ class HfMappingTest(absltest.TestCase):
           NotImplementedError, "none expose build_from_hf_manifest"
       ):
         hf_mapping.build_from_hf_manifest_for_model(fake_model)
+
+  def test_reexports_stdlib_manifest_helpers(self):
+    for name in (
+        "SCHEMA_VERSION",
+        "ShardingAxisSpec",
+        "RULE_KEYS",
+        "VALID_OP_SIGNATURES",
+        "FLOATING_DTYPES",
+        "SUPPORTED_DTYPES",
+        "ConversionRuleDict",
+        "WeightMappingManifest",
+        "ModelTemplateRule",
+        "ParamRule",
+        "WeightMappingSpec",
+        "RuleSpec",
+        "validate_op",
+        "invert_op",
+        "validate_rule",
+        "parse_manifest",
+        "invert_manifest",
+        "render_json_templates",
+        "active_source_keys",
+        "generate_manifest",
+    ):
+      self.assertIs(getattr(hf_mapping, name), getattr(weight_manifest, name))
 
 
 if __name__ == "__main__":

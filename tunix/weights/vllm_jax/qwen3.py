@@ -21,6 +21,8 @@ import dataclasses
 import types
 from typing import Any, Final, Protocol, runtime_checkable
 
+from tunix.weights import manifest
+
 
 @runtime_checkable
 class Qwen3HfConfig(Protocol):
@@ -452,7 +454,7 @@ def build_manifest(
     materialize_tied_lm_head: If True (only valid when
       `config.tie_word_embeddings=True`), emits a fan-out rule mapping
       `model.embed_tokens.weight` to `lm_head.weight` with empty `dropped_keys`.
-      Callers passing the resulting manifest to `hf_mapping.invert_manifest()`
+      Callers passing the resulting manifest to `manifest.invert_manifest()`
       must filter out that fan-out rule first (duplicated source keys would
       invert to duplicate `target_keys`), and HF inputs must omit
       `lm_head.weight`.
@@ -466,10 +468,6 @@ def build_manifest(
       `materialize_tied_lm_head=True` is passed with
       `config.tie_word_embeddings=False`.
   """
-  # TODO(b/599846230): Move the stdlib manifest schema/rendering helpers out of
-  # `tunix.models.hf_mapping` into `tunix.weights` and import at module top.
-  from tunix.models import hf_mapping  # pylint: disable=g-import-not-at-top
-
   _validate_positive_int("tp_size", tp_size)
   effective_head_sharding_size = (
       tp_size if head_sharding_size is None else head_sharding_size
@@ -508,7 +506,7 @@ def build_manifest(
       if q_proj_as_ndh
       else _QWEN3_FROM_HF_Q_PROJ_DNH_JSON
   )
-  rendered_rules = hf_mapping.render_json_templates(
+  rendered_rules = manifest.render_json_templates(
       _QWEN3_FROM_HF_BASE_JSON,
       q_proj_json,
       lm_head_json,
@@ -533,7 +531,7 @@ def build_manifest(
       if q_proj_as_ndh
       else _QWEN3_SHARDING_RULES
   )
-  return hf_mapping.generate_manifest(
+  return manifest.generate_manifest(
       model_type="qwen3",
       template_rules=template_rules,
       axes={"i": config.num_layers},
