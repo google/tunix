@@ -3537,5 +3537,251 @@ class MergeAdditionalConfigTest(absltest.TestCase):
     )
 
 
+class _FlatLogprobs:
+  """Test double of vLLM's list-based `FlatLogprobs` (before vLLM #60542).
+
+  For each sampled position vLLM appends the sampled token and then the top-k
+  tokens to flat lists (`FlatLogprobs.append_fast`), and indexing a position
+  rebuilds its `{token_id: Logprob}` dict, so a token listed twice keeps its
+  later entry. `offset` unreferenced entries come before the first position.
+  """
+
+  def __init__(self, positions=(), offset=0):
+    self.start_indices, self.end_indices = [], []
+    self.token_ids = [-1] * offset
+    self.logprobs = [0.0] * offset
+    self.ranks = [None] * offset
+    self.decoded_tokens = [None] * offset
+    for entries in positions:
+      self.start_indices.append(len(self.logprobs))
+      for token_id, logprob in entries:
+        self.token_ids.append(token_id)
+        self.logprobs.append(logprob)
+        self.ranks.append(None)
+        self.decoded_tokens.append(None)
+      self.end_indices.append(len(self.logprobs))
+
+  def __len__(self):
+    return len(self.start_indices)
+
+  def __getitem__(self, position):
+    start, end = self.start_indices[position], self.end_indices[position]
+    return {
+        self.token_ids[i]: Logprob(
+            self.logprobs[i], self.ranks[i], self.decoded_tokens[i]
+        )
+        for i in range(start, end)
+    }
+
+  def __iter__(self):
+    for position in range(len(self)):
+      yield self[position]
+
+
+class _RowsFlatLogprobs:
+  """Test double of vLLM's numpy-column `FlatLogprobs` (vLLM #60542 and later).
+
+  Uniform positions (the sampled token, then the top-k) are kept as `[n, S]`
+  int32 token ids and float32 logprobs, which `rows()` returns, or None when
+  `irregular` (vLLM does so for mixed widths, irregular ranks or widened
+  columns). Indexing rebuilds a position's dict from those values, so a token
+  listed twice keeps its later entry.
+  """
+
+  def __init__(self, positions=(), irregular=False):
+    shape = (len(positions), len(positions[0]) if positions else 0)
+    self._ids = np.array(
+        [[t for t, _ in p] for p in positions], np.int32
+    ).reshape(shape)
+    self._logprobs = np.array(
+        [[lp for _, lp in p] for p in positions], np.float32
+    ).reshape(shape)
+    self._irregular = irregular
+
+  def rows(self):
+    if self._irregular:
+      return None
+    return self._ids, self._logprobs, np.ones(len(self._ids), np.int64)
+
+  def __len__(self):
+    return len(self._ids)
+
+  def __getitem__(self, position):
+    return {
+        t: Logprob(lp)
+        for t, lp in zip(
+            self._ids[position].tolist(), self._logprobs[position].tolist()
+        )
+    }
+
+  def __iter__(self):
+    for position in range(len(self)):
+      yield self[position]
+
+
+def _dict_logprobs(positions):
+  """The per-position dicts vLLM builds when flat_logprobs is off."""
+  return [{t: Logprob(lp) for t, lp in entries} for entries in positions]
+
+
+class FlatLogprobsTest(parameterized.TestCase):
+  """`get_logprobs_from_flat_logprobs` against the per-position loop."""
+
+  def assert_reader_matches_loop(self, tokens, positions, offset=0):
+    want = utils.get_logprobs_from_vllm_output(
+        tokens, _dict_logprobs(positions)
+    )
+    flat = _FlatLogprobs(positions, offset)
+    # The loop reads the same container through its per-position dicts.
+    self.assertEqual(utils.get_logprobs_from_vllm_output(tokens, flat), want)
+    for container in (flat, _RowsFlatLogprobs(positions)):
+      got = utils.get_logprobs_from_flat_logprobs(tokens, container)
+      self.assertIsNotNone(got)  # Read directly, not left to the loop.
+      loop = utils.get_logprobs_from_vllm_output(tokens, container)
+      np.testing.assert_array_equal(
+          np.asarray(got, np.float64).view(np.int64),
+          np.asarray(loop, np.float64).view(np.int64),
+      )
+    return want
+
+  def test_width_1(self):
+    # SamplingParams.logprobs=0: each position lists only the sampled token.
+    want = self.assert_reader_matches_loop(
+        [5, 9, 5], [[(5, -0.5)], [(9, -1.5)], [(5, -0.25)]]
+    )
+    self.assertEqual(want, [-0.5, -1.5, -0.25])
+
+  def test_width_2_sampled_tokens_are_top_1(self):
+    # logprobs=1, greedy: every position lists its sampled token twice.
+    want = self.assert_reader_matches_loop(
+        [5, 9], [[(5, -0.5), (5, -0.5)], [(9, -0.125), (9, -0.125)]]
+    )
+    self.assertEqual(want, [-0.5, -0.125])
+
+  def test_width_2_stochastic(self):
+    # logprobs=1, sampling: some sampled tokens are not the top-1 token.
+    want = self.assert_reader_matches_loop(
+        [5, 9, 4],
+        [
+            [(5, -1.25), (2, -0.25)],
+            [(9, -0.5), (9, -0.5)],
+            [(4, -2.0), (1, -0.5)],
+        ],
+    )
+    self.assertEqual(want, [-1.25, -0.5, -2.0])
+
+  def test_width_3(self):
+    # logprobs=2: the sampled token can repeat as the top-1 or top-2 token.
+    want = self.assert_reader_matches_loop(
+        [5, 9, 4],
+        [
+            [(5, -0.5), (5, -0.5), (2, -1.0)],
+            [(9, -1.25), (1, -0.25), (9, -1.25)],
+            [(4, -2.0), (1, -0.5), (3, -0.75)],
+        ],
+    )
+    self.assertEqual(want, [-0.5, -1.25, -2.0])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="at_every_position",
+          tokens=[5, 7],
+          positions=[[(5, -0.5), (5, -0.375)], [(7, -1.0), (7, -0.25)]],
+          want=[-0.375, -0.25],
+      ),
+      dict(
+          testcase_name="at_some_positions",
+          tokens=[5, 3],
+          positions=[[(5, -0.5), (5, -0.375)], [(3, -0.75), (8, -0.125)]],
+          want=[-0.375, -0.75],
+      ),
+  )
+  def test_repeated_token_keeps_the_later_entry(self, tokens, positions, want):
+    # vLLM lists both copies with one value; distinct values pin the order.
+    self.assertEqual(self.assert_reader_matches_loop(tokens, positions), want)
+
+  @parameterized.parameters(1, 2)
+  def test_first_position_after_unreferenced_entries(self, width):
+    positions = [
+        [(5, -0.5), (6, -0.25)][:width],
+        [(9, -1.5), (9, -1.5)][:width],
+    ]
+    self.assert_reader_matches_loop([5, 9], positions, offset=3)
+
+  def test_seeded_random_layouts(self):
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+      width = int(rng.integers(1, 4))
+      tokens = rng.integers(0, 6, size=int(rng.integers(1, 12))).tolist()
+      positions = []
+      for token in tokens:
+        lp = float(-rng.random())
+        entries = [(token, lp)]
+        for _ in range(width - 1):
+          top = token if rng.random() < 0.5 else int(rng.integers(0, 6))
+          entries.append((top, lp if top == token else float(-rng.random())))
+        positions.append(entries)
+      self.assert_reader_matches_loop(
+          tokens, positions, offset=int(rng.integers(0, 3))
+      )
+
+  @parameterized.named_parameters(
+      ("no_tokens", [], _FlatLogprobs()),
+      ("no_positions", [7], _FlatLogprobs()),
+      ("rows_no_positions", [7], _RowsFlatLogprobs()),
+      ("rows_irregular", [5], _RowsFlatLogprobs([[(5, -0.5)]], True)),
+      ("none", [7], None),
+      ("dicts", [5], [{5: Logprob(-0.5)}]),
+  )
+  def test_inputs_left_to_the_loop(self, tokens, logprobs):
+    self.assertIsNone(utils.get_logprobs_from_flat_logprobs(tokens, logprobs))
+
+  @parameterized.parameters(1, 2)
+  def test_missing_sampled_token_is_left_to_the_loop(self, width):
+    positions = [
+        [(5, -0.5), (5, -0.5)][:width],
+        [(4, -0.25), (6, -1.0)][:width],
+    ]
+    for container in (_FlatLogprobs(positions), _RowsFlatLogprobs(positions)):
+      self.assertIsNone(
+          utils.get_logprobs_from_flat_logprobs([5, 9], container)
+      )
+      with self.assertRaises(ValueError):
+        utils.get_logprobs_from_vllm_output([5, 9], container)
+
+  def test_irregular_layouts_are_left_to_the_loop(self):
+    two_by_two = [[(1, -0.5), (2, -1.0)], [(3, -0.25), (4, -2.0)]]
+    gap = _FlatLogprobs(two_by_two)  # Position 1 starts one entry late.
+    gap.start_indices[1] += 1
+    gap.end_indices[1] += 1
+    for values in (gap.token_ids, gap.logprobs, gap.ranks, gap.decoded_tokens):
+      values.append(values[-1])
+    short = _FlatLogprobs(two_by_two)
+    short.logprobs.pop()
+    tuples = _FlatLogprobs(two_by_two)
+    tuples.token_ids = tuple(tuples.token_ids)
+    layouts = {
+        "mixed_widths": (
+            [1, 3],
+            _FlatLogprobs([[(1, -0.5)], [(3, -0.25), (4, -2.0)]]),
+        ),
+        "empty_position": ([1, 3], _FlatLogprobs([[], [(3, -0.25)]])),
+        "gap": ([1, 4], gap),
+        # The sampled tokens sit last in each block, the fast slice's case.
+        "short_logprobs": ([2, 4], short),
+        "more_positions_than_tokens": ([1], _FlatLogprobs(two_by_two)),
+        "tuple_fields": ([1, 3], tuples),
+        "rows_more_positions_than_tokens": (
+            [1],
+            _RowsFlatLogprobs(two_by_two),
+        ),
+    }
+    for name, (tokens, container) in layouts.items():
+      with self.subTest(name):
+        self.assertIsNone(
+            utils.get_logprobs_from_flat_logprobs(tokens, container)
+        )
+
+
 if __name__ == "__main__":
   absltest.main()
