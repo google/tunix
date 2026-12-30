@@ -22,7 +22,9 @@ import abc
 import asyncio
 import collections
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Hashable,
     Iterable,
@@ -35,6 +37,7 @@ import dataclasses
 import functools
 import itertools
 import os
+import resource
 import sys
 import threading
 import time
@@ -455,6 +458,9 @@ class ScoredGroup:
     critique_time_s: Duration of `_critique_group` in seconds.
     reward_log_metrics: Per-group reward manager log metrics (`name -> (values,
       agg_fn)`) to be aggregated across the step in `train_stage`.
+    prompt_lengths: Optional precomputed per-item prompt token counts.
+    completion_lengths: Optional precomputed per-item completion token counts.
+    advantage_means: Optional precomputed non-OPD per-item advantage means.
   """
 
   payloads: tuple[datatypes.RLTrainerPayload, ...]
@@ -463,6 +469,9 @@ class ScoredGroup:
   rollout_ready_mono: float | None = None
   critique_time_s: float = 0.0
   reward_log_metrics: RewardLogMetrics = dataclasses.field(default_factory=dict)
+  prompt_lengths: tuple[int, ...] | None = None
+  completion_lengths: tuple[int, ...] | None = None
+  advantage_means: tuple[float, ...] | None = None
 
   def __post_init__(self) -> None:
     if not (len(self.payloads) == len(self.items) == len(self.rewards)):
@@ -479,6 +488,38 @@ class ScoredGroup:
             "ScoredGroup requires all items to share a single prompt_id;"
             f" got {first_prompt_id!r} and {item.prompt_id!r}."
         )
+
+
+def _scored_group_stats(
+    scored_group: ScoredGroup, *, is_opd: bool
+) -> tuple[list[float], list[int], list[int]]:
+  """Returns `(advantage_means, prompt_lengths, completion_lengths)`."""
+  if scored_group.advantage_means is not None:
+    advantage_means = list(scored_group.advantage_means)
+  else:
+    advantage_means = []
+    for payload in scored_group.payloads:
+      adv = np.asarray(payload.advantages)
+      if is_opd:
+        adv = adv[np.asarray(payload.completion_mask) > 0]
+      if adv.size > 0:
+        advantage_means.append(float(np.mean(adv)))
+  if (
+      scored_group.prompt_lengths is not None
+      and scored_group.completion_lengths is not None
+  ):
+    return (
+        advantage_means,
+        list(scored_group.prompt_lengths),
+        list(scored_group.completion_lengths),
+    )
+  prompt_lengths = [
+      int(np.count_nonzero(p.prompt_mask)) for p in scored_group.payloads
+  ]
+  completion_lengths = [
+      int(np.count_nonzero(p.completion_mask)) for p in scored_group.payloads
+  ]
+  return advantage_means, prompt_lengths, completion_lengths
 
 
 def _scored_group_batch_idx(group: ScoredGroup) -> int:
@@ -539,6 +580,31 @@ class RLStepResult:
   train_result: Any = None
 
 
+def _validate_conversation_text_fast(conv: Any) -> None:
+  """Validates conversation_text schema without joining message strings."""
+  if isinstance(conv, str):
+    return
+  if isinstance(conv, list):
+    has_user = False
+    for msg in conv:
+      if not isinstance(msg, dict):
+        raise TypeError(
+            "Expected conversation_text list entries to be dicts, got"
+            f" {type(msg).__name__}."
+        )
+      if msg.get("role") == "user":
+        has_user = True
+    if not has_user:
+      raise ValueError(
+          "Expected conversation_text to contain at least one 'user' message."
+      )
+    return
+  raise TypeError(
+      "Expected conversation_text to be a list[dict] or str, got"
+      f" {type(conv).__name__}."
+  )
+
+
 def score_group(
     group: Sequence[datatypes.TrajectoryItem],
     *,
@@ -583,24 +649,43 @@ def score_group(
   valid_items = [item for item in group if item.is_valid]
   if not valid_items:
     return [0.0] * len(group), {}
-  prompts = [
-      datatypes.prompt_text(item.traj["conversation_text"])
-      for item in valid_items
-  ]
-  completions = [
-      datatypes.assistant_text(item.traj["conversation_text"])
-      for item in valid_items
-  ]
-  trajectory_rewards = [_extract_reward(item) for item in valid_items]
-  metadata_keys = [
-      k
-      for k in valid_items[0].metadata
-      if k not in _NON_REWARD_METADATA_KEYS
-      and all(k in item.metadata for item in valid_items)
-  ]
-  reward_kwargs: dict[str, list[Any]] = {
-      k: [item.metadata[k] for item in valid_items] for k in metadata_keys
-  }
+  # Fast path for pure environment rewards (`reward_mode='env'` with no custom
+  # Python `reward_fns`): validate conversation schema without allocating
+  # multi-megabyte joined strings or `reward_kwargs` only to discard them.
+  if (
+      isinstance(
+          reward_manager, reward_manager_lib.AgenticSequenceRewardManager
+      )
+      and type(reward_manager).__call__
+      is reward_manager_lib.AgenticSequenceRewardManager.__call__
+      and not reward_manager.reward_fns
+      and not os.getenv("TUNIX_DEBUG_REWARDS")
+  ):
+    for item in valid_items:
+      _validate_conversation_text_fast(item.traj["conversation_text"])
+    prompts = [""] * len(valid_items)
+    completions = [""] * len(valid_items)
+    trajectory_rewards = [_extract_reward(item) for item in valid_items]
+    reward_kwargs: dict[str, list[Any]] = {}
+  else:
+    prompts = [
+        datatypes.prompt_text(item.traj["conversation_text"])
+        for item in valid_items
+    ]
+    completions = [
+        datatypes.assistant_text(item.traj["conversation_text"])
+        for item in valid_items
+    ]
+    trajectory_rewards = [_extract_reward(item) for item in valid_items]
+    metadata_keys = [
+        k
+        for k in valid_items[0].metadata
+        if k not in _NON_REWARD_METADATA_KEYS
+        and all(k in item.metadata for item in valid_items)
+    ]
+    reward_kwargs = {
+        k: [item.metadata[k] for item in valid_items] for k in metadata_keys
+    }
   rewards_info = reward_manager(
       prompts=prompts,
       completions=completions,
@@ -650,6 +735,121 @@ class RLProgram(abc.ABC):
   def close(self) -> None:
     """Closes and releases program resources."""
     pass
+
+
+class _StepGroupFeeder:
+  """Accumulates step-level scored-group stats and feeds train microbatches."""
+
+  def __init__(
+      self,
+      *,
+      program: "StandardRLProgram",
+      current_step: int,
+      step_times: step_telemetry.StepTimes,
+      next_scored: Callable[[], Awaitable[ScoredGroup | None]],
+  ) -> None:
+    self._program = program
+    self._current_step = current_step
+    self._step_times = step_times
+    self._next_scored = next_scored
+    self.groups_consumed = 0
+    self.had_scored_items = False
+    self.rollout_ready_mono: float | None = None
+    self.num_rollouts = 0
+    self.uncommitted_groups: list[list[datatypes.TrajectoryItem]] = []
+    self.all_step_items: list[datatypes.TrajectoryItem] = []
+    self.step_advantages: list[float] = []
+    self.step_prompt_lengths: list[int] = []
+    self.step_completion_lengths: list[int] = []
+    self.step_reward_log_metrics: list[RewardLogMetrics] = []
+    self.drop_snapshot: _FilteredDropSnapshot | None = None
+
+  def _consume(
+      self, scored_group: ScoredGroup
+  ) -> list[datatypes.RLTrainerPayload]:
+    """Records stats from one scored group and returns trainer payloads."""
+    if self.groups_consumed == 0 and self._program.on_step_begin:
+      self._program.on_step_begin(self._current_step)
+    self._program._otel_event_logs.record_scored_group_dequeued(  # pylint: disable=protected-access
+        scored_group.items, step=self._current_step
+    )
+    self.groups_consumed += 1
+    self._step_times.critique_time += scored_group.critique_time_s
+    group_ready_mono = scored_group.rollout_ready_mono
+    if group_ready_mono is not None and (
+        self.rollout_ready_mono is None
+        or group_ready_mono > self.rollout_ready_mono
+    ):
+      self.rollout_ready_mono = group_ready_mono
+    group_items = list(scored_group.items)
+    if scored_group.reward_log_metrics:
+      self.step_reward_log_metrics.append(scored_group.reward_log_metrics)
+    adv_means, p_lens, c_lens = _scored_group_stats(
+        scored_group, is_opd=self._program.opd_config is not None
+    )
+    self.step_advantages.extend(adv_means)
+    self.step_prompt_lengths.extend(p_lens)
+    self.step_completion_lengths.extend(c_lens)
+    payloads = [
+        dataclasses.replace(
+            payload,
+            metadata={
+                **payload.metadata,
+                "traj_id": item.traj_id,
+                **self._program._lineage_metadata(item.metadata),  # pylint: disable=protected-access
+            },
+        )
+        for item, payload in zip(
+            scored_group.items, scored_group.payloads, strict=True
+        )
+    ]
+    self.uncommitted_groups.append(group_items)
+    self.all_step_items.extend(group_items)
+    self.num_rollouts += len(group_items)
+    return payloads
+
+  async def next_group(
+      self,
+  ) -> tuple[list[datatypes.RLTrainerPayload] | None, float | None, bool]:
+    """Pulls the next scored group and returns `(payloads, ready_mono, end)`."""
+    scored_group = await self._next_scored()
+    self.had_scored_items = scored_group is not None
+    payloads = self._consume(scored_group) if scored_group is not None else None
+    del scored_group
+    is_step_end = (
+        not self.had_scored_items
+        or self.groups_consumed >= self._program.full_batch_size
+    )
+    if is_step_end:
+      # Snapshot and reset pre-admission drop stats as soon as batch
+      # consumption stops so next-step drops arriving during the final group's
+      # training/checkpointing or post-batch drains/weight sync under
+      # `max_staleness > 0` are attributed to the next step.
+      self.drop_snapshot = self._program._filtered_drops.reset_step()  # pylint: disable=protected-access
+    return payloads, self.rollout_ready_mono, is_step_end
+
+  async def iter_serial_microbatches(
+      self,
+  ) -> AsyncGenerator[relay_coordinator.PrefetchedMicrobatch, None]:
+    """Streams microbatches synchronously when relay prefetch is disabled."""
+    while self.groups_consumed < self._program.full_batch_size:
+      with self._program._time_phase(self._step_times, "exposed_generation"):  # pylint: disable=protected-access
+        payloads, mb_ready_mono, is_step_end = await self.next_group()
+      mb_iter = self._program._iter_group_microbatches(payloads)  # pylint: disable=protected-access
+      del payloads
+      async for mb, pack_dt, fetch_dt in mb_iter:
+        mb_box = [mb]
+        del mb
+        yield relay_coordinator.PrefetchedMicrobatch(
+            batch=mb_box.pop(),
+            pack_dt=pack_dt,
+            fetch_dt=fetch_dt,
+            exposed_fetch_dt=0.0,
+            rollout_ready_mono=mb_ready_mono,
+            is_step_boundary=is_step_end,
+        )
+      if is_step_end:
+        break
 
 
 class StandardRLProgram(RLProgram):
@@ -1436,6 +1636,19 @@ class StandardRLProgram(RLProgram):
         self._build_scored_item(src_item, payload, reward_val)
         for src_item, payload, reward_val in zip(group, payloads, rewards)
     ]
+    prompt_lengths = tuple(
+        int(np.count_nonzero(payload.prompt_mask)) for payload in payloads
+    )
+    completion_lengths = tuple(
+        int(np.count_nonzero(payload.completion_mask)) for payload in payloads
+    )
+    advantage_means: tuple[float, ...] | None = None
+    if self.opd_config is None:
+      advantage_means = tuple(
+          float(np.mean(adv))
+          for payload in payloads
+          if (adv := np.asarray(payload.advantages)).size > 0
+      )
     critique_time_s = time.monotonic() - critique_start
     self._otel_metrics.record_phase_time("critique", critique_time_s)
     self._otel_event_logs.record_scored_group(items, rewards)
@@ -1446,6 +1659,9 @@ class StandardRLProgram(RLProgram):
         rollout_ready_mono=rollout_ready_mono,
         critique_time_s=critique_time_s,
         reward_log_metrics=group_reward_log_metrics,
+        prompt_lengths=prompt_lengths,
+        completion_lengths=completion_lengths,
+        advantage_means=advantage_means,
     )
 
   def _record_phase_time(
@@ -1606,100 +1822,221 @@ class StandardRLProgram(RLProgram):
         arrival_info.policy_version,
     )
 
+  def _enqueue_raw_critique_result(
+      self,
+      raw_task: asyncio.Task[
+          tuple[Sequence[datatypes.TrajectoryItem], float | None] | None
+      ],
+      in_flight: collections.deque[
+          tuple[
+              list[datatypes.TrajectoryItem],
+              asyncio.Task[ScoredGroup | list[float]] | None,
+          ]
+      ],
+      *,
+      pending_opd: dict[asyncio.Task[None], ScoredGroup] | None,
+  ) -> bool:
+    """Consumes completed `raw_q.get_timed_group()` task; returns EOF flag."""
+    try:
+      timed_group = raw_task.result()
+    except Exception:  # pylint: disable=broad-exception-caught
+      if pending_opd is not None:
+        for task in list(pending_opd):
+          task.cancel()
+      return True
+    if timed_group is None:
+      return True
+    raw_group, rollout_ready_mono = timed_group
+    group = list(raw_group)
+    if len(group) != self.num_generations:
+      raise ValueError(
+          f"raw_q returned a group of {len(group)} items; expected"
+          f" num_generations={self.num_generations}."
+      )
+    if self._can_drop_invalid_groups() and all(
+        _is_infra_failure(item) for item in group
+    ):
+      in_flight.append((group, None))
+      return False
+    task = asyncio.create_task(
+        asyncio.to_thread(self._critique_group, group, rollout_ready_mono)
+    )
+    in_flight.append((group, task))
+    return False
+
+  async def _run_opd_and_enqueue(
+      self,
+      sg: ScoredGroup,
+      info: _GroupArrivalInfo | None,
+      pending_opd: dict[asyncio.Task[None], ScoredGroup],
+  ) -> None:
+    """Applies OPD teacher scoring and pushes the updated group to `scored_q`."""
+    updated = await self._apply_opd(sg)
+    await self.scored_q.put(updated)
+    task = asyncio.current_task()
+    assert task is not None
+    pending_opd.pop(task, None)
+    if info is not None:
+      self._log_group_arrived(info)
+
+  async def _finish_critique_entry(
+      self,
+      group: list[datatypes.TrajectoryItem],
+      critique_task: asyncio.Task[ScoredGroup | list[float]] | None,
+      *,
+      opd_tasks: asyncio.TaskGroup | None,
+      pending_opd: dict[asyncio.Task[None], ScoredGroup] | None,
+  ) -> None:
+    """Finalizes one FIFO-ordered critique task into `scored_q` or drops it."""
+    if critique_task is None:
+      self._drop_filtered_group(
+          group, reason=otel_events.FILTER_REASON_INVALID_GROUP
+      )
+      return
+    scored_group = await critique_task
+    if not isinstance(scored_group, ScoredGroup):
+      self._drop_filtered_group(
+          group,
+          reason=otel_events.FILTER_REASON_TIED_REWARDS,
+          rewards=scored_group,
+      )
+      return
+    self._notify_group_prompt_finished(group)
+    self._filtered_drops.reset_streaks()
+    if self._relay is not None:
+      self._relay.release_unreferenced_critique_refs(
+          group, scored_group.payloads
+      )
+    arrival_info: _GroupArrivalInfo | None = None
+    if group:
+      first_meta = group[0].metadata
+      arrival_info = _GroupArrivalInfo(
+          prompt_id=group[0].prompt_id,
+          prompt_idx=first_meta.get("prompt_idx"),
+          batch_idx=first_meta.get("batch_idx"),
+          intra_batch_idx=first_meta.get("intra_batch_idx"),
+          policy_version=_group_latest_policy_version(group),
+      )
+    if opd_tasks is not None:
+      assert pending_opd is not None
+      try:
+        task = opd_tasks.create_task(
+            self._run_opd_and_enqueue(scored_group, arrival_info, pending_opd)
+        )
+      except BaseException:
+        self._on_scored_group_dropped(scored_group)
+        raise
+      pending_opd[task] = scored_group
+      return
+    try:
+      await self.scored_q.put(scored_group)
+    except BaseException:
+      self._on_scored_group_dropped(scored_group)
+      raise
+    if arrival_info is not None:
+      self._log_group_arrived(arrival_info)
+
+  async def _cancel_raw_critique_task(
+      self,
+      raw_task: (
+          asyncio.Task[
+              tuple[Sequence[datatypes.TrajectoryItem], float | None] | None
+          ]
+          | None
+      ),
+  ) -> None:
+    """Cancels an in-flight `raw_q` read and releases any arrived refs."""
+    if raw_task is None:
+      return
+    if not raw_task.done():
+      raw_task.cancel()
+    raw_res: Any = None
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+      raw_res = await raw_task
+    if raw_res is not None and self._relay is not None:
+      self._relay.release_dropped_refs(raw_res[0])
+
+  async def _cleanup_inflight_critiques(
+      self,
+      in_flight: collections.deque[
+          tuple[
+              list[datatypes.TrajectoryItem],
+              asyncio.Task[ScoredGroup | list[float]] | None,
+          ]
+      ],
+  ) -> None:
+    """Cancels pending critique tasks and releases unconsumed staged refs."""
+    for _, rem_task in in_flight:
+      if rem_task is not None and not rem_task.done():
+        rem_task.cancel()
+    relay = self._relay
+    while in_flight:
+      rem_group, rem_task = in_flight.popleft()
+      rem_res: Any = None
+      if rem_task is not None:
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+          rem_res = await rem_task
+      if isinstance(rem_res, ScoredGroup):
+        if relay is not None:
+          relay.release_unreferenced_critique_refs(
+              rem_group, rem_res.payloads
+          )
+        self._on_scored_group_dropped(rem_res)
+      elif relay is not None:
+        relay.release_dropped_refs(rem_group)
+
   async def _critique_groups(
       self,
       *,
       opd_tasks: asyncio.TaskGroup | None = None,
       pending_opd: dict[asyncio.Task[None], ScoredGroup] | None = None,
   ) -> None:
-    """Consumes `raw_q`, scores rewards, and enqueues or schedules OPD."""
-    while True:
-      try:
-        timed_group = await self.raw_q.get_timed_group()
-        if timed_group is None:
+    """Consumes `raw_q`, scores concurrently in FIFO order, and enqueues."""
+    max_critique = max(
+        1, int(os.environ.get("TUNIX_MAX_CONCURRENT_CRITIQUE", "8"))
+    )
+    in_flight: collections.deque[
+        tuple[
+            list[datatypes.TrajectoryItem],
+            asyncio.Task[ScoredGroup | list[float]] | None,
+        ]
+    ] = collections.deque()
+    raw_task: (
+        asyncio.Task[
+            tuple[Sequence[datatypes.TrajectoryItem], float | None] | None
+        ]
+        | None
+    ) = None
+    raw_eof = False
+    try:
+      while not raw_eof or raw_task is not None or in_flight:
+        while in_flight and (in_flight[0][1] is None or in_flight[0][1].done()):
+          group, critique_task = in_flight.popleft()
+          await self._finish_critique_entry(
+              group,
+              critique_task,
+              opd_tasks=opd_tasks,
+              pending_opd=pending_opd,
+          )
+          del group, critique_task
+        if raw_task is None and not raw_eof and len(in_flight) < max_critique:
+          raw_task = asyncio.create_task(self.raw_q.get_timed_group())
+        pending = [
+            t
+            for t in (raw_task, in_flight[0][1] if in_flight else None)
+            if t is not None
+        ]
+        if not pending:
           break
-      except Exception:
-        if pending_opd is not None:
-          for task in list(pending_opd):
-            task.cancel()
-        break
-      group, rollout_ready_mono = timed_group
-
-      if len(group) != self.num_generations:
-        raise ValueError(
-            f"raw_q returned a group of {len(group)} items; expected"
-            f" num_generations={self.num_generations}."
-        )
-
-      if self._can_drop_invalid_groups() and all(
-          _is_infra_failure(item) for item in group
-      ):
-        self._drop_filtered_group(
-            group, reason=otel_events.FILTER_REASON_INVALID_GROUP
-        )
-        continue
-
-      scored_group = await asyncio.to_thread(
-          self._critique_group, group, rollout_ready_mono
-      )
-      if not isinstance(scored_group, ScoredGroup):
-        self._drop_filtered_group(
-            group,
-            reason=otel_events.FILTER_REASON_TIED_REWARDS,
-            rewards=scored_group,
-        )
-        continue
-      self._notify_group_prompt_finished(group)
-      self._filtered_drops.reset_streaks()
-      if self._relay is not None:
-        self._relay.release_unreferenced_critique_refs(
-            group, scored_group.payloads
-        )
-      arrival_info: _GroupArrivalInfo | None = None
-      if group:
-        first_meta = group[0].metadata
-        arrival_info = _GroupArrivalInfo(
-            prompt_id=group[0].prompt_id,
-            prompt_idx=first_meta.get("prompt_idx"),
-            batch_idx=first_meta.get("batch_idx"),
-            intra_batch_idx=first_meta.get("intra_batch_idx"),
-            policy_version=_group_latest_policy_version(group),
-        )
-      del group
-      if opd_tasks is not None:
-        assert pending_opd is not None
-
-        async def _finish_opd(
-            sg: ScoredGroup = scored_group,
-            info: _GroupArrivalInfo | None = arrival_info,
-        ) -> None:
-          updated = await self._apply_opd(sg)
-          await self.scored_q.put(updated)
-          task = asyncio.current_task()
-          assert task is not None
-          pending_opd.pop(task, None)
-          if info is not None:
-            self._log_group_arrived(info)
-
-        # No local cap: OPD requires `max_staleness=0`, so `DispatchWindow`
-        # bounds the groups in flight to one batch, and the teacher scorer
-        # bounds its own requests.
-        try:
-          task = opd_tasks.create_task(_finish_opd())
-        except BaseException:
-          self._on_scored_group_dropped(scored_group)
-          raise
-        pending_opd[task] = scored_group
-        del scored_group
-      else:
-        try:
-          await self.scored_q.put(scored_group)
-        except BaseException:
-          self._on_scored_group_dropped(scored_group)
-          raise
-        del scored_group
-        if arrival_info is not None:
-          self._log_group_arrived(arrival_info)
+        await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        if raw_task is not None and raw_task.done():
+          raw_eof = self._enqueue_raw_critique_result(
+              raw_task, in_flight, pending_opd=pending_opd
+          )
+          raw_task = None
+    finally:
+      await self._cancel_raw_critique_task(raw_task)
+      await self._cleanup_inflight_critiques(in_flight)
 
   async def critique_stage(self) -> None:
     """Stage 2: Scores rewards, PRMs, and reference KL logprobs."""
@@ -2405,9 +2742,19 @@ class StandardRLProgram(RLProgram):
     assert self.engine is not None
 
     pending_prep: asyncio.Task[None] | None = None
+    pending_staging_metrics: asyncio.Task[None] | None = None
     pending_trains: collections.deque[
         asyncio.Task[tuple[Any, float, float]]
     ] = collections.deque()
+    max_inflight_trains = max(
+        1,
+        int(
+            os.environ.get(
+                "TUNIX_MAX_INFLIGHT_TRAIN_STEPS",
+                str(_MAX_INFLIGHT_TRAIN_STEPS),
+            )
+        ),
+    )
     step_result: Any = None
     step_times = step_telemetry.StepTimes()
     last_train_end_mono = 0.0
@@ -2465,32 +2812,21 @@ class StandardRLProgram(RLProgram):
         step_start_unix_s = time.time()
         step_times = step_telemetry.StepTimes()
         last_train_end_mono = 0.0
-        # Latest rollout-ready monotonic time among the groups consumed so far:
-        # a micro-batch can only be built once all of them were ready.
-        rollout_ready_mono: float | None = None
-        minibatch_prep_lags: list[float | None] = []
-        trainer_data_waits: list[tuple[float, float | None]] = []
-        consumed_policy_version = self.trainer_policy_version
-
-        uncommitted_groups: list[list[datatypes.TrajectoryItem]] = []
-        step_reward_log_metrics: list[RewardLogMetrics] = []
         step_result = None
         trainer_metrics = None
         step_sampler_agreement: dict[str, tuple[Any, list[Any]]] = {}
-        step_advantages: list[float] = []
-        step_prompt_lengths: list[int] = []
-        step_completion_lengths: list[int] = []
         num_microbatches = 0
         step_microbatch_ids: list[str] = []
         step_padding_stats: list[batch_assembly.PaddingStats] = []
         step_packing_time_sec = 0.0
-        num_rollouts = 0
-        all_step_items: list[datatypes.TrajectoryItem] = []
-        had_scored_items = False
-        groups_consumed = 0
         checkpoint_saved = False
         final_minibatch_completed = False
-        drop_snapshot: _FilteredDropSnapshot | None = None
+        feeder = _StepGroupFeeder(
+            program=self,
+            current_step=current_step,
+            step_times=step_times,
+            next_scored=_next_scored_group,
+        )
 
         async def _maybe_save_checkpoint() -> None:
           nonlocal checkpoint_saved
@@ -2507,10 +2843,10 @@ class StandardRLProgram(RLProgram):
                     "step": optimizer_step,
                     "global_step": self.step + 1,
                     "policy_version": self.trainer_policy_version + 1,
-                    "num_rollouts": num_rollouts,
+                    "num_rollouts": feeder.num_rollouts,
                     "num_microbatches": num_microbatches,
                     **self.dispatch_window.checkpoint_metadata(
-                        uncommitted_groups
+                        feeder.uncommitted_groups
                     ),
                 },
             )
@@ -2580,7 +2916,7 @@ class StandardRLProgram(RLProgram):
           is_final_batch = mb.is_final_batch
           while pending_trains and (
               pending_trains[0].done()
-              or len(pending_trains) >= _MAX_INFLIGHT_TRAIN_STEPS
+              or len(pending_trains) >= max_inflight_trains
           ):
             await _await_oldest_train()
           minibatch_prep_lags.append(
@@ -2594,75 +2930,36 @@ class StandardRLProgram(RLProgram):
               )
           )
 
-        while groups_consumed < self.full_batch_size:
-          with self._time_phase(step_times, "exposed_generation"):
-            scored_group = await _next_scored_group()
-          had_scored_items = scored_group is not None
-          payloads: list[datatypes.RLTrainerPayload] | None = None
-          if scored_group is not None:
-            if groups_consumed == 0 and self.on_step_begin:
-              self.on_step_begin(current_step)
+        minibatch_prep_lags: list[float | None] = []
+        trainer_data_waits: list[tuple[float, float | None]] = []
+        consumed_policy_version = self.trainer_policy_version
+        prefetcher: relay_coordinator.RelayStepPrefetcher | None = None
+        if self._relay is not None:
+          prefetcher = relay_coordinator.RelayStepPrefetcher(
+              relay=self._relay,
+              assembler=self.assembler,
+              lock=self._assembler_lock,
+              next_group=feeder.next_group,
+              prefetch_depth=max(
+                  1, int(os.environ.get("TUNIX_RELAY_PREFETCH_DEPTH", "2"))
+              ),
+          )
+          prefetcher.watch(lambda: pending_prep, _drain_pending_prep)
+          prefetcher.watch(
+              lambda: self._inflight_sync, self._join_inflight_sync
+          )
+          mb_stream = prefetcher.iter_microbatches()
+        else:
+          mb_stream = feeder.iter_serial_microbatches()
 
-            self._otel_event_logs.record_scored_group_dequeued(
-                scored_group.items, step=current_step
-            )
-            groups_consumed += 1
-            step_times.critique_time += scored_group.critique_time_s
-            group_ready_mono = scored_group.rollout_ready_mono
-            if group_ready_mono is not None and (
-                rollout_ready_mono is None
-                or group_ready_mono > rollout_ready_mono
-            ):
-              rollout_ready_mono = group_ready_mono
-            group_items = list(scored_group.items)
-            if scored_group.reward_log_metrics:
-              step_reward_log_metrics.append(scored_group.reward_log_metrics)
-            payloads = []
-            for item, payload in zip(
-                scored_group.items,
-                scored_group.payloads,
-                strict=True,
-            ):
-              advantages = np.asarray(payload.advantages)
-              if self.opd_config is not None:
-                active_adv = advantages[np.asarray(payload.completion_mask) > 0]
-                if active_adv.size > 0:
-                  step_advantages.append(float(np.mean(active_adv)))
-              elif advantages.size > 0:
-                step_advantages.append(float(np.mean(advantages)))
-              del advantages
-              step_prompt_lengths.append(
-                  int(np.count_nonzero(payload.prompt_mask))
-              )
-              step_completion_lengths.append(
-                  int(np.count_nonzero(payload.completion_mask))
-              )
-              payload = dataclasses.replace(
-                  payload,
-                  metadata={
-                      **payload.metadata,
-                      "traj_id": item.traj_id,
-                      **self._lineage_metadata(item.metadata),
-                  },
-              )
-              payloads.append(payload)
-              del item, payload
-            del scored_group
-            uncommitted_groups.append(group_items)
-            all_step_items.extend(group_items)
-            num_rollouts += len(group_items)
-            del group_items
-
-          if not had_scored_items or groups_consumed >= self.full_batch_size:
-            # Snapshot and reset pre-admission drop stats as soon as batch
-            # consumption stops so next-step drops arriving during the final
-            # group's training/checkpointing or post-batch drains/weight sync
-            # under `max_staleness > 0` are attributed to the next step.
-            drop_snapshot = self._filtered_drops.reset_step()
-
-          mb_iter = self._iter_group_microbatches(payloads)
-          payloads = None
-          async for mb, pack_dt, fetch_dt in mb_iter:
+        async with contextlib.aclosing(mb_stream):
+          async for item in mb_stream:
+            mb = item.batch
+            pack_dt = item.pack_dt
+            fetch_dt = item.fetch_dt
+            mb_ready_mono = item.rollout_ready_mono
+            full_batch_complete = item.is_step_boundary
+            del item
             step_packing_time_sec += pack_dt
             self._otel_metrics.record_phase_time("packing", pack_dt)
             self._record_phase_time(
@@ -2671,7 +2968,7 @@ class StandardRLProgram(RLProgram):
             await _drain_pending_prep()
             is_final_batch = mb.is_final_batch
             if is_final_batch:
-              await _prepare_and_enqueue_train(mb, rollout_ready_mono)
+              await _prepare_and_enqueue_train(mb, mb_ready_mono)
               del mb
               await _drain_pending_trains()
               if isinstance(step_result, dict):
@@ -2697,31 +2994,44 @@ class StandardRLProgram(RLProgram):
               # TODO(tunix-dev): For now any failures in save_checkpoint will
               # abort the entire program. Make it configurable on whether to
               # fail or continue.
-              full_batch_complete = (
-                  groups_consumed >= self.full_batch_size
-                  or not had_scored_items
-              )
               if full_batch_complete:
                 await _maybe_save_checkpoint()
             else:
               pending_prep = asyncio.create_task(
-                  _prepare_and_enqueue_train(mb, rollout_ready_mono)
+                  _prepare_and_enqueue_train(mb, mb_ready_mono)
               )
               del mb
               await asyncio.sleep(0)
               if pending_prep.done():
                 await _drain_pending_prep()
 
-          if not had_scored_items or groups_consumed >= self.full_batch_size:
-            break
+        step_exposed_fetch_s = 0.0
+        step_mb_wait_s = 0.0
+        if prefetcher is not None:
+          self._record_phase_time(
+              step_times, "exposed_generation", prefetcher.exposed_gen_s
+          )
+          step_exposed_fetch_s = prefetcher.exposed_fetch_s
+          step_mb_wait_s = prefetcher.mb_wait_s
 
-        if drop_snapshot is None:
-          drop_snapshot = self._filtered_drops.reset_step()
+        drop_snapshot = (
+            feeder.drop_snapshot
+            if feeder.drop_snapshot is not None
+            else self._filtered_drops.reset_step()
+        )
+        uncommitted_groups = feeder.uncommitted_groups
+        all_step_items = feeder.all_step_items
+        num_rollouts = feeder.num_rollouts
+        step_advantages = feeder.step_advantages
+        step_prompt_lengths = feeder.step_prompt_lengths
+        step_completion_lengths = feeder.step_completion_lengths
+        step_reward_log_metrics = feeder.step_reward_log_metrics
 
         await _drain_pending_prep()
         await _drain_pending_trains()
         if not checkpoint_saved and final_minibatch_completed:
           await _maybe_save_checkpoint()
+        del feeder, prefetcher
 
         if not all_step_items:
           dropped_invalid = drop_snapshot.groups_by_reason.get(
@@ -2777,6 +3087,7 @@ class StandardRLProgram(RLProgram):
         )
         self.dispatch_window.record_committed_groups(uncommitted_groups)
         self.scored_q.commit(current_step, groups=uncommitted_groups)
+        end_of_step_start = time.monotonic()
 
         step_time_sec = time.monotonic() - step_start_time
         step_end_unix_s = time.time()
@@ -2816,8 +3127,15 @@ class StandardRLProgram(RLProgram):
           )
         filtered_groups = await self._drain_filtered_groups()
         if self._relay is not None:
-          await self._relay.flush_releases()
-          await self._relay.log_staging_metrics(current_step, step_log_metric)
+          self._relay.log_local_metrics(current_step, step_log_metric)
+          if pending_staging_metrics is not None:
+            prev_task, pending_staging_metrics = pending_staging_metrics, None
+            await prev_task
+          pending_staging_metrics = asyncio.create_task(
+              self._relay.flush_and_log_remote_metrics(
+                  current_step, self._log_metric
+              )
+          )
 
         metrics_summary = self._collect_and_log_step_metrics(
             all_step_items=all_step_items,
@@ -2902,6 +3220,25 @@ class StandardRLProgram(RLProgram):
               f"{perplexity_val:.4f}" if perplexity_val is not None else "N/A",
               step_time_sec,
           )
+        end_of_step_s = time.monotonic() - end_of_step_start
+        orch_hwm_gb = (
+            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            / (1024.0 * 1024.0)
+        )
+        logging.info(
+            "[dataplane] step=%d mbs=%d crit_sum=%.3fs fetch_sum=%.3fs"
+            " fetch_exp=%.3fs pack_sum=%.3fs mb_wait=%.3fs end_of_step_s=%.3fs"
+            " orch_hwm_gb=%.2f",
+            current_step,
+            num_microbatches,
+            step_times.critique_time,
+            step_times.routed_experts_fetch_time,
+            step_exposed_fetch_s,
+            step_packing_time_sec,
+            step_mb_wait_s,
+            end_of_step_s,
+            orch_hwm_gb,
+        )
 
         if self.on_step_end:
           self.on_step_end(current_step, step_result)
@@ -2913,12 +3250,20 @@ class StandardRLProgram(RLProgram):
       # The last step's round: the program is not done until the rollouts
       # serve the final weights, and a failure in it must not pass silently.
       await self._join_inflight_sync()
+      if pending_staging_metrics is not None:
+        task, pending_staging_metrics = pending_staging_metrics, None
+        await task
     finally:
       if self._inflight_sync is not None:
         sync_task, self._inflight_sync = self._inflight_sync, None
         sync_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
           await sync_task
+      if pending_staging_metrics is not None:
+        pending_staging_metrics.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+          await pending_staging_metrics
+        pending_staging_metrics = None
       if pending_prep is not None:
         pending_prep.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):

@@ -5158,6 +5158,18 @@ class RemoteExecutionTest(parameterized.TestCase):
         ],
     )
 
+  def test_bulk_pull_push_executors_split_and_socket_ttl_bounds(self):
+    self.assertIsNot(
+        network_lib._BULK_PUSH_EXECUTOR, network_lib._BULK_PULL_EXECUTOR
+    )
+    self.assertGreaterEqual(network_lib._BULK_PULL_EXECUTOR._max_workers, 64)
+    self.assertGreaterEqual(network_lib._BULK_PUSH_EXECUTOR._max_workers, 16)
+    self.assertGreaterEqual(network_lib._SERDE_EXECUTOR._max_workers, 16)
+    self.assertLess(
+        network_lib._MAX_IDLE_SOCKET_AGE_S,
+        network_lib._BULK_SOCKET_TIMEOUT_S,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
