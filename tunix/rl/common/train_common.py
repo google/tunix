@@ -157,15 +157,33 @@ def compute_kl_divergence(
     method: str = "low_var_kl",
     clamp_value: float | None = None,
 ) -> jax.Array:
-  """Compute per token KL divergence between trained and reference policy.
+  """Compute per-token KL divergence between trained and reference policy.
 
-  Based on `method`, we compute one of three kinds of KL divergence:
-  - "kl": Unbiased, high-variance estimator. Simple Forward KL:
-    `logp - ref_logp`.
-  - "mse_kl": Biased, low-variance estimator. Squared log-difference:
-    `0.5 * (logp - ref_logp)^2`.
-  - "low_var_kl": Unbiased, low-variance estimator. J. Schulman low-variance
-    approx: `(r - 1) - log r`, where `r = q/p = exp(ref_logp - logp)`.
+  Let `p` be the trained policy, `q` be the reference policy, and
+  `d = ref_logp - logp = log(q / p)`. Based on `method`, computes one of three
+  per-token estimators of reverse KL `KL(p || q)`. All unbiasedness and
+  exact-gradient claims below assume `clamp_value=None` and inputs within the
+  internal `[-100, 100]` log-prob (and `[-20, 20]` `"low_var_kl"` diff)
+  clipping bounds:
+  - "kl" (Schulman k1): `logp - ref_logp`. Unbiased, higher-variance value
+    estimator of `KL(p || q)`. In a detached reward slot (e.g., PPO subtracting
+    `beta * stop_gradient(kl)` from rewards before GAE), its expected policy
+    gradient is exact `∇KL(p || q)` (positive-definite Fisher curvature on the
+    simplex tangent space, PSD in logits, at `p == q`). In a differentiable loss
+    slot (e.g., adding `beta * kl` directly to the loss), its per-token gradient
+    is constant (`1`) independent of `ref_per_token_logps` (`E_p[∇k1] = 0`
+    on-policy) and does not pull toward the reference.
+  - "mse_kl" (Schulman k2): `0.5 * (logp - ref_logp)^2`. Biased, low-variance
+    value estimator (`0.5 * E_p[log(p / q)^2]`). In a differentiable loss slot,
+    its on-policy expected gradient is exact reverse KL `∇KL(p || q)`. In a
+    detached reward slot, it yields `∇(0.5 * E_p[log(p / q)^2] - KL(p || q))`
+    with zero Hessian at `p == q`.
+  - "low_var_kl" (Schulman k3): `(r - 1) - log r = exp(d) - d - 1`, where
+    `r = q / p = exp(ref_logp - logp)`. Unbiased, low-variance value estimator
+    of `KL(p || q)`. In a differentiable loss slot, it pulls the policy toward
+    the reference with on-policy gradient `∇KL(q || p)` (forward KL). In a
+    detached reward slot, it yields `∇(KL(p || q) - KL(q || p))` with zero
+    Hessian at `p == q` and vertex-seeking bias.
 
   Args:
     per_token_logps: Per token log probabilities from the trained policy.

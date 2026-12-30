@@ -14,7 +14,10 @@
 
 # import itertools
 # from typing_extensions import override
+import math
 import os
+import types
+from typing import Any
 from absl.testing import absltest
 from absl.testing import parameterized
 import chex
@@ -669,6 +672,80 @@ class PPOLearnerTest(parameterized.TestCase):
     self.assertEqual(
         rollout_worker_logps_fn_call_at_step,
         expected_rollout_worker_logps_fn_call_at_step,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='default_kl',
+          kl_method=None,
+          expected_mean_kl=-1.0,
+      ),
+      dict(
+          testcase_name='opt_out_low_var_kl',
+          kl_method='low_var_kl',
+          expected_mean_kl=math.e - 2.0,
+      ),
+      dict(
+          testcase_name='explicit_mse_kl',
+          kl_method='mse_kl',
+          expected_mean_kl=0.5,
+      ),
+  )
+  def test_generate_and_compute_advantage_forwards_kl_method(
+      self, kl_method: str | None, expected_mean_kl: float
+  ):
+    learner = object.__new__(ppo_lib.PPOLearner)
+    learner.algo_config = (
+        ppo_lib.PPOConfig(beta=0.5)
+        if kl_method is None
+        else ppo_lib.PPOConfig(beta=0.5, kl_method=kl_method)
+    )
+    learner._use_reward_model = True
+    learner._rollout_micro_batch_size = None
+    learner._compute_logps_micro_batch_size = None
+    learner.metric_fns = []
+
+    buffered_metrics = {}
+    rollout_config = base_rollout.RolloutConfig(
+        max_tokens_to_generate=3,
+        max_prompt_length=4,
+        kv_cache_size=16,
+    )
+    old_logps = jnp.array([[-2.0, -1.5, -0.5]], dtype=jnp.float32)
+    ref_logps = jnp.array([[-1.0, -0.5, -0.5]], dtype=jnp.float32)
+
+    fake_engine: Any = types.SimpleNamespace(
+        cluster_config=types.SimpleNamespace(rollout_config=rollout_config),
+        rollout=types.SimpleNamespace(pad_id=lambda: 0, eos_id=lambda: 1),
+        generate=lambda **kwargs: types.SimpleNamespace(
+            tokens=[jnp.array([2, 3, 0], dtype=jnp.int32)],
+            left_padded_prompt_tokens=jnp.array([[0, 4]], dtype=jnp.int32),
+            text=['ab'],
+        ),
+        get_ref_per_token_logps=lambda **kwargs: ref_logps,
+        get_old_per_token_logps=lambda **kwargs: old_logps,
+        get_values=lambda **kwargs: jnp.zeros((1, 5), dtype=jnp.float32),
+        get_rewards=lambda **kwargs: jnp.zeros((1, 5), dtype=jnp.float32),
+        buffer_metrics=lambda metrics, mode=None: buffered_metrics.update(
+            metrics
+        ),
+    )
+    learner.rl_engine = fake_engine
+
+    train_example = learner._generate_and_compute_advantage({'prompts': ['p']})
+
+    logged_kl = float(buffered_metrics['rewards/reward_kl_penalty'][0])
+    self.assertAlmostEqual(logged_kl, expected_mean_kl, places=5)
+    # With values=0, last_token_scores=0, beta=0.5, gamma=1.0, and two active
+    # completion tokens, GAE returns accumulate -0.5 * kl with discount
+    # factor gamma * gae_lambda.
+    r = -0.5 * expected_mean_kl
+    expected_returns = jnp.array(
+        [[r * (1.0 + learner.algo_config.gae_lambda), r, 0.0]],
+        dtype=jnp.float32,
+    )
+    chex.assert_trees_all_close(
+        train_example.returns, expected_returns, atol=1e-5
     )
 
   def test_rejects_host_local_rollout(self):

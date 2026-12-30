@@ -543,8 +543,14 @@ class PPOConfig(AlgorithmConfig):
     entropy_coef: Entropy coefficient for the policy loss. Set to `None` or
       `0.0` to disable entropy regularization.
     clip_range_value: The range for clipping the value function loss.
-    kl_method: The method for computing KL divergence. Must be one of
-      `["low_var_kl", "kl", "mse_kl"]`.
+    kl_method: The method for computing per-token KL divergence subtracted from
+      detached per-token rewards before GAE. Must be one of `["kl", "mse_kl",
+      "low_var_kl"]`. Default: `"kl"` (Schulman's k1 estimator, `logp -
+      ref_logp`), which is the only mode whose detached reward-slot gradient
+      equals `∇KL(p || q)` with positive-definite Fisher curvature on the
+      simplex tangent space (PSD in logits) at `p == q`; `"low_var_kl"` (k3)
+      yields `∇(KL(p || q) - KL(q || p))` with zero Hessian at `p == q` in a
+      detached reward slot.
   """
 
   algo_variant: str = "ppo"
@@ -564,7 +570,7 @@ class PPOConfig(AlgorithmConfig):
   epsilon_c: float | None = None
   entropy_coef: float | None = None
   clip_range_value: float = 0.2
-  kl_method: str = "low_var_kl"
+  kl_method: str = "kl"
 
   def __post_init__(self):
     self.epsilon_low = (
@@ -582,7 +588,7 @@ class PPOConfig(AlgorithmConfig):
     if self.kl_method not in ["kl", "mse_kl", "low_var_kl"]:
       raise ValueError(
           f"Invalid KL method: {self.kl_method}. Must be one of"
-          " ['low_var_kl', 'kl', 'mse_kl']."
+          " ['kl', 'mse_kl', 'low_var_kl']."
       )
 
     valid_value_loss_fns = ["ppo"]

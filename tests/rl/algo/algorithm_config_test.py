@@ -361,6 +361,14 @@ class AlgorithmConfigTest(parameterized.TestCase):
     self.assertEqual(cfg.value_loss_fn, "ppo")
     self.assertEqual(cfg.epsilon_low, 0.2)
     self.assertEqual(cfg.epsilon_high, 0.2)
+    self.assertEqual(cfg.kl_method, "kl")
+    self.assertEqual(
+        algorithm_config.PPOConfig(kl_method="low_var_kl").kl_method,
+        "low_var_kl",
+    )
+    self.assertEqual(
+        algorithm_config.PPOConfig(kl_method="mse_kl").kl_method, "mse_kl"
+    )
 
     cfg_eps = algorithm_config.PPOConfig(epsilon=0.1)
     self.assertEqual(cfg_eps.epsilon_low, 0.1)

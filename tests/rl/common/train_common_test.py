@@ -2149,6 +2149,70 @@ class ProcessIdsTokenMaskTest(absltest.TestCase):
     self.assertGreater(float(kl[0]), 0.0)
     self.assertTrue(bool(jnp.isfinite(kl[0])))
 
+  def test_compute_kl_divergence_detached_reward_slot_semantics(self):
+    # Exact finite-simplex check for E_p[stop_gradient(k) * grad_z log p].
+    z_q = jnp.array([0.8, -0.3, 0.2, -1.1, 0.4], dtype=jnp.float32)
+    log_q = jax.nn.log_softmax(z_q)
+    q = jnp.exp(log_q)
+
+    # Function default remains "low_var_kl" for direct callers.
+    z_off = z_q + jnp.array([0.4, -0.2, 0.1, -0.3, 0.0], dtype=jnp.float32)
+    log_p_off = jax.nn.log_softmax(z_off)
+    np.testing.assert_allclose(
+        common.compute_kl_divergence(log_p_off, log_q),
+        common.compute_kl_divergence(log_p_off, log_q, method="low_var_kl"),
+        atol=1e-6,
+    )
+
+    def reward_slot_grad(z: jax.Array, method: str) -> jax.Array:
+      def surrogate(z_live: jax.Array, z_detached: jax.Array) -> jax.Array:
+        log_p = jax.nn.log_softmax(z_live)
+        log_p_sg = jax.nn.log_softmax(z_detached)
+        p_sg = jnp.exp(log_p_sg)
+        k_sg = common.compute_kl_divergence(log_p_sg, log_q, method=method)
+        return jnp.sum(p_sg * k_sg * log_p)
+
+      return jax.grad(surrogate, argnums=0)(z, z)
+
+    grad_kl_pq = jax.grad(
+        lambda z: jnp.sum(jax.nn.softmax(z) * (jax.nn.log_softmax(z) - log_q))
+    )(z_off)
+    grad_kl_qp = jax.grad(
+        lambda z: jnp.sum(q * (log_q - jax.nn.log_softmax(z)))
+    )(z_off)
+
+    # In a detached reward slot, "kl" (k1) yields exact grad KL(p || q),
+    # pulling p back toward q, whereas "low_var_kl" (k3) yields
+    # grad(KL(p || q) - KL(q || p)).
+    g_kl = reward_slot_grad(z_off, "kl")
+    g_k3 = reward_slot_grad(z_off, "low_var_kl")
+    np.testing.assert_allclose(g_kl, grad_kl_pq, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        g_k3, grad_kl_pq - grad_kl_qp, rtol=1e-5, atol=1e-5
+    )
+    self.assertGreater(float(jnp.dot(g_kl, z_off - z_q)), 0.0)
+
+    # At p == q, "kl" has Fisher curvature F = diag(q) - q q^T
+    # (positive-definite on the simplex tangent space; PSD in logits with a
+    # null direction along the constant logit shift), while "low_var_kl" has
+    # zero Hessian (F - F = 0).
+    h_kl = jax.jacfwd(lambda z: reward_slot_grad(z, "kl"))(z_q)
+    h_k3 = jax.jacfwd(lambda z: reward_slot_grad(z, "low_var_kl"))(z_q)
+    fisher = jnp.diag(q) - jnp.outer(q, q)
+    np.testing.assert_allclose(h_kl, fisher, rtol=1e-5, atol=1e-5)
+    eigvals = np.linalg.eigvalsh(np.asarray(h_kl))
+    self.assertGreater(float(eigvals[1]), 1e-3)
+    np.testing.assert_allclose(h_k3, jnp.zeros_like(fisher), atol=1e-5)
+
+    # For a suppressed token (p_0 < q_0), gradient descent (-grad) under "kl"
+    # raises its logit back toward z_q[0], whereas "low_var_kl" pushes it
+    # further down (wrong restoring direction).
+    z_suppressed = z_q.at[0].add(-1.5)
+    self.assertLess(float(reward_slot_grad(z_suppressed, "kl")[0]), -1e-3)
+    self.assertGreater(
+        float(reward_slot_grad(z_suppressed, "low_var_kl")[0]), 1e-3
+    )
+
   def test_selective_log_softmax_nan_does_not_inflate_normalizer(self):
     logits = jnp.array([[-5.0, -10.0, jnp.nan]], dtype=jnp.float32)
     target = jnp.array([0], dtype=jnp.int32)
