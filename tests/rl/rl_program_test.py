@@ -58,6 +58,8 @@ from tunix.tests import test_common
 from tunix.tests.rl import otel_testing
 from tunix.tests.rl import worker_registry_testing
 from tunix.trajectory import in_memory_store
+from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_types
 
 
 def _padding_stats(
@@ -555,6 +557,7 @@ class RLProgramTest(parameterized.TestCase):
           role=datatypes.Role.ACTOR,
           sync_weights=True,
           policy_version=0,
+          min_policy_version=0,
       )
       self.mock_engine.dispatch_rollouts.assert_called_once_with(
           [{
@@ -584,6 +587,7 @@ class RLProgramTest(parameterized.TestCase):
       self.mock_engine.sync_weights.assert_called_once_with(
           role=datatypes.Role.ACTOR,
           min_retained_policy_version=None,
+          min_policy_version=1,
           source_prepared=mock.ANY,
       )
       self.assertIsNotNone(program.last_step_result)
@@ -671,6 +675,7 @@ class RLProgramTest(parameterized.TestCase):
       self.mock_engine.sync_weights.assert_called_once_with(
           role=datatypes.Role.ACTOR,
           min_retained_policy_version=None,
+          min_policy_version=1,
           source_prepared=mock.ANY,
       )
       self.assertEqual(program.policy_version, 5)
@@ -1177,9 +1182,15 @@ class RLProgramTest(parameterized.TestCase):
         policy_version,
         destination_statuses,
         min_retained_policy_version=None,
+        min_policy_version=None,
         source_prepared=None,
     ):
-      del destination_statuses, min_retained_policy_version, source_prepared
+      del (
+          destination_statuses,
+          min_retained_policy_version,
+          min_policy_version,
+          source_prepared,
+      )
       events.append(("sync", policy_version))
       return mock.MagicMock(policy_version=policy_version, workers=())
 
@@ -3957,6 +3968,7 @@ class RLProgramTest(parameterized.TestCase):
       self.mock_engine.sync_weights.assert_called_once_with(
           role=datatypes.Role.ACTOR,
           min_retained_policy_version=None,
+          min_policy_version=1,
           source_prepared=mock.ANY,
       )
       self.mock_engine.save_checkpoint.assert_called_once()
@@ -7223,6 +7235,120 @@ class RLProgramTest(parameterized.TestCase):
 
     asyncio.run(_run())
 
+  def test_weight_sync_and_prepare_rollout_policy_pass_min_policy_version(self):
+    async def _run():
+      # 1. On-policy (max_staleness=0) pushes min_policy_version=0 on startup
+      #    and 1, 2 on subsequent weight syncs (never on dispatch_rollouts).
+      pending_batches: list[list[datatypes.TrajectoryItem]] = []
+      sync_calls: list[dict[str, Any]] = []
+      prep_calls: list[dict[str, Any]] = []
+
+      async def _mock_prepare(**kwargs):
+        prep_calls.append(dict(kwargs))
+        return kwargs["policy_version"]
+
+      async def _mock_sync(**kwargs):
+        sync_calls.append(dict(kwargs))
+        return len(sync_calls)
+
+      async def _mock_dispatch(prompts, **kwargs):
+        self.assertNotIn("min_policy_version", kwargs)
+        pv = kwargs["policy_version"]
+        for p in prompts:
+          pending_batches.append(
+              _make_trajectory_group(p["prompt_id"], policy_version=pv)
+          )
+
+      async def _mock_poll(timeout_s=0.1):
+        del timeout_s
+        if pending_batches:
+          return pending_batches.pop(0)
+        await asyncio.sleep(0.005)
+        return []
+
+      self.mock_engine.prepare_rollout_policy = mock.AsyncMock(
+          side_effect=_mock_prepare
+      )
+      self.mock_engine.sync_weights = mock.AsyncMock(side_effect=_mock_sync)
+      self.mock_engine.dispatch_rollouts.side_effect = _mock_dispatch
+      self.mock_engine.poll_rollouts.side_effect = _mock_poll
+
+      self.algo_config.temperature = None
+      prog_on_policy = rl_program.StandardRLProgram(
+          dataset=["p0", "p1"],
+          max_steps=2,
+          algo_config=self.algo_config,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=False,
+          reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+          assembler=self.assembler,
+          batch_config=self.batch_config,
+          sync_weights=True,
+          max_staleness=0,
+      )
+      try:
+        await prog_on_policy.run_async(self.mock_engine)
+      finally:
+        prog_on_policy.close()
+      self.assertEqual(
+          [(c["policy_version"], c["min_policy_version"]) for c in prep_calls],
+          [(0, 0)],
+      )
+      self.assertEqual(
+          [c["min_policy_version"] for c in sync_calls],
+          [1, 2],
+      )
+
+      # 2. Off-policy (max_staleness=2) with relay passes tight
+      #    min_policy_version = next_version - max_staleness separately from
+      #    loose min_retained_policy_version = next_version - (2*S + span + 2).
+      sync_calls.clear()
+      relay_algo = algorithm_config.GRPOConfig(
+          num_generations=2,
+          beta=0.0,
+          use_rollout_logps=True,
+          routed_experts_encode_mode="uint8",
+      )
+      batch_cfg = batch_assembly.BatchConfig(
+          mini_batch_size=1,
+          pad_id=0,
+          eos_id=2,
+          max_prompt_length=8,
+          max_response_length=8,
+      )
+      assembler = batch_assembly.PaddedBatchAssembler(
+          batch_size=1,
+          max_prompt_length=8,
+          max_response_length=8,
+          pad_id=0,
+          num_generations=2,
+          mini_batch_size=1,
+      )
+      prog_relay = rl_program.StandardRLProgram(
+          dataset=["p0"],
+          max_steps=1,
+          algo_config=relay_algo,
+          rollout_temperature=0.9,
+          rollout_returns_routed_experts=True,
+          use_routed_experts_relay=True,
+          reward_fns=[lambda prompts, completions, **_: [1.0] * len(prompts)],
+          assembler=assembler,
+          batch_config=batch_cfg,
+          max_staleness=2,
+      )
+      prog_relay.engine = self.mock_engine
+      prog_relay.policy_version = 5
+      await prog_relay._start_weight_sync()
+      await prog_relay._join_inflight_sync()
+      self.assertLen(sync_calls, 1)
+      # next_version=6, max_staleness=2: min_policy_version=4,
+      # min_retained_policy_version=6 - (4 + 0 + 2) = 0.
+      self.assertEqual(sync_calls[0]["min_policy_version"], 4)
+      self.assertEqual(sync_calls[0]["min_retained_policy_version"], 0)
+      prog_relay.close()
+
+    asyncio.run(_run())
+
   def test_program_raises_if_algo_config_temperature_is_set(self):
     algo_config = algorithm_config.GRPOConfig(
         num_generations=2,
@@ -9256,10 +9382,11 @@ class RLProgramTest(parameterized.TestCase):
         self.mock_engine.release_routed_experts.assert_awaited_once_with(
             (ref0, ref1)
         )
-        # V_new = 1 -> 1 - (2*2 + 1 + 2) = -6.
+        # V_new = 1: min_retained = 1 - (2*2 + 1 + 2) = -6, min_pv = 1 - 2 = -1.
         self.mock_engine.sync_weights.assert_awaited_once_with(
             role=datatypes.Role.ACTOR,
             min_retained_policy_version=-6,
+            min_policy_version=-1,
             source_prepared=mock.ANY,
         )
         self.mock_engine.clear_all_staged_routed_experts.assert_awaited_once()
@@ -12812,6 +12939,1094 @@ class StandardRLProgramPromptBatchOrderTest(absltest.TestCase):
       self.assertEqual(dummy.old_topk_logps.shape[-1], 16)
     finally:
       program.close()
+
+  def test_startup_recovery_short_circuit_priority_and_partial_poison_pill(
+      self,
+  ):
+    async def _run():
+      store = in_memory_store.InMemoryTrajectoryStore()
+
+      def _seed(
+          pid: str,
+          g: int,
+          *,
+          status: str,
+          pv: int,
+          prompt_idx: int,
+          env_handle: dict[str, Any] | None = None,
+      ) -> None:
+        meta = trajectory_types.TunixTrajectoryMetadata(
+            trajectory_id=f"traj_{pid}_g{g}",
+            prompt_id=pid,
+            group_index=g,
+            agent=trajectory_lib.Agent(name="agent", version="1.0"),
+            status=status,
+            total_reward=1.0,
+            step_min_policy_version=pv,
+            step_max_policy_version=pv,
+            env_handle=env_handle,
+            extra={"prompt_idx": prompt_idx, "prompt": f"solve {pid}"},
+        )
+        store.add_step(
+            trajectory_types.TunixEnvStep(
+                step_id=0,
+                source=trajectory_lib.Source.USER,
+                message=f"solve {pid}",
+                env_tokens=np.array([10, 11], dtype=np.int32),
+            ),
+            meta,
+        )
+        store.add_step(
+            trajectory_types.TunixAgentStep(
+                step_id=1,
+                source=trajectory_lib.Source.AGENT,
+                message="act",
+                assistant_tokens=np.array([20, 21], dtype=np.int32),
+                assistant_masks=np.array([1, 1], dtype=np.int32),
+                logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+                policy_version=pv,
+            ),
+            meta,
+        )
+        store.add_step(
+            trajectory_types.TunixEnvStep(
+                step_id=2,
+                source=trajectory_lib.Source.SYSTEM,
+                message="obs",
+                reward=1.0,
+                done=(status == "SUCCEEDED"),
+            ),
+            meta,
+        )
+
+      # p0 (idx=0) is below resume_skip_count=1 -> must be skipped.
+      _seed("p0", 0, status="SUCCEEDED", pv=1, prompt_idx=0)
+      _seed("p0", 1, status="SUCCEEDED", pv=1, prompt_idx=0)
+      # p1 (idx=1): both generations SUCCEEDED -> Goal 1 0-worker short-circuit.
+      _seed("p1", 0, status="SUCCEEDED", pv=1, prompt_idx=1)
+      _seed("p1", 1, status="SUCCEEDED", pv=1, prompt_idx=1)
+      # p2 (idx=2): g0 permanently dropped, g1 RUNNING with fresh env_handle ->
+      # Goal 2 priority dispatch of ONLY g1 (g0 must NOT be re-dispatched!).
+      _seed(
+          "p2",
+          1,
+          status="RUNNING",
+          pv=1,
+          prompt_idx=2,
+          env_handle={"claim_uid": "sb_p2", "lease_expires_at": 1e18},
+      )
+
+      dispatched_requests: list[datatypes.RolloutRequest] = []
+      dispatched_waves: list[str] = []
+      dispatch_order: list[str] = []
+      poll_q: asyncio.Queue[list[datatypes.TrajectoryItem]] = asyncio.Queue()
+      saved_ckpts: list[dict[str, Any]] = []
+
+      engine = mock.AsyncMock(spec=rl_engine_interface.AbstractRLEngine)
+      engine.run_id = "default"
+      engine.configure_worker = mock.MagicMock()
+      engine.resume_from_checkpoint = mock.AsyncMock(return_value=1)
+      engine.restored_checkpoint_metadata = {
+          "policy_version": 1,
+          "resume_skip_count": 1,
+          "committed_prompt_ids": [],
+          "skipped_prompt_ids": [],
+          "committed_traj_ids": [],
+          "permanently_dropped_traj_ids": ["traj_p2_g0"],
+      }
+
+      async def _dispatch_reqs(reqs: Sequence[datatypes.RolloutRequest]):
+        dispatched_requests.extend(reqs)
+        dispatch_order.extend(r.traj_id for r in reqs)
+        for req in reqs:
+          await poll_q.put([
+              datatypes.TrajectoryItem(
+                  prompt_id=req.prompt_id,
+                  group_index=req.group_index,
+                  start_step=req.target_policy_version,
+                  traj={
+                      "conversation_text": [
+                          {"role": "user", "content": f"solve {req.prompt_id}"},
+                          {"role": "assistant", "content": "act"},
+                      ],
+                      "prompt_tokens": np.array([10, 11], dtype=np.int32),
+                      "conversation_tokens": np.array([20, 21], dtype=np.int32),
+                      "conversation_masks": np.array([1, 1], dtype=np.float32),
+                      "old_logprobs": np.array([-0.1, -0.2], dtype=np.float32),
+                      "policy_versions": [req.target_policy_version],
+                      "trajectory_reward": 1.0,
+                      "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                  },
+                  metadata={
+                      **dict(req.metadata),
+                      "prompt_id": req.prompt_id,
+                      "group_index": req.group_index,
+                  },
+              )
+          ])
+        return [r.request_id for r in reqs]
+
+      async def _dispatch_rollouts(prompts, **kwargs):
+        del kwargs
+        for p in prompts:
+          pid = str(p["prompt_id"])
+          dispatched_waves.append(pid)
+          dispatch_order.append(pid)
+        return []
+
+      async def _poll():
+        try:
+          return await asyncio.wait_for(poll_q.get(), timeout=0.05)
+        except asyncio.TimeoutError:
+          return []
+
+      async def _save_ckpt(**kwargs):
+        saved_ckpts.append(dict(kwargs["metadata"]))
+
+      engine.dispatch_rollout_requests = mock.AsyncMock(
+          side_effect=_dispatch_reqs
+      )
+      engine.dispatch_rollouts = mock.AsyncMock(side_effect=_dispatch_rollouts)
+      engine.poll_rollouts = mock.AsyncMock(side_effect=_poll)
+      engine.train_step = mock.AsyncMock(
+          return_value={"loss": 0.1, "train_step": 2}
+      )
+      engine.save_checkpoint = mock.AsyncMock(side_effect=_save_ckpt)
+
+      dataset = [
+          {
+              "prompt": f"solve p{i}",
+              "prompt_id": f"p{i}",
+              "max_turns": 7 if i == 2 else None,
+              "task_name": "swe" if i == 2 else "",
+              "metadata": {"env_config": {"repo": "tunix"}} if i == 2 else {},
+          }
+          for i in range(4)
+      ]
+      prog = rl_program.StandardRLProgram(
+          dataset=dataset,
+          max_steps=2,
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=2,
+              beta=0.0,
+              reward_mode="env",
+              use_rollout_logps=True,
+          ),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=2,
+              pad_id=0,
+              eos_id=2,
+              max_prompt_length=8,
+              max_response_length=8,
+          ),
+          batch_size=2,
+          max_staleness=0,
+          sync_weights=False,
+          precompile_trainer=False,
+          trajectory_store=store,
+          group_order=rl_program.GroupOrder.TRAJECTORY_COMPLETION,
+      )
+      try:
+        await asyncio.wait_for(prog.run_async(engine), timeout=10.0)
+      finally:
+        prog.close()
+
+      # ONLY traj_p2_g1 was dispatched (resume=True) and fired FIRST; p0 was
+      # skipped by watermark, p1 was 0-worker short-circuited, and traj_p2_g0
+      # was NOT re-dispatched!
+      self.assertEqual(
+          [(r.traj_id, r.resume) for r in dispatched_requests],
+          [("traj_p2_g1", True)],
+      )
+      self.assertEqual(dispatched_requests[0].max_turns, 7)
+      self.assertEqual(dispatched_requests[0].metadata["task_name"], "swe")
+      self.assertEqual(
+          dispatched_requests[0].metadata["env_config"]["repo"], "tunix"
+      )
+      self.assertEqual(dispatch_order[0], "traj_p2_g1")
+      for handled_pid in ("p0", "p1", "p2"):
+        self.assertNotIn(handled_pid, dispatched_waves)
+      self.assertLen(saved_ckpts, 1)
+      # On-policy (max_staleness=0) checkpoint persisted watermark=3 and pruned
+      # active-window traj_id sets to empty!
+      self.assertEqual(saved_ckpts[0]["resume_skip_count"], 3)
+      self.assertEqual(saved_ckpts[0]["committed_traj_ids"], [])
+      self.assertEqual(saved_ckpts[0]["permanently_dropped_traj_ids"], [])
+
+    asyncio.run(_run())
+
+  def test_startup_recovery_phase1_flushes_deferred_siblings_when_window_full(
+      self,
+  ):
+    async def _run():
+      store = in_memory_store.InMemoryTrajectoryStore()
+      # Two priority prompts (p0, p1) each with g0 COMPLETED and g1 RUNNING
+      # (fresh env_handle), while window capacity is only 1 (batch_size=1,
+      # max_staleness=0). Without flushing Phase 2 before p1's admit(), p0
+      # can never complete and admit(p1) deadlocks forever.
+      for idx, pid in enumerate(("p0", "p1")):
+        meta_done = trajectory_types.TunixTrajectoryMetadata(
+            trajectory_id=f"traj_{pid}_g0",
+            prompt_id=pid,
+            group_index=0,
+            agent=trajectory_lib.Agent(name="a", version="1"),
+            status="SUCCEEDED",
+            total_reward=1.0,
+            step_min_policy_version=1,
+            step_max_policy_version=1,
+            extra={"prompt_idx": idx},
+        )
+        store.add_step(
+            trajectory_types.TunixEnvStep(
+                step_id=0,
+                source=trajectory_lib.Source.USER,
+                message=f"solve {pid}",
+                env_tokens=np.array([10, 11], dtype=np.int32),
+            ),
+            meta_done,
+        )
+        store.add_step(
+            trajectory_types.TunixAgentStep(
+                step_id=1,
+                source=trajectory_lib.Source.AGENT,
+                message="act",
+                assistant_tokens=np.array([20, 21], dtype=np.int32),
+                assistant_masks=np.array([1, 1], dtype=np.int32),
+                logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+                policy_version=1,
+            ),
+            meta_done,
+        )
+        store.add_step(
+            trajectory_types.TunixEnvStep(
+                step_id=2,
+                source=trajectory_lib.Source.SYSTEM,
+                message="done",
+                reward=1.0,
+                done=True,
+            ),
+            meta_done,
+        )
+        meta_run = trajectory_types.TunixTrajectoryMetadata(
+            trajectory_id=f"traj_{pid}_g1",
+            prompt_id=pid,
+            group_index=1,
+            agent=trajectory_lib.Agent(name="a", version="1"),
+            status="RUNNING",
+            step_min_policy_version=1,
+            step_max_policy_version=1,
+            env_handle={"claim_uid": f"sb_{pid}", "lease_expires_at": 1e18},
+            extra={"prompt_idx": idx},
+        )
+        store.add_step(
+            trajectory_types.TunixEnvStep(
+                step_id=0,
+                source=trajectory_lib.Source.USER,
+                message=f"solve {pid}",
+                env_tokens=np.array([10, 11], dtype=np.int32),
+            ),
+            meta_run,
+        )
+
+      poll_q: asyncio.Queue[list[datatypes.TrajectoryItem]] = asyncio.Queue()
+      engine = mock.AsyncMock(spec=rl_engine_interface.AbstractRLEngine)
+      engine.run_id = "default"
+      engine.configure_worker = mock.MagicMock()
+      engine.resume_from_checkpoint = mock.AsyncMock(return_value=1)
+      engine.restored_checkpoint_metadata = {
+          "policy_version": 1,
+          "resume_skip_count": 0,
+          "committed_prompt_ids": [],
+          "skipped_prompt_ids": [],
+          "committed_traj_ids": [],
+          "permanently_dropped_traj_ids": [],
+      }
+
+      async def _dispatch_reqs(reqs: Sequence[datatypes.RolloutRequest]):
+        for req in reqs:
+          await poll_q.put([
+              datatypes.TrajectoryItem(
+                  prompt_id=req.prompt_id,
+                  group_index=req.group_index,
+                  start_step=req.target_policy_version,
+                  traj={
+                      "conversation_text": [
+                          {"role": "user", "content": f"solve {req.prompt_id}"},
+                          {"role": "assistant", "content": "act"},
+                      ],
+                      "prompt_tokens": np.array([10, 11], dtype=np.int32),
+                      "conversation_tokens": np.array([20, 21], dtype=np.int32),
+                      "conversation_masks": np.array([1, 1], dtype=np.float32),
+                      "old_logprobs": np.array([-0.1, -0.2], dtype=np.float32),
+                      "policy_versions": [req.target_policy_version],
+                      "trajectory_reward": 1.0,
+                      "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                  },
+                  metadata={
+                      **dict(req.metadata),
+                      "prompt_id": req.prompt_id,
+                      "group_index": req.group_index,
+                  },
+              )
+          ])
+        return [r.request_id for r in reqs]
+
+      async def _poll():
+        try:
+          return await asyncio.wait_for(poll_q.get(), timeout=0.05)
+        except asyncio.TimeoutError:
+          return []
+
+      engine.dispatch_rollout_requests = mock.AsyncMock(
+          side_effect=_dispatch_reqs
+      )
+      engine.dispatch_rollouts = mock.AsyncMock(return_value=[])
+      engine.poll_rollouts = mock.AsyncMock(side_effect=_poll)
+      engine.train_step = mock.AsyncMock(
+          return_value={"loss": 0.1, "train_step": 2}
+      )
+      engine.save_checkpoint = mock.AsyncMock(return_value=None)
+
+      prog = rl_program.StandardRLProgram(
+          dataset=[
+              {"prompt": "solve p0", "prompt_id": "p0"},
+              {"prompt": "solve p1", "prompt_id": "p1"},
+          ],
+          max_steps=3,
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=2,
+              beta=0.0,
+              reward_mode="env",
+              use_rollout_logps=True,
+          ),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=1,
+              pad_id=0,
+              eos_id=2,
+              max_prompt_length=8,
+              max_response_length=8,
+          ),
+          batch_size=1,
+          max_staleness=0,
+          sync_weights=False,
+          precompile_trainer=False,
+          trajectory_store=store,
+          group_order=rl_program.GroupOrder.TRAJECTORY_COMPLETION,
+      )
+      try:
+        await asyncio.wait_for(prog.run_async(engine), timeout=10.0)
+      finally:
+        prog.close()
+      self.assertEqual(prog._step, 3)
+      self.assertGreaterEqual(engine.train_step.await_count, 2)
+
+    asyncio.run(_run())
+
+  def test_startup_recovery_records_timeout_tombstone_and_runs_prompt_arrival(
+      self,
+  ):
+    async def _run():
+      store = in_memory_store.InMemoryTrajectoryStore()
+      # Step 0 (Batch 0: p0, p1) already drained (resume_skip_count=2).
+      # Batch 1: p2 (idx=2, batch_idx=1) has g0 SUCCEEDED and g1 TIMEOUT
+      # (recorded as permanently dropped tombstone with status=TIMEOUT, zero
+      # dispatch); p3 (idx=3, batch_idx=1) is unwritten (buffered) and must
+      # dispatch in Batch 1 order so PROMPT_ARRIVAL commits step 1 -> step 2.
+      meta_ok = trajectory_types.TunixTrajectoryMetadata(
+          trajectory_id="traj_p2_g0",
+          prompt_id="p2",
+          group_index=0,
+          agent=trajectory_lib.Agent(name="a", version="1"),
+          status="SUCCEEDED",
+          total_reward=1.0,
+          step_min_policy_version=1,
+          step_max_policy_version=1,
+          extra={"prompt_idx": 2},
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=0,
+              source=trajectory_lib.Source.USER,
+              message="solve p2",
+              env_tokens=np.array([10, 11], dtype=np.int32),
+          ),
+          meta_ok,
+      )
+      store.add_step(
+          trajectory_types.TunixAgentStep(
+              step_id=1,
+              source=trajectory_lib.Source.AGENT,
+              message="act",
+              assistant_tokens=np.array([20, 21], dtype=np.int32),
+              assistant_masks=np.array([1, 1], dtype=np.int32),
+              logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+              policy_version=1,
+          ),
+          meta_ok,
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=2,
+              source=trajectory_lib.Source.SYSTEM,
+              message="done",
+              reward=1.0,
+              done=True,
+          ),
+          meta_ok,
+      )
+      meta_to = trajectory_types.TunixTrajectoryMetadata(
+          trajectory_id="traj_p2_g1",
+          prompt_id="p2",
+          group_index=1,
+          agent=trajectory_lib.Agent(name="a", version="1"),
+          status="TIMEOUT",
+          step_min_policy_version=1,
+          step_max_policy_version=1,
+          extra={"prompt_idx": 2},
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=0,
+              source=trajectory_lib.Source.USER,
+              message="solve p2",
+              env_tokens=np.array([10, 11], dtype=np.int32),
+          ),
+          meta_to,
+      )
+
+      observed_dropped_during_run: set[str] = set()
+      poll_q: asyncio.Queue[list[datatypes.TrajectoryItem]] = asyncio.Queue()
+      engine = mock.AsyncMock(spec=rl_engine_interface.AbstractRLEngine)
+      engine.run_id = "default"
+      engine.configure_worker = mock.MagicMock()
+      engine.resume_from_checkpoint = mock.AsyncMock(return_value=1)
+      engine.restored_checkpoint_metadata = {
+          "policy_version": 1,
+          "resume_skip_count": 2,
+          "committed_prompt_ids": [],
+          "skipped_prompt_ids": [],
+          "committed_traj_ids": [],
+          "permanently_dropped_traj_ids": [],
+      }
+
+      async def _dispatch_rollouts(prompts, **kwargs):
+        pv = kwargs["policy_version"]
+        observed_dropped_during_run.update(
+            prog.dispatch_window.permanently_dropped_traj_ids
+        )
+        for p in prompts:
+          pid = str(p["prompt_id"])
+          await poll_q.put([
+              datatypes.TrajectoryItem(
+                  prompt_id=pid,
+                  group_index=g,
+                  start_step=pv,
+                  traj={
+                      "conversation_text": [
+                          {"role": "user", "content": f"solve {pid}"},
+                          {"role": "assistant", "content": "act"},
+                      ],
+                      "prompt_tokens": np.array([10, 11], dtype=np.int32),
+                      "conversation_tokens": np.array([20, 21], dtype=np.int32),
+                      "conversation_masks": np.array([1, 1], dtype=np.float32),
+                      "old_logprobs": np.array([-0.1, -0.2], dtype=np.float32),
+                      "policy_versions": [pv],
+                      "trajectory_reward": 1.0,
+                      "status": datatypes.TrajectoryStatus.SUCCEEDED,
+                  },
+                  metadata={
+                      **dict(p["metadata"]),
+                      "prompt_id": pid,
+                      "group_index": g,
+                  },
+              )
+              for g in range(2)
+          ])
+        return []
+
+      async def _poll():
+        try:
+          return await asyncio.wait_for(poll_q.get(), timeout=0.05)
+        except asyncio.TimeoutError:
+          return []
+
+      engine.dispatch_rollout_requests = mock.AsyncMock(return_value=[])
+      engine.dispatch_rollouts = mock.AsyncMock(side_effect=_dispatch_rollouts)
+      engine.poll_rollouts = mock.AsyncMock(side_effect=_poll)
+      engine.train_step = mock.AsyncMock(
+          return_value={"loss": 0.1, "train_step": 2}
+      )
+      engine.save_checkpoint = mock.AsyncMock(return_value=None)
+
+      prog = rl_program.StandardRLProgram(
+          dataset=[
+              {"prompt": f"solve p{i}", "prompt_id": f"p{i}"} for i in range(4)
+          ],
+          max_steps=2,
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=2,
+              beta=0.0,
+              reward_mode="env",
+              use_rollout_logps=True,
+          ),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=2,
+              pad_id=0,
+              eos_id=2,
+              max_prompt_length=8,
+              max_response_length=8,
+          ),
+          batch_size=2,
+          max_staleness=0,
+          sync_weights=False,
+          precompile_trainer=False,
+          trajectory_store=store,
+          group_order=rl_program.GroupOrder.PROMPT_ARRIVAL,
+      )
+      try:
+        await asyncio.wait_for(prog.run_async(engine), timeout=10.0)
+      finally:
+        prog.close()
+
+      # p2's TIMEOUT tombstone was recorded in permanently_dropped_traj_ids
+      # before step commit, p2 required 0 RolloutWorker dispatches, and p3
+      # completed Batch 1 in PROMPT_ARRIVAL order.
+      self.assertIn("traj_p2_g1", observed_dropped_during_run)
+      engine.dispatch_rollout_requests.assert_not_awaited()
+      self.assertEqual(prog._step, 2)
+
+    asyncio.run(_run())
+
+  def test_startup_recovery_late_unindexed_prompt_arrival_recovers_in_main_loop(
+      self,
+  ):
+    async def _run():
+      store = in_memory_store.InMemoryTrajectoryStore()
+      # p5 has NO prompt_idx in store metadata and sits past max_scan (4),
+      # with g0 SUCCEEDED and g1 RUNNING. Under PROMPT_ARRIVAL it must not fall
+      # through to _dispatch_wave (fresh resume=False); instead the main loop
+      # must rehydrate g0 and dispatch only g1 via dispatch_rollout_requests
+      # with resume=True and batch_idx=2 coordinates.
+      meta_ok = trajectory_types.TunixTrajectoryMetadata(
+          trajectory_id="traj_p5_g0",
+          prompt_id="p5",
+          group_index=0,
+          agent=trajectory_lib.Agent(name="a", version="1"),
+          status="SUCCEEDED",
+          total_reward=1.0,
+          step_min_policy_version=0,
+          step_max_policy_version=0,
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=0,
+              source=trajectory_lib.Source.USER,
+              message="solve p5",
+              env_tokens=np.array([10, 11], dtype=np.int32),
+          ),
+          meta_ok,
+      )
+      store.add_step(
+          trajectory_types.TunixAgentStep(
+              step_id=1,
+              source=trajectory_lib.Source.AGENT,
+              message="act",
+              assistant_tokens=np.array([20, 21], dtype=np.int32),
+              assistant_masks=np.array([1, 1], dtype=np.int32),
+              logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+              policy_version=0,
+          ),
+          meta_ok,
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=2,
+              source=trajectory_lib.Source.SYSTEM,
+              message="done",
+              reward=1.0,
+              done=True,
+          ),
+          meta_ok,
+      )
+      meta_inc = trajectory_types.TunixTrajectoryMetadata(
+          trajectory_id="traj_p5_g1",
+          prompt_id="p5",
+          group_index=1,
+          agent=trajectory_lib.Agent(name="a", version="1"),
+          status="RUNNING",
+          step_min_policy_version=0,
+          step_max_policy_version=0,
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=0,
+              source=trajectory_lib.Source.USER,
+              message="solve p5",
+              env_tokens=np.array([10, 11], dtype=np.int32),
+          ),
+          meta_inc,
+      )
+
+      poll_q: asyncio.Queue[list[datatypes.TrajectoryItem]] = asyncio.Queue()
+      wave_pids: list[str] = []
+      recovered_reqs: list[datatypes.RolloutRequest] = []
+      engine = mock.AsyncMock(spec=rl_engine_interface.AbstractRLEngine)
+      engine.run_id = "default"
+      engine.configure_worker = mock.MagicMock()
+      engine.resume_from_checkpoint = mock.AsyncMock(return_value=0)
+      engine.restored_checkpoint_metadata = None
+
+      def _make_item(pid: str, g: int, meta: dict[str, object]):
+        return datatypes.TrajectoryItem(
+            prompt_id=pid,
+            group_index=g,
+            start_step=0,
+            traj={
+                "conversation_text": [
+                    {"role": "user", "content": f"solve {pid}"},
+                    {"role": "assistant", "content": "act"},
+                ],
+                "prompt_tokens": np.array([10, 11], dtype=np.int32),
+                "conversation_tokens": np.array([20, 21], dtype=np.int32),
+                "conversation_masks": np.array([1, 1], dtype=np.float32),
+                "old_logprobs": np.array([-0.1, -0.2], dtype=np.float32),
+                "policy_versions": [0],
+                "trajectory_reward": 1.0,
+                "status": datatypes.TrajectoryStatus.SUCCEEDED,
+            },
+            metadata={**meta, "prompt_id": pid, "group_index": g},
+        )
+
+      async def _dispatch_rollouts(prompts, **kwargs):
+        del kwargs
+        for p in prompts:
+          pid = str(p["prompt_id"])
+          wave_pids.append(pid)
+          await poll_q.put(
+              [_make_item(pid, g, dict(p["metadata"])) for g in range(2)]
+          )
+        return []
+
+      async def _dispatch_reqs(reqs):
+        recovered_reqs.extend(reqs)
+        await poll_q.put([
+            _make_item(r.prompt_id, r.group_index, dict(r.metadata or {}))
+            for r in reqs
+        ])
+        return [r.request_id for r in reqs]
+
+      async def _poll():
+        try:
+          return await asyncio.wait_for(poll_q.get(), timeout=0.05)
+        except asyncio.TimeoutError:
+          return []
+
+      engine.dispatch_rollout_requests = mock.AsyncMock(
+          side_effect=_dispatch_reqs
+      )
+      engine.dispatch_rollouts = mock.AsyncMock(side_effect=_dispatch_rollouts)
+      engine.poll_rollouts = mock.AsyncMock(side_effect=_poll)
+      engine.train_step = mock.AsyncMock(return_value={"loss": 0.1})
+      engine.save_checkpoint = mock.AsyncMock(return_value=None)
+
+      prog = rl_program.StandardRLProgram(
+          dataset=[
+              {"prompt": f"solve p{i}", "prompt_id": f"p{i}"} for i in range(6)
+          ],
+          max_steps=3,
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=2,
+              beta=0.0,
+              reward_mode="env",
+              use_rollout_logps=True,
+          ),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=2,
+              pad_id=0,
+              eos_id=2,
+              max_prompt_length=8,
+              max_response_length=8,
+          ),
+          batch_size=2,
+          max_staleness=0,
+          sync_weights=False,
+          precompile_trainer=False,
+          trajectory_store=store,
+          group_order=rl_program.GroupOrder.PROMPT_ARRIVAL,
+      )
+      try:
+        await asyncio.wait_for(prog.run_async(engine), timeout=10.0)
+      finally:
+        prog.close()
+
+      self.assertNotIn("p5", wave_pids)
+      self.assertLen(recovered_reqs, 1)
+      self.assertEqual(recovered_reqs[0].prompt_id, "p5")
+      self.assertEqual(recovered_reqs[0].group_index, 1)
+      self.assertTrue(recovered_reqs[0].resume)
+      self.assertEqual((recovered_reqs[0].metadata or {}).get("batch_idx"), 2)
+      self.assertEqual(prog._step, 3)
+
+    asyncio.run(_run())
+
+  def test_startup_recovery_unindexed_prompt_with_on_prompt_finished_defers(
+      self,
+  ):
+    async def _run():
+      store = in_memory_store.InMemoryTrajectoryStore()
+      # Under TRAJECTORY_COMPLETION with on_prompt_finished configured, an
+      # unindexed recovered prompt (p5, outside max_scan=4) must defer to the
+      # main loop so it receives int prompt_idx=5 instead of crashing
+      # _notify_group_prompt_finished with ValueError.
+      meta_ok = trajectory_types.TunixTrajectoryMetadata(
+          trajectory_id="traj_p5_g0",
+          prompt_id="p5",
+          group_index=0,
+          agent=trajectory_lib.Agent(name="a", version="1"),
+          status="SUCCEEDED",
+          total_reward=1.0,
+          step_min_policy_version=0,
+          step_max_policy_version=0,
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=0,
+              source=trajectory_lib.Source.USER,
+              message="solve p5",
+              env_tokens=np.array([10, 11], dtype=np.int32),
+          ),
+          meta_ok,
+      )
+      store.add_step(
+          trajectory_types.TunixAgentStep(
+              step_id=1,
+              source=trajectory_lib.Source.AGENT,
+              message="act",
+              assistant_tokens=np.array([20, 21], dtype=np.int32),
+              assistant_masks=np.array([1, 1], dtype=np.int32),
+              logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+              policy_version=0,
+          ),
+          meta_ok,
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=2,
+              source=trajectory_lib.Source.SYSTEM,
+              message="done",
+              reward=1.0,
+              done=True,
+          ),
+          meta_ok,
+      )
+      meta_inc = trajectory_types.TunixTrajectoryMetadata(
+          trajectory_id="traj_p5_g1",
+          prompt_id="p5",
+          group_index=1,
+          agent=trajectory_lib.Agent(name="a", version="1"),
+          status="RUNNING",
+          step_min_policy_version=0,
+          step_max_policy_version=0,
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=0,
+              source=trajectory_lib.Source.USER,
+              message="solve p5",
+              env_tokens=np.array([10, 11], dtype=np.int32),
+          ),
+          meta_inc,
+      )
+
+      poll_q: asyncio.Queue[list[datatypes.TrajectoryItem]] = asyncio.Queue()
+      wave_pids: list[str] = []
+      recovered_reqs: list[datatypes.RolloutRequest] = []
+      finished_indices: list[int] = []
+      engine = mock.AsyncMock(spec=rl_engine_interface.AbstractRLEngine)
+      engine.run_id = "default"
+      engine.configure_worker = mock.MagicMock()
+      engine.resume_from_checkpoint = mock.AsyncMock(return_value=0)
+      engine.restored_checkpoint_metadata = None
+
+      def _make_item(pid: str, g: int, meta: dict[str, object]):
+        return datatypes.TrajectoryItem(
+            prompt_id=pid,
+            group_index=g,
+            start_step=0,
+            traj={
+                "conversation_text": [
+                    {"role": "user", "content": f"solve {pid}"},
+                    {"role": "assistant", "content": "act"},
+                ],
+                "prompt_tokens": np.array([10, 11], dtype=np.int32),
+                "conversation_tokens": np.array([20, 21], dtype=np.int32),
+                "conversation_masks": np.array([1, 1], dtype=np.float32),
+                "old_logprobs": np.array([-0.1, -0.2], dtype=np.float32),
+                "policy_versions": [0],
+                "trajectory_reward": 1.0,
+                "status": datatypes.TrajectoryStatus.SUCCEEDED,
+            },
+            metadata={**meta, "prompt_id": pid, "group_index": g},
+        )
+
+      async def _dispatch_rollouts(prompts, **kwargs):
+        del kwargs
+        for p in prompts:
+          pid = str(p["prompt_id"])
+          wave_pids.append(pid)
+          await poll_q.put(
+              [_make_item(pid, g, dict(p["metadata"])) for g in range(2)]
+          )
+        return []
+
+      async def _dispatch_reqs(reqs):
+        recovered_reqs.extend(reqs)
+        await poll_q.put([
+            _make_item(r.prompt_id, r.group_index, dict(r.metadata or {}))
+            for r in reqs
+        ])
+        return [r.request_id for r in reqs]
+
+      async def _poll():
+        try:
+          return await asyncio.wait_for(poll_q.get(), timeout=0.05)
+        except asyncio.TimeoutError:
+          return []
+
+      engine.dispatch_rollout_requests = mock.AsyncMock(
+          side_effect=_dispatch_reqs
+      )
+      engine.dispatch_rollouts = mock.AsyncMock(side_effect=_dispatch_rollouts)
+      engine.poll_rollouts = mock.AsyncMock(side_effect=_poll)
+      engine.train_step = mock.AsyncMock(return_value={"loss": 0.1})
+      engine.save_checkpoint = mock.AsyncMock(return_value=None)
+
+      prog = rl_program.StandardRLProgram(
+          dataset=[
+              {"prompt": f"solve p{i}", "prompt_id": f"p{i}"} for i in range(6)
+          ],
+          max_steps=3,
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=2,
+              beta=0.0,
+              reward_mode="env",
+              use_rollout_logps=True,
+          ),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=2,
+              pad_id=0,
+              eos_id=2,
+              max_prompt_length=8,
+              max_response_length=8,
+          ),
+          batch_size=2,
+          max_staleness=0,
+          sync_weights=False,
+          precompile_trainer=False,
+          trajectory_store=store,
+          group_order=rl_program.GroupOrder.TRAJECTORY_COMPLETION,
+          on_prompt_finished=finished_indices.append,
+      )
+      try:
+        await asyncio.wait_for(prog.run_async(engine), timeout=10.0)
+      finally:
+        prog.close()
+
+      self.assertNotIn("p5", wave_pids)
+      self.assertLen(recovered_reqs, 1)
+      self.assertEqual(recovered_reqs[0].prompt_id, "p5")
+      self.assertEqual(recovered_reqs[0].group_index, 1)
+      self.assertTrue(recovered_reqs[0].resume)
+      self.assertEqual((recovered_reqs[0].metadata or {}).get("prompt_idx"), 5)
+      self.assertEqual(sorted(finished_indices), [0, 1, 2, 3, 4, 5])
+      self.assertEqual(prog._step, 3)
+
+    asyncio.run(_run())
+
+  def test_startup_recovery_late_prompt_rerolls_stale_sibling_after_weight_sync(
+      self,
+  ):
+    async def _run():
+      store = in_memory_store.InMemoryTrajectoryStore()
+      # p5 (unindexed, outside max_scan=4) has g0 SUCCEEDED at pv=0 and g1
+      # RUNNING at pv=0. With sync_weights=True and max_staleness=0, by the
+      # time Batch 2 (p4, p5) is reached trainer_policy_version has advanced to
+      # 2, so stale g0 must be re-dispatched instead of rehydrated at pv=0.
+      meta_ok = trajectory_types.TunixTrajectoryMetadata(
+          trajectory_id="traj_p5_g0",
+          prompt_id="p5",
+          group_index=0,
+          agent=trajectory_lib.Agent(name="a", version="1"),
+          status="SUCCEEDED",
+          total_reward=1.0,
+          step_min_policy_version=0,
+          step_max_policy_version=0,
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=0,
+              source=trajectory_lib.Source.USER,
+              message="solve p5",
+              env_tokens=np.array([10, 11], dtype=np.int32),
+          ),
+          meta_ok,
+      )
+      store.add_step(
+          trajectory_types.TunixAgentStep(
+              step_id=1,
+              source=trajectory_lib.Source.AGENT,
+              message="act",
+              assistant_tokens=np.array([20, 21], dtype=np.int32),
+              assistant_masks=np.array([1, 1], dtype=np.int32),
+              logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+              policy_version=0,
+          ),
+          meta_ok,
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=2,
+              source=trajectory_lib.Source.SYSTEM,
+              message="done",
+              reward=1.0,
+              done=True,
+          ),
+          meta_ok,
+      )
+      meta_inc = trajectory_types.TunixTrajectoryMetadata(
+          trajectory_id="traj_p5_g1",
+          prompt_id="p5",
+          group_index=1,
+          agent=trajectory_lib.Agent(name="a", version="1"),
+          status="RUNNING",
+          step_min_policy_version=0,
+          step_max_policy_version=0,
+      )
+      store.add_step(
+          trajectory_types.TunixEnvStep(
+              step_id=0,
+              source=trajectory_lib.Source.USER,
+              message="solve p5",
+              env_tokens=np.array([10, 11], dtype=np.int32),
+          ),
+          meta_inc,
+      )
+
+      poll_q: asyncio.Queue[list[datatypes.TrajectoryItem]] = asyncio.Queue()
+      recovered_reqs: list[datatypes.RolloutRequest] = []
+      engine = mock.AsyncMock(spec=rl_engine_interface.AbstractRLEngine)
+      engine.run_id = "default"
+      engine.configure_worker = mock.MagicMock()
+      engine.resume_from_checkpoint = mock.AsyncMock(return_value=0)
+      engine.restored_checkpoint_metadata = None
+      engine.sync_weights = mock.AsyncMock(return_value=None)
+      engine.prepare_rollout_policy = mock.AsyncMock(return_value=None)
+
+      def _make_item(pid: str, g: int, pv: int, meta: dict[str, object]):
+        return datatypes.TrajectoryItem(
+            prompt_id=pid,
+            group_index=g,
+            start_step=pv,
+            traj={
+                "conversation_text": [
+                    {"role": "user", "content": f"solve {pid}"},
+                    {"role": "assistant", "content": "act"},
+                ],
+                "prompt_tokens": np.array([10, 11], dtype=np.int32),
+                "conversation_tokens": np.array([20, 21], dtype=np.int32),
+                "conversation_masks": np.array([1, 1], dtype=np.float32),
+                "old_logprobs": np.array([-0.1, -0.2], dtype=np.float32),
+                "policy_versions": [pv],
+                "trajectory_reward": 1.0,
+                "status": datatypes.TrajectoryStatus.SUCCEEDED,
+            },
+            metadata={**meta, "prompt_id": pid, "group_index": g},
+        )
+
+      async def _dispatch_rollouts(prompts, **kwargs):
+        pv = kwargs["policy_version"]
+        for p in prompts:
+          pid = str(p["prompt_id"])
+          await poll_q.put(
+              [_make_item(pid, g, pv, dict(p["metadata"])) for g in range(2)]
+          )
+        return []
+
+      async def _dispatch_reqs(reqs):
+        recovered_reqs.extend(reqs)
+        await poll_q.put([
+            _make_item(
+                r.prompt_id,
+                r.group_index,
+                r.target_policy_version,
+                dict(r.metadata or {}),
+            )
+            for r in reqs
+        ])
+        return [r.request_id for r in reqs]
+
+      async def _poll():
+        try:
+          return await asyncio.wait_for(poll_q.get(), timeout=0.05)
+        except asyncio.TimeoutError:
+          return []
+
+      engine.dispatch_rollout_requests = mock.AsyncMock(
+          side_effect=_dispatch_reqs
+      )
+      engine.dispatch_rollouts = mock.AsyncMock(side_effect=_dispatch_rollouts)
+      engine.poll_rollouts = mock.AsyncMock(side_effect=_poll)
+      engine.train_step = mock.AsyncMock(return_value={"loss": 0.1})
+      engine.save_checkpoint = mock.AsyncMock(return_value=None)
+
+      prog = rl_program.StandardRLProgram(
+          dataset=[
+              {"prompt": f"solve p{i}", "prompt_id": f"p{i}"} for i in range(6)
+          ],
+          max_steps=3,
+          algo_config=algorithm_config.GRPOConfig(
+              num_generations=2,
+              beta=0.0,
+              reward_mode="env",
+              use_rollout_logps=True,
+          ),
+          rollout_temperature=1.0,
+          rollout_returns_routed_experts=False,
+          batch_config=batch_assembly.BatchConfig(
+              mini_batch_size=2,
+              pad_id=0,
+              eos_id=2,
+              max_prompt_length=8,
+              max_response_length=8,
+          ),
+          batch_size=2,
+          max_staleness=0,
+          sync_weights=True,
+          precompile_trainer=False,
+          trajectory_store=store,
+          group_order=rl_program.GroupOrder.PROMPT_ARRIVAL,
+      )
+      try:
+        await asyncio.wait_for(prog.run_async(engine), timeout=10.0)
+      finally:
+        prog.close()
+
+      # Both g0 (stale pv=0) and g1 were dispatched at live policy version 2.
+      self.assertEqual(sorted(r.group_index for r in recovered_reqs), [0, 1])
+      self.assertTrue(all(r.target_policy_version == 2 for r in recovered_reqs))
+      self.assertEqual(prog._step, 3)
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":

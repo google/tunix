@@ -110,7 +110,11 @@ class RolloutEpisodeDriver(Protocol):
 
   async def run_episode(
       self,
-  ) -> agent_types.TrajectoryItem | trajectory_types.TrajectoryError:
+  ) -> (
+      agent_types.TrajectoryItem
+      | trajectory_types.TrajectoryError
+      | datatypes.RolloutResponse
+  ):
     ...
 
   def pause(self) -> None:

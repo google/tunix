@@ -23,6 +23,16 @@ class _FakeItem:
   prompt_id: int | str
 
 
+@dataclasses.dataclass
+class _FakeTrajItem:
+  prompt_id: str
+  group_index: int
+
+  @property
+  def traj_id(self) -> str:
+    return f"traj_{self.prompt_id}_g{self.group_index}"
+
+
 class DispatchWindowTest(absltest.TestCase):
 
   def test_rejects_negative_max_staleness_or_non_positive_batch_size(self):
@@ -450,6 +460,146 @@ class DispatchWindowTest(absltest.TestCase):
               "skipped_prompt_ids": [],
               "resume_skip_count": bad_skip,
           })
+
+  def test_persist_checkpoint_state_on_policy_and_watermark_pruning_bounded(
+      self,
+  ):
+    async def _run():
+      step = 0
+      window = dispatch_window.DispatchWindow(
+          max_staleness=0,
+          next_batch_fn=lambda: step,
+          full_batch_size=2,
+          out_of_order_resume=True,
+          persist_checkpoint_state=True,
+      )
+      # Even at max_staleness=0 with 0 drops, checkpoint_metadata persists.
+      self.assertEqual(
+          window.checkpoint_metadata(),
+          {
+              "committed_prompt_ids": [],
+              "skipped_prompt_ids": [],
+              "committed_traj_ids": [],
+              "permanently_dropped_traj_ids": [],
+              "resume_skip_count": 0,
+          },
+      )
+      # Run 12 steps (24 prompts, G=2 => 48 trajectories): watermark advances
+      # monotonically and keeps active-window ID sets empty after every step!
+      for s in range(12):
+        p0, p1 = f"p{2 * s}", f"p{2 * s + 1}"
+        self.assertTrue(await window.admit(p0, prompt_idx=2 * s))
+        self.assertTrue(await window.admit(p1, prompt_idx=2 * s + 1))
+        pending = [
+            [_FakeTrajItem(p0, 0), _FakeTrajItem(p0, 1)],
+            [_FakeTrajItem(p1, 0), _FakeTrajItem(p1, 1)],
+        ]
+        ckpt = window.checkpoint_metadata(pending_groups=pending)
+        self.assertEqual(ckpt["resume_skip_count"], 2 * (s + 1))
+        self.assertEqual(ckpt["committed_prompt_ids"], [])
+        self.assertEqual(ckpt["committed_traj_ids"], [])
+        self.assertEqual(ckpt["permanently_dropped_traj_ids"], [])
+        window.record_committed_groups(pending)
+        step = s + 1
+        window.release()
+      self.assertEqual(window.resume_skip_count, 24)
+      self.assertEmpty(window.committed_prompt_ids)
+      self.assertEmpty(window.committed_traj_ids)
+
+    asyncio.run(_run())
+
+  def test_out_of_order_watermark_bounds_traj_ids_and_prunes_after_restart(
+      self,
+  ):
+    async def _run():
+      step = 0
+      window = dispatch_window.DispatchWindow(
+          max_staleness=1,
+          next_batch_fn=lambda: step,
+          full_batch_size=2,
+          out_of_order_resume=True,
+          persist_checkpoint_state=True,
+      )
+      for idx in range(4):
+        self.assertTrue(await window.admit(f"p{idx}", prompt_idx=idx))
+      # Out-of-order: p2 and p3 commit while p0 and p1 are still in flight.
+      g2 = [_FakeTrajItem("p2", 0), _FakeTrajItem("p2", 1)]
+      g3 = [_FakeTrajItem("p3", 0), _FakeTrajItem("p3", 1)]
+      # Partial-group poison pill on p1_g0 before p1 finishes!
+      window.record_permanently_dropped_traj(_FakeTrajItem("p1", 0))
+      ckpt = window.checkpoint_metadata(pending_groups=[g2, g3])
+      self.assertEqual(ckpt["resume_skip_count"], 0)
+      self.assertEqual(ckpt["committed_prompt_ids"], ["p2", "p3"])
+      self.assertEqual(
+          ckpt["committed_traj_ids"],
+          ["traj_p2_g0", "traj_p2_g1", "traj_p3_g0", "traj_p3_g1"],
+      )
+      self.assertEqual(ckpt["permanently_dropped_traj_ids"], ["traj_p1_g0"])
+
+      # Crash & restart from ckpt: p1_g0 stays in permanently_dropped_traj_ids,
+      # p2/p3 are skipped by admit(), and once p0+p1 complete, watermark jumps
+      # to 4 and prunes p0..p3 + all their traj_ids!
+      resumed_step = 1
+      resumed = dispatch_window.DispatchWindow(
+          max_staleness=1,
+          next_batch_fn=lambda: resumed_step,
+          full_batch_size=2,
+          out_of_order_resume=True,
+          persist_checkpoint_state=True,
+      )
+      self.assertTrue(resumed.restore_checkpoint_metadata(ckpt))
+      self.assertEqual(resumed.permanently_dropped_traj_ids, {"traj_p1_g0"})
+      self.assertEqual(
+          resumed.committed_traj_ids,
+          {"traj_p2_g0", "traj_p2_g1", "traj_p3_g0", "traj_p3_g1"},
+      )
+      self.assertTrue(await resumed.admit("p0", prompt_idx=0))
+      self.assertTrue(await resumed.admit("p1", prompt_idx=1))
+      self.assertFalse(await resumed.admit("p2", prompt_idx=2))
+      self.assertFalse(await resumed.admit("p3", prompt_idx=3))
+      resumed.record_committed_groups([
+          [_FakeTrajItem("p0", 0), _FakeTrajItem("p0", 1)],
+          [_FakeTrajItem("p1", 0), _FakeTrajItem("p1", 1)],
+      ])
+      self.assertEqual(resumed.resume_skip_count, 4)
+      self.assertEmpty(resumed.committed_prompt_ids)
+      self.assertEmpty(resumed.committed_traj_ids)
+      self.assertEmpty(resumed.permanently_dropped_traj_ids)
+
+    asyncio.run(_run())
+
+  def test_watermark_pruning_ignores_prefix_colliding_prompt_ids(self):
+    async def _run():
+      step = 0
+      window = dispatch_window.DispatchWindow(
+          max_staleness=1,
+          next_batch_fn=lambda: step,
+          full_batch_size=2,
+          out_of_order_resume=False,
+          persist_checkpoint_state=True,
+      )
+      ckpt = {
+          "resume_skip_count": 0,
+          "committed_prompt_ids": ["p_g0"],
+          "skipped_prompt_ids": [],
+          "committed_traj_ids": ["traj_p_g0", "traj_p_g0_g0"],
+          "permanently_dropped_traj_ids": ["traj_p_g0_g1"],
+      }
+      self.assertTrue(window.restore_checkpoint_metadata(ckpt))
+      # Draining prompt_id="p" must NOT prune "traj_p_g0_g0" or "traj_p_g0_g1".
+      self.assertTrue(await window.admit("p", prompt_idx=0))
+      window.record_committed_groups([[_FakeTrajItem("p", 0)]])
+      self.assertEqual(window.resume_skip_count, 1)
+      self.assertEqual(window.committed_traj_ids, {"traj_p_g0_g0"})
+      self.assertEqual(window.permanently_dropped_traj_ids, {"traj_p_g0_g1"})
+      # PROMPT_ARRIVAL (out_of_order_resume=False, persist_checkpoint_state)
+      # still skips already-committed "p_g0" on admit() and drains watermark.
+      self.assertFalse(await window.admit("p_g0", prompt_idx=1))
+      self.assertEqual(window.resume_skip_count, 2)
+      self.assertEmpty(window.committed_traj_ids)
+      self.assertEmpty(window.permanently_dropped_traj_ids)
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":

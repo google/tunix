@@ -66,10 +66,14 @@ class TrackingReader(
       *,
       ignore_missing: bool = False,
       strict: bool = True,
+      attempt: int | None = None,
   ) -> dict[str, trajectory_lib.Trajectory[Any]]:
     self.requested_ids.append(list(trajectory_ids))
     return self._delegate.get_trajectories(
-        trajectory_ids, ignore_missing=ignore_missing, strict=strict
+        trajectory_ids,
+        ignore_missing=ignore_missing,
+        strict=strict,
+        attempt=attempt,
     )
 
   def get_trajectories_metrics(

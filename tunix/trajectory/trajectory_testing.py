@@ -212,6 +212,10 @@ class CustomTrajectoryMetadata(trajectory_lib.TrajectoryMetadata):
   hyperparams: trajectory_lib.MetadataDict = None
   timings: trajectory_lib.MetadataDict = None
 
+  def get_prompt_id(self) -> str | None:
+    """Returns the prompt identifier for this custom trajectory."""
+    return self.prompt_id
+
   def create_trajectory(
       self,
       steps: Sequence[trajectory_lib.Step] | None = None,

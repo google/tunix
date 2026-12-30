@@ -207,3 +207,13 @@ class FrozenLakeAgent(base_agent.ConversationAgentBase):
   def reset(self) -> None:
     super().reset()
     self.last_observation = None
+
+  def hydrate_from_trajectory(
+      self,
+      resume: agent_types.Trajectory,
+      messages: list[dict[str, Any]],
+  ) -> None:
+    super().hydrate_from_trajectory(resume, messages)
+    last_obs = resume.steps[-1].observation if resume.steps else None
+    self.last_observation = str(last_obs) if last_obs is not None else None
+    self.cur_step = agent_types.Step(observation=last_obs)

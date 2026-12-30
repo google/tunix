@@ -22,14 +22,23 @@ from unittest import mock
 
 from absl.testing import absltest
 import numpy as np
+from tunix.rl.agentic.environments import base_environment
 from tunix.rl.common import datatypes
+from tunix.rl.common import packing
 from tunix.rl.infra.worker import rollout_worker
 from tunix.rl.infra.worker import staging_buffer as sb_lib
 from tunix.rl.rollout import episode_runner as episode_runner_lib
 from tunix.rl.rollout import manager as manager_lib
 from tunix.rl.rollout import sampler as sampler_lib
 from tunix.tests.rl import test_utils
+from tunix.trajectory import client as store_lib
+from tunix.trajectory import in_memory_store
+from tunix.trajectory import trajectory as trajectory_lib
 from tunix.trajectory import trajectory_types
+
+
+class _StatelessMockEnvironment(test_utils.MockEnvironment):
+  is_stateless = True
 
 
 def _sync_req(policy_version: int = 0) -> sampler_lib.WeightSyncRequest:
@@ -135,9 +144,12 @@ class _NoopCollector:
       chat_parser,
       config=None,
       policy_version_fn=None,
+      policy_version_bounds_fn=None,
       trajectory_store=None,
       max_prompt_length=None,
       event_logger=None,
+      preflight=None,
+      env_reset_factory=None,
   ):
     del (
         request,
@@ -147,9 +159,12 @@ class _NoopCollector:
         chat_parser,
         config,
         policy_version_fn,
+        policy_version_bounds_fn,
+        env_reset_factory,
         trajectory_store,
         max_prompt_length,
         event_logger,
+        preflight,
     )
     self.traj_id = traj_id
     self.env = env_client
@@ -1982,6 +1997,1164 @@ class RolloutManagerWeightSyncMetricsTest(unittest.IsolatedAsyncioTestCase):
       with self.subTest(sampler_return=sampler_return):
         mgr = self._make_manager(sampler_return)
         self.assertEqual(await mgr.weight_sync(_sync_req(5)), 5)
+
+
+class ResumePreflightRoutedExpertsTest(unittest.IsolatedAsyncioTestCase):
+
+  def _make_manager(
+      self,
+      *,
+      store: in_memory_store.InMemoryTrajectoryStore[Any],
+      return_routed_experts: bool = True,
+      store_routed_experts: bool = False,
+      routed_experts_shape_spec: tuple[int, int] | None = (2, 4),
+      use_staging_buffer: bool = True,
+      max_prompt_length: int = 128,
+      min_turns: int = 0,
+  ) -> tuple[
+      manager_lib.RolloutManager,
+      test_utils.MockBaseSamplerImpl,
+      sb_lib.RolloutStagingBuffer | None,
+  ]:
+    cfg = rollout_worker.RolloutConfig(
+        max_prompt_length=max_prompt_length,
+        max_tokens_to_generate=16,
+        return_routed_experts=return_routed_experts,
+        store_routed_experts=store_routed_experts,
+        routed_experts_encode_mode="uint10",
+        routed_experts_num_experts=384,
+    )
+    sampler = test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        response_tokens_per_turn=4,
+        min_turns=min_turns,
+        routed_experts_shape_spec=routed_experts_shape_spec,
+        num_experts=384,
+        config=cfg,
+    )
+    buf = (
+        sb_lib.RolloutStagingBuffer("rollout-0", "inst-0", max_bytes=4096)
+        if use_staging_buffer
+        else None
+    )
+    mgr = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=_StatelessMockEnvironment,
+        agent_factory=test_utils.MockAgent,
+        trajectory_store=store,
+        staging_buffer=buf,
+    )
+    return mgr, sampler, buf
+
+  def _seed_attempt(
+      self,
+      store: in_memory_store.InMemoryTrajectoryStore[Any],
+      traj_id: str,
+      *,
+      status: str,
+      include_routed: bool,
+      prompt_len: int = 2,
+      asst_len: int = 4,
+      env_len: int = 3,
+  ) -> None:
+    meta = trajectory_types.TunixTrajectoryMetadata(
+        trajectory_id=traj_id,
+        attempt=1,
+        agent=trajectory_lib.Agent(name="mock_agent", version="1"),
+        status=status,
+        total_reward=1.0 if status == "SUCCEEDED" else None,
+    )
+    prompt_tokens = np.arange(10, 10 + prompt_len, dtype=np.int32)
+    asst_tokens = np.arange(100, 100 + asst_len, dtype=np.int32)
+    asst_masks = np.ones(asst_len, dtype=np.int32)
+    prefill = None
+    if include_routed:
+      prefill = packing.encode_routed_experts(
+          np.ones((prompt_len + asst_len - 1, 2, 4), dtype=np.int16),
+          mode="uint10",
+          num_experts=384,
+          batched=False,
+      )
+    store.add_step(
+        trajectory_types.TunixEnvStep(
+            step_id=0,
+            source=trajectory_lib.Source.USER,
+            message="Solve",
+            env_tokens=prompt_tokens,
+        ),
+        meta,
+    )
+    store.add_step(
+        trajectory_types.TunixAgentStep(
+            step_id=1,
+            source=trajectory_lib.Source.AGENT,
+            message="a0",
+            assistant_tokens=asst_tokens,
+            assistant_masks=asst_masks,
+            logprobs=np.zeros(asst_len, dtype=np.float32),
+            policy_version=0,
+            prefill_routed_experts=prefill,
+            prefill_start=0 if include_routed else None,
+            prefill_num_context=prompt_len if include_routed else None,
+        ),
+        meta,
+    )
+    is_done = status == "SUCCEEDED"
+    store.add_step(
+        trajectory_types.TunixEnvStep(
+            step_id=2,
+            source=trajectory_lib.Source.SYSTEM,
+            message="o0",
+            reward=1.0 if is_done else 0.1,
+            done=is_done,
+            env_tokens=(
+                None
+                if is_done
+                else np.arange(200, 200 + env_len, dtype=np.int32)
+            ),
+            env_masks=None if is_done else np.zeros(env_len, dtype=np.int32),
+        ),
+        meta,
+    )
+
+  async def test_completed_without_routed_resets_when_stage_or_sampler_r3(
+      self,
+  ):
+    for name, stage_routed, use_buf in (
+        ("relay_staged", True, True),
+        ("sampler_r3_unstaged", False, False),
+    ):
+      with self.subTest(name=name):
+        store = in_memory_store.InMemoryTrajectoryStore()
+        mgr, sampler, buf = self._make_manager(
+            store=store,
+            store_routed_experts=False,
+            use_staging_buffer=use_buf,
+        )
+        req = datatypes.RolloutRequest(
+            prompt="Solve",
+            prompt_id=f"p_comp_{name}",
+            rollout_attempt=1,
+            resume=True,
+            max_turns=1,
+            max_response_length=16,
+            stage_routed_experts=stage_routed,
+        )
+        self._seed_attempt(
+            store, req.traj_id, status="SUCCEEDED", include_routed=False
+        )
+
+        item = await mgr.generate(req)
+        self.assertIsInstance(item, datatypes.TrajectoryItem)
+        assert isinstance(item, datatypes.TrajectoryItem)
+        self.assertTrue(item.is_valid)
+        self.assertEqual(sampler.sample_calls, 1)
+        if stage_routed:
+          assert buf is not None
+          self.assertIsNotNone(item.routed_experts_ref)
+          assert item.routed_experts_ref is not None
+          self.assertGreater(buf.used_bytes, 0)
+          self.assertEqual(buf.reserved_bytes, 0)
+          buf.release_staged([item.routed_experts_ref.ref_id])
+          self.assertEqual(buf.used_bytes, 0)
+        else:
+          self.assertIsNotNone(item.traj["routed_experts"])
+
+  async def test_running_prefix_without_routed_resets_when_stage_or_sampler_r3(
+      self,
+  ):
+    for name, stage_routed, use_buf in (
+        ("relay_staged", True, True),
+        ("sampler_r3_unstaged", False, False),
+    ):
+      with self.subTest(name=name):
+        store = in_memory_store.InMemoryTrajectoryStore()
+        mgr, sampler, buf = self._make_manager(
+            store=store,
+            store_routed_experts=False,
+            use_staging_buffer=use_buf,
+            min_turns=0,
+        )
+        req = datatypes.RolloutRequest(
+            prompt="Solve",
+            prompt_id=f"p_run_{name}",
+            rollout_attempt=1,
+            resume=True,
+            max_turns=2,
+            max_response_length=16,
+            stage_routed_experts=stage_routed,
+            metadata={"env_config": {"max_steps": 2}},
+        )
+        self._seed_attempt(
+            store, req.traj_id, status="RUNNING", include_routed=False
+        )
+
+        item = await mgr.generate(req)
+        self.assertIsInstance(item, datatypes.TrajectoryItem)
+        assert isinstance(item, datatypes.TrajectoryItem)
+        self.assertTrue(item.is_valid)
+        self.assertEqual(sampler.sample_calls, 1)
+        if stage_routed:
+          assert buf is not None
+          self.assertIsNotNone(item.routed_experts_ref)
+          assert item.routed_experts_ref is not None
+          self.assertEqual(buf.reserved_bytes, 0)
+          buf.release_staged([item.routed_experts_ref.ref_id])
+        else:
+          self.assertIsNotNone(item.traj["routed_experts"])
+
+  async def test_completed_with_routed_rehydrates_and_stages(self):
+    store = in_memory_store.InMemoryTrajectoryStore()
+    mgr, sampler, buf = self._make_manager(
+        store=store,
+        store_routed_experts=False,
+        use_staging_buffer=True,
+    )
+    assert buf is not None
+    req = datatypes.RolloutRequest(
+        prompt="Solve",
+        prompt_id="p_comp_present",
+        rollout_attempt=1,
+        resume=True,
+        max_turns=1,
+        max_response_length=16,
+        stage_routed_experts=True,
+    )
+    self._seed_attempt(
+        store, req.traj_id, status="SUCCEEDED", include_routed=True
+    )
+
+    item = await mgr.generate(req)
+    self.assertIsInstance(item, datatypes.TrajectoryItem)
+    assert isinstance(item, datatypes.TrajectoryItem)
+    self.assertEqual(sampler.sample_calls, 0)
+    self.assertIsNotNone(item.routed_experts_ref)
+    assert item.routed_experts_ref is not None
+    self.assertGreater(buf.used_bytes, 0)
+    self.assertEqual(buf.reserved_bytes, 0)
+    buf.release_staged([item.routed_experts_ref.ref_id])
+    self.assertEqual(buf.used_bytes, 0)
+
+  async def test_dense_non_r3_completed_rehydrates_without_routed_experts(self):
+    store = in_memory_store.InMemoryTrajectoryStore()
+    mgr, sampler, _ = self._make_manager(
+        store=store,
+        return_routed_experts=False,
+        store_routed_experts=False,
+        routed_experts_shape_spec=None,
+        use_staging_buffer=False,
+    )
+    req = datatypes.RolloutRequest(
+        prompt="Solve",
+        prompt_id="p_dense",
+        rollout_attempt=1,
+        resume=True,
+        max_turns=1,
+        max_response_length=16,
+        stage_routed_experts=False,
+    )
+    self._seed_attempt(
+        store, req.traj_id, status="SUCCEEDED", include_routed=False
+    )
+
+    item = await mgr.generate(req)
+    self.assertIsInstance(item, datatypes.TrajectoryItem)
+    assert isinstance(item, datatypes.TrajectoryItem)
+    self.assertEqual(sampler.sample_calls, 0)
+    self.assertIsNone(item.traj["routed_experts"])
+
+  async def test_running_prefix_with_routed_resumes_past_max_prompt_length(
+      self,
+  ):
+    store = in_memory_store.InMemoryTrajectoryStore()
+    # Turn-0 prompt (4 tokens) <= max_prompt_length (8), while Turn-0 prompt +
+    # inherited assistant/env prefix (4 + 4 + 3 = 11 tokens) > 8.
+    mgr, sampler, buf = self._make_manager(
+        store=store,
+        store_routed_experts=True,
+        use_staging_buffer=True,
+        max_prompt_length=8,
+        min_turns=0,
+    )
+    assert buf is not None
+    req = datatypes.RolloutRequest(
+        prompt="Solve",
+        prompt_id="p_resume_cont",
+        rollout_attempt=1,
+        resume=True,
+        max_turns=2,
+        max_response_length=16,
+        stage_routed_experts=True,
+        metadata={"env_config": {"max_steps": 2}},
+    )
+    self._seed_attempt(
+        store,
+        req.traj_id,
+        status="RUNNING",
+        include_routed=True,
+        prompt_len=4,
+        asst_len=4,
+        env_len=3,
+    )
+
+    item = await mgr.generate(req)
+    self.assertIsInstance(item, datatypes.TrajectoryItem)
+    assert isinstance(item, datatypes.TrajectoryItem)
+    self.assertTrue(item.is_valid)
+    self.assertEqual(sampler.sample_calls, 1)
+    self.assertIsNotNone(item.routed_experts_ref)
+    assert item.routed_experts_ref is not None
+    self.assertEqual(buf.reserved_bytes, 0)
+    buf.release_staged([item.routed_experts_ref.ref_id])
+
+
+class RolloutManagerTopkPreflightTest(unittest.IsolatedAsyncioTestCase):
+
+  def _seed_attempt(
+      self,
+      store: in_memory_store.InMemoryTrajectoryStore[Any],
+      traj_id: str,
+      *,
+      status: str,
+  ) -> None:
+    meta = trajectory_types.TunixTrajectoryMetadata(
+        trajectory_id=traj_id,
+        attempt=1,
+        agent=trajectory_lib.Agent(name="mock_agent", version="1"),
+        status=status,
+    )
+    store.add_step(
+        trajectory_types.TunixEnvStep(
+            step_id=0,
+            source=trajectory_lib.Source.USER,
+            message="Solve",
+            env_tokens=np.array([10, 11], dtype=np.int32),
+        ),
+        meta,
+    )
+    store.add_step(
+        trajectory_types.TunixAgentStep(
+            step_id=1,
+            source=trajectory_lib.Source.AGENT,
+            message="step0",
+            assistant_tokens=np.array([20, 21], dtype=np.int32),
+            assistant_masks=np.array([1, 1], dtype=np.int32),
+            logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+            policy_version=0,
+        ),
+        meta,
+    )
+    store.add_step(
+        trajectory_types.TunixEnvStep(
+            step_id=2,
+            source=trajectory_lib.Source.SYSTEM,
+            message="obs0",
+            reward=1.0,
+            done=(status == "SUCCEEDED"),
+            env_tokens=(
+                None
+                if status == "SUCCEEDED"
+                else np.array([30, 31], dtype=np.int32)
+            ),
+            env_masks=(
+                None
+                if status == "SUCCEEDED"
+                else np.array([0, 0], dtype=np.int32)
+            ),
+        ),
+        meta,
+    )
+
+  def _make_topk_manager(
+      self,
+      store: in_memory_store.InMemoryTrajectoryStore[Any],
+      *,
+      num_logprobs: int,
+  ) -> tuple[manager_lib.RolloutManager, test_utils.MockBaseSamplerImpl]:
+    cfg = rollout_worker.RolloutConfig(
+        num_logprobs=num_logprobs,
+        return_logprobs=False,
+        max_tokens_to_generate=4,
+    )
+
+    class _TopkSampler(test_utils.MockBaseSamplerImpl):
+
+      def _sample_single(self, req: sampler_lib.SamplingRequest):
+        resp = super()._sample_single(req)
+        if self.config.num_logprobs > 1:
+          n = int(resp.token_ids.shape[0])
+          k = self.config.num_logprobs
+          resp.topk_token_ids = np.tile(np.arange(k, dtype=np.int32), (n, 1))
+          resp.topk_logprobs = np.full((n, k), -0.5, dtype=np.float32)
+        return resp
+
+    sampler = _TopkSampler(
+        default_delay=0.0,
+        min_turns=0,
+        response_tokens_per_turn=2,
+        config=cfg,
+    )
+    mgr = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=_StatelessMockEnvironment,
+        agent_factory=test_utils.MockAgent,
+        env_config={"max_steps": 2},
+        trajectory_store=store,
+    )
+    return mgr, sampler
+
+  async def test_completed_trajectory_clean_resets_when_num_logprobs_gt_1(self):
+    store = in_memory_store.InMemoryTrajectoryStore()
+    req_reset = datatypes.RolloutRequest(
+        request_id="req_completed_topk",
+        prompt="Solve",
+        prompt_id="p_completed_topk",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+    )
+    self._seed_attempt(store, req_reset.traj_id, status="SUCCEEDED")
+    mgr_topk, sampler_topk = self._make_topk_manager(store, num_logprobs=2)
+    item = await mgr_topk.generate(req_reset)
+    self.assertIsInstance(item, datatypes.TrajectoryItem)
+    assert isinstance(item, datatypes.TrajectoryItem)
+    self.assertEqual(sampler_topk.sample_calls, 1)
+    self.assertIsNotNone(item.traj["old_topk_token_ids"])
+    self.assertIsNotNone(item.traj["old_topk_logprobs"])
+
+    # Control: num_logprobs=1 preserves zero-sandbox Stage 1 rehydration.
+    req_rehydrate = datatypes.RolloutRequest(
+        request_id="req_completed_no_topk",
+        prompt="Solve",
+        prompt_id="p_completed_no_topk",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+    )
+    self._seed_attempt(store, req_rehydrate.traj_id, status="SUCCEEDED")
+    mgr_plain, sampler_plain = self._make_topk_manager(store, num_logprobs=1)
+    rehydrated = await mgr_plain.generate(req_rehydrate)
+    self.assertIsInstance(rehydrated, datatypes.TrajectoryItem)
+    assert isinstance(rehydrated, datatypes.TrajectoryItem)
+    self.assertEqual(sampler_plain.sample_calls, 0)
+    self.assertIsNone(rehydrated.traj["old_topk_token_ids"])
+
+  async def test_running_trajectory_clean_resets_when_num_logprobs_gt_1(self):
+    store = in_memory_store.InMemoryTrajectoryStore()
+    req_reset = datatypes.RolloutRequest(
+        request_id="req_running_topk",
+        prompt="Solve",
+        prompt_id="p_running_topk",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+    )
+    self._seed_attempt(store, req_reset.traj_id, status="RUNNING")
+    mgr_topk, sampler_topk = self._make_topk_manager(store, num_logprobs=2)
+    item = await mgr_topk.generate(req_reset)
+    self.assertIsInstance(item, datatypes.TrajectoryItem)
+    assert isinstance(item, datatypes.TrajectoryItem)
+    self.assertEqual(sampler_topk.sample_calls, 1)
+    self.assertIsNotNone(item.traj["old_topk_token_ids"])
+    self.assertIsNotNone(item.traj["old_topk_logprobs"])
+    self.assertEqual(store.get_attempt_caps(req_reset.traj_id, 2), [])
+
+    # Control: num_logprobs=1 preserves Stage 3a prefix resumption.
+    req_resume = datatypes.RolloutRequest(
+        request_id="req_running_no_topk",
+        prompt="Solve",
+        prompt_id="p_running_no_topk",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+    )
+    self._seed_attempt(store, req_resume.traj_id, status="RUNNING")
+    mgr_plain, sampler_plain = self._make_topk_manager(store, num_logprobs=1)
+    resumed = await mgr_plain.generate(req_resume)
+    self.assertIsInstance(resumed, datatypes.TrajectoryItem)
+    assert isinstance(resumed, datatypes.TrajectoryItem)
+    self.assertEqual(sampler_plain.sample_calls, 1)
+    self.assertEqual(store.get_attempt_caps(req_resume.traj_id, 2), [(1, 3)])
+
+
+class EnvIdentityForwardingTest(unittest.IsolatedAsyncioTestCase):
+
+  async def test_forwards_traj_id_and_own_attempt_only_when_declared(self):
+    captured: dict[str, Any] = {}
+
+    class _SandboxedLikeEnv(test_utils.MockEnvironment):
+
+      def __init__(
+          self,
+          *,
+          traj_id: str,
+          own_attempt: int,
+          group_index: int = 0,
+          policy_version: int = 0,
+      ):
+        super().__init__()
+        captured["traj_id"] = traj_id
+        captured["own_attempt"] = own_attempt
+        captured["group_index"] = group_index
+        captured["policy_version"] = policy_version
+
+    class _StrictNoKwargsEnv(test_utils.MockEnvironment):
+
+      def __init__(self, group_index: int = 0, policy_version: int = 0):
+        super().__init__()
+        self.group_index = group_index
+        self.policy_version = policy_version
+
+    req = datatypes.RolloutRequest(
+        request_id="req_id_fwd",
+        prompt="hi",
+        prompt_id="p_fwd",
+        group_index=1,
+        target_policy_version=4,
+        orch_epoch=1,
+        rollout_attempt=1,
+    )
+
+    with mock.patch.object(
+        manager_lib.episode_runner_lib, "EpisodeRunner", _NoopCollector
+    ):
+      mgr_sandboxed = manager_lib.RolloutManager(
+          config=rollout_worker.RolloutConfig(),
+          sampler=_FakeSyncSampler([]),
+          env_factory=_SandboxedLikeEnv,
+          agent_factory=test_utils.MockAgent,
+          tokenizer="mock",
+          chat_parser="mock",
+      )
+      await mgr_sandboxed.generate(req)
+      self.assertEqual(
+          captured,
+          {
+              "traj_id": "traj_p_fwd_g1",
+              "own_attempt": 1_000_002,
+              "group_index": 1,
+              "policy_version": 4,
+          },
+      )
+
+      mgr_strict = manager_lib.RolloutManager(
+          config=rollout_worker.RolloutConfig(),
+          sampler=_FakeSyncSampler([]),
+          env_factory=_StrictNoKwargsEnv,
+          agent_factory=test_utils.MockAgent,
+          tokenizer="mock",
+          chat_parser="mock",
+      )
+      res = await mgr_strict.generate(req)
+      self.assertIsInstance(res, datatypes.TrajectoryItem)
+
+      # Generic **kwargs factories do NOT receive unexpected recovery keys
+      # unless they declare named `traj_id` / `own_attempt` parameters.
+      captured_kw: dict[str, Any] = {}
+
+      def _var_kw_factory(**kwargs):
+        captured_kw.update(kwargs)
+        return test_utils.MockEnvironment()
+
+      mgr_varkw = manager_lib.RolloutManager(
+          config=rollout_worker.RolloutConfig(),
+          sampler=_FakeSyncSampler([]),
+          env_factory=_var_kw_factory,
+          agent_factory=test_utils.MockAgent,
+          tokenizer="mock",
+          chat_parser="mock",
+      )
+      await mgr_varkw.generate(req)
+      self.assertNotIn("traj_id", captured_kw)
+      self.assertNotIn("own_attempt", captured_kw)
+
+
+class ResumePreflightBoundaryTest(unittest.IsolatedAsyncioTestCase):
+
+  def _seed_completed(
+      self,
+      store: in_memory_store.InMemoryTrajectoryStore[Any],
+      traj_id: str,
+      *,
+      attempt: int = 1,
+      pv: int = 0,
+      status: str = "SUCCEEDED",
+  ) -> None:
+    meta = trajectory_types.TunixTrajectoryMetadata(
+        trajectory_id=traj_id,
+        attempt=attempt,
+        agent=trajectory_lib.Agent(name="mock_agent", version="1"),
+        status=status,
+        total_reward=1.0 if status == "SUCCEEDED" else None,
+    )
+    store.add_step(
+        trajectory_types.TunixEnvStep(
+            step_id=0,
+            source=trajectory_lib.Source.USER,
+            message="Solve",
+            env_tokens=np.array([10, 11], dtype=np.int32),
+        ),
+        meta,
+    )
+    store.add_step(
+        trajectory_types.TunixAgentStep(
+            step_id=1,
+            source=trajectory_lib.Source.AGENT,
+            message="a0",
+            assistant_tokens=np.array([20, 21], dtype=np.int32),
+            assistant_masks=np.array([1, 1], dtype=np.int32),
+            logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+            policy_version=pv,
+        ),
+        meta,
+    )
+    store.add_step(
+        trajectory_types.TunixEnvStep(
+            step_id=2,
+            source=trajectory_lib.Source.SYSTEM,
+            message="o0",
+            reward=1.0,
+            done=(status == "SUCCEEDED"),
+            env_tokens=(
+                None
+                if status == "SUCCEEDED"
+                else np.array([30, 31], dtype=np.int32)
+            ),
+            env_masks=(
+                None
+                if status == "SUCCEEDED"
+                else np.array([0, 0], dtype=np.int32)
+            ),
+        ),
+        meta,
+    )
+
+  async def test_resume_preflight_rollback_and_mid_queue_weight_sync_min_pv(
+      self,
+  ):
+    store = in_memory_store.InMemoryTrajectoryStore()
+    cfg = rollout_worker.RolloutConfig(max_tokens_to_generate=4)
+    sampler = test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        min_turns=0,
+        response_tokens_per_turn=2,
+        config=cfg,
+    )
+    mgr = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=test_utils.MockEnvironment,
+        agent_factory=test_utils.MockAgent,
+        trajectory_store=store,
+    )
+
+    # 1. Advance to pv=5 (min_pv=4), then roll back to pv=3 (min_pv=2).
+    #    Overwrite lowers the worker floor (4 -> 2, NOT max()), so stored pv=2
+    #    is accepted via 0-sandbox rehydration while future pv=5 is rejected
+    #    even if the request carries a pre-rollback target_policy_version=5.
+    await mgr.post_weight_sync(
+        datatypes.WeightSyncRequest(policy_version=5, min_policy_version=4)
+    )
+    await mgr.post_weight_sync(
+        datatypes.WeightSyncRequest(policy_version=3, min_policy_version=2)
+    )
+
+    req_fresh = datatypes.RolloutRequest(
+        request_id="req_rb_fresh",
+        prompt="Solve",
+        prompt_id="p_rb_fresh",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+        target_policy_version=3,
+    )
+    self._seed_completed(store, req_fresh.traj_id, pv=2)
+    item_fresh = await mgr.generate(req_fresh)
+    self.assertIsInstance(item_fresh, datatypes.TrajectoryItem)
+    self.assertEqual(sampler.sample_calls, 0)
+
+    # Pre-rollback stamped request (target_policy_version=5) is still bounded
+    # by worker's post-rollback policy_version=3 -> stored pv=5 NOT rehydrated.
+    req_future = datatypes.RolloutRequest(
+        request_id="req_rb_future",
+        prompt="Solve",
+        prompt_id="p_rb_future",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+        target_policy_version=5,
+    )
+    self._seed_completed(store, req_future.traj_id, pv=5)
+    item_future = await mgr.generate(req_future)
+    self.assertIsInstance(item_future, datatypes.TrajectoryItem)
+    self.assertEqual(sampler.sample_calls, 1)
+
+    # 2. Mid-queue weight sync refreshes worker floor: a request queued during
+    #    pre_weight_sync waits for post_weight_sync (pv=6, min_pv=5) and
+    #    rejects stored pv=3 as stale.
+    req_queued = datatypes.RolloutRequest(
+        request_id="req_mid_sync",
+        prompt="Solve",
+        prompt_id="p_mid_sync",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+        target_policy_version=3,
+    )
+    self._seed_completed(store, req_queued.traj_id, pv=3)
+    sync_req = datatypes.WeightSyncRequest(
+        policy_version=6, min_policy_version=5
+    )
+    await mgr.pre_weight_sync(sync_req)
+    gen_task = asyncio.create_task(mgr.generate(req_queued))
+    await asyncio.sleep(0.01)
+    self.assertFalse(gen_task.done())
+    await mgr.post_weight_sync(sync_req)
+    item_queued = await gen_task
+    self.assertIsInstance(item_queued, datatypes.TrajectoryItem)
+    self.assertEqual(sampler.sample_calls, 2)
+
+  async def test_stage1_fenced_returns_rollout_response_and_releases_staging(
+      self,
+  ):
+    store = in_memory_store.InMemoryTrajectoryStore()
+    cfg = rollout_worker.RolloutConfig(
+        max_prompt_length=16,
+        max_tokens_to_generate=16,
+        return_routed_experts=True,
+        routed_experts_encode_mode="uint10",
+        routed_experts_num_experts=384,
+    )
+    buf = sb_lib.RolloutStagingBuffer("r0", "inst-0", max_bytes=2048)
+    env_created = 0
+
+    def _counting_env(**kwargs):
+      nonlocal env_created
+      env_created += 1
+      return test_utils.MockEnvironment(**kwargs)
+
+    sampler = test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        min_turns=0,
+        response_tokens_per_turn=4,
+        routed_experts_shape_spec=(2, 4),
+        num_experts=384,
+        config=cfg,
+    )
+    mgr = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=_counting_env,
+        agent_factory=test_utils.MockAgent,
+        staging_buffer=buf,
+        trajectory_store=store,
+    )
+
+    for stored_attempt, expected_status in (
+        (2, datatypes.RolloutStatus.ATTEMPT_COLLISION),
+        (5, datatypes.RolloutStatus.SUPERSEDED),
+    ):
+      with self.subTest(expected_status=expected_status):
+        req = datatypes.RolloutRequest(
+            request_id=f"req_fence_{stored_attempt}",
+            prompt="Solve",
+            prompt_id=f"p_fence_{stored_attempt}",
+            group_index=0,
+            rollout_attempt=1,  # packed attempt=2
+            resume=True,
+            max_response_length=16,
+            stage_routed_experts=True,
+        )
+        self._seed_completed(
+            store, req.traj_id, attempt=stored_attempt, status="RUNNING"
+        )
+        delivered: list[Any] = []
+        res = await mgr.generate(req, on_complete=delivered.append)
+        self.assertIsInstance(res, datatypes.RolloutResponse)
+        assert isinstance(res, datatypes.RolloutResponse)
+        self.assertEqual(res.status, expected_status)
+        self.assertEqual(delivered, [res])
+        self.assertEqual(buf.reserved_bytes, 0)
+        self.assertEqual(buf.used_bytes, 0)
+    self.assertEqual(env_created, 0)
+    self.assertEqual(sampler.sample_calls, 0)
+
+  async def test_recover_superseded_and_stage3b_collision_close_env_zero_samples(
+      self,
+  ):
+    closed_envs: list[str] = []
+
+    class _SupersededEnv(test_utils.MockEnvironment):
+
+      def recover(self, *, env_handle, steps_prefix, own_attempt):
+        del env_handle, steps_prefix, own_attempt
+        return base_environment.RecoverResult(
+            outcome=base_environment.RecoveryOutcome.SUPERSEDED,
+            keep_steps=0,
+            rung="lease_fenced",
+        )
+
+      def close(self):
+        closed_envs.append("superseded")
+
+    store = in_memory_store.InMemoryTrajectoryStore()
+    cfg = rollout_worker.RolloutConfig(max_tokens_to_generate=4)
+    sampler = test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        min_turns=0,
+        response_tokens_per_turn=2,
+        config=cfg,
+    )
+    req_sup = datatypes.RolloutRequest(
+        request_id="req_rec_sup",
+        prompt="Solve",
+        prompt_id="p_rec_sup",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+    )
+    self._seed_completed(store, req_sup.traj_id, attempt=1, status="RUNNING")
+    mgr_sup = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=_SupersededEnv,
+        agent_factory=test_utils.MockAgent,
+        trajectory_store=store,
+    )
+    res_sup = await mgr_sup.generate(req_sup)
+    self.assertIsInstance(res_sup, datatypes.RolloutResponse)
+    assert isinstance(res_sup, datatypes.RolloutResponse)
+    self.assertEqual(res_sup.status, datatypes.RolloutStatus.SUPERSEDED)
+    self.assertEqual(closed_envs, ["superseded"])
+    self.assertEqual(sampler.sample_calls, 0)
+
+    # Stage 3b AttemptCollisionError from store.resume_attempt closes env.
+    class _CollidingStore(in_memory_store.InMemoryTrajectoryStore[Any]):
+
+      def resume_attempt(self, metadata, *, parent_attempt=None, keep_steps=0):
+        del parent_attempt, keep_steps
+        raise store_lib.AttemptCollisionError(
+            str(metadata.trajectory_id), int(metadata.attempt)
+        )
+
+    class _TrackingCloseEnv(test_utils.MockEnvironment):
+
+      def close(self):
+        closed_envs.append("collision")
+
+    col_store = _CollidingStore()
+    req_col = datatypes.RolloutRequest(
+        request_id="req_stage3b_col",
+        prompt="Solve",
+        prompt_id="p_stage3b_col",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+    )
+    self._seed_completed(
+        col_store, req_col.traj_id, attempt=1, status="RUNNING"
+    )
+    mgr_col = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=_TrackingCloseEnv,
+        agent_factory=test_utils.MockAgent,
+        trajectory_store=col_store,
+    )
+    res_col = await mgr_col.generate(req_col)
+    self.assertIsInstance(res_col, datatypes.RolloutResponse)
+    assert isinstance(res_col, datatypes.RolloutResponse)
+    self.assertEqual(res_col.status, datatypes.RolloutStatus.ATTEMPT_COLLISION)
+    self.assertEqual(closed_envs, ["superseded", "collision"])
+    self.assertEqual(sampler.sample_calls, 0)
+
+  async def test_preflight_during_non_partial_weight_sync_does_not_stall_drain(
+      self,
+  ):
+    preflight_entered = threading.Event()
+    release_preflight = threading.Event()
+
+    class _BlockingPreflightStore(in_memory_store.InMemoryTrajectoryStore[Any]):
+
+      def get_attempt_ids(self, traj_id: str) -> list[int]:
+        preflight_entered.set()
+        release_preflight.wait(timeout=5.0)
+        return super().get_attempt_ids(traj_id)
+
+    store = _BlockingPreflightStore()
+    cfg = rollout_worker.RolloutConfig(
+        max_tokens_to_generate=4, partial_rollout=False
+    )
+    sampler = test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        min_turns=0,
+        response_tokens_per_turn=2,
+        config=cfg,
+    )
+    mgr = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=test_utils.MockEnvironment,
+        agent_factory=test_utils.MockAgent,
+        trajectory_store=store,
+        drain_timeout_s=5.0,
+    )
+    req = datatypes.RolloutRequest(
+        request_id="req_sync_drain",
+        prompt="Solve",
+        prompt_id="p_sync_drain",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+    )
+    gen_task = asyncio.create_task(mgr.generate(req))
+    self.assertTrue(await asyncio.to_thread(preflight_entered.wait, 5.0))
+
+    sync_req = sampler_lib.WeightSyncRequest(policy_version=1)
+    sync_task = asyncio.create_task(mgr.pre_weight_sync(sync_req))
+    await test_utils.wait_until(
+        lambda: mgr._traffic.state == datatypes.WorkerState.SYNCING
+    )
+    # pre_weight_sync is now in SYNCING waiting on drain(); releasing preflight
+    # must let the admitted task finish instead of pausing and stalling drain.
+    release_preflight.set()
+    res, _ = await asyncio.wait_for(
+        asyncio.gather(gen_task, sync_task), timeout=2.0
+    )
+    self.assertIsInstance(res, datatypes.TrajectoryItem)
+    await mgr.post_weight_sync(sync_req)
+
+  async def test_preflight_value_error_falls_back_to_clean_reset(self):
+    class _CorruptStore(in_memory_store.InMemoryTrajectoryStore[Any]):
+
+      def get_trajectories(
+          self, traj_ids, *, ignore_missing=False, strict=True
+      ):
+        del traj_ids, ignore_missing, strict
+        raise ValueError("corrupt stored trajectory")
+
+    cfg = rollout_worker.RolloutConfig(max_tokens_to_generate=4)
+    sampler = test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        min_turns=0,
+        response_tokens_per_turn=2,
+        config=cfg,
+    )
+    mgr = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=test_utils.MockEnvironment,
+        agent_factory=test_utils.MockAgent,
+        trajectory_store=_CorruptStore(),
+    )
+    req = datatypes.RolloutRequest(
+        request_id="req_corrupt_preflight",
+        prompt="Solve",
+        prompt_id="p_corrupt_preflight",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+    )
+    res = await mgr.generate(req)
+    self.assertIsInstance(res, datatypes.TrajectoryItem)
+
+  async def test_rehydrated_preflight_rechecks_live_bounds_and_falls_back(self):
+    store = in_memory_store.InMemoryTrajectoryStore()
+    cfg = rollout_worker.RolloutConfig(max_tokens_to_generate=4)
+    sampler = test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        min_turns=0,
+        response_tokens_per_turn=2,
+        config=cfg,
+    )
+    mgr = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=test_utils.MockEnvironment,
+        agent_factory=test_utils.MockAgent,
+        trajectory_store=store,
+    )
+    sync_init = sampler_lib.WeightSyncRequest(
+        policy_version=2, min_policy_version=0
+    )
+    await mgr.post_weight_sync(sync_init)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _stub_preflight(*args, **kwargs):
+      del args, kwargs
+      entered.set()
+      release.wait(timeout=5.0)
+      return manager_lib.attempt_recovery.PreflightDecision(
+          rehydrated_token_dict={
+              "status": "SUCCEEDED",
+              "prompt_tokens": np.array([1, 2], dtype=np.int32),
+              "conversation_tokens": np.array([3, 4], dtype=np.int32),
+              "conversation_masks": np.array([1, 1], dtype=np.int32),
+              "policy_versions": [1],
+          }
+      )
+
+    req = datatypes.RolloutRequest(
+        request_id="req_stale_rehydrate",
+        prompt="Solve",
+        prompt_id="p_stale_rehydrate",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+        target_policy_version=2,
+    )
+    with mock.patch.object(
+        manager_lib.attempt_recovery,
+        "evaluate_resume_preflight",
+        side_effect=_stub_preflight,
+    ):
+      task = asyncio.create_task(mgr._run_resume_preflight(req))
+      self.assertTrue(await asyncio.to_thread(entered.wait, 5.0))
+      # Bump live min_policy_version to 2 while preflight is reading the store.
+      await mgr.post_weight_sync(
+          sampler_lib.WeightSyncRequest(policy_version=3, min_policy_version=2)
+      )
+      release.set()
+      preflight, early = await task
+    # Stale rehydrated dict [pv=1] must fall back to clean reset (early=None).
+    self.assertIsNone(early)
+    self.assertIsNone(preflight.rehydrated_token_dict)
+
+  async def test_partial_rollout_collector_built_after_pre_sync_starts_paused(
+      self,
+  ):
+    preflight_entered = threading.Event()
+    release_preflight = threading.Event()
+
+    class _GatedStore(in_memory_store.InMemoryTrajectoryStore[Any]):
+
+      def get_attempt_ids(self, trajectory_id: str) -> list[int]:
+        del trajectory_id
+        preflight_entered.set()
+        release_preflight.wait(timeout=5.0)
+        return []
+
+    cfg = rollout_worker.RolloutConfig(
+        max_tokens_to_generate=4, partial_rollout=True
+    )
+    sampler = test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        min_turns=0,
+        response_tokens_per_turn=2,
+        config=cfg,
+    )
+    mgr = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=test_utils.MockEnvironment,
+        agent_factory=test_utils.MockAgent,
+        trajectory_store=_GatedStore(),
+    )
+    req = datatypes.RolloutRequest(
+        request_id="req_partial_sync_pause",
+        prompt="Solve",
+        prompt_id="p_partial_sync_pause",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+    )
+    gen_task = asyncio.create_task(mgr.generate(req))
+    self.assertTrue(await asyncio.to_thread(preflight_entered.wait, 5.0))
+
+    sync_req = sampler_lib.WeightSyncRequest(policy_version=1)
+    await mgr.pre_weight_sync(sync_req)
+    release_preflight.set()
+    # Collector is constructed while paused and must park at the pause gate so
+    # sampling stays blocked until post_weight_sync.
+    await test_utils.wait_until(
+        lambda: mgr.inflight_phase_counts()["paused"] == 1
+    )
+    self.assertIn(req.traj_id, mgr._active_collectors)
+    self.assertTrue(mgr._active_collectors[req.traj_id].is_paused)
+    self.assertEqual(sampler.sample_calls, 0)
+
+    await mgr.post_weight_sync(sync_req)
+    res = await asyncio.wait_for(gen_task, timeout=5.0)
+    self.assertIsInstance(res, datatypes.TrajectoryItem)
+    self.assertGreater(sampler.sample_calls, 0)
+
+    # pause_all() + reopen_admission() keeps newly built collectors consistently
+    # paused until resume_all() / abort_weight_sync().
+    mgr.pause_all()
+    mgr.reopen_admission()
+    self.assertTrue(mgr._build_collector(req.traj_id, req).is_paused)
+    await mgr.abort_weight_sync(sync_req)
+    self.assertFalse(mgr._build_collector(req.traj_id, req).is_paused)
+
+  async def test_collector_policy_version_bounds_capped_at_request_pv_after_sync(
+      self,
+  ):
+    cfg = rollout_worker.RolloutConfig(max_tokens_to_generate=4)
+    sampler = test_utils.MockBaseSamplerImpl(
+        default_delay=0.0,
+        min_turns=0,
+        response_tokens_per_turn=2,
+        config=cfg,
+    )
+    mgr = manager_lib.RolloutManager(
+        config=cfg,
+        sampler=sampler,
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=test_utils.MockEnvironment,
+        agent_factory=test_utils.MockAgent,
+    )
+    await mgr.post_weight_sync(
+        sampler_lib.WeightSyncRequest(policy_version=2, min_policy_version=0)
+    )
+    req = datatypes.RolloutRequest(
+        request_id="req_bounds_cap",
+        prompt="Solve",
+        prompt_id="p_bounds_cap",
+        group_index=0,
+        rollout_attempt=1,
+        resume=True,
+        target_policy_version=2,
+    )
+    collector = mgr._build_collector(req.traj_id, req)
+    bounds_fn = collector._policy_version_bounds_fn
+    self.assertIsNotNone(bounds_fn)
+    assert bounds_fn is not None
+    # Forward sync advances min_policy_version to 1, while upper bound stays
+    # capped at req_pv=2 (never raised to 5).
+    await mgr.post_weight_sync(
+        sampler_lib.WeightSyncRequest(policy_version=5, min_policy_version=1)
+    )
+    self.assertEqual(bounds_fn(), (1, 2))
+    # Rollback lowers the live upper bound to min(req_pv=2, policy_version=1).
+    await mgr.post_weight_sync(
+        sampler_lib.WeightSyncRequest(policy_version=1, min_policy_version=0)
+    )
+    self.assertEqual(bounds_fn(), (0, 1))
 
 
 if __name__ == "__main__":

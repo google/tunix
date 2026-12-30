@@ -1865,6 +1865,7 @@ class WeightSyncCoordinator:
       round_index: int = 0,
       source_metadata: Any = None,
       min_retained_policy_version: int | None = None,
+      min_policy_version: int | None = None,
       **extra_config,
   ) -> datatypes.WeightSyncRequest:
     """Builds the request carried through every phase of one round.
@@ -1877,6 +1878,7 @@ class WeightSyncCoordinator:
         policy_version=policy_version,
         source_metadata=source_metadata,
         min_retained_policy_version=min_retained_policy_version,
+        min_policy_version=min_policy_version,
         extra_config=dict(
             req_id=req_id, uuid=uuid, round_index=round_index, **extra_config
         ),
@@ -2105,6 +2107,7 @@ class WeightSyncCoordinator:
           datatypes.AdmissionStatus.ACTIVE,
       ),
       min_retained_policy_version: int | None = None,
+      min_policy_version: int | None = None,
       source_prepared: asyncio.Event | None = None,
       **extra_config,
   ) -> WeightSyncResult:
@@ -2122,11 +2125,13 @@ class WeightSyncCoordinator:
         to include. Defaults to `(ACTIVE,)`.
       min_retained_policy_version: Optional zombie-eviction floor forwarded on
         `WeightSyncRequest` to rollout workers during `post_weight_sync`.
-      source_prepared: Set once every source has staged this round's weights
-        and returned its metadata. A caller running this round as a task may
-        then let the source train again, so the handler must transfer only the
-        staged copy. Never set if the round fails before or during source
-        prepare.
+      min_policy_version: Optional inclusive recovery freshness lower bound
+        forwarded on `WeightSyncRequest` to rollout workers during
+        `post_weight_sync`.
+      source_prepared: Set once every source has staged this round's weights and
+        returned its metadata. A caller running this round as a task may then
+        let the source train again, so the handler must transfer only the staged
+        copy. Never set if the round fails before or during source prepare.
       **extra_config: Carried to the workers in the request.
     """
     if self._poisoned:
@@ -2166,6 +2171,7 @@ class WeightSyncCoordinator:
             extra_config,
             destination_statuses=destination_statuses,
             min_retained_policy_version=min_retained_policy_version,
+            min_policy_version=min_policy_version,
             source_prepared=source_prepared,
             round_start_time=start_time,
         )
@@ -2790,6 +2796,7 @@ class WeightSyncCoordinator:
       *,
       destination_statuses: Collection[datatypes.AdmissionStatus],
       min_retained_policy_version: int | None = None,
+      min_policy_version: int | None = None,
       source_prepared: asyncio.Event | None = None,
       round_start_time: float,
   ) -> WeightSyncResult:
@@ -2824,6 +2831,7 @@ class WeightSyncCoordinator:
         uuid=uuid,
         round_index=round_index,
         min_retained_policy_version=min_retained_policy_version,
+        min_policy_version=min_policy_version,
         **extra_config,
     )
     prepared_request: Optional[datatypes.WeightSyncRequest] = None
@@ -3082,6 +3090,7 @@ class WeightSyncCoordinator:
           round_index=round_index,
           source_metadata=tuple(src_metadata),
           min_retained_policy_version=min_retained_policy_version,
+          min_policy_version=min_policy_version,
           **extra_config,
       )
 

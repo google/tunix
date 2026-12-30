@@ -3355,6 +3355,18 @@ class StoreEntryPointTest(absltest.TestCase):
     self.assertIsInstance(sql_s, trajectory_client.TrajectoryReader)
     self.assertIsInstance(sql_s, trajectory_client.TrajectoryWriter)
 
+  def test_sql_backend_rejects_explicit_attempt_reads(self) -> None:
+    db_path = os.path.join(self.create_tempdir().full_path, "store_attempt.db")
+    sql_s = sql_store.SqlTrajectoryStore(
+        run_id="run_1",
+        db_url=f"sqlite:///{db_path}",
+    )
+    self.addCleanup(sql_s.close)
+    with self.assertRaisesRegex(
+        NotImplementedError, "does not yet support explicit attempt reads"
+    ):
+      sql_s.get_trajectories(["t_1"], attempt=1)
+
 
 if __name__ == "__main__":
   absltest.main()

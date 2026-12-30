@@ -155,7 +155,8 @@ class WorkerRegistry:
     """
     info = worker.info()
     handle = remote_execution.InProcessActorHandle(
-        remote_execution.InProcessRemoteExecutionServer(worker)
+        remote_execution.InProcessRemoteExecutionServer(worker),
+        expected_instance_id=info.instance_id or None,
     )
     try:
       with self._condition:
@@ -293,6 +294,7 @@ class WorkerRegistry:
     handle = remote_execution.ActorHandle.from_address(
         f"grpc://{service_address}",
         rpc_timeout_s=rpc_timeout_s,
+        expected_instance_id=instance_id or None,
     )
     displaced_handle: remote_execution.ActorHandle | None = None
     duplicate_info: datatypes.WorkerInfo | None = None

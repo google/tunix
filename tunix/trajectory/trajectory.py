@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Callable, Collection, Mapping, MutableMapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping, Sequence, Set
 import copy
 import dataclasses
 import datetime
@@ -1436,6 +1436,60 @@ class TrajectoryMetadata(pydantic.BaseModel):
     return frozenset().union(
         *(step_cls.EXCLUDABLE_ARRAY_FIELDS for step_cls in cls.STEP_CLASSES)
     )
+
+  @classmethod
+  def step_ordinal(cls, step: Step) -> int:
+    """Returns the 1-based ATIF step ordinal for `step` under this schema.
+
+    Base ATIF `Step` instances are always 1-indexed. Subclass steps follow the
+    paired `Trajectory` class's `STEP_ID_START` (`0` for 0-indexed subclasses,
+    `1` for 1-indexed subclasses).
+    """
+    step_cls = type(step)
+    if step_cls is Step:
+      return step.step_id
+    return step.step_id + (
+        1 - cls._get_or_create_paired_trajectory_cls().STEP_ID_START
+    )
+
+  def get_prompt_id(self) -> str | None:
+    """Returns this trajectory's prompt identifier, or None if not tracked.
+
+    Subclasses that track prompt/task grouping override this method so store
+    filtering (`exclude_prompt_ids`) remains decoupled from subclass schemas.
+    """
+    return None
+
+  def _record_step_summary(self, step: Step) -> None:
+    """Updates store-maintained summary fields after appending a new ordinal.
+
+    Internal store lifecycle hook (currently invoked by
+    `InMemoryTrajectoryStore.add_step` on new ordinals only; replacements call
+    `_recompute_step_summaries`). Base ATIF metadata maintains no step-derived
+    summary fields.
+    """
+    del step
+
+  def _recompute_step_summaries(self, steps: Iterable[Step]) -> None:
+    """Resets and recomputes store-maintained summary fields from `steps`.
+
+    Internal store lifecycle hook (currently invoked by
+    `InMemoryTrajectoryStore.resume_attempt` and overwrite `add_step` only when
+    overridden). Implementations must match resetting summary fields followed by
+    `_record_step_summary` for each step in `steps`.
+    """
+    del steps
+
+  def _preserve_store_derived_fields(
+      self, existing: TrajectoryMetadata
+  ) -> None:
+    """Preserves store-maintained summary fields from `existing` onto `self`.
+
+    Internal store lifecycle hook (currently invoked by
+    `InMemoryTrajectoryStore.update_metadata` on the incoming copy only when an
+    existing attempt record is already present).
+    """
+    del existing
 
   def to_atif_metadata(self) -> TrajectoryMetadata:
     """Converts this metadata to base ATIF TrajectoryMetadata, storing subclass fields in extra."""

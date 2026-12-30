@@ -144,7 +144,7 @@ def _validate_routed_experts_presence(
   )
 
 
-def _pad_unset_rows(count: int, sample_arr: np.ndarray) -> np.ndarray:
+def pad_unset_rows(count: int, sample_arr: np.ndarray) -> np.ndarray:
   """Creates `count` unset routing rows matching `sample_arr`'s wire format."""
   # Compact `+1`-shifted `uint8` and `uint10` encodings both store
   # `UNSET_ROUTED_EXPERT` (`-1`) as all-zero bytes, avoiding bit-packing on the
@@ -194,6 +194,32 @@ class _ValidatedRoutingBounds:
   expected_prefill: int
   needed_asst: int
   needed_env: int
+
+
+def _routing_turn_from_step(step: agent_types.Step) -> _RoutingTurn:
+  """Converts one resumed `agent_types.Step` into a `_RoutingTurn`."""
+  asst_r = (
+      np.asarray(step.assistant_routed_experts)
+      if step.assistant_routed_experts is not None
+      else None
+  )
+  env_r = (
+      np.asarray(step.env_routed_experts)
+      if step.env_routed_experts is not None
+      else None
+  )
+  return _RoutingTurn(
+      asst_token_len=(
+          len(step.assistant_tokens)
+          if step.assistant_tokens is not None
+          else None
+      ),
+      env_token_len=(
+          len(step.env_tokens) if step.env_tokens is not None else None
+      ),
+      asst_routed=asst_r,
+      env_routed=env_r,
+  )
 
 
 class RouterReplayAssembler:
@@ -253,6 +279,31 @@ class RouterReplayAssembler:
   ) -> tuple[tuple[np.ndarray | None, np.ndarray | None], ...]:
     """Read-only `(assistant_routed, env_routed)` pairs per committed turn."""
     return tuple((t.asst_routed, t.env_routed) for t in self._turns)
+
+  def seed_prefix(
+      self,
+      prompt_routed: np.ndarray | None,
+      steps: Sequence[agent_types.Step],
+  ) -> None:
+    """Seeds inherited prefix routing from a resumed `agent_types.Trajectory`."""
+    if self._turns:
+      raise ValueError(
+          "Cannot seed_prefix on a non-empty RouterReplayAssembler."
+      )
+    if prompt_routed is not None:
+      prompt_arr = np.asarray(prompt_routed)
+      self._has_routed_experts = True
+      self._prompt_routed = prompt_arr
+      self._prompt_len = len(prompt_arr)
+      self._episode_encoding = packing.routed_experts_encoding(
+          prompt_arr, batched=False
+      )
+    self._turns = [_routing_turn_from_step(step) for step in steps]
+    self._cumulative_routed_tokens = self._prompt_len + sum(
+        (0 if turn.asst_routed is None else len(turn.asst_routed))
+        + (0 if turn.env_routed is None else len(turn.env_routed))
+        for turn in self._turns
+    )
 
   def validate_presence(self, *, has_routed_experts: bool) -> None:
     """Validates R3 presence consistency before off-loop encoding."""
@@ -619,14 +670,14 @@ class RouterReplayAssembler:
           f" ({last_turn.asst_token_len})."
       )
     if needed_asst > 0:
-      pad = _pad_unset_rows(needed_asst, last_turn.asst_routed)
+      pad = pad_unset_rows(needed_asst, last_turn.asst_routed)
       last_turn.asst_routed = np.concatenate(
           [last_turn.asst_routed, pad], axis=0
       )
       updated = True
 
     if last_turn.env_token_len is not None and last_turn.env_routed is None:
-      last_turn.env_routed = _pad_unset_rows(
+      last_turn.env_routed = pad_unset_rows(
           last_turn.env_token_len, last_turn.asst_routed
       )
       updated = True
