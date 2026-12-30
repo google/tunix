@@ -710,6 +710,177 @@ class SummaryTest(absltest.TestCase):
     self.assertEqual(with_table, out)
     self.assertStartsWith(out, "Trajectories: 0 (of 2)\n")
 
+  def test_metadata_only_loads_no_steps(self) -> None:
+    reader = testing.TrackingReader(
+        testing.create_store(
+            trajectories=[_SUCCEEDED_TRAJECTORY, _ROLLOUT_TRAJECTORY]
+        )
+    )
+
+    exit_code, out = testing.execute_command(
+        summary.SummaryCommand(metadata_only=True),
+        reader,
+        diagnostics=_TUNIX_DIAGNOSTICS,
+    )
+
+    self.assertEqual(exit_code, 0)
+    # Only the steps of the rollout report its tokens.
+    self.assertEqual(
+        out,
+        "Trajectories: 2\n"
+        "Steps: -\n"
+        "Tokens: 150 (100+50) reported by 1/2\n"
+        "Statuses: SUCCEEDED x1 reported by 1/2\n"
+        "Rewards by status:\n"
+        "  SUCCEEDED: 1 r>0, 0 r<=0, 0 unscored\n"
+        "Mean reward: 3.5 reported by 1/2\n"
+        "Tool calls: -\n",
+    )
+    self.assertEmpty(reader.requested_ids)
+
+  def test_metadata_only_table_leaves_out_what_needs_the_steps(self) -> None:
+    mem_store = testing.create_store(trajectories=[_SUCCEEDED_TRAJECTORY])
+
+    _, out = testing.execute_command(
+        summary.SummaryCommand(metadata_only=True, show_trajectory_table=True),
+        mem_store,
+        diagnostics=_TUNIX_DIAGNOSTICS,
+    )
+
+    header, row, *_ = out.splitlines()
+    # Without the columns of the Tunix diagnostics.
+    self.assertEqual(
+        header.split(),
+        "trajectory status steps agent env tokens tool calls reward".split(),
+    )
+    self.assertEqual(
+        row.split(),
+        ["t_atif", "SUCCEEDED", "-", "-", "-", "150", "(100+50)", "-", "3.5"],
+    )
+
+  def test_metadata_only_json_output_keeps_the_keys_of_the_totals(self) -> None:
+    mem_store = testing.create_store(trajectories=[_SUCCEEDED_TRAJECTORY])
+
+    _, out = testing.execute_command(
+        summary.SummaryCommand(metadata_only=True),
+        mem_store,
+        output_json=True,
+        diagnostics=_TUNIX_DIAGNOSTICS,
+    )
+    _, full_out = testing.execute_command(
+        self.cmd, mem_store, output_json=True, diagnostics=_TUNIX_DIAGNOSTICS
+    )
+
+    data = testing.parse_standard_json(out)
+    full_data = testing.parse_standard_json(full_out)
+    self.assertEqual(data["run"].keys(), full_data["run"].keys())
+    self.assertIsNone(data["run"]["steps"])
+    self.assertIsNone(data["run"]["tool_counts"])
+    (record,) = data["trajectories"]
+    (full_record,) = full_data["trajectories"]
+    self.assertContainsSubset(record.keys(), full_record.keys())
+    self.assertEqual(record["total_reward"], 3.5)
+    self.assertIsNone(record["steps_agent"])
+    # A column that the Tunix diagnostics read from the metadata.
+    self.assertEqual(
+        record["tunix__prompt_id"], _SUCCEEDED_TRAJECTORY.prompt_id
+    )
+
+  def test_metadata_only_json_omits_inactive_schema_columns(self) -> None:
+    mem_store = testing.create_store(trajectories=[_NO_OUTCOME_TRAJECTORY_1])
+
+    _, out = testing.execute_command(
+        summary.SummaryCommand(metadata_only=True),
+        mem_store,
+        output_json=True,
+        diagnostics=_TUNIX_DIAGNOSTICS,
+    )
+    _, full_out = testing.execute_command(
+        self.cmd, mem_store, output_json=True, diagnostics=_TUNIX_DIAGNOSTICS
+    )
+
+    (record,) = testing.parse_standard_json(out)["trajectories"]
+    (full_record,) = testing.parse_standard_json(full_out)["trajectories"]
+    self.assertEqual(record.keys(), full_record.keys())
+
+  def test_metadata_only_with_limit_takes_whole_groups(self) -> None:
+    rollouts = [
+        _rollout("a1", "a"),
+        _rollout("b1", "b"),
+        _rollout("a2", "a"),
+        _rollout("c1", "c"),
+        _rollout("b2", "b"),
+    ]
+    reader = testing.TrackingReader(testing.create_store(trajectories=rollouts))
+
+    _, out = testing.execute_command(
+        summary.SummaryCommand(limit=4, metadata_only=True),
+        reader,
+        output_json=True,
+        diagnostics=_TUNIX_DIAGNOSTICS,
+    )
+
+    data = json.loads(out)
+    # Groups a and b are whole, in store order, and group c would not fit.
+    self.assertEqual(
+        [t["trajectory_id"] for t in data["trajectories"]],
+        ["a1", "b1", "a2", "b2"],
+    )
+    self.assertEqual(data["run"]["num_total_trajectories"], 5)
+    self.assertEmpty(reader.requested_ids)
+
+  def test_metadata_only_keeps_the_outcome_of_an_incomplete_trajectory(
+      self,
+  ) -> None:
+    mem_store = testing.create_store(
+        trajectories=[testing.drop_step(_TOOL_CALLING_TRAJECTORY, 2)]
+    )
+
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+      _, out = testing.execute_command(
+          summary.SummaryCommand(metadata_only=True), mem_store
+      )
+    full_stderr = io.StringIO()
+    with contextlib.redirect_stderr(full_stderr):
+      _, full_out = testing.execute_command(self.cmd, mem_store)
+
+    self.assertEmpty(stderr.getvalue())
+    self.assertIn("Statuses: SUCCEEDED x1 reported by 1/1", out)
+    self.assertIn("Mean reward: 3.5 reported by 1/1", out)
+    # Reading the steps reveals the gap, which clears the status and reward,
+    # with a warning.
+    self.assertEqual(
+        full_stderr.getvalue(),
+        "trajectory-explore: warning: 1 trajectory incomplete in the store,"
+        " read only in part: t_atif\n",
+    )
+    self.assertIn("Statuses: - reported by 0/1", full_out)
+    self.assertIn("Mean reward: - reported by 0/1", full_out)
+
+  def test_reads_trajectories_by_the_ids_that_the_store_lists(self) -> None:
+    # Two metadata files that name the same trajectory, as if one had been
+    # copied into the directory of another.
+    reader = mock.create_autospec(
+        trajectory_client.TrajectoryReader, instance=True
+    )
+    reader.get_trajectories_metadata.return_value = {
+        "t1": _SUCCEEDED_TRAJECTORY.get_metadata(),
+        "t2": _SUCCEEDED_TRAJECTORY.get_metadata(),
+    }
+    reader.get_trajectories.side_effect = lambda ids, **_: dict.fromkeys(
+        ids, _SUCCEEDED_TRAJECTORY
+    )
+
+    _, out = testing.execute_command(self.cmd, reader)
+    _, metadata_only_out = testing.execute_command(
+        summary.SummaryCommand(metadata_only=True), reader
+    )
+
+    reader.get_trajectories.assert_called_once_with(["t1", "t2"], strict=False)
+    self.assertStartsWith(out, "Trajectories: 2\n")
+    self.assertStartsWith(metadata_only_out, "Trajectories: 2\n")
+
 
 if __name__ == "__main__":
   absltest.main()

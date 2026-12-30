@@ -24,7 +24,8 @@ Both also compute the schema diagnostics passed to them (`diagnostics=`): the
 values that only one trajectory schema reports. See `schema_diagnostics.py`.
 
 `metadata_frame` computes, without loading any step, the columns of
-`RunStats.df` that metadata alone determines.
+`RunStats.df` that metadata alone determines. `RunStats.from_metadata` builds a
+whole run that way, with nulls for what needs the steps.
 
 `group_key` gives the key of the group of a trajectory, and `group_summaries`
 the summaries of a group by the schema diagnostics that define it.
@@ -97,7 +98,7 @@ class RunStatsJson(TypedDict):
 
   num_trajectories: int
   num_total_trajectories: int
-  steps: StepCountsJson
+  steps: StepCountsJson | None
   tokens: TokenCountsJson | None
   num_with_tokens: int
   status_counts: dict[str, int]
@@ -106,7 +107,7 @@ class RunStatsJson(TypedDict):
   reward_signs_by_status: dict[str, RewardSignCountsJson]
   mean_reward: float | None
   num_with_reward: int
-  tool_counts: dict[str, int]
+  tool_counts: dict[str, int] | None
   # Each active schema diagnostics' `summarize()` result, by `NAMESPACE`.
   schema_stats: dict[str, dict[str, schema_diagnostics.JsonValue]]
 
@@ -578,6 +579,17 @@ COLUMN_DTYPES: Mapping[str, str] = types.MappingProxyType({
     "num_repeat_tool_calls": "int64",
 })
 
+# The core columns that only the steps determine, by nullable dtype: all but
+# those of the metadata and the tokens, which `final_metrics` may report. They
+# are derived so that `RunStats.from_metadata` leaves a new core column null
+# instead of reporting the 0 or False of a trajectory without steps.
+_STEP_COLUMN_DTYPES: Mapping[str, str] = types.MappingProxyType({
+    column: {"int64": "Int64", "bool": "boolean"}.get(dtype, dtype)
+    for column, dtype in COLUMN_DTYPES.items()
+    if column not in _METADATA_CORE_COLUMN_DTYPES
+    and not column.startswith("tokens_")
+})
+
 
 def _run_frame(
     trajectories: Iterable[_Trajectory],
@@ -639,11 +651,15 @@ class RunStats:
 
   Attributes:
     df: One row per trajectory, in the order the trajectories were given, with
-      the columns and dtypes of `COLUMN_DTYPES`, followed by the columns of each
-      active schema diagnostics as `{NAMESPACE}__{column}` (see
-      `TrajectoryStats.to_row`). Unreported quantities are null.
+      the columns and dtypes of `COLUMN_DTYPES` (except that `from_metadata`
+      uses nullable `"Int64"` for the step and tool-call columns, filled with
+      nulls), followed by the columns of each matching schema diagnostics as
+      `{NAMESPACE}__{column}` (see `TrajectoryStats.to_row`). Unreported
+      quantities are null. See `from_metadata` for a run built without its
+      steps.
     tool_counts: Read-only mapping from tool name to its number of calls across
-      the run, keyed in first-seen order.
+      the run, keyed in first-seen order. None if the run was built without its
+      steps.
     schema_stats: The `summarize()` result of each schema diagnostics active in
       the run, by `NAMESPACE`, in the order passed. Computed once, from
       `columns_of()`, when the run is built.
@@ -652,7 +668,7 @@ class RunStats:
   """
 
   df: pd.DataFrame
-  tool_counts: Mapping[str, int]
+  tool_counts: Mapping[str, int] | None
   schema_stats: Mapping[str, Mapping[str, schema_diagnostics.JsonValue]]
   num_total_trajectories: int | None = None
   # The labels of the rows of `df` whose trajectories are instances of the
@@ -661,6 +677,10 @@ class RunStats:
   _schema_rows: Mapping[str, pd.Index] = dataclasses.field(
       default_factory=dict, repr=False
   )
+  # False when built without steps (`from_metadata`), so `steps` distinguishes
+  # unreported steps from an empty run with 0 steps independently of
+  # `tool_counts`.
+  _has_steps: bool = True
 
   @classmethod
   def from_trajectories(
@@ -709,14 +729,73 @@ class RunStats:
         _schema_rows=types.MappingProxyType(active_rows),
     )
 
+  @classmethod
+  def from_metadata(
+      cls,
+      records: Iterable[trajectory_lib.TrajectoryMetadata],
+      num_total_trajectories: int | None = None,
+      *,
+      diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics] = (),
+  ) -> RunStats:
+    """Derives the statistics that metadata alone determines, without any step.
+
+    What needs the steps is unreported: `steps` and `tool_counts` are None, and
+    the step and tool call columns of `df` are null (`Int64`). So are the tokens
+    of a trajectory whose `final_metrics` reports none. A trajectory that the
+    store holds only in part keeps the status and reward of its metadata, which
+    a store clears when it reads the steps.
+
+    Args:
+      records: The metadata of the trajectories to summarize, iterated once.
+      num_total_trajectories: Total number of trajectories in the run, or None
+        if all of them are given.
+      diagnostics: Schema diagnostics whose `METADATA_COLUMNS` `df` gets when
+        any record's trajectory (see `TrajectoryMetadata.create_trajectory`) is
+        an instance of the diagnostics' `SCHEMA`. None is active in the run, as
+        its run summary may need the steps.
+
+    Raises:
+      ValueError: If `diagnostics` are invalid, as in `metadata_frame`.
+      TypeError: If a diagnostics' `compute_columns()` returns a value that does
+        not fit its column's dtype.
+    """
+    _check_diagnostics(diagnostics)
+    rows, seen_namespaces = _rows_without_steps(records, diagnostics)
+    active = tuple(d for d in diagnostics if d.NAMESPACE in seen_namespaces)
+    dtypes = {
+        **COLUMN_DTYPES,
+        **_STEP_COLUMN_DTYPES,
+        **metadata_column_dtypes(active),
+    }
+    step_nulls = dict.fromkeys(_STEP_COLUMN_DTYPES)
+    df = pd.DataFrame(
+        [row | step_nulls for row in rows], columns=list(dtypes), dtype=object
+    ).astype(dtypes)
+    return cls(
+        df=df,
+        tool_counts=None,
+        schema_stats=types.MappingProxyType({}),
+        num_total_trajectories=(
+            num_total_trajectories
+            if num_total_trajectories is not None
+            else len(df)
+        ),
+        _has_steps=False,
+    )
+
   @property
   def num_trajectories(self) -> int:
     """Returns the number of trajectories in the run."""
     return len(self.df)
 
   @property
-  def steps(self) -> StepCounts:
-    """Returns the step counts summed across the run, split by source."""
+  def steps(self) -> StepCounts | None:
+    """Returns the step counts summed across the run, split by source.
+
+    None if the run was built without its steps (see `from_metadata`).
+    """
+    if not self._has_steps:
+      return None
     return StepCounts(
         agent=int(self.df["steps_agent"].sum()),
         user=int(self.df["steps_user"].sum()),
@@ -824,7 +903,13 @@ class RunStats:
   def to_json_dict(self) -> RunStatsJson:
     """Returns the totals as a plain JSON-serializable dict."""
     status_counts = collections.Counter(self.status_counts).most_common()
-    tool_counts = collections.Counter(self.tool_counts).most_common()
+    tool_counts = (
+        dict(collections.Counter(self.tool_counts).most_common())
+        if self.tool_counts is not None
+        else None
+    )
+    steps = self.steps
+    tokens = self.tokens
     reward_signs = self.reward_signs_by_status
     return RunStatsJson(
         num_trajectories=self.num_trajectories,
@@ -833,8 +918,8 @@ class RunStats:
             if self.num_total_trajectories is not None
             else self.num_trajectories
         ),
-        steps=self.steps.to_json_dict(),
-        tokens=self.tokens.to_json_dict() if self.tokens is not None else None,
+        steps=steps.to_json_dict() if steps is not None else None,
+        tokens=tokens.to_json_dict() if tokens is not None else None,
         num_with_tokens=self.num_with_tokens,
         status_counts=dict(status_counts),
         num_with_status=self.num_with_status,
@@ -844,7 +929,7 @@ class RunStats:
         },
         mean_reward=self.mean_reward,
         num_with_reward=self.num_with_reward,
-        tool_counts=dict(tool_counts),
+        tool_counts=tool_counts,
         schema_stats={
             namespace: dict(summary)
             for namespace, summary in self.schema_stats.items()
@@ -932,19 +1017,42 @@ def metadata_frame(
   """
   # `metadata_column_dtypes` checks `diagnostics` first, even without records.
   dtypes = metadata_column_dtypes(diagnostics)
-  listing = tuple(d for d in diagnostics if d.METADATA_COLUMNS)
-  rows = [
-      TrajectoryStats.from_trajectory(
-          record.create_trajectory(), diagnostics=listing
-      ).to_row()
-      for record in records
-  ]
+  rows, _ = _rows_without_steps(records, diagnostics)
   # As in `RunStats.from_trajectories`: built as `object` so that values reach
   # their dtype unchanged. `columns` drops the step-derived columns, and leaves
   # the columns of a diagnostics null in the rows of other schemas.
   return pd.DataFrame(rows, columns=list(dtypes), dtype=object).astype(
       dict(dtypes)
   )
+
+
+def _rows_without_steps(
+    records: Iterable[trajectory_lib.TrajectoryMetadata],
+    diagnostics: Sequence[schema_diagnostics.SchemaDiagnostics],
+) -> tuple[list[dict[str, schema_diagnostics.JsonScalar]], set[str]]:
+  """Returns the `RunStats.df` row of each record, as a trajectory of no steps.
+
+  Only the values that metadata determines are those of the full trajectory.
+
+  Args:
+    records: The metadata of the trajectories, iterated once.
+    diagnostics: The schema diagnostics to compute. Only those that list
+      `METADATA_COLUMNS` see these trajectories.
+
+  Returns:
+    The rows and the `NAMESPACE` of each diagnostics that matched at least one
+    record.
+  """
+  listing = tuple(d for d in diagnostics if d.METADATA_COLUMNS)
+  rows: list[dict[str, schema_diagnostics.JsonScalar]] = []
+  seen_namespaces: set[str] = set()
+  for record in records:
+    traj_stats = TrajectoryStats.from_trajectory(
+        record.create_trajectory(), diagnostics=listing
+    )
+    seen_namespaces.update(traj_stats.schema_stats)
+    rows.append(traj_stats.to_row())
+  return rows, seen_namespaces
 
 
 def group_key(

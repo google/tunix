@@ -44,7 +44,7 @@ def render_trajectory_table(
       diagnostics' column header is already in the table.
   """
   df = run_stats.df
-  steps = df[["steps_agent", "steps_user", "steps_system", "steps_other"]]
+  env_steps = df["steps_user"] + df["steps_system"]
   token_columns = [f"tokens_{f}" for f in stats.TokenCounts._fields]
   tokens = [
       formatting.format_optional(stats.TokenCounts.from_fields(*row))
@@ -53,9 +53,10 @@ def render_trajectory_table(
   table = pd.DataFrame({
       "trajectory": df["trajectory_id"],
       "status": df["status"],
-      "steps": steps.sum(axis=1),
+      # Adding the columns gives null if they are null, where `sum` gives 0.
+      "steps": df["steps_agent"] + env_steps + df["steps_other"],
       "agent": df["steps_agent"],
-      "env": df["steps_user"] + df["steps_system"],
+      "env": env_steps,
       "tokens": tokens,
       "tool calls": df["num_tool_calls"],
       "reward": (

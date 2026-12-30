@@ -15,6 +15,7 @@
 """Unit tests for trajectory statistics derivation."""
 
 from collections.abc import Mapping, Sequence
+import dataclasses
 import json
 from typing import Any, ClassVar
 
@@ -22,6 +23,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import pandas as pd
 from tunix.trajectory import trajectory as trajectory_lib
+from tunix.trajectory import trajectory_testing
 from tunix.trajectory import trajectory_types
 from tunix.trajectory import trajectory_types_testing
 from tunix.trajectory.explorer.diagnostics import schema_diagnostics
@@ -580,7 +582,7 @@ class RunStatsTest(parameterized.TestCase):
     )
 
     self.assertEqual(run.num_trajectories, num_trajectories)
-    self.assertEqual(run.steps.total, 0)
+    self.assertEqual(run.steps, stats_lib.StepCounts())
     self.assertIsNone(run.tokens)
     self.assertEqual(run.num_with_tokens, 0)
     self.assertIsNone(run.mean_reward)
@@ -679,9 +681,12 @@ class RunStatsTest(parameterized.TestCase):
         [with_tools("b", "c"), with_tools("c", "a")]
     )
 
-    self.assertEqual(run.tool_counts, {"c": 2, "a": 1, "b": 1})
-    self.assertEqual(list(run.tool_counts), ["b", "c", "a"])
-    self.assertEqual(list(run.to_json_dict()["tool_counts"]), ["c", "b", "a"])
+    tool_counts = run.tool_counts
+    json_tool_counts = run.to_json_dict()["tool_counts"]
+    assert tool_counts is not None and json_tool_counts is not None
+    self.assertEqual(tool_counts, {"c": 2, "a": 1, "b": 1})
+    self.assertEqual(list(tool_counts), ["b", "c", "a"])
+    self.assertEqual(list(json_tool_counts), ["c", "b", "a"])
 
   def test_run_json(self) -> None:
     run = stats_lib.RunStats.from_trajectories([
@@ -1248,6 +1253,173 @@ class MetadataFrameTest(absltest.TestCase):
       stats_lib.metadata_column_dtypes(duplicated)
     with self.assertRaisesRegex(ValueError, "share 'tunix'"):
       stats_lib.metadata_frame([], diagnostics=duplicated)
+
+
+class RunStatsFromMetadataTest(absltest.TestCase):
+
+  def test_reports_what_metadata_tells_and_null_for_the_rest(self) -> None:
+    run = stats_lib.RunStats.from_metadata(
+        [trajectory_types_testing.TUNIX_METADATA_1],
+        diagnostics=(_TUNIX_DIAGNOSTICS,),
+    )
+
+    self.assertEqual(
+        run.to_json_dict(),
+        {
+            "num_trajectories": 1,
+            "num_total_trajectories": 1,
+            "steps": None,
+            "tokens": {
+                "prompt": 100,
+                "completion": 50,
+                "cached": 20,
+                "total": 150,
+            },
+            "num_with_tokens": 1,
+            "status_counts": {"SUCCEEDED": 1},
+            "num_with_status": 1,
+            "reward_signs_by_status": {
+                "SUCCEEDED": {
+                    "positive": 1,
+                    "non_positive": 0,
+                    "unscored": 0,
+                    "total": 1,
+                }
+            },
+            "mean_reward": 3.5,
+            "num_with_reward": 1,
+            "tool_counts": None,
+            # The run summary of the Tunix diagnostics needs the steps.
+            "schema_stats": {},
+        },
+    )
+    self.assertEqual(
+        run.to_json_records(),
+        [{
+            "trajectory_id": "t_atif",
+            "status": "SUCCEEDED",
+            "total_reward": 3.5,
+            "steps_agent": None,
+            "steps_user": None,
+            "steps_system": None,
+            "steps_other": None,
+            "tokens_prompt": 100,
+            "tokens_completion": 50,
+            "tokens_cached": 20,
+            "num_tool_calls": None,
+            "num_repeat_tool_calls": None,
+            "tunix__masked_out": False,
+            "tunix__prompt_id": "p_1",
+            "tunix__group_index": 2,
+        }],
+    )
+
+  def test_only_the_metadata_and_token_columns_have_values(self) -> None:
+    run = stats_lib.RunStats.from_metadata(
+        [trajectory_types_testing.TUNIX_METADATA_1]
+    )
+
+    # If a new core column shows up here, it holds the value of a trajectory
+    # without steps, such as 0 or False, and should be null instead.
+    self.assertEqual(
+        run.df.columns[run.df.notna().all()].tolist(),
+        [
+            "trajectory_id",
+            "status",
+            "total_reward",
+            "tokens_prompt",
+            "tokens_completion",
+            "tokens_cached",
+        ],
+    )
+
+  def test_equals_the_full_run_in_the_columns_that_metadata_tells(self) -> None:
+    trajectories = [
+        trajectory_types_testing.PAIRED_TUNIX_TRAJECTORY,
+        _tunix_trajectory(
+            "traj_2", status=" timeout ", total_reward=float("nan")
+        ),
+        _tunix_trajectory("traj_3"),
+        # Not a Tunix trajectory, so its Tunix columns are null.
+        trajectory_testing.TRAJECTORY_1,
+    ]
+    diagnostics = (_TUNIX_DIAGNOSTICS,)
+    full = stats_lib.RunStats.from_trajectories(
+        trajectories, num_total_trajectories=9, diagnostics=diagnostics
+    )
+
+    run = stats_lib.RunStats.from_metadata(
+        (t.get_metadata() for t in trajectories),
+        num_total_trajectories=9,
+        diagnostics=diagnostics,
+    )
+
+    columns = [
+        *stats_lib.metadata_column_dtypes(diagnostics),
+        *(f"tokens_{field}" for field in stats_lib.TokenCounts._fields),
+    ]
+    pd.testing.assert_frame_equal(run.df[columns], full.df[columns])
+    self.assertEqual(run.num_total_trajectories, 9)
+
+  def test_tokens_that_only_the_steps_report_are_null(self) -> None:
+    run = stats_lib.RunStats.from_metadata(
+        [trajectory_types_testing.TUNIX_ROLLOUT_TRAJECTORY.get_metadata()]
+    )
+
+    self.assertIsNone(run.tokens)
+    self.assertEqual(run.num_with_tokens, 0)
+
+  def test_no_records_give_an_empty_run_without_steps(self) -> None:
+    run = stats_lib.RunStats.from_metadata(
+        [], num_total_trajectories=2, diagnostics=(_TUNIX_DIAGNOSTICS,)
+    )
+
+    self.assertEqual(run.num_trajectories, 0)
+    self.assertEqual(run.num_total_trajectories, 2)
+    self.assertEqual(run.df.columns.tolist(), list(stats_lib.COLUMN_DTYPES))
+    self.assertIsNone(run.steps)
+    self.assertIsNone(run.tool_counts)
+
+  def test_omits_columns_of_diagnostics_with_no_matching_records(self) -> None:
+    run = stats_lib.RunStats.from_metadata(
+        [trajectory_testing.TRAJECTORY_1.get_metadata()],
+        diagnostics=(_TUNIX_DIAGNOSTICS,),
+    )
+    full = stats_lib.RunStats.from_trajectories(
+        [trajectory_testing.TRAJECTORY_1],
+        diagnostics=(_TUNIX_DIAGNOSTICS,),
+    )
+
+    self.assertEqual(run.df.columns.tolist(), full.df.columns.tolist())
+    self.assertEqual(
+        run.to_json_records()[0].keys(), full.to_json_records()[0].keys()
+    )
+
+  def test_diagnostics_are_checked_up_front(self) -> None:
+    class Shadowing(
+        schema_diagnostics.SchemaDiagnostics[
+            trajectory_types.TunixTrajectoryMetadata
+        ]
+    ):
+      COLUMN_DTYPES = {"status": "string"}
+
+    with self.assertRaisesRegex(ValueError, "names of core columns"):
+      stats_lib.RunStats.from_metadata([], diagnostics=(Shadowing(),))
+    with self.assertRaisesRegex(ValueError, "share 'tunix'"):
+      stats_lib.RunStats.from_metadata(
+          [],
+          diagnostics=(
+              _TUNIX_DIAGNOSTICS,
+              tunix_diagnostics.TunixDiagnostics(),
+          ),
+      )
+
+  def test_steps_stays_none_independently_of_tool_counts(self) -> None:
+    run = stats_lib.RunStats.from_metadata(
+        [trajectory_types_testing.TUNIX_METADATA_1]
+    )
+
+    self.assertIsNone(dataclasses.replace(run, tool_counts={}).steps)
 
 
 class GroupKeyTest(absltest.TestCase):

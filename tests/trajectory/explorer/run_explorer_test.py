@@ -130,6 +130,10 @@ class ParseArgsTest(absltest.TestCase):
         config.cmd, summary.SummaryCommand(show_trajectory_table=True)
     )
 
+  def test_subcommand_summary_with_metadata_only(self) -> None:
+    config = _parse_cmd("summary --metadata_only")
+    self.assertEqual(config.cmd, summary.SummaryCommand(metadata_only=True))
+
   def test_subcommand_show_with_its_own_flags(self) -> None:
     config = _parse_cmd("show --trajectory_id t1 --max_chars 0")
     self.assertEqual(

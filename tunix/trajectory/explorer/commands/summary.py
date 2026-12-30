@@ -47,6 +47,17 @@ class SummaryCommand(base.BaseCommand):
       action="store_true",
       help="Also print one row per trajectory above the run totals.",
   )
+  metadata_only: bool = simple_parsing.field(
+      default=False,
+      action="store_true",
+      help=(
+          "Read only the metadata of the trajectories, not their steps, which"
+          " is much faster on remote storage. Step counts and tool calls print"
+          " as - (null in JSON), tokens count only where the final metrics"
+          " report them, and schema-specific table columns and summaries are"
+          " left out."
+      ),
+  )
 
   def execute(
       self,
@@ -58,7 +69,9 @@ class SummaryCommand(base.BaseCommand):
     """Summarizes all trajectories with metadata that the reader can see.
 
     A trajectory that the store holds only in part is summarized up to its last
-    readable step, with a warning on stderr (see `loading.load_trajectories`).
+    readable step, with a warning on stderr (see `loading.load_trajectories`),
+    and its status and reward are left out. With `metadata_only` no step is
+    read, so they are kept, without a warning.
 
     Args:
       reader: The trajectory store reader backend.
@@ -76,18 +89,29 @@ class SummaryCommand(base.BaseCommand):
       )
       return 2
 
+    metadata = reader.get_trajectories_metadata(ignore_missing=True)
+    # Each trajectory is read under the ID that the store lists it by, which
+    # its metadata may not repeat.
     listing = [
-        (m.trajectory_id, stats.group_key(m, diagnostics))
-        for m in reader.get_trajectories_metadata(ignore_missing=True).values()
-        if m.trajectory_id is not None
+        (trajectory_id, stats.group_key(record, diagnostics))
+        for trajectory_id, record in metadata.items()
+        if record.trajectory_id is not None
     ]
     total_count = len(listing)
     ids = _select_ids(listing, self.limit)
-    run_stats = stats.RunStats.from_trajectories(
-        loading.load_trajectories(reader, ids),
-        num_total_trajectories=total_count,
-        diagnostics=diagnostics,
-    )
+    if self.metadata_only:
+      run_stats = stats.RunStats.from_metadata(
+          [metadata[trajectory_id] for trajectory_id in ids],
+          num_total_trajectories=total_count,
+          diagnostics=diagnostics,
+      )
+    else:
+      del metadata  # Frees the metadata before the steps load.
+      run_stats = stats.RunStats.from_trajectories(
+          loading.load_trajectories(reader, ids),
+          num_total_trajectories=total_count,
+          diagnostics=diagnostics,
+      )
     if output_json:
       print(
           json.dumps(
@@ -159,7 +183,7 @@ def _totals(
     trajectories_line = f"Trajectories: {n}"
   lines = [
       trajectories_line,
-      f"Steps: {run_stats.steps}",
+      f"Steps: {formatting.format_optional(run_stats.steps)}",
       (
           f"Tokens: {formatting.format_optional(run_stats.tokens)}"
           f" reported by {run_stats.num_with_tokens}/{n}"
@@ -180,7 +204,9 @@ def _totals(
     if d.NAMESPACE in run_stats.schema_stats:
       run_summary = run_stats.schema_stats[d.NAMESPACE]
       lines.extend(d.format_summary_totals(run_summary, n))
-  if run_stats.tool_counts:
+  if run_stats.tool_counts is None:
+    lines.append(f"Tool calls: {formatting.MISSING}")
+  elif run_stats.tool_counts:
     lines.append(
         f"Tool calls: {formatting.format_counts(run_stats.tool_counts)}"
     )

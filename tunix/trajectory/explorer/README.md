@@ -79,6 +79,14 @@ How to read it:
 `--limit=<N>` summarizes only the first trajectories of the run, at most N,
 without splitting the rollouts of a prompt.
 
+`--metadata_only` reads only the metadata of each trajectory, not its steps,
+which is much faster on remote storage. Step counts and tool calls then print as
+`-`, and tokens count only where the final metrics report them. The columns and
+statistics that Tunix rollouts add are left out, but the `--json` records keep
+the `tunix__` fields that come from the metadata, such as `tunix__prompt_id`. A
+trajectory with missing steps keeps its status and reward, which the full
+`summary` leaves out.
+
 ### `show`
 
 ```bash
