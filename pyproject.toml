@@ -64,11 +64,11 @@ docs = [
     "sphinx_contributors",
 ]
 prod = [
-  "jax[tpu]>=0.6.0,!=0.7.2,<0.12",
+  "jax[tpu]>=0.11.2,<0.12",
   "tokamax>=0.0.4",
 ]
 tpu = [
-  "jax[tpu]>=0.6.0,!=0.7.2,<0.12",
+  "jax[tpu]>=0.11.2,<0.12",
   "tokamax>=0.0.4",
 ]
 gpu = [
