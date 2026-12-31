@@ -821,6 +821,11 @@ def build_program(
         max_version_span=max_version_span,
         group_order=rl_program.GroupOrder(str(grpo["trajectory_group_order"])),
         sync_weights=_weight_sync_mode(hp) != weight_sync.WeightSyncMode.NONE,
+        overlap_trainer_with_weight_sync=bool(
+            hp.config_mapping("dist_training_config")[
+                "overlap_trainer_with_weight_sync"
+            ]
+        ),
         precompile_trainer=bool(
             hp.config_mapping("dist_training_config")["precompile_trainer"]
         ),
