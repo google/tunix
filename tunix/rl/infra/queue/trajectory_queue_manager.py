@@ -79,7 +79,7 @@ def item_version_span(item: TrajectoryItem) -> int:
   return max(versions) - min(versions)
 
 
-def _is_group_within_version_window(
+def is_group_within_version_window(
     valid_items: Sequence[TrajectoryItem],
     *,
     max_staleness: int,
@@ -159,6 +159,7 @@ class TrajectoryQueueManager(
       num_generations: int = 1,
       max_staleness: int = 0,
       current_policy_version: Callable[[], int] | None = None,
+      group_fn: GroupFn[TrajectoryItem] | None = None,
       filter_fn: FilterFn[TrajectoryItem] | None = None,
       on_group_filtered: Callable[[list[TrajectoryItem]], None] | None = None,
       max_version_span: int | None = None,
@@ -195,6 +196,8 @@ class TrajectoryQueueManager(
       current_policy_version: Returns the trainer's current policy version. When
         given, the staleness window is enforced (including for `max_staleness ==
         0`); when `None`, no staleness filtering happens.
+      group_fn: Optional custom grouping function overriding fixed
+        `num_generations` bucketing (e.g. for per-prompt adaptive round sizes).
       filter_fn: Optional extra filter applied after the staleness check.
       on_group_filtered: Called with each group the filters drop.
       max_version_span: Optional maximum allowed policy-version span (`max -
@@ -222,7 +225,7 @@ class TrajectoryQueueManager(
           group: list[TrajectoryItem],
       ) -> tuple[list[TrajectoryItem], list[TrajectoryItem]]:
         valid_items = [item for item in group if item.is_valid]
-        if valid_items and not _is_group_within_version_window(
+        if valid_items and not is_group_within_version_window(
             valid_items,
             max_staleness=max_staleness,
             policy_version_fn=policy_version_fn,
@@ -241,6 +244,7 @@ class TrajectoryQueueManager(
 
     return cls(
         num_generations=num_generations,
+        group_fn=group_fn,
         filter_fn=combined_filter,
         on_group_filtered=on_group_filtered,
         clock=clock,
