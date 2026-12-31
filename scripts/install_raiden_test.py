@@ -142,10 +142,14 @@ class InstallRaidenScriptTest(unittest.TestCase):
     self.assertEqual(parsed.scheme, "https")
     self.assertEqual(parsed.netloc, "files.pythonhosted.org")
     self.assertRegex(default_sha, r"^[0-9a-f]{64}$")
-    # Downstream Trellis sync_lkg_pins.sh parses wheel name and numeric JAX tag.
+    # Validate PEP 427 wheel naming: multi-ABI wheels omit the optional numeric
+    # build tag (`tpu_sync_jax-<ver>-cp312-cp312-<plat>.whl`), while legacy
+    # single-ABI wheels include it (`tpu_sync_jax-<ver>-<digits>-cp312-...whl`).
     wheel_name = pathlib.PurePosixPath(parsed.path).name
-    self.assertRegex(wheel_name, r"^tpu_(sync|raiden)_jax-[^/\s]+\.whl$")
-    self.assertRegex(wheel_name.split("-")[2], r"^\d+$")
+    self.assertRegex(
+        wheel_name,
+        r"^tpu_(sync|raiden)_jax-[^-\s/]+-(?:\d+-)?cp\d+-cp\d+-[^-\s/]+\.whl$",
+    )
 
     with tempfile.TemporaryDirectory() as tmp:
       root = pathlib.Path(tmp)

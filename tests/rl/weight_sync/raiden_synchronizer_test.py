@@ -59,6 +59,7 @@ class _FakeWeightSynchronizer:
     self.listener_port = 23456
     self.num_shards = 2
     self.bound_with = None
+    self.unbind_calls = 0
     self.d2h_calls = 0
     self.h2d_calls = 0
     self.wait_uuids = []
@@ -82,6 +83,11 @@ class _FakeWeightSynchronizer:
           "Bind weights failed: Empty layer buffers provided to BindWeights"
       )
     self.bound_with = arrays
+
+  def unbind_weights(self):
+    self.unbind_calls += 1
+    self.bound_with = None
+    self.arrays = []
 
   def get_metrics(self):
     return {"total_tiled_bytes": 0}
@@ -1810,11 +1816,13 @@ class RaidenSynchronizerTest(absltest.TestCase):
 
     released = sync.release_buffers()
     self.assertEqual(released, expected_count)
+    self.assertEqual(ws.unbind_calls, 1)
     self.assertEmpty(sync.names)
     self.assertEmpty(sync.arrays)
     self.assertIsNone(ws.bound_with)
     self.assertFalse(sync.bound)
     self.assertEqual(sync.release_buffers(), 0)
+    self.assertEqual(ws.unbind_calls, 2)
 
     with self.assertRaisesRegex(RuntimeError, "bind\\(\\) must run before d2h"):
       sync.d2h()
@@ -1846,6 +1854,7 @@ class RaidenSynchronizerTest(absltest.TestCase):
     ws = self.ws_lib.instances[0]
     sync.d2h()
     sync.release(sync_request={"round_id": 1})
+    self.assertEqual(ws.unbind_calls, 1)
     self.assertFalse(sync.bound)
     self.assertEmpty(sync.arrays)
     self.assertEmpty(sync.names)
