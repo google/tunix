@@ -1085,6 +1085,39 @@ def _validate_k8s_worker_jobsets(
     )
 
 
+# Kubernetes default pod `terminationGracePeriodSeconds` when a template omits
+# it (`leaderworkerset.*.yaml`), also used as the `target: external` fallback.
+# TODO(b/598619401): Read rendered LWS grace once `leaderworkerset.mcjax.ray`
+# sets `terminationGracePeriodSeconds`.
+_DEFAULT_K8S_LWS_OR_EXTERNAL_GRACE_S = 30.0
+
+
+def rollout_termination_grace_seconds(hp: DistHyperParameters) -> float:
+  """Returns the launcher's effective SIGTERM grace window for rollout pods.
+
+  Args:
+    hp: Validated distributed RL configuration.
+
+  Returns:
+    Non-negative finite grace window in seconds matching the launcher target.
+  """
+  cluster = hp.config_mapping("cluster_config")
+  target = cluster["target"]
+  if target == "local":
+    return float(cluster["local"]["worker_shutdown_grace_secs"])
+  if target == "k8s":
+    jobset_yaml = str(cluster["k8s"]["rollout"]["jobset_yaml"])
+    if jobset_yaml.startswith("leaderworkerset."):
+      return _DEFAULT_K8S_LWS_OR_EXTERNAL_GRACE_S
+    k8s_grace = cluster["k8s"]["termination_grace_seconds"]
+    return (
+        float(yaml_generator.DEFAULT_WORKER_TERMINATION_GRACE_SECONDS)
+        if k8s_grace is None
+        else float(k8s_grace)
+    )
+  return _DEFAULT_K8S_LWS_OR_EXTERNAL_GRACE_S
+
+
 def startup_rollout_replicas(cluster: Mapping[str, Any]) -> int:
   """Returns `startup_min_rollout_replicas` if set, else `rollout_replicas`."""
   startup_min = cluster["startup_min_rollout_replicas"]
@@ -1732,6 +1765,12 @@ def _validate_launcher_settings(hp: cli_config.HyperParameters) -> None:
     )
 
 
+def _validate_non_negative_int(value: Any, field_name: str) -> None:
+  """Raises `ValueError` unless `value` is a non-bool `int >= 0`."""
+  if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    raise ValueError(f"{field_name} must be an int >= 0, got {value!r}.")
+
+
 def _validate_local_settings(hp: cli_config.HyperParameters) -> None:
   """Validates and normalizes `cluster_config.local` settings."""
   local = _mutable_section(hp, "cluster_config")["local"]
@@ -1767,6 +1806,10 @@ def _validate_local_settings(hp: cli_config.HyperParameters) -> None:
           f"cluster_config.local.{device_key} must be a str or non-negative"
           f" int, got {val!r}."
       )
+  _validate_non_negative_int(
+      local["worker_shutdown_grace_secs"],
+      "cluster_config.local.worker_shutdown_grace_secs",
+  )
 
 
 def _validate_drop_zero_variance_settings(grpo: Mapping[str, Any]) -> None:

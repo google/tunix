@@ -342,7 +342,7 @@ class RelayCoordinator:
       *,
       suppress_errors: bool,
   ) -> None:
-    """Flushes pending releases and clears staged routing on active workers."""
+    """Flushes pending releases and clears staged routing on active/draining workers."""
     if self._engine is None:
       return
     first_err: BaseException | None = None

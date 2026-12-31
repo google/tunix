@@ -28,12 +28,14 @@ import contextvars
 import functools
 import json
 import logging
+import math
 import os
 import pathlib
 import pickle
 import signal
 import sys
 import threading
+import time
 from typing import Final, Literal, ParamSpec, TypeAlias, TypeVar, TypedDict, cast
 
 import jax
@@ -583,6 +585,10 @@ _SESSION_POLL_INTERVAL_S: Final[float] = 15.0
 # Hard-exit safety timeout when abort teardown hangs (e.g. a wedged model load
 # or blocked weight sync holding the worker lock).
 _ABORT_HARD_EXIT_S: Final[float] = 60.0
+# Upper bound for `graceful_drain_fn(0.0)` so zero-budget SIGTERM drain still
+# transitions state to `DRAINING` without letting a slow post-drain flush starve
+# pod teardown before `stop_serving()`.
+_ZERO_BUDGET_GRACEFUL_DRAIN_CAP_S: Final[float] = 1.0
 
 
 def _hard_exit(code: int) -> None:
@@ -691,6 +697,168 @@ def _start_session_watchdog(
   thread.start()
 
 
+async def _run_shutdown_hook(
+    fn: Callable[[], Awaitable[None] | None],
+    *,
+    label: str,
+    role: NodeRole,
+) -> None:
+  """Invokes a sync or async shutdown hook, logging failures without raising."""
+  logging.info("Running %s for %s worker...", label, role)
+  try:
+    result = fn()
+    if result is not None:
+      await result
+    logging.info("Finished %s for %s worker.", label, role)
+  except Exception:  # pylint: disable=broad-exception-caught
+    logging.exception("Failed %s for %s worker.", label, role)
+
+
+class _ShutdownCoordinator:
+  """Coordinates cross-thread shutdown wakeups, watchdog abort, and drain."""
+
+  def __init__(
+      self,
+      loop: asyncio.AbstractEventLoop,
+      *,
+      role: NodeRole,
+      worker_id_str: str,
+      abort_hard_exit_s: float,
+      graceful_drain_timeout_s: float,
+  ) -> None:
+    if (
+        isinstance(graceful_drain_timeout_s, bool)
+        or not isinstance(graceful_drain_timeout_s, (int, float))
+        or not math.isfinite(graceful_drain_timeout_s)
+        or graceful_drain_timeout_s < 0.0
+    ):
+      raise ValueError(
+          "graceful_drain_timeout_s must be a non-negative finite number, got"
+          f" {graceful_drain_timeout_s!r}."
+      )
+    self._loop = loop
+    self._role = role
+    self._worker_id_str = worker_id_str
+    self._graceful_drain_timeout_s = float(graceful_drain_timeout_s)
+    self.stop_lock = threading.RLock()
+    self.watchdog_stop = threading.Event()
+    self.hard_exit_timer = _AbortHardExitTimer(
+        f"{role} worker {worker_id_str!r}", abort_hard_exit_s
+    )
+    self._stop_event = asyncio.Event()
+    self._aborted = False
+    self._signal_requested = False
+    self._graceful_drain_task: asyncio.Task[None] | None = None
+
+  @property
+  def aborted(self) -> bool:
+    with self.stop_lock:
+      return self._aborted
+
+  def _cancel_graceful_drain(self) -> None:
+    task = self._graceful_drain_task
+    if task is not None:
+      task.cancel()
+
+  def on_stop(self, abort: bool = False) -> None:
+    """Signals shutdown from an RPC `stop()` or discovery watchdog abort."""
+    with self.stop_lock:
+      self.watchdog_stop.set()
+      if abort:
+        self._aborted = True
+        self.hard_exit_timer.arm()
+    with contextlib.suppress(RuntimeError):
+      self._loop.call_soon_threadsafe(self._stop_event.set)
+      self._loop.call_soon_threadsafe(self._cancel_graceful_drain)
+
+  def on_signal(self) -> None:
+    """Signals graceful shutdown from SIGINT/SIGTERM on the event loop."""
+    with self.stop_lock:
+      self._signal_requested = True
+    self._stop_event.set()
+
+  async def wait_for_wakeup(self) -> None:
+    with contextlib.suppress(asyncio.CancelledError):
+      await self._stop_event.wait()
+
+  async def _drain_work_and_responses(
+      self,
+      graceful_drain_fn: Callable[[float], Awaitable[None]],
+      server: remote_execution.GrpcRemoteExecutionServer,
+  ) -> None:
+    """Runs `graceful_drain_fn` and waits for queued responses to stream."""
+    timeout_s = self._graceful_drain_timeout_s
+    deadline = time.monotonic() + timeout_s
+    drain_cap_s = (
+        timeout_s if timeout_s > 0.0 else _ZERO_BUDGET_GRACEFUL_DRAIN_CAP_S
+    )
+
+    async def _run_graceful_drain() -> None:
+      try:
+        await asyncio.wait_for(
+            graceful_drain_fn(timeout_s), timeout=drain_cap_s
+        )
+      except TimeoutError:
+        logging.warning(
+            "Timed out running graceful drain on %s worker %r after %.2fs.",
+            self._role,
+            self._worker_id_str,
+            drain_cap_s,
+        )
+
+    await _run_shutdown_hook(
+        _run_graceful_drain,
+        label="graceful drain",
+        role=self._role,
+    )
+    remaining_s = max(0.0, deadline - time.monotonic())
+    if not await server.wait_for_pending_responses(remaining_s):
+      logging.warning(
+          "Timed out waiting for pending responses on %s worker %r after"
+          " %.2fs.",
+          self._role,
+          self._worker_id_str,
+          remaining_s,
+      )
+
+  async def run_graceful_drain(
+      self,
+      graceful_drain_fn: Callable[[float], Awaitable[None]] | None,
+      *,
+      server: remote_execution.GrpcRemoteExecutionServer,
+  ) -> None:
+    """Drains in-flight work and queued responses on signal wakeup."""
+    if graceful_drain_fn is None:
+      return
+    with self.stop_lock:
+      # `watchdog_stop` is set only by `on_stop` before this point (the
+      # post-wait `finally` sets it only after `run_graceful_drain` returns).
+      if not self._signal_requested or self.watchdog_stop.is_set():
+        return
+      task = asyncio.create_task(
+          self._drain_work_and_responses(graceful_drain_fn, server)
+      )
+      self._graceful_drain_task = task
+    try:
+      await task
+    except asyncio.CancelledError:
+      logging.info(
+          "Graceful drain interrupted for %s worker %r.",
+          self._role,
+          self._worker_id_str,
+      )
+
+
+def _clear_signal_handlers(
+    loop: asyncio.AbstractEventLoop,
+    installed_signals: list[signal.Signals],
+) -> None:
+  """Restores default handlers so a second signal can interrupt teardown."""
+  for sig in installed_signals:
+    loop.remove_signal_handler(sig)
+  installed_signals.clear()
+
+
 async def serve_worker(
     worker_service: abstract_worker.Worker,
     *,
@@ -700,6 +868,8 @@ async def serve_worker(
     port: int,
     config_sha256: str,
     extra_metadata: Mapping[str, object] | None = None,
+    graceful_drain_fn: Callable[[float], Awaitable[None]] | None = None,
+    graceful_drain_timeout_s: float = 0.0,
     drain_fn: Callable[[], Awaitable[None] | None] | None = None,
     close_fn: Callable[[], None] | None = None,
     session_poll_interval_s: float = _SESSION_POLL_INTERVAL_S,
@@ -708,12 +878,15 @@ async def serve_worker(
   """Starts the gRPC server, registers with discovery, and drains on stop.
 
   Wakes on SIGINT/SIGTERM, cancellation, or when `worker_service` invokes its
-  `set_on_stop` callback (from an incoming `stop(abort=...)` RPC), then shuts
-  down in this order: `server.stop_serving()`, `drain_fn`, then `close_fn`.
-  Stopping the server first means no request can reach the worker while
-  `drain_fn` stops it and its engine: the orchestrator sees the disconnect and
-  retries unfinished requests, instead of receiving errors (recorded as
-  `FAILED` trajectories) from requests that ran against the stopping engine.
+  `set_on_stop` callback (from an incoming `stop(abort=...)` RPC or discovery
+  session change). On SIGINT/SIGTERM, if `graceful_drain_fn` is set and no
+  RPC/watchdog stop has fired, it runs while gRPC is still serving so in-flight
+  tasks finish, queued dispatch responses stream to pollers within the shared
+  `graceful_drain_timeout_s` budget, and new requests see typed draining
+  rejections; mid-drain watchdog aborts or `stop` RPCs cancel it promptly.
+  Teardown then runs in this order: `server.stop_serving()`, `drain_fn`, then
+  `close_fn`. Stopping the server before `drain_fn` means no request can reach
+  the worker while `drain_fn` stops it and its engine.
 
   Args:
     worker_service: Worker RPC service exposed by `GrpcRemoteExecutionServer`.
@@ -725,6 +898,20 @@ async def serve_worker(
       returns it), sent with the registration so that the orchestrator can
       reject a worker that resolved a different config.
     extra_metadata: Optional extra fields merged into the discovery metadata.
+    graceful_drain_fn: Optional async callback taking `timeout_s`, run on
+      SIGINT/SIGTERM before `server.stop_serving()` (skipped on `stop` RPCs,
+      watchdog aborts, or task cancellation), e.g. to drain in-flight rollouts
+      while gRPC is still serving. Followed by waiting for queued gRPC dispatch
+      responses within the remaining `graceful_drain_timeout_s` budget.
+      Cancelled if a watchdog abort or `stop` RPC arrives mid-drain. Failures
+      are logged without skipping teardown.
+    graceful_drain_timeout_s: Non-negative finite shared seconds budget for
+      `graceful_drain_fn` and draining pending gRPC responses before
+      `stop_serving()`. When positive, `graceful_drain_fn` is bounded by
+      `graceful_drain_timeout_s` via `asyncio.wait_for`; when `0.0`,
+      `graceful_drain_fn(0.0)` still runs once (capped at
+      `_ZERO_BUDGET_GRACEFUL_DRAIN_CAP_S` so a slow flush cannot starve
+      teardown) so the worker can transition to `DRAINING`.
     drain_fn: Optional sync or async callback run after `stop_serving` has
       already cancelled in-flight RPCs and dispatched tasks (runs even if
       `stop_serving` fails), e.g. to stop the worker and shut down its engine.
@@ -741,36 +928,28 @@ async def serve_worker(
       teardown; `<= 0` disables the timer.
 
   Raises:
+    ValueError: If `graceful_drain_timeout_s` is negative, non-finite, or bool.
     SystemExit: With code 1 when stopped with abort=True (or when worker stop
       escalates a failure to an abort, or when the orchestrator discovery
       session changes).
   """
-  stop_event = asyncio.Event()
-  watchdog_stop = threading.Event()
-  stop_lock = threading.RLock()
   loop = asyncio.get_running_loop()
-  aborted: list[bool] = []
-  hard_exit_timer = _AbortHardExitTimer(
-      f"{role} worker {worker_id_str!r}", abort_hard_exit_s
+  shutdown = _ShutdownCoordinator(
+      loop,
+      role=role,
+      worker_id_str=worker_id_str,
+      abort_hard_exit_s=abort_hard_exit_s,
+      graceful_drain_timeout_s=graceful_drain_timeout_s,
   )
 
-  def _on_stop(abort: bool = False) -> None:
-    with stop_lock:
-      watchdog_stop.set()
-      if abort:
-        hard_exit_timer.arm()
-      aborted.append(bool(abort))
-    with contextlib.suppress(RuntimeError):
-      loop.call_soon_threadsafe(stop_event.set)
-
-  worker_service.set_on_stop(_on_stop)
+  worker_service.set_on_stop(shutdown.on_stop)
   try:
     server = remote_execution.GrpcRemoteExecutionServer(worker_service)
-    server.set_before_execute(hard_exit_timer.arm_on_request)
+    server.set_before_execute(shutdown.hard_exit_timer.arm_on_request)
     await server.start_serving_async(port)
   except BaseException:
     worker_service.set_on_stop(None)
-    hard_exit_timer.cancel()
+    shutdown.hard_exit_timer.cancel()
     raise
   logging.info("Serving %s worker on port %d.", role, port)
   # Everything after `start_serving_async` is inside the `try`, so the server is
@@ -799,26 +978,29 @@ async def serve_worker(
         role=role,
         worker_id_str=worker_id_str,
         poll_interval_s=session_poll_interval_s,
-        stop=watchdog_stop,
-        stop_lock=stop_lock,
-        on_abort=functools.partial(_on_stop, True),
+        stop=shutdown.watchdog_stop,
+        stop_lock=shutdown.stop_lock,
+        on_abort=functools.partial(shutdown.on_stop, True),
     )
     installed_signals: list[signal.Signals] = []
     try:
+      signal_cb = (
+          shutdown.on_signal
+          if graceful_drain_fn is not None
+          else shutdown.on_stop
+      )
       for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
-          loop.add_signal_handler(sig, _on_stop)
+          loop.add_signal_handler(sig, signal_cb)
           installed_signals.append(sig)
 
-      with contextlib.suppress(asyncio.CancelledError):
-        await stop_event.wait()
+      await shutdown.wait_for_wakeup()
+      _clear_signal_handlers(loop, installed_signals)
+      await shutdown.run_graceful_drain(graceful_drain_fn, server=server)
     finally:
-      with stop_lock:
-        watchdog_stop.set()
-      # Restore the default handlers, so a second SIGINT/SIGTERM can still
-      # interrupt a teardown that hangs (e.g. a blocked `close_fn`).
-      for sig in installed_signals:
-        loop.remove_signal_handler(sig)
+      with shutdown.stop_lock:
+        shutdown.watchdog_stop.set()
+      _clear_signal_handlers(loop, installed_signals)
   finally:
     await asyncio.sleep(0)
     try:
@@ -834,14 +1016,7 @@ async def serve_worker(
         # `stop_serving` and `close_fn` have run (check the rollout's drain
         # first).
         if drain_fn is not None:
-          logging.info("Draining %s worker...", role)
-          try:
-            result = drain_fn()
-            if result is not None:
-              await result
-            logging.info("%s worker drained.", role.capitalize())
-          except Exception:  # pylint: disable=broad-exception-caught
-            logging.exception("Failed to drain %s worker cleanly.", role)
+          await _run_shutdown_hook(drain_fn, label="drain", role=role)
         if close_fn is not None:
           logging.info("Closing %s worker...", role)
           close_fn()
@@ -849,14 +1024,14 @@ async def serve_worker(
       except Exception:  # pylint: disable=broad-exception-caught
         # After an abort (e.g. the worker's own `stop()` failed and now
         # re-raises that failure), exit 1 below rather than with this error.
-        if not any(aborted):
+        if not shutdown.aborted:
           raise
         logging.exception("Failed to close %s worker cleanly.", role)
       finally:
         server.set_before_execute(None)
         worker_service.set_on_stop(None)
-        hard_exit_timer.cancel()
-  if any(aborted):
+        shutdown.hard_exit_timer.cancel()
+  if shutdown.aborted:
     raise SystemExit(1)
 
 

@@ -38,6 +38,10 @@ from tunix.rl.infra.worker import remote_execution
 _LIVENESS_PROBE_TIMEOUT_S = 5.0
 
 AdmissionStatus = datatypes.AdmissionStatus
+_DRAINABLE_STATUSES: frozenset[AdmissionStatus] = frozenset({
+    AdmissionStatus.ACTIVE,
+    AdmissionStatus.PENDING_WEIGHT_SYNC,
+})
 
 
 @dataclasses.dataclass
@@ -488,6 +492,75 @@ class WorkerRegistry:
       self._condition.notify_all()
       return True
 
+  def _mark_entry_draining_locked(self, entry: _WorkerEntry) -> bool:
+    """Marks a rollout-only entry `DRAINING` under `self._condition`."""
+    if entry.info.roles != frozenset({datatypes.Role.ROLLOUT.value}):
+      return False
+    if entry.status is AdmissionStatus.DRAINING:
+      return True
+    if entry.status not in _DRAINABLE_STATUSES:
+      return False
+    prev_status = entry.status
+    entry.status = AdmissionStatus.DRAINING
+    self._condition.notify_all()
+    logging.info(
+        "Marked rollout worker %r (instance_id=%r) draining (was %s).",
+        entry.info.worker_id,
+        entry.info.instance_id,
+        prev_status.value,
+    )
+    return True
+
+  def mark_draining(self, worker_id: str, instance_id: str) -> bool:
+    """Transitions a live rollout worker to `DRAINING` (ABA-safe, idempotent).
+
+    Allows `ACTIVE` and `PENDING_WEIGHT_SYNC` rollout workers whose non-empty
+    `instance_id` matches the current registration, and returns `True` without
+    notifying when already `DRAINING`.
+
+    Args:
+      worker_id: Logical worker identifier.
+      instance_id: Expected non-empty per-process incarnation identifier.
+
+    Returns:
+      True if the matching rollout worker is now `DRAINING` (including already
+      `DRAINING`), or False for unknown workers, empty or mismatched
+      `instance_id`, non-rollout or multi-role (fused) workers, or `REGISTERED`
+      workers.
+    """
+    if not instance_id:
+      return False
+    with self._condition:
+      entry = self._entries.get(worker_id)
+      if entry is None or entry.info.instance_id != instance_id:
+        return False
+      return self._mark_entry_draining_locked(entry)
+
+  def mark_handle_draining(
+      self, handle: remote_execution.ActorHandle
+  ) -> str | None:
+    """Transitions the rollout worker owning `handle` to `DRAINING` (ABA-safe).
+
+    Allows `ACTIVE` and `PENDING_WEIGHT_SYNC` rollout-only workers matching
+    `handle` by identity, and returns `worker_id` without notifying when
+    already `DRAINING`.
+
+    Args:
+      handle: Exact `ActorHandle` of the draining rollout worker.
+
+    Returns:
+      The matching `worker_id` if it is now `DRAINING` (including already
+      `DRAINING`), or `None` if `handle` is unregistered, non-rollout or fused,
+      or still `REGISTERED`.
+    """
+    with self._condition:
+      entry = next(
+          (e for e in self._entries.values() if e.handle is handle), None
+      )
+      if entry is None or not self._mark_entry_draining_locked(entry):
+        return None
+      return entry.info.worker_id
+
   def unregister(self, worker_id: str) -> None:
     """Removes a worker from the registry and closes its ActorHandle outside the lock."""
     with self._condition:
@@ -582,6 +655,18 @@ class WorkerRegistry:
   def handle(self, worker_id: str) -> remote_execution.ActorHandle:
     with self._lock:
       return self._entries[worker_id].handle
+
+  def is_draining_or_unregistered(
+      self, worker_id: str, handle: remote_execution.ActorHandle
+  ) -> bool:
+    """Returns whether `(worker_id, handle)` is `DRAINING` or unregistered."""
+    with self._lock:
+      entry = self._entries.get(worker_id)
+      return (
+          entry is None
+          or entry.handle is not handle
+          or entry.status is AdmissionStatus.DRAINING
+      )
 
   def handles(
       self,

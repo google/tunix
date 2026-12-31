@@ -158,6 +158,8 @@ class FaultToleranceManager:
     a monotonic total since the manager was created, exported live via
     OpenTelemetry (`common.otel_metrics`).
 
+    `ft/rollout/task_retries_total` intentionally counts both fault-tolerance
+    retries and `WorkerDrainingError` drain redirects.
     `ft/rollout/task_unrecovered_total` counts tasks lost to worker/transport
     faults (retries exhausted, or no surviving worker), not application errors
     returned by a worker (covered by `rollout/status/*_frac` or run abort). A
@@ -298,7 +300,9 @@ class FaultToleranceManager:
 
   def _update_rollout_capacity_state(self) -> Exception | None:
     """Updates rollout capacity watermarks/timers and returns any floor error."""
-    # Invoked exclusively on the orchestrator's single event-loop thread.
+    # May run from discovery/drain threads as well as the event-loop thread;
+    # any stale-snapshot race self-corrects on the next check_rollout_capacity()
+    # poll.
     grace_s = self._config.min_active_rollout_grace_s
     now: float | None = None
 
@@ -402,6 +406,17 @@ class FaultToleranceManager:
     if error is not None:
       raise error
 
+  def on_worker_draining(self) -> None:
+    """Refreshes rollout capacity timers after a worker enters `DRAINING`.
+
+    Unlike `on_worker_unreachable`, does not evict the worker, increment
+    eviction counters, or raise immediately; any floor breach surfaces on the
+    next `check_rollout_capacity()` call once the grace window elapses. Leaves
+    `_peak_active_rollout_workers` unchanged, so `ft/fleet/rollout_active_ratio`
+    continues to report active workers relative to the job's peak active count.
+    """
+    self._update_rollout_capacity_state()
+
   def task_session_fault_tolerance_config(
       self,
   ) -> task_session.TaskSessionFaultToleranceConfig:
@@ -444,17 +459,18 @@ class FaultToleranceManager:
 
     Unpromoted `PENDING_WEIGHT_SYNC` newcomers are always evictable so a broken
     late joiner cannot abort a healthy `ACTIVE` fleet even when
-    `config.enabled=False`. `ACTIVE` destinations are evictable only when
-    `config.enabled=True` and `allow_active=True` (transport faults and
-    delta-stale resets), keeping application and local validation errors
+    `config.enabled=False`. `ACTIVE` and `DRAINING` destinations are evictable
+    only when `config.enabled=True` and `allow_active=True` (transport faults
+    and delta-stale resets), keeping application and local validation errors
     fail-fast on `ACTIVE` workers.
 
     Args:
       handle: The exact `ActorHandle` of the failed destination (ABA-safe).
       reason: Human-readable failure reason logged on eviction.
       allow_active: Whether this failure class is eligible to evict an `ACTIVE`
-        worker (True for transport errors and delta-stale resets; False for
-        application errors and local preflight/validation/registration errors).
+        or `DRAINING` worker (True for transport errors and delta-stale resets;
+        False for application errors and local preflight/validation/registration
+        errors).
 
     Returns:
       True if the handle was evicted or was already absent from the registry,
@@ -464,6 +480,7 @@ class FaultToleranceManager:
       allowed = (
           worker_registry.AdmissionStatus.ACTIVE,
           worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+          worker_registry.AdmissionStatus.DRAINING,
       )
     else:
       allowed = (worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,)

@@ -41,7 +41,11 @@ except ImportError:
 _InstanceT = TypeVar("_InstanceT")
 
 _CLUSTER_METER_NAME = "tunix.cluster"
-_TRACKED_CHIP_STATUSES: tuple[str, ...] = ("pending_weight_sync", "active")
+_TRACKED_CHIP_STATUSES: tuple[str, ...] = (
+    "pending_weight_sync",
+    "active",
+    "draining",
+)
 _CHIP_ROLE_ALIASES: Mapping[str, str] = {
     "actor": "trainer",
     "inference": "reference",
@@ -84,6 +88,7 @@ FT_FLEET_KEYS: tuple[tuple[str, str], ...] = (
     ("registered", "ft/fleet/rollout_registered"),
     ("pending_weight_sync", "ft/fleet/rollout_pending_weight_sync"),
     ("active", "ft/fleet/rollout_active"),
+    ("draining", "ft/fleet/rollout_draining"),
 )
 FT_ACTIVE_RATIO_KEY = "ft/fleet/rollout_active_ratio"
 FT_DEGRADED_KEYS: tuple[tuple[str, str], ...] = (
