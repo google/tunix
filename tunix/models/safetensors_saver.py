@@ -43,6 +43,76 @@ def join_path(path) -> str:
   return '.'.join([str(field) for field in path])
 
 
+def _base_checkpoint_shard_names(local_model_path: str) -> list[str]:
+  """Returns the safetensors file names that make up a base checkpoint."""
+  index_path = os.path.join(local_model_path, 'model.safetensors.index.json')
+  if os.path.isfile(index_path):
+    with open(index_path) as f:
+      weight_map = json.load(f)['weight_map']
+    if not isinstance(weight_map, Mapping):
+      raise ValueError(f"'weight_map' in {index_path} must be a JSON object.")
+    if not weight_map:
+      raise ValueError(f"Empty 'weight_map' in {index_path}.")
+    for shard_name in weight_map.values():
+      # Shard names are joined onto both `local_model_path` and `output_dir`,
+      # so each must be a relative path that stays inside the directory.
+      if (
+          not isinstance(shard_name, str)
+          or not shard_name
+          or os.path.isabs(shard_name)
+          or os.path.normpath(shard_name).split(os.sep)[0] in ('..', '.')
+      ):
+        raise ValueError(
+            f'Invalid shard path {shard_name!r} in {index_path}: expected a'
+            ' non-empty relative path inside the checkpoint directory.'
+        )
+    return sorted(set(weight_map.values()))
+  if os.path.isfile(os.path.join(local_model_path, 'model.safetensors')):
+    return ['model.safetensors']
+  shard_names = sorted(
+      f for f in os.listdir(local_model_path) if f.endswith('.safetensors')
+  )
+  if not shard_names:
+    raise FileNotFoundError(
+        f'No safetensors files found in base checkpoint {local_model_path}.'
+    )
+  return shard_names
+
+
+def _lora_delta(
+    lora_a: nnx.Variable | jax.Array,
+    lora_b: nnx.Variable | jax.Array,
+    rank: int,
+    alpha: float,
+    state_key: str,
+    transpose_rules: dict[str, tuple[int, ...]] | None,
+) -> jax.Array:
+  """Computes the `(alpha / rank) * A @ B` delta laid out like `state_key`."""
+  # Custom layer extractors may slice a LoRAParam into a plain array.
+  lora_a_val = jnp.asarray(
+      lora_a.value if isinstance(lora_a, nnx.Variable) else lora_a
+  )
+  lora_b_val = jnp.asarray(
+      lora_b.value if isinstance(lora_b, nnx.Variable) else lora_b
+  )
+
+  # Reshape 3D tensors to 2D if necessary
+  if lora_a_val.ndim == 3:
+    d0, d1, d2 = lora_a_val.shape
+    lora_a_val = lora_a_val.reshape(d0 * d1, d2)
+  if lora_b_val.ndim == 3:
+    d0, d1, d2 = lora_b_val.shape
+    lora_b_val = lora_b_val.reshape(d0, d1 * d2)
+
+  combined_lora = (lora_a_val @ lora_b_val) * (alpha / rank)
+  if transpose_rules:
+    for t_key, rule in transpose_rules.items():
+      if t_key in state_key:
+        combined_lora = combined_lora.transpose(rule)
+        break
+  return combined_lora
+
+
 def save_lora_merged_model_as_safetensors(
     local_model_path: str,
     output_dir: str,
@@ -61,7 +131,9 @@ def save_lora_merged_model_as_safetensors(
   Model-specific logic is provided via callback functions.
 
   Args:
-    local_model_path: Path to the base model safetensors checkpoint directory.
+    local_model_path: Path to the base model safetensors checkpoint directory,
+      either a single `model.safetensors` or Hugging Face shards listed in
+      `model.safetensors.index.json`. The output keeps the same file layout.
     output_dir: Directory where the merged model will be saved.
     lora_model: Model instance with LoRA weights.
     rank: LoRA rank used during training.
@@ -74,8 +146,14 @@ def save_lora_merged_model_as_safetensors(
       corresponding lora pair.
   """
 
-  if os.path.exists(output_dir):
-    shutil.rmtree(output_dir)
+  # Validate the inputs before anything under `output_dir` is deleted.
+  shard_names = _base_checkpoint_shard_names(local_model_path)
+  if os.path.realpath(local_model_path) == os.path.realpath(output_dir):
+    raise ValueError(
+        f'output_dir {output_dir} resolves to the base checkpoint directory'
+        f' {local_model_path}; refusing to overwrite the base checkpoint.'
+    )
+  remove_tree(epath.Path(output_dir))
   os.makedirs(output_dir)
 
   lora_layers: dict[str, list[Any]] = {}
@@ -97,41 +175,36 @@ def save_lora_merged_model_as_safetensors(
   if custom_layer_extractor_fn:
     lora_layers = custom_layer_extractor_fn(lora_layers)
 
-  # Load base model state
-  base_state = safe_flax.load_file(local_model_path + '/model.safetensors')
-
-  # Apply LoRA deltas
+  # Resolve every LoRA layer to its base-checkpoint key up front.
+  pending: dict[str, list[tuple[str, Any, Any]]] = {}
   for path, (lora_a, lora_b) in lora_layers.items():
-    state_key = state_key_transform_fn(path)
-    assert state_key in base_state, (
-        f'LoRA layer {path} not found in base model state dict'
-        f' {base_state.keys()}'
+    pending.setdefault(state_key_transform_fn(path), []).append(
+        (path, lora_a, lora_b)
     )
 
-    lora_a_val = jnp.asarray(getattr(lora_a, 'value', lora_a))
-    lora_b_val = jnp.asarray(getattr(lora_b, 'value', lora_b))
+  # Merge shard by shard: Hugging Face checkpoints above a few GB are split
+  # into `model-0000i-of-0000N.safetensors` files listed in
+  # `model.safetensors.index.json`. Each output shard keeps its file name, so
+  # the copied index stays valid.
+  missing_keys = set(pending)
+  for shard_name in shard_names:
+    shard_state = safe_flax.load_file(
+        os.path.join(local_model_path, shard_name)
+    )
+    for state_key in sorted(missing_keys & shard_state.keys()):
+      for _, lora_a, lora_b in pending[state_key]:
+        shard_state[state_key] += _lora_delta(
+            lora_a, lora_b, rank, alpha, state_key, transpose_rules
+        ).astype(shard_state[state_key].dtype)
+      missing_keys.discard(state_key)
+    safe_flax.save_file(shard_state, os.path.join(output_dir, shard_name))
 
-    # Reshape 3D tensors to 2D if necessary
-    if lora_a_val.ndim == 3:
-      d0, d1, d2 = lora_a_val.shape
-      lora_a_val = lora_a_val.reshape(d0 * d1, d2)
-    if lora_b_val.ndim == 3:
-      d0, d1, d2 = lora_b_val.shape
-      lora_b_val = lora_b_val.reshape(d0, d1 * d2)
-
-    # Compute and apply LoRA delta
-    combined_lora = (lora_a_val @ lora_b_val) * (alpha / rank)
-    if transpose_rules:
-      for t_key, rule in transpose_rules.items():
-        if t_key in state_key:
-          combined_lora = combined_lora.transpose(rule)
-          break
-
-    base_state[state_key] += combined_lora.astype(base_state[state_key].dtype)
-
-  # Save merged model
-  safetensors_path = os.path.join(output_dir, 'model.safetensors')
-  safe_flax.save_file(base_state, safetensors_path)
+  if missing_keys:
+    missing_paths = sorted(p for k in missing_keys for p, _, _ in pending[k])
+    raise ValueError(
+        f'LoRA layers {missing_paths} not found in base model checkpoint'
+        f' {local_model_path} (shards: {shard_names}).'
+    )
 
   # Copy non-safetensors files (config, tokenizer, etc.)
   for filename in os.listdir(local_model_path):

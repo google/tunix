@@ -31,6 +31,7 @@ Architecture-specific implementations should:
 """
 
 import abc
+import json
 import os
 import shutil
 import tempfile
@@ -345,6 +346,63 @@ class LoraParamsTestBase(absltest.TestCase, abc.ABC):
       self.assertIn(key, merged_state, f"Missing projection key: {key}")
       self.assertIsNotNone(merged_state[key])
       self.assertGreater(merged_state[key].size, 0)
+
+  def _shard_checkpoint(self, checkpoint_dir: str, num_shards: int = 2):
+    """Rewrites `model.safetensors` as HF-style shards plus an index file."""
+    single_path = os.path.join(checkpoint_dir, "model.safetensors")
+    state = safe_np.load_file(single_path)
+    os.remove(single_path)
+    keys = sorted(state)
+    weight_map = {}
+    for shard_idx in range(num_shards):
+      name = f"model-{shard_idx + 1:05d}-of-{num_shards:05d}.safetensors"
+      shard_keys = keys[shard_idx::num_shards]
+      safe_np.save_file(
+          {k: state[k] for k in shard_keys},
+          os.path.join(checkpoint_dir, name),
+      )
+      weight_map.update({k: name for k in shard_keys})
+    with open(
+        os.path.join(checkpoint_dir, "model.safetensors.index.json"), "w"
+    ) as f:
+      json.dump({"metadata": {}, "weight_map": weight_map}, f)
+    return state, weight_map
+
+  def test_save_lora_merged_model_sharded_checkpoint(self):
+    """Merging into a sharded base checkpoint keeps the shard layout."""
+    base_model = self._create_base_model()
+    self.create_checkpoint(base_model)
+    lora_model = self._apply_lora_to_model(base_model)
+
+    # Reference: merge into the single-file checkpoint.
+    self.save_merged_model(lora_model)
+    expected = safe_np.load_file(
+        os.path.join(self.merged_output_dir, "model.safetensors")
+    )
+    shutil.rmtree(self.merged_output_dir)
+
+    _, weight_map = self._shard_checkpoint(self.base_checkpoint_dir)
+    self.save_merged_model(lora_model)
+
+    self.assertFalse(
+        os.path.exists(
+            os.path.join(self.merged_output_dir, "model.safetensors")
+        )
+    )
+    with open(
+        os.path.join(self.merged_output_dir, "model.safetensors.index.json")
+    ) as f:
+      self.assertEqual(json.load(f)["weight_map"], weight_map)
+    merged = {}
+    for name in sorted(set(weight_map.values())):
+      shard = safe_np.load_file(os.path.join(self.merged_output_dir, name))
+      self.assertEqual(
+          set(shard), {k for k, v in weight_map.items() if v == name}
+      )
+      merged.update(shard)
+    self.assertEqual(set(merged), set(expected))
+    for key, value in expected.items():
+      np.testing.assert_array_equal(merged[key], value, err_msg=key)
 
   def test_forward_pass_equivalence(self):
     """Test that outputs match between LoRA model and merged-then-reloaded model.
