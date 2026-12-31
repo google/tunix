@@ -17,6 +17,7 @@
 import asyncio
 from collections.abc import Callable
 import pickle
+import signal
 import threading
 import time
 from unittest import mock
@@ -961,6 +962,72 @@ class LifecycleDriverTest(absltest.TestCase):
     with self.assertNoLogs(level="WARNING"):
       driver.bring_up(_DUMMY_DATA)
       driver.shutdown()
+
+  def test_sigterm_during_slow_initialize_unwinds_immediately(self):
+    init_started = threading.Event()
+    release_init = threading.Event()
+    self.addCleanup(release_init.set)
+
+    slow_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+
+    def _slow_submit(method_name, *args, **kwargs):
+      del args, kwargs
+      if method_name == "initialize":
+        init_started.set()
+        release_init.wait(timeout=10.0)
+      return datatypes.Response()
+
+    slow_handle.submit.side_effect = _slow_submit
+    fast_handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    fast_handle.submit.return_value = datatypes.Response()
+
+    registry = worker_registry.WorkerRegistry()
+    registry.register_handle("trainer-0", [datatypes.Role.ACTOR], slow_handle)
+    registry.register_handle("rollout-0", [datatypes.Role.ROLLOUT], fast_handle)
+    driver = lifecycle.LifecycleDriver(registry)
+
+    original_handler = signal.getsignal(signal.SIGTERM)
+    self.addCleanup(
+        signal.signal,
+        signal.SIGTERM,
+        signal.SIG_DFL if original_handler is None else original_handler,
+    )
+    signal.signal(
+        signal.SIGTERM,
+        lambda signum, frame: (_ for _ in ()).throw(SystemExit(128 + signum)),
+    )
+
+    def _send_sigterm() -> None:
+      if init_started.wait(timeout=5.0):
+        signal.raise_signal(signal.SIGTERM)
+
+    trigger = threading.Thread(target=_send_sigterm, daemon=True)
+    trigger.start()
+    t0 = time.monotonic()
+    with self.assertRaises(SystemExit) as cm:
+      driver.bring_up(_DUMMY_DATA)
+    elapsed_s = time.monotonic() - t0
+    trigger.join(timeout=5.0)
+
+    self.assertEqual(cm.exception.code, 128 + signal.SIGTERM)
+    self.assertLess(elapsed_s, 2.0)
+    # `bring_up` unwound promptly so teardown can immediately dispatch
+    # `stop(abort=True)` (in production, idle workers stop right away while a
+    # worker still blocked inside `initialize` falls back to its discovery
+    # watchdog / hard-exit timer once the orchestrator restarts).
+    driver.shutdown(abort=True)
+    fast_handle.submit.assert_any_call("stop", abort=True)
+    slow_handle.submit.assert_any_call("stop", abort=True)
+
+  def test_bring_up_propagates_worker_timeout_error(self):
+    handle = mock.MagicMock(spec=remote_execution.ActorHandle)
+    handle.submit.side_effect = TimeoutError("rpc timed out")
+    registry = worker_registry.WorkerRegistry()
+    registry.register_handle("trainer-0", [datatypes.Role.ACTOR], handle)
+    driver = lifecycle.LifecycleDriver(registry)
+
+    with self.assertRaisesRegex(TimeoutError, "rpc timed out"):
+      driver.bring_up(_DUMMY_DATA)
 
 
 if __name__ == "__main__":
