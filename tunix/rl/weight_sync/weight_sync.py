@@ -30,6 +30,7 @@ import dataclasses
 import logging
 import math
 import numbers
+import re
 from typing import Any, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from tunix.common import datatypes as common_datatypes
@@ -48,6 +49,140 @@ BASE_GENERATION_KEY = "delta_base_generation"
 # Bytes per element of a delta patch variable: segments are arrays of 32-bit
 # words.
 PATCH_ITEM_SIZE = 4
+
+# One bracketed component (`['w']`, `[0]`) or one dotted component (`w`).
+_PATH_COMPONENT_RE = re.compile(r"\[([^\]]*)\]|([^.\[\]]+)")
+# A trailing ordinal folded into the name, as in `layers_0`.
+_FOLDED_INDEX_RE = re.compile(r"^(.+?)_(\d+)$")
+
+
+def param_key(name: str) -> str:
+  """Canonical dotted key for pairing a bound name with a runner tree path."""
+  has_patch_suffix = name.endswith(PATCH_NAME_SUFFIX)
+  base_name = name[: -len(PATCH_NAME_SUFFIX)] if has_patch_suffix else name
+  segments: list[str] = []
+  for bracketed, dotted in _PATH_COMPONENT_RE.findall(base_name):
+    component = (bracketed or dotted).strip("'\"")
+    if not component:
+      continue
+    folded = _FOLDED_INDEX_RE.match(component)
+    segments.extend(folded.groups() if folded else (component,))
+  while segments and segments[0] in ("base", "model"):
+    segments.pop(0)
+  if segments and segments[-1] == "value":
+    segments.pop()
+  key = ".".join(segments)
+  if not key:
+    return ""
+  return key + PATCH_NAME_SUFFIX if has_patch_suffix else key
+
+
+def round_uuid(sync_request: Any) -> int:
+  """Extracts this weight-sync round's transfer generation.
+
+  The coordinator stamps each round with a monotonic `uuid` in
+  `extra_config` and passes that same value to Raiden as the transfer
+  `generation`, so it is what the destination must wait on to be sure it
+  observed *this* round's transfer rather than a neighbouring one.
+
+  Args:
+    sync_request: The `WeightSyncRequest` for this round, or any object carrying
+      an `extra_config` mapping.
+
+  Returns:
+    The round's transfer generation, always positive.
+
+  Raises:
+    ValueError: If the uuid is absent, non-positive, or malformed. This
+      mirrors the send side, which rejects a non-positive generation in
+      `raiden_handler.transfer`. Degrading to an untargeted wait instead
+      would silently reintroduce the cross-round race that waiting on a
+      specific generation exists to prevent, so it is refused loudly.
+  """
+  extra = getattr(sync_request, "extra_config", None) or {}
+  raw = extra.get("uuid")
+  if raw is None:
+    raise ValueError(
+        "weight sync round is missing a usable transfer uuid:"
+        " extra_config['uuid'] is unset. The coordinator always stamps one;"
+        " a hand-built WeightSyncRequest must supply one too."
+    )
+  try:
+    uuid = int(raw)
+  except (TypeError, ValueError) as e:
+    raise ValueError(
+        f"weight sync round is missing a usable transfer uuid: got {raw!r},"
+        " which is not an integer."
+    ) from e
+  if uuid <= 0:
+    raise ValueError(
+        f"weight sync round carries a non-positive transfer uuid ({uuid});"
+        " Raiden generations start at 1, and 0 is WorkerRoundTracker's"
+        " 'no round' sentinel."
+    )
+  return uuid
+
+
+def canonicalize_variable_names(entry: Mapping[str, Any]) -> Mapping[str, Any]:
+  """Rewrites destination variable names into the canonical dotted key format.
+
+  The weight-sync controller pairs source and destination variables by exact
+  name. `tpu_inference.rl.raiden_worker_sync` formats destination variable names
+  with brackets and quotes (e.g. ['base']['decoder']...), whereas
+  `raiden_synchronizer` expects canonical dotted keys (e.g. decoder...). This
+  function canonicalizes names using `param_key`.
+
+  Args:
+    entry: One worker's Raiden registration metadata, with its destination
+      variables under `"variables"`.
+
+  Returns:
+    `entry` unchanged if it has no variables, otherwise a copy whose variable
+    names are canonical dotted keys.
+
+  Raises:
+    ValueError: If a variable name canonicalizes to an empty key, or two names
+      canonicalize to the same key.
+  """
+  variables = entry.get("variables")
+  if not variables:
+    return entry
+
+  canonical = []
+  renamed = 0
+  seen: dict[str, str] = {}
+  for v in variables:
+    if isinstance(v, Mapping) and v.get("name"):
+      original = v["name"]
+      key = param_key(original)
+      if not key:
+        raise ValueError(
+            "Raiden destination variable name canonicalised to an empty key: "
+            f"{original!r}. Refusing to publish a manifest that cannot pair."
+        )
+      if seen.setdefault(key, original) != original:
+        raise ValueError(
+            f"Raiden destination variables {seen[key]!r} and {original!r} both "
+            f"canonicalise to {key!r}. Refusing to publish an ambiguous "
+            "manifest."
+        )
+      if key != original:
+        renamed += 1
+      v = {**v, "name": key}
+    canonical.append(v)
+
+  if renamed:
+    _logger.info(
+        "Canonicalised %d/%d destination variable names for manifest pairing"
+        " (e.g. %r -> %r).",
+        renamed,
+        len(canonical),
+        variables[0].get("name"),
+        canonical[0].get("name"),
+    )
+  out = dict(entry)
+  out["variables"] = canonical
+  return out
 
 
 @dataclasses.dataclass(frozen=True)
