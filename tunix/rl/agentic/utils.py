@@ -18,6 +18,7 @@ import asyncio
 import threading
 from typing import Any, Optional
 
+from absl import logging
 import numpy as np
 import tunix.generate.tokenizer_adapter as tok_adapter
 from tunix.rl.agentic.parser.chat_template_parser import parser as chat_template_parser
@@ -250,6 +251,51 @@ class RolloutSyncLock:
     # Number of active weight syncs. This should only be 0 or 1.
     self._weight_syncs = 0
     self._weight_syncs_waiting = 0
+    self._async_rollout_waiters: list[
+        tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]
+    ] = []
+
+  @staticmethod
+  def _resolve_waiter(waiter: asyncio.Future[None]) -> None:
+    if not waiter.done():
+      waiter.set_result(None)
+
+  def _notify_waiters_locked(
+      self,
+  ) -> list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]]:
+    """Notifies waiting threads and pops async waiters under `self._mutex`.
+
+    Returns:
+      Async rollout waiters to wake after releasing `self._mutex`.
+    """
+    if self._weight_syncs > 0:
+      return []
+    if self._weight_syncs_waiting > 0:
+      self._can_weight_sync.notify()
+      return []
+    self._can_rollout.notify_all()
+    waiters = self._async_rollout_waiters
+    self._async_rollout_waiters = []
+    return waiters
+
+  def _wake_async_rollout_waiters(
+      self,
+      waiters_to_wake: list[
+          tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]
+      ],
+  ) -> None:
+    """Wakes pending async rollout waiters outside `self._mutex`."""
+    first_error: Optional[RuntimeError] = None
+    for loop, waiter in waiters_to_wake:
+      try:
+        loop.call_soon_threadsafe(self._resolve_waiter, waiter)
+      except RuntimeError as exc:
+        # Closed loops raise RuntimeError on call_soon_threadsafe; ignore only
+        # that race while still waking healthy loops before re-raising others.
+        if not loop.is_closed() and first_error is None:
+          first_error = exc
+    if first_error is not None:
+      raise first_error
 
   def acquire_rollout(self):
     """Acquire a rollout lock."""
@@ -257,6 +303,27 @@ class RolloutSyncLock:
       while self._weight_syncs > 0 or self._weight_syncs_waiting > 0:
         self._can_rollout.wait()
       self._rollouts += 1
+
+  async def acquire_rollout_async(self) -> None:
+    """Acquire a rollout lock without blocking the running event loop."""
+    while True:
+      with self._mutex:
+        if self._weight_syncs == 0 and self._weight_syncs_waiting == 0:
+          self._rollouts += 1
+          return
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[None] = loop.create_future()
+        entry = (loop, waiter)
+        self._async_rollout_waiters.append(entry)
+      try:
+        await waiter
+      except asyncio.CancelledError:
+        # Remove only on CancelledError (not GeneratorExit during GC, which
+        # could run while a thread already holds the non-reentrant _mutex).
+        with self._mutex:
+          if entry in self._async_rollout_waiters:
+            self._async_rollout_waiters.remove(entry)
+        raise
 
   def release_rollout(self):
     """Release a rollout lock."""
@@ -267,20 +334,40 @@ class RolloutSyncLock:
 
   def acquire_weight_sync(self):
     """Acquire a weight sync lock."""
-    with self._mutex:
-      while self._rollouts > 0 or self._weight_syncs > 0:
-        self._weight_syncs_waiting += 1
-        self._can_weight_sync.wait()
-        self._weight_syncs_waiting -= 1
-      self._weight_syncs += 1
+    waiters_to_wake: list[
+        tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]
+    ] = []
+    try:
+      with self._mutex:
+        while self._rollouts > 0 or self._weight_syncs > 0:
+          self._weight_syncs_waiting += 1
+          try:
+            self._can_weight_sync.wait()
+          except BaseException:
+            # An interrupted waiter may have consumed a notify() or been the
+            # last sync blocking rollouts; hand off the wakeup before exiting.
+            self._weight_syncs_waiting -= 1
+            waiters_to_wake = self._notify_waiters_locked()
+            raise
+          self._weight_syncs_waiting -= 1
+        self._weight_syncs += 1
+    except BaseException:
+      if waiters_to_wake:
+        try:
+          self._wake_async_rollout_waiters(waiters_to_wake)
+        except RuntimeError:
+          logging.exception(
+              "Failed to wake async rollout waiters after interrupted"
+              " acquire_weight_sync."
+          )
+      raise
 
   def release_weight_sync(self):
     """Release a weight sync lock."""
     with self._mutex:
       self._weight_syncs -= 1
-      # Notify waiting sync first, then all rollouts
-      self._can_weight_sync.notify()
-      self._can_rollout.notify_all()
+      waiters_to_wake = self._notify_waiters_locked()
+    self._wake_async_rollout_waiters(waiters_to_wake)
 
 
 def get_or_create_loop():
