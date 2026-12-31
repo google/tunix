@@ -223,13 +223,88 @@ class GetReaderTest(absltest.TestCase):
 
     self.assertIsInstance(reader, file_store.FileTrajectoryStore)
 
-  def test_file_store_fails_fast_when_run_dir_does_not_exist(self) -> None:
+  def test_file_store_fails_fast_when_the_run_does_not_exist(self) -> None:
     root_dir = self.create_tempdir().full_path
 
-    with self.assertRaisesRegex(ValueError, "Run directory does not exist"):
+    with self.assertRaisesRegex(ValueError, "Run does not exist"):
       run_explorer.get_reader(
           _parse_cmd(f"--store file --root_dir {root_dir} --run_id nonexistent")
       )
+    self.assertFalse((epath.Path(root_dir) / "nonexistent").exists())
+
+  def test_closes_the_store_when_the_run_does_not_exist(self) -> None:
+    fake_store = mock.create_autospec(
+        trajectory_client.TrajectoryStore, instance=True
+    )
+    fake_store.run_exists.return_value = False
+
+    with (
+        mock.patch.object(
+            trajectory_client.TrajectoryStore,
+            "from_config",
+            return_value=fake_store,
+        ),
+        self.assertRaisesRegex(ValueError, "Run does not exist"),
+    ):
+      run_explorer.get_reader(
+          _parse_cmd("--store file --root_dir /tmp/runs --run_id typo")
+      )
+
+    fake_store.close.assert_called_once()
+
+  def test_closes_the_store_when_checking_the_run_fails(self) -> None:
+    fake_store = mock.create_autospec(
+        trajectory_client.TrajectoryStore, instance=True
+    )
+    fake_store.run_exists.side_effect = OSError("permission denied")
+
+    with (
+        mock.patch.object(
+            trajectory_client.TrajectoryStore,
+            "from_config",
+            return_value=fake_store,
+        ),
+        self.assertRaises(OSError),
+    ):
+      run_explorer.get_reader(
+          _parse_cmd("--store file --root_dir /tmp/runs --run_id my_run")
+      )
+
+    fake_store.close.assert_called_once()
+
+  def test_names_a_missing_run_by_its_redacted_config(self) -> None:
+    # `to_config()` may carry a credential, such as a password in a database
+    # URL: the error shows `to_redacted_config()` instead.
+    fake_store = mock.create_autospec(
+        trajectory_client.TrajectoryStore, instance=True
+    )
+    fake_store.run_exists.return_value = False
+    fake_store.to_config.return_value = {
+        "backend": "fake",
+        "password": "s3cr3t",
+    }
+    fake_store.to_redacted_config.return_value = {
+        "backend": "fake",
+        "password": "***",
+    }
+
+    with (
+        mock.patch.object(
+            trajectory_client.TrajectoryStore,
+            "from_config",
+            return_value=fake_store,
+        ),
+        self.assertRaises(ValueError) as raised,
+    ):
+      run_explorer.get_reader(
+          _parse_cmd("--store file --root_dir /tmp/runs --run_id typo")
+      )
+
+    self.assertEqual(
+        str(raised.exception),
+        "Run does not exist: {'backend': 'fake', 'password': '***'}",
+    )
+    fake_store.to_config.assert_not_called()
 
   def test_file_store_requires_a_root_dir(self) -> None:
     with self.assertRaisesRegex(ValueError, "root_dir"):
@@ -321,6 +396,26 @@ class RunCliTest(absltest.TestCase):
         self.assertRegex(
             stderr.getvalue(), "trajectory-explore: error: .*'root_dir'"
         )
+
+  def test_a_run_that_does_not_exist_exits_as_a_usage_error(self) -> None:
+    # Without the check, a mistyped run ID would look like an empty run.
+    root_dir = self.create_tempdir().full_path
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with (
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+      exit_code = run_explorer.run_cli(
+          ["--store", "file", "--root_dir", root_dir, "--run_id", "typo"]
+      )
+
+    self.assertEqual(exit_code, 2)
+    self.assertEmpty(stdout.getvalue())
+    self.assertRegex(
+        stderr.getvalue(),
+        "trajectory-explore: error: Run does not exist: .*'run_id': 'typo'",
+    )
 
   def test_schema_diagnostics_reach_the_subcommand(self) -> None:
     # A Tunix trajectory read back from a file store must still be a Tunix

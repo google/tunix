@@ -32,7 +32,6 @@ import sys
 from typing import Any, TextIO
 from absl import app
 from absl import flags
-from etils import epath
 import pydantic
 import simple_parsing
 from tunix.trajectory import client as trajectory_client
@@ -67,19 +66,8 @@ class FileTrajectoryStoreConfig:
   )
 
   def build_store_config(self) -> dict[str, Any]:
-    """Validates the run directory and returns the `from_config` dict.
-
-    Returns:
-      A `TrajectoryStore.from_config` dict for the file backend.
-
-    Raises:
-      ValueError: If the target run directory does not exist.
-    """
+    """Returns the `from_config` dict for the file backend."""
     root_dir = _resolve_root_dir(self.root_dir)
-    if root_dir and self.run_id:
-      run_path = epath.Path(root_dir) / self.run_id
-      if not run_path.exists():
-        raise ValueError(f"Run directory does not exist: {run_path}")
     return {
         "backend": "file",
         "root_dir": root_dir,
@@ -188,7 +176,7 @@ def get_reader(
 
   Raises:
     ValueError: If the selected backend is missing a flag it requires or the
-      target run directory does not exist.
+      store has no such run.
   """
   backend_config = config.store.build_store_config()
   trajectory_store = trajectory_client.TrajectoryStore.from_config(
@@ -196,6 +184,16 @@ def get_reader(
   )
   if trajectory_store is None:
     raise ValueError(f"Store config {backend_config} built no store.")
+  try:
+    # Reads of a run that was never written return nothing, so a mistyped run
+    # ID would otherwise look like an empty run.
+    if not trajectory_store.run_exists():
+      raise ValueError(
+          f"Run does not exist: {trajectory_store.to_redacted_config()}"
+      )
+  except BaseException:
+    trajectory_store.close()
+    raise
   return trajectory_store
 
 
@@ -212,8 +210,8 @@ def run_cli(
 
   Returns:
     Process exit code: 0 on success, 1 if the store holds a record that cannot
-    be read, 2 for a bad combination of flags, and whatever the subcommand
-    returns otherwise.
+    be read, 2 for a bad combination of flags (including a run that does not
+    exist), and whatever the subcommand returns otherwise.
   """
   config = parse_args(argv)
   try:
