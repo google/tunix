@@ -630,6 +630,27 @@ class SequencePackedBatchAssemblerTest(parameterized.TestCase):
     self.assertTrue(flushed[0].is_final_batch)
     self.assertEqual(flushed[0].trajectory_ids, ("t2",))
 
+  def test_flush_marks_exactly_full_chunk_final(self):
+    # Each payload holds 4 tokens, so two of them fill a chunk exactly.
+    assembler = batch_assembly.SequencePackedBatchAssembler(
+        batch_size=1,
+        num_generations=1,
+        mini_batch_size=10,
+        max_packed_len=8,
+    )
+    batches = []
+    for i in range(4):
+      payload = dataclasses.replace(
+          _make_payload(2, 2), metadata={"traj_id": f"t{i}"}
+      )
+      batches.extend(assembler.feed([payload]))
+    batches.extend(assembler.flush())
+
+    self.assertEqual([b.is_final_batch for b in batches], [False, True])
+    self.assertCountEqual(
+        [t for b in batches for t in b.trajectory_ids], ["t0", "t1", "t2", "t3"]
+    )
+
   def test_streaming_flush_and_reset(self):
     assembler = batch_assembly.SequencePackedBatchAssembler(
         batch_size=1,
@@ -770,7 +791,7 @@ class SequencePackedBatchAssemblerTest(parameterized.TestCase):
         max_packed_len=16,
         pad_id=0,
         num_generations=1,
-        mini_batch_size=3,  # rollouts_per_optimizer_update = 3
+        mini_batch_size=4,  # rollouts_per_optimizer_update = 4
     )
     # Item 1: 8 tokens -> buffers (8 < 16)
     res1 = list(
@@ -782,8 +803,8 @@ class SequencePackedBatchAssemblerTest(parameterized.TestCase):
     )
     self.assertEmpty(res1)
 
-    # Item 2: 8 tokens -> 8 + 8 = 16 tokens >= 16 (chunk capacity)!
-    # Emits early before the optimizer-update boundary.
+    # Item 2: 8 tokens -> 8 + 8 = 16 tokens, exactly the chunk capacity.
+    # Held back: it would empty the buffer before the update is complete.
     res2 = list(
         assembler.feed([
             self._make_streaming_payload(
@@ -791,11 +812,10 @@ class SequencePackedBatchAssemblerTest(parameterized.TestCase):
             )
         ])
     )
-    self.assertLen(res2, 1)
-    self.assertFalse(res2[0].is_final_batch)
-    self.assertEqual(res2[0].payload.completion_ids.shape, (1, 16))
+    self.assertEmpty(res2)
 
-    # Item 3 hits the optimizer-update boundary and auto-flushes the open bin.
+    # Item 3: 4 tokens -> 16 + 4 = 20 tokens > 16 (chunk capacity)!
+    # Emits early before the optimizer-update boundary.
     res3 = list(
         assembler.feed([
             self._make_streaming_payload(
@@ -804,8 +824,20 @@ class SequencePackedBatchAssemblerTest(parameterized.TestCase):
         ])
     )
     self.assertLen(res3, 1)
-    self.assertTrue(res3[0].is_final_batch)
+    self.assertFalse(res3[0].is_final_batch)
     self.assertEqual(res3[0].payload.completion_ids.shape, (1, 16))
+
+    # Item 4 hits the optimizer-update boundary and auto-flushes the open bin.
+    res4 = list(
+        assembler.feed([
+            self._make_streaming_payload(
+                prompt_length=2, completion_length=2, val=4
+            )
+        ])
+    )
+    self.assertLen(res4, 1)
+    self.assertTrue(res4[0].is_final_batch)
+    self.assertEqual(res4[0].payload.completion_ids.shape, (1, 16))
 
   def test_feed_overflow_opens_new_bin(self):
     assembler = batch_assembly.SequencePackedBatchAssembler(
@@ -1121,8 +1153,8 @@ class SequencePackedBatchAssemblerTest(parameterized.TestCase):
     )
     self.assertEmpty(res1)
 
-    # Item 2: 16 tokens -> 16 + 16 = 32 tokens >= 32 (chunk capacity).
-    # Emits early microbatch of shape [2, 16], is_final_batch=False
+    # Item 2: 16 tokens -> 16 + 16 = 32 tokens, exactly the chunk capacity.
+    # Held back: it would empty the buffer before the update is complete.
     res2 = list(
         assembler.feed([
             self._make_streaming_payload(
@@ -1130,11 +1162,10 @@ class SequencePackedBatchAssemblerTest(parameterized.TestCase):
             )
         ])
     )
-    self.assertLen(res2, 1)
-    self.assertFalse(res2[0].is_final_batch)
-    self.assertEqual(res2[0].payload.completion_ids.shape, (2, 16))
+    self.assertEmpty(res2)
 
-    # Item 3: 16 tokens -> buffers (16 < 32)
+    # Item 3: 16 tokens -> 32 + 16 = 48 tokens > 32 (chunk capacity).
+    # Emits early microbatch of shape [2, 16], is_final_batch=False
     res3 = list(
         assembler.feed([
             self._make_streaming_payload(
@@ -1142,7 +1173,9 @@ class SequencePackedBatchAssemblerTest(parameterized.TestCase):
             )
         ])
     )
-    self.assertEmpty(res3)
+    self.assertLen(res3, 1)
+    self.assertFalse(res3[0].is_final_batch)
+    self.assertEqual(res3[0].payload.completion_ids.shape, (2, 16))
 
     # Item 4: 16 tokens -> Step done (rollouts = 4)!
     # Emits final microbatch of shape [2, 16], is_final_batch=True
@@ -1366,7 +1399,7 @@ class PaddingStatsTest(absltest.TestCase):
     self.assertEqual(summary["capacity_tokens"], 40.0)
 
 
-class PaddedBatchAssemblerTest(absltest.TestCase):
+class PaddedBatchAssemblerTest(parameterized.TestCase):
 
   def _assembler(self, **kwargs):
     defaults = dict(
@@ -1875,6 +1908,39 @@ class PaddedBatchAssemblerTest(absltest.TestCase):
     out3 = list(assembler.feed([item]))
     self.assertEqual(
         out3[0].payload.metadata["lineage"].tracking_id, "batch_21"
+    )
+
+  @parameterized.product(batch_size=(2, 4), num_groups=(1, 2, 3, 4))
+  def test_partial_update_ends_with_one_final_batch(
+      self, batch_size, num_groups
+  ):
+    # 4 groups of 2 rollouts complete an update; fewer leave it partial, and
+    # `flush()` must still close it even if the rollouts fill whole batches.
+    assembler = batch_assembly.PaddedBatchAssembler(
+        batch_size=batch_size,
+        max_prompt_length=4,
+        max_response_length=4,
+        pad_id=0,
+        num_generations=2,
+        mini_batch_size=4,
+    )
+    batches = []
+    for group in range(num_groups):
+      batches.extend(
+          assembler.feed([
+              dataclasses.replace(
+                  _make_payload(2, 2), metadata={"traj_id": f"t{group}_{g}"}
+              )
+              for g in range(2)
+          ])
+      )
+    batches.extend(assembler.flush())
+
+    is_final = [b.is_final_batch for b in batches]
+    self.assertEqual(is_final, [False] * (len(batches) - 1) + [True])
+    self.assertEqual(
+        [t for b in batches for t in b.trajectory_ids],
+        [f"t{group}_{g}" for group in range(num_groups) for g in range(2)],
     )
 
 
@@ -2491,23 +2557,23 @@ class PaddedBatchAssemblerRoutingTest(absltest.TestCase):
         num_generations=2,
         mini_batch_size=2,  # rollouts_per_optimizer_update = 4
     )
-    # Feed 2 items: reaches batch_size=2, but not the optimizer-update boundary.
+    # Feed 2 items: fills batch_size=2, but not the optimizer update. Held back
+    # so that a flush could still mark it final.
     res1 = list(
         assembler.feed(
             [self._make_streaming_payload(1), self._make_streaming_payload(2)]
         )
     )
-    self.assertLen(res1, 1)
-    self.assertFalse(res1[0].is_final_batch)
+    self.assertEmpty(res1)
 
-    # Feed 2 items: reaches rollouts_per_optimizer_update=4, so is_final_batch=True
+    # Feed 2 items: reaches rollouts_per_optimizer_update=4, so both microbatches
+    # are emitted and the last one has is_final_batch=True.
     res2 = list(
         assembler.feed(
             [self._make_streaming_payload(3), self._make_streaming_payload(4)]
         )
     )
-    self.assertLen(res2, 1)
-    self.assertTrue(res2[0].is_final_batch)
+    self.assertEqual([b.is_final_batch for b in res2], [False, True])
 
   def test_feed_yields_microbatches_lazily_one_at_a_time(self):
     assembler = batch_assembly.PaddedBatchAssembler(

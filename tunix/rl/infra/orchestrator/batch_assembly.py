@@ -590,12 +590,13 @@ class BatchAssembler(Generic[T], Protocol):
     items rather than returning them to the buffer.
 
     Args:
-      drain_all: When `False`, emits a chunk only if buffered capacity can fill
-        a complete microbatch (`>= batch_size * max_packed_len` tokens for
-        sequence packing, or `>= batch_size` items for padding), holding back
-        streaming tails for subsequent `ingest` calls. When `True`, drains even
-        partial buffered tails and marks the final remaining chunk with
-        `is_final_batch=True`.
+      drain_all: When `False`, emits a chunk only if the buffer holds more than
+        a complete microbatch (`> batch_size * max_packed_len` tokens for
+        sequence packing, or `> batch_size` items for padding), holding back
+        streaming tails for subsequent `ingest` calls. At least one item always
+        stays buffered, so a later drain can close the optimizer update. When
+        `True`, drains even partial buffered tails and marks the final remaining
+        chunk with `is_final_batch=True`.
 
     Returns:
       A single-use `BatchPlan` tied to this assembler instance, or `None` when
@@ -1357,8 +1358,10 @@ class SequencePackedBatchAssembler:
     """Plans and pops the next FFD-packed chunk; see `BatchAssembler`."""
     if not self._buffer:
       return None
+    # Hold back a chunk that could empty the buffer so `flush()` always has a
+    # batch to mark final if the dataset ends mid-update.
     if not drain_all and (
-        self._buffered_tokens < self.batch_size * self.max_packed_len
+        self._buffered_tokens <= self.batch_size * self.max_packed_len
     ):
       return None
     if self._carried_dirty:
@@ -1659,7 +1662,11 @@ class PaddedBatchAssembler:
       drain_all: bool,
   ) -> BatchPlan | None:
     """Pops up to `batch_size` buffered items; see `BatchAssembler`."""
-    if len(self._buffer) < self.batch_size and not (drain_all and self._buffer):
+    if not self._buffer:
+      return None
+    # Hold back a chunk that would empty the buffer so `flush()` always has a
+    # batch to mark final if the dataset ends mid-update.
+    if not drain_all and len(self._buffer) <= self.batch_size:
       return None
     chunk = tuple(
         self._buffer.popleft()
