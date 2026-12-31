@@ -118,7 +118,10 @@ def check_answer(prompts, completions, answer, **kwargs):
 # range: [0, 1.5]
 def check_numbers(prompts, completions, answer, **kwargs):
   match_numbers = re.compile(
-      rf"{solution_start}.*?([\d\.]{{1,}})", flags=re.MULTILINE | re.DOTALL
+      rf"{re.escape(solution_start)}"
+      rf"(?:(?!{re.escape(solution_end)}).)*?"
+      r"(-?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+))",
+      flags=re.MULTILINE | re.DOTALL,
   )
   responses = completions
   extracted_responses = [
