@@ -153,7 +153,7 @@ class K8sContextTest(absltest.TestCase):
       self.assertIsInstance(proc_ctx.jax, k8s_context.K8sJaxContext)
       self.assertIsInstance(proc_ctx.ipc, k8s_context.K8sIpcContext)
 
-  def test_k8s_discovery_context_detects_restart(self):
+  def test_k8s_discovery_context_detects_restart_and_eviction(self):
     orch_port = portpicker.pick_unused_port()
     envs = {"LWS_LEADER_ADDRESS": "lws-leader-host"}
     worker_args = argparse.Namespace(
@@ -162,6 +162,7 @@ class K8sContextTest(absltest.TestCase):
     )
     orch_args = argparse.Namespace(discovery_port=orch_port, discovery_addrs="")
     seen: list[str] = []
+    evicted: set[str] = set()
     with (
         mock.patch.dict(os.environ, envs, clear=True),
         mock.patch.object(
@@ -171,18 +172,42 @@ class K8sContextTest(absltest.TestCase):
         ),
     ):
       worker_ctx = k8s_context.K8sDiscoveryContext(worker_args)
-      self.assertFalse(worker_ctx.check_session_changed())
+      self.assertEqual(
+          worker_ctx.probe_session(instance_id="inst-a"),
+          context.SessionProbeStatus.OK,
+      )
       with k8s_context.K8sDiscoveryContext(orch_args) as orch_a:
-        orch_a.on_register(lambda h, p, m: seen.append("A"))
+        orch_a.on_register(
+            lambda h, p, m: seen.append("A"),
+            is_worker_evicted=lambda iid: iid in evicted,
+        )
         worker_ctx.register(b"meta")
         self.assertEqual(seen, ["A"])
-        self.assertFalse(worker_ctx.check_session_changed())
+        self.assertEqual(
+            worker_ctx.probe_session(instance_id="inst-a"),
+            context.SessionProbeStatus.OK,
+        )
+        evicted.add("inst-a")
+        self.assertEqual(
+            worker_ctx.probe_session(instance_id="inst-a"),
+            context.SessionProbeStatus.WORKER_EVICTED,
+        )
+        self.assertEqual(
+            worker_ctx.probe_session(instance_id="inst-b"),
+            context.SessionProbeStatus.OK,
+        )
 
-      self.assertFalse(worker_ctx.check_session_changed())
+      self.assertEqual(
+          worker_ctx.probe_session(instance_id="inst-a"),
+          context.SessionProbeStatus.OK,
+      )
 
       with k8s_context.K8sDiscoveryContext(orch_args) as orch_b:
         orch_b.on_register(lambda h, p, m: seen.append("B"))
-        self.assertTrue(worker_ctx.check_session_changed())
+        self.assertEqual(
+            worker_ctx.probe_session(instance_id="inst-a"),
+            context.SessionProbeStatus.SESSION_CHANGED,
+        )
 
 
 if __name__ == "__main__":

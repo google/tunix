@@ -86,19 +86,61 @@ class LocalContextTest(absltest.TestCase):
     seen: list[str] = []
 
     worker_ctx = local_context.LocalDiscoveryContext(worker_args)
-    self.assertFalse(worker_ctx.check_session_changed())
+    self.assertEqual(worker_ctx.probe_session(), context.SessionProbeStatus.OK)
     with local_context.LocalDiscoveryContext(orch_args) as orch_a:
       orch_a.on_register(lambda h, p, m: seen.append("A"))
       worker_ctx.register(b"meta")
       self.assertEqual(seen, ["A"])
-      self.assertFalse(worker_ctx.check_session_changed())
+      self.assertEqual(
+          worker_ctx.probe_session(), context.SessionProbeStatus.OK
+      )
 
     # Server A stopped: transient outage must not report session changed.
-    self.assertFalse(worker_ctx.check_session_changed())
+    self.assertEqual(worker_ctx.probe_session(), context.SessionProbeStatus.OK)
 
     with local_context.LocalDiscoveryContext(orch_args) as orch_b:
       orch_b.on_register(lambda h, p, m: seen.append("B"))
-      self.assertTrue(worker_ctx.check_session_changed())
+      self.assertEqual(
+          worker_ctx.probe_session(),
+          context.SessionProbeStatus.SESSION_CHANGED,
+      )
+
+  def test_local_discovery_context_detects_worker_eviction_and_rejoin(self):
+    orch_port = portpicker.pick_unused_port()
+    worker_a_args = argparse.Namespace(
+        discovery_port=portpicker.pick_unused_port(),
+        discovery_addrs=f"leader:{orch_port}",
+    )
+    worker_b_args = argparse.Namespace(
+        discovery_port=portpicker.pick_unused_port(),
+        discovery_addrs=f"leader:{orch_port}",
+    )
+    orch_args = argparse.Namespace(discovery_port=orch_port, discovery_addrs="")
+    evicted: set[str] = set()
+
+    worker_a = local_context.LocalDiscoveryContext(worker_a_args)
+    worker_b = local_context.LocalDiscoveryContext(worker_b_args)
+    with local_context.LocalDiscoveryContext(orch_args) as orch:
+      orch.on_register(
+          lambda h, p, m: None,
+          is_worker_evicted=lambda iid: iid in evicted,
+      )
+      worker_a.register(b"meta-a")
+      self.assertEqual(
+          worker_a.probe_session(instance_id="inst-a"),
+          context.SessionProbeStatus.OK,
+      )
+
+      evicted.add("inst-a")
+      worker_b.register(b"meta-b")
+      self.assertEqual(
+          worker_a.probe_session(instance_id="inst-a"),
+          context.SessionProbeStatus.WORKER_EVICTED,
+      )
+      self.assertEqual(
+          worker_b.probe_session(instance_id="inst-b"),
+          context.SessionProbeStatus.OK,
+      )
 
 
 if __name__ == "__main__":

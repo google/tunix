@@ -697,7 +697,10 @@ def wait_for_workers(
         hostname, port, metadata, rpc_timeout_s=rpc_timeout_s
     )
 
-  discovery.on_register(register)
+  discovery.on_register(
+      register,
+      is_worker_evicted=cluster.registry.is_evicted,
+  )
   if min_workers is None:
     min_workers = required_workers(hp)
   init_timeout_s = hp.config_mapping("cluster_config")["init_timeout_s"]

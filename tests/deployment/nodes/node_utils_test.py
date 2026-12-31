@@ -39,9 +39,11 @@ import portpicker
 import transformers
 from tunix.deployment.launch import resolve_config
 from tunix.deployment.nodes import node_utils
+from tunix.deployment.runtime import context as context_lib
 from tunix.deployment.runtime.contexts import local_context
 from tunix.rl.common import datatypes
 from tunix.rl.common import otel_setup
+from tunix.rl.infra.orchestrator import worker_registry
 from tunix.rl.infra.worker import abstract_worker
 from tunix.rl.infra.worker import remote_execution
 
@@ -743,13 +745,15 @@ class _StubWorker(abstract_worker.Worker):
     return datatypes.HealthReport(state=self.state)
 
 
-class ServeWorkerTest(absltest.TestCase):
+class ServeWorkerTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
     self.context = mock.MagicMock()
     self.context.allocated_chips.return_value = None
-    self.context.ipc.discovery.check_session_changed.return_value = False
+    self.context.ipc.discovery.probe_session.return_value = (
+        context_lib.SessionProbeStatus.OK
+    )
     self.worker = _StubWorker()
     self.server = mock.MagicMock(
         spec=remote_execution.GrpcRemoteExecutionServer
@@ -1371,9 +1375,9 @@ class ServeWorkerTest(absltest.TestCase):
     self.server.stop_serving.side_effect = lambda **_: calls.append(
         "stop_serving"
     )
-    self.context.ipc.discovery.check_session_changed.side_effect = [
-        False,
-        True,
+    self.context.ipc.discovery.probe_session.side_effect = [
+        context_lib.SessionProbeStatus.OK,
+        context_lib.SessionProbeStatus.SESSION_CHANGED,
     ]
     worker = _StubWorker()
     worker.initialize()
@@ -1397,20 +1401,90 @@ class ServeWorkerTest(absltest.TestCase):
       asyncio.run(_run())
     self.assertEqual(cm.exception.code, 1)
     self.assertEqual(calls, ["stop_serving", "drain", "close"])
+    self.context.ipc.discovery.probe_session.assert_called_with(
+        instance_id=worker.instance_id
+    )
 
-  def test_watchdog_clean_stop_wins_over_in_flight_probe(self):
+  def test_watchdog_aborts_on_worker_eviction_with_hard_exit_bound(self):
+    calls: list[str] = []
+    hard_exit_fired = threading.Event()
+    self.server.stop_serving.side_effect = lambda **_: calls.append(
+        "stop_serving"
+    )
+    self.context.ipc.discovery.probe_session.side_effect = [
+        context_lib.SessionProbeStatus.OK,
+        context_lib.SessionProbeStatus.WORKER_EVICTED,
+    ]
+    worker = _StubWorker()
+    worker.initialize()
+
+    def _wedged_drain() -> None:
+      calls.append("drain")
+      hard_exit_fired.wait(timeout=5.0)
+
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+      with mock.patch.object(loop, "add_signal_handler"):
+        await node_utils.serve_worker(
+            worker,
+            process_context=self.context,
+            role="rollout",
+            worker_id_str="rollout-0",
+            port=20001,
+            config_sha256="config-sha",
+            drain_fn=_wedged_drain,
+            close_fn=lambda: calls.append("close"),
+            session_poll_interval_s=0.01,
+            abort_hard_exit_s=0.05,
+        )
+
+    with (
+        mock.patch.object(
+            node_utils,
+            "_hard_exit",
+            side_effect=lambda _code: hard_exit_fired.set(),
+        ) as mock_hard_exit,
+        self.assertLogs(level="WARNING") as logs,
+        self.assertRaises(SystemExit) as cm,
+    ):
+      asyncio.run(_run())
+    self.assertEqual(cm.exception.code, 1)
+    self.assertTrue(hard_exit_fired.is_set())
+    mock_hard_exit.assert_called_once_with(1)
+    self.assertEqual(calls, ["stop_serving", "drain", "close"])
+    self.context.ipc.discovery.probe_session.assert_called_with(
+        instance_id=worker.instance_id
+    )
+    self.assertTrue(
+        any(
+            "evicted by the orchestrator; aborting; the process will exit with"
+            " status 1."
+            in line
+            for line in logs.output
+        ),
+        logs.output,
+    )
+
+  @parameterized.named_parameters(
+      ("session_changed", context_lib.SessionProbeStatus.SESSION_CHANGED),
+      ("worker_evicted", context_lib.SessionProbeStatus.WORKER_EVICTED),
+  )
+  def test_watchdog_clean_stop_wins_over_in_flight_probe(
+      self, probe_result: context_lib.SessionProbeStatus
+  ):
     probe_started = threading.Event()
     release_probe = threading.Event()
     self.addCleanup(release_probe.set)
     watchdog_threads: list[threading.Thread] = []
 
-    def _slow_probe() -> bool:
+    def _slow_probe(**kwargs) -> context_lib.SessionProbeStatus:
+      del kwargs
       watchdog_threads.append(threading.current_thread())
       probe_started.set()
       release_probe.wait(timeout=5.0)
-      return True
+      return probe_result
 
-    self.context.ipc.discovery.check_session_changed.side_effect = _slow_probe
+    self.context.ipc.discovery.probe_session.side_effect = _slow_probe
 
     async def _run() -> None:
       loop = asyncio.get_running_loop()
@@ -1447,18 +1521,19 @@ class ServeWorkerTest(absltest.TestCase):
     watchdog_threads: list[threading.Thread] = []
     watchdog_stopped_before_drain: list[bool] = []
 
-    def _slow_probe() -> bool:
+    def _slow_probe(**kwargs) -> context_lib.SessionProbeStatus:
+      del kwargs
       watchdog_threads.append(threading.current_thread())
       probe_started.set()
       release_probe.wait(timeout=5.0)
-      return True
+      return context_lib.SessionProbeStatus.SESSION_CHANGED
 
     def _drain() -> None:
       release_probe.set()
       watchdog_threads[0].join(timeout=5.0)
       watchdog_stopped_before_drain.append(not watchdog_threads[0].is_alive())
 
-    self.context.ipc.discovery.check_session_changed.side_effect = _slow_probe
+    self.context.ipc.discovery.probe_session.side_effect = _slow_probe
 
     async def _run() -> None:
       loop = asyncio.get_running_loop()
@@ -1507,11 +1582,13 @@ class ServeWorkerTest(absltest.TestCase):
         await asyncio.wait_for(serve_task, timeout=5.0)
 
     asyncio.run(_run())
-    self.context.ipc.discovery.check_session_changed.assert_not_called()
+    self.context.ipc.discovery.probe_session.assert_not_called()
 
   def test_watchdog_runs_while_event_loop_is_blocked(self):
     hard_exit_fired = threading.Event()
-    self.context.ipc.discovery.check_session_changed.return_value = True
+    self.context.ipc.discovery.probe_session.return_value = (
+        context_lib.SessionProbeStatus.SESSION_CHANGED
+    )
 
     with mock.patch.object(
         node_utils,
@@ -1590,6 +1667,229 @@ class ServeWorkerTest(absltest.TestCase):
     with self.assertRaises(SystemExit) as cm:
       asyncio.run(_run())
     self.assertEqual(cm.exception.code, 1)
+
+  def test_e2e_evicted_worker_self_exits_while_startup_and_rejoined_stay_alive(
+      self,
+  ):
+    self._server_patcher.stop()
+    orch_port = portpicker.pick_unused_port()
+    worker_a_port = portpicker.pick_unused_port()
+    worker_b_port = portpicker.pick_unused_port()
+    orch_args = argparse.Namespace(discovery_port=orch_port, discovery_addrs="")
+    worker_a_args = argparse.Namespace(
+        discovery_port=worker_a_port, discovery_addrs=f"orch:{orch_port}"
+    )
+    worker_b_args = argparse.Namespace(
+        discovery_port=worker_b_port, discovery_addrs=f"orch:{orch_port}"
+    )
+    registry = worker_registry.WorkerRegistry()
+    self.addCleanup(registry.close)
+    ingest_into_registry = False
+    registered_a = threading.Event()
+    registered_b = threading.Event()
+    worker_a = _StubWorker()
+    worker_a.initialize()
+    worker_b = _StubWorker()
+    worker_b.initialize()
+
+    def _on_register(hostname: str, port: int, metadata: bytes) -> None:
+      md = pickle.loads(metadata)  # pylint: disable=g-unsafe-pickle-load
+      if ingest_into_registry:
+        registry.register_from_hostname(hostname, port, metadata)
+      if md["instance_id"] == worker_a.instance_id:
+        registered_a.set()
+      elif md["instance_id"] == worker_b.instance_id:
+        registered_b.set()
+
+    def _run_worker_in_thread(
+        worker: _StubWorker,
+        worker_args: argparse.Namespace,
+        worker_port: int,
+    ) -> tuple[threading.Thread, threading.Event, list[BaseException]]:
+      done = threading.Event()
+      exits: list[BaseException] = []
+
+      def _target() -> None:
+        async def _serve() -> None:
+          loop = asyncio.get_running_loop()
+          with mock.patch.object(loop, "add_signal_handler"):
+            await node_utils.serve_worker(
+                worker,
+                process_context=ctx,
+                role="rollout",
+                worker_id_str="rollout-0",
+                port=worker_port,
+                config_sha256="config-sha",
+                session_poll_interval_s=0.02,
+            )
+
+        try:
+          with local_context.LocalProcessContext(worker_args) as ctx:
+            asyncio.run(_serve())
+        except BaseException as exc:  # pylint: disable=broad-exception-caught
+          exits.append(exc)
+        finally:
+          done.set()
+
+      thread = threading.Thread(target=_target, daemon=True)
+      thread.start()
+      return thread, done, exits
+
+    probe_cond = threading.Condition()
+    probe_counts: dict[str, int] = {}
+
+    def _is_worker_evicted(instance_id: str) -> bool:
+      result = registry.is_evicted(instance_id)
+      with probe_cond:
+        probe_counts[instance_id] = probe_counts.get(instance_id, 0) + 1
+        probe_cond.notify_all()
+      return result
+
+    def _wait_for_probes(instance_id: str, min_delta: int = 3) -> None:
+      # Waiting for 3 server-side polls guarantees at least 2 full client-side
+      # probe_session() responses were received and processed without aborting.
+      with probe_cond:
+        target = probe_counts.get(instance_id, 0) + min_delta
+        ok = probe_cond.wait_for(
+            lambda: probe_counts.get(instance_id, 0) >= target, timeout=5.0
+        )
+      self.assertTrue(
+          ok,
+          f"Timed out waiting for {min_delta} watchdog probes for "
+          f"{instance_id!r}; counts={probe_counts!r}",
+      )
+
+    with local_context.LocalDiscoveryContext(orch_args) as orch:
+      orch.on_register(_on_register, is_worker_evicted=_is_worker_evicted)
+      thread_a, done_a, exits_a = _run_worker_in_thread(
+          worker_a, worker_a_args, worker_a_port
+      )
+      thread_b: threading.Thread | None = None
+      try:
+        self.assertTrue(registered_a.wait(timeout=5.0))
+        # Startup race: worker A is registered with discovery, NOT yet in
+        # WorkerRegistry; multiple real watchdog probes must leave it alive.
+        _wait_for_probes(worker_a.instance_id)
+        self.assertFalse(done_a.is_set(), f"worker_a exited early: {exits_a!r}")
+
+        # Ingest worker A into WorkerRegistry, then explicitly evict it while
+        # worker B rejoins under the same worker_id with a new instance_id.
+        ingest_into_registry = True
+        handle_a = mock.MagicMock(spec=remote_execution.ActorHandle)
+        registry.register_handle(
+            "rollout-0",
+            [datatypes.Role.ROLLOUT],
+            handle_a,
+            instance_id=worker_a.instance_id,
+        )
+        self.assertEqual(registry.unregister_handle(handle_a), "rollout-0")
+
+        thread_b, done_b, exits_b = _run_worker_in_thread(
+            worker_b, worker_b_args, worker_b_port
+        )
+        self.assertTrue(registered_b.wait(timeout=5.0))
+
+        # Evicted worker A must self-exit with status 1.
+        self.assertTrue(done_a.wait(timeout=5.0))
+        self.assertLen(exits_a, 1)
+        self.assertIsInstance(exits_a[0], SystemExit)
+        self.assertEqual(exits_a[0].code, 1)
+
+        # Rejoined worker B must stay alive across multiple real probes, then
+        # exit cleanly on stop(abort=False).
+        _wait_for_probes(worker_b.instance_id)
+        self.assertFalse(done_b.is_set(), f"worker_b exited early: {exits_b!r}")
+        worker_b.stop(abort=False)
+        self.assertTrue(done_b.wait(timeout=5.0))
+        self.assertEmpty(exits_b)
+      finally:
+        worker_a.stop(abort=False)
+        worker_b.stop(abort=False)
+        thread_a.join(timeout=5.0)
+        if thread_b is not None:
+          thread_b.join(timeout=5.0)
+
+  def test_e2e_transient_discovery_outage_does_not_abort_worker(self):
+    self._server_patcher.stop()
+    orch_port = portpicker.pick_unused_port()
+    worker_port = portpicker.pick_unused_port()
+    orch_args = argparse.Namespace(discovery_port=orch_port, discovery_addrs="")
+    worker_args = argparse.Namespace(
+        discovery_port=worker_port, discovery_addrs=f"orch:{orch_port}"
+    )
+    registry = worker_registry.WorkerRegistry()
+    self.addCleanup(registry.close)
+    registered = threading.Event()
+    worker = _StubWorker()
+    worker.initialize()
+
+    async def _run() -> None:
+      loop = asyncio.get_running_loop()
+      outage_started = threading.Event()
+      outage_probes_done = threading.Event()
+      outage_lock = threading.Lock()
+      outage_statuses: list[context_lib.SessionProbeStatus] = []
+      with (
+          local_context.LocalProcessContext(worker_args) as worker_ctx,
+          mock.patch.object(loop, "add_signal_handler"),
+      ):
+        real_probe_session = worker_ctx.ipc.discovery.probe_session
+
+        def _counting_probe_session(
+            *, instance_id: str = ""
+        ) -> context_lib.SessionProbeStatus:
+          started_during_outage = outage_started.is_set()
+          status = real_probe_session(instance_id=instance_id)
+          if started_during_outage:
+            with outage_lock:
+              outage_statuses.append(status)
+              if len(outage_statuses) >= 3:
+                outage_probes_done.set()
+          return status
+
+        with mock.patch.object(
+            worker_ctx.ipc.discovery,
+            "probe_session",
+            side_effect=_counting_probe_session,
+        ):
+          serve_task = asyncio.create_task(
+              node_utils.serve_worker(
+                  worker,
+                  process_context=worker_ctx,
+                  role="rollout",
+                  worker_id_str="rollout-0",
+                  port=worker_port,
+                  config_sha256="config-sha",
+                  session_poll_interval_s=0.02,
+              )
+          )
+          with local_context.LocalDiscoveryContext(orch_args) as orch:
+            orch.on_register(
+                lambda h, p, m: registered.set(),
+                is_worker_evicted=registry.is_evicted,
+            )
+            self.assertTrue(await asyncio.to_thread(registered.wait, 5.0))
+
+          # Discovery server is down (`UNAVAILABLE`); wait for >=3 real probes
+          # during the outage so at least 2 full probe cycles complete while
+          # keeping the worker alive.
+          outage_started.set()
+          self.assertTrue(await asyncio.to_thread(outage_probes_done.wait, 5.0))
+          with outage_lock:
+            observed_statuses = list(outage_statuses)
+          self.assertGreaterEqual(len(observed_statuses), 3)
+          self.assertTrue(
+              all(
+                  s == context_lib.SessionProbeStatus.OK
+                  for s in observed_statuses
+              ),
+              f"Unexpected outage probe statuses: {observed_statuses!r}",
+          )
+          self.assertFalse(serve_task.done())
+          worker.stop(abort=False)
+          await asyncio.wait_for(serve_task, timeout=5.0)
+
+    asyncio.run(_run())
 
 
 class LoadHfTokenizerTest(absltest.TestCase):

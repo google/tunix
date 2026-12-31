@@ -36,7 +36,18 @@ class ContextTest(parameterized.TestCase):
   def test_discovery_context_defaults(self):
     disc_ctx = context.DiscoveryContext()
     self.assertIsNone(disc_ctx.on_register(lambda host, port, meta: None))
+    self.assertIsNone(
+        disc_ctx.on_register(
+            lambda host, port, meta: None,
+            is_worker_evicted=lambda iid: False,
+        )
+    )
     self.assertIsNone(disc_ctx.register(b"metadata"))
+    self.assertEqual(disc_ctx.probe_session(), context.SessionProbeStatus.OK)
+    self.assertEqual(
+        disc_ctx.probe_session(instance_id="inst-a"),
+        context.SessionProbeStatus.OK,
+    )
 
   def test_ipc_context_defaults(self):
     ipc_ctx = context.IpcContext()

@@ -66,6 +66,9 @@ class WorkerRegistry:
     self._lock = threading.Lock()
     self._condition = threading.Condition(self._lock)
     self._entries: dict[str, _WorkerEntry] = {}
+    # Per-process `instance_id` tombstones for explicitly evicted or displaced
+    # workers; cleared if that exact incarnation re-registers.
+    self._evicted_instance_ids: set[str] = set()
     self._closed: bool = False
 
   @property
@@ -131,6 +134,9 @@ class WorkerRegistry:
         if old_entry is not None and old_entry.handle is not handle
         else None
     )
+    if old_entry is not None:
+      self._mark_evicted_locked(old_entry.info.instance_id)
+    self._evicted_instance_ids.discard(info.instance_id)
     self._entries[worker_id] = _WorkerEntry(info=info, handle=handle)
     self._condition.notify_all()
     return displaced_handle
@@ -488,12 +494,18 @@ class WorkerRegistry:
       self._condition.notify_all()
       return True
 
+  def _mark_evicted_locked(self, instance_id: str) -> None:
+    """Records a non-empty `instance_id` as evicted (caller holds lock)."""
+    if instance_id:
+      self._evicted_instance_ids.add(instance_id)
+
   def unregister(self, worker_id: str) -> None:
     """Removes a worker from the registry and closes its ActorHandle outside the lock."""
     with self._condition:
-      handle = self._entries.pop(worker_id).handle
+      entry = self._entries.pop(worker_id)
+      self._mark_evicted_locked(entry.info.instance_id)
       self._condition.notify_all()
-    handle.sync_close()
+    entry.handle.sync_close()
 
   def unregister_handle(
       self,
@@ -534,9 +546,27 @@ class WorkerRegistry:
         return None
       worker_id = entry.info.worker_id
       self._entries.pop(worker_id)
+      self._mark_evicted_locked(entry.info.instance_id)
       self._condition.notify_all()
     handle.sync_close()
     return worker_id
+
+  def is_evicted(self, instance_id: str) -> bool:
+    """Returns True iff `instance_id` was explicitly evicted or displaced.
+
+    Unknown or empty instance IDs (e.g. a worker registered with discovery
+    before entering this registry) always return False so startup never races
+    with eviction checks. Empty instance IDs are never recorded on eviction
+    (`_mark_evicted_locked`), keeping the write path the single owner of that
+    invariant. Because each worker process generates a unique `instance_id`, a
+    replacement worker rejoining under the same `worker_id` is never killed by
+    its predecessor's eviction while the evicted zombie still observes True.
+
+    Args:
+      instance_id: Per-process worker incarnation identifier.
+    """
+    with self._lock:
+      return instance_id in self._evicted_instance_ids
 
   def close(self) -> None:
     """Closes all registered ActorHandles outside the lock and clears registry state."""

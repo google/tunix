@@ -119,6 +119,7 @@ class _FakeDiscovery(runtime_context.DiscoveryContext):
     self._service_types = service_types
     self._config_sha256 = config_sha256
     self._callback: Callable[[str, int, bytes], None] | None = None
+    self.is_worker_evicted: Callable[[str], bool] | None = None
     self._next_index = 0
 
   def announce(
@@ -132,13 +133,20 @@ class _FakeDiscovery(runtime_context.DiscoveryContext):
         "service_type": service_type,
         "service_port": 50000 + idx,
         "worker_id": f"{service_type}-{idx}",
+        "instance_id": f"{service_type}-inst-{idx}",
     }
     if sha is not None:
       metadata[node_utils.CONFIG_SHA256_METADATA_KEY] = sha
     self._callback("localhost", 0, pickle.dumps(metadata))
 
-  def on_register(self, callback: Callable[[str, int, bytes], None]) -> None:
+  def on_register(
+      self,
+      callback: Callable[[str, int, bytes], None],
+      *,
+      is_worker_evicted: Callable[[str], bool] | None = None,
+  ) -> None:
     self._callback = callback
+    self.is_worker_evicted = is_worker_evicted
     for service_type in self._service_types:
       self.announce(service_type)
 
@@ -146,10 +154,17 @@ class _FakeDiscovery(runtime_context.DiscoveryContext):
 class _ThreadedDiscovery(_FakeDiscovery):
   """Registers from another thread and drops callback errors, like gRPC."""
 
-  def on_register(self, callback: Callable[[str, int, bytes], None]) -> None:
+  def on_register(
+      self,
+      callback: Callable[[str, int, bytes], None],
+      *,
+      is_worker_evicted: Callable[[str], bool] | None = None,
+  ) -> None:
     def _register() -> None:
       try:
-        _FakeDiscovery.on_register(self, callback)
+        _FakeDiscovery.on_register(
+            self, callback, is_worker_evicted=is_worker_evicted
+        )
       except ValueError:
         pass  # gRPC returns the error to the registering worker.
 
@@ -1664,6 +1679,30 @@ class ClusterTest(parameterized.TestCase):
         register("late-host", 0, late_worker)
     self.assertIn("Rejected a worker registration", logs.output[0])
     self.assertEqual(cluster.registry.infos(), registered)
+
+  def test_wait_for_workers_wires_registry_eviction_predicate(self):
+    hp = _config(
+        "agentic_grpo_config.beta=0.0", "cluster_config.init_timeout_s=30"
+    )
+    sha = resolve_config.config_fingerprint(hp)
+    discovery = _FakeDiscovery(["trainer", "rollout"], config_sha256=sha)
+    cluster = self._cluster(hp)
+    orchestrator.wait_for_workers(
+        hp, cluster, discovery, rpc_timeout_s=1.0, config_sha256=sha
+    )
+    self.assertIsNotNone(discovery.is_worker_evicted)
+    assert discovery.is_worker_evicted is not None
+
+    rollout_info = cluster.registry.info("rollout-1")
+    rollout_handle = cluster.registry.handle("rollout-1")
+    self.assertFalse(discovery.is_worker_evicted(rollout_info.instance_id))
+    self.assertFalse(discovery.is_worker_evicted("inst-unknown"))
+
+    self.assertEqual(
+        cluster.registry.unregister_handle(rollout_handle), "rollout-1"
+    )
+    self.assertTrue(discovery.is_worker_evicted(rollout_info.instance_id))
+    self.assertFalse(discovery.is_worker_evicted("inst-rejoined"))
 
 
 class ProgramTest(absltest.TestCase):
