@@ -304,12 +304,12 @@ class RelayCoordinator:
       del plan
       yield ready.pop(), pack_dt, fetch_dt
 
-  async def log_staging_metrics(
+  def log_local_metrics(
       self,
       log_step: int,
       log_fn: Callable[[str, float, int], None],
   ) -> None:
-    """Queries RolloutWorkers and logs aggregated staging buffer watermarks."""
+    """Logs orchestrator-local relay counters synchronously on commit."""
     if self._engine is None:
       return
     log_fn(
@@ -317,6 +317,28 @@ class RelayCoordinator:
         float(self._masked_trajectories_total),
         log_step,
     )
+
+  async def flush_and_log_remote_metrics(
+      self,
+      log_step: int,
+      log_fn: Callable[[str, float, int], None],
+  ) -> None:
+    """Flushes deferred releases and logs worker staging metrics."""
+    await self.flush_releases()
+    await self.log_staging_metrics(log_step, log_fn, include_local=False)
+
+  async def log_staging_metrics(
+      self,
+      log_step: int,
+      log_fn: Callable[[str, float, int], None],
+      *,
+      include_local: bool = True,
+  ) -> None:
+    """Queries RolloutWorkers and logs aggregated staging buffer watermarks."""
+    if self._engine is None:
+      return
+    if include_local:
+      self.log_local_metrics(log_step, log_fn)
     worker_metrics = await self._engine.get_metrics(role=datatypes.Role.ROLLOUT)
     if not worker_metrics:
       return
