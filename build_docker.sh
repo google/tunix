@@ -80,25 +80,21 @@ echo "Building base image: $LOCAL_IMAGE_NAME"
 
 echo "Using Dockerfile: $DOCKERFILE"
 
-# Use Docker BuildKit so we can cache pip packages.
-export DOCKER_BUILDKIT=1
-
 echo "Starting to build your docker image. This will take a few minutes but the image can be reused as you iterate."
 
 build_ai_image() {
     COMMIT_HASH=$(git rev-parse --short HEAD)
     echo "Building Tunix Image at commit hash ${COMMIT_HASH}..."
 
-    DOCKER_COMMAND="docker"
+    local -a docker_cmd
+    local use_sudo=false
     if docker info >/dev/null 2>&1; then
-        DOCKER_COMMAND="docker"
+        docker_cmd=(docker)
+    elif sudo -n docker info >/dev/null 2>&1; then
+        docker_cmd=(sudo -n docker)
+        use_sudo=true
     else
-        # Avoid invoking sudo interactively which can prompt for a password.
-        # Check whether non-interactive sudo would work (no password).
-        if sudo -n docker info >/dev/null 2>&1; then
-            DOCKER_COMMAND="sudo docker"
-        else
-            cat <<'MSG'
+        cat <<'MSG'
 Docker does not appear usable from this account and the build would prompt for a password.
 
 Run the build with sufficient privileges (will prompt): sudo bash build_docker.sh
@@ -106,11 +102,36 @@ On Linux, add your user to the docker group so sudo isn't required (you must re-
   sudo usermod -aG docker "$USER" && newgrp docker
 
 MSG
-            exit 1
+        exit 1
+    fi
+
+    # Use Docker BuildKit when buildx is available; fall back cleanly to the
+    # legacy builder on hosts without the docker-buildx plugin (multi-stage
+    # works on both). When running via sudo, pass DOCKER_BUILDKIT through
+    # `sudo -n env` if passwordless env is permitted so default env_reset does
+    # not strip it; otherwise fall back to `env ... sudo -n docker` for hosts
+    # whose sudoers only grants NOPASSWD on docker.
+    local buildkit="${DOCKER_BUILDKIT:-}"
+    if [ -z "${buildkit}" ]; then
+        if "${docker_cmd[@]}" buildx version >/dev/null 2>&1; then
+            buildkit=1
+        else
+            buildkit=0
         fi
     fi
 
-    $DOCKER_COMMAND build \
+    local -a build_cmd
+    if [ "${use_sudo}" = true ]; then
+        if sudo -n env true >/dev/null 2>&1; then
+            build_cmd=(sudo -n env "DOCKER_BUILDKIT=${buildkit}" docker)
+        else
+            build_cmd=(env "DOCKER_BUILDKIT=${buildkit}" sudo -n docker)
+        fi
+    else
+        build_cmd=(env "DOCKER_BUILDKIT=${buildkit}" docker)
+    fi
+
+    "${build_cmd[@]}" build \
         --network=host \
         --build-arg INSTALL_MAXTEXT=${INSTALL_MAXTEXT} \
         --build-arg INSTALL_RAIDEN=${INSTALL_RAIDEN} \
