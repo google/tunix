@@ -1349,9 +1349,12 @@ class StagingReservationManagerTest(unittest.IsolatedAsyncioTestCase):
     # 2. Cancel BEFORE `_run_and_enqueue` executes its first coroutine step!
     entered.clear()
     gen_pre = asyncio.create_task(mgr.generate(req))
-    # One event-loop turn lets `_generate_one` pass `reserve()` and
-    # `wait_for_admission()` and schedule `task`, then cancel immediately.
-    await asyncio.sleep(0)
+    # Advance until `_generate_one` passes `reserve()` and
+    # `wait_for_admission()` and schedules `task`, then cancel immediately.
+    while not mgr.active_tasks:
+      await asyncio.sleep(0)
+    self.assertEqual(buf.reserved_bytes, (16 + 16) * 10)
+    self.assertEqual(len(mgr.active_tasks), 1)
     mgr.cancel_all()
     with self.assertRaises(asyncio.CancelledError):
       await gen_pre
@@ -1982,6 +1985,356 @@ class RolloutManagerWeightSyncMetricsTest(unittest.IsolatedAsyncioTestCase):
       with self.subTest(sampler_return=sampler_return):
         mgr = self._make_manager(sampler_return)
         self.assertEqual(await mgr.weight_sync(_sync_req(5)), 5)
+
+
+class RolloutManagerConcurrencyLimitTest(unittest.IsolatedAsyncioTestCase):
+
+  async def test_generate_limits_concurrent_episodes_to_max_concurrency(self):
+    active = 0
+    max_active = 0
+    two_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _GatedSampler(test_utils.MockBaseSamplerImpl):
+
+      def __init__(self):
+        super().__init__(sampler_name="gated_sampler", default_delay=0.0)
+
+      async def sample(self, request):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        if active == 2:
+          two_entered.set()
+        try:
+          await release.wait()
+          return await super().sample(request)
+        finally:
+          active -= 1
+
+    env_factory = mock.Mock(side_effect=test_utils.MockEnvironment)
+    mgr = manager_lib.RolloutManager(
+        sampler=_GatedSampler(),
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=env_factory,
+        agent_factory=test_utils.MockAgent,
+        config=rollout_worker.RolloutConfig(),
+        max_concurrency=2,
+    )
+    reqs = [
+        datatypes.RolloutRequest(
+            prompt=f"p{i}", prompt_id=f"p{i}", group_index=0, max_turns=1
+        )
+        for i in range(4)
+    ]
+    task = asyncio.create_task(mgr.generate(reqs))
+    await asyncio.wait_for(two_entered.wait(), timeout=5.0)
+    await asyncio.sleep(0.05)
+    self.assertEqual(max_active, 2)
+    self.assertEqual(len(mgr.active_tasks), 2)
+    self.assertEqual(env_factory.call_count, 2)
+    release.set()
+    results = await asyncio.wait_for(task, timeout=5.0)
+    self.assertEqual(len(results), 4)
+    self.assertEqual(env_factory.call_count, 4)
+
+  async def test_queued_episodes_do_not_start_episode_timeout_while_waiting(
+      self,
+  ):
+    never_finish = asyncio.Event()
+    p0_done = asyncio.Event()
+
+    class _TimeoutFirstSampler(test_utils.MockBaseSamplerImpl):
+
+      def __init__(self):
+        super().__init__(sampler_name="timeout_first_sampler", default_delay=0.0)
+
+      async def sample(self, request):
+        route_key = request.route_key or ""
+        if "traj_p0_" in route_key:
+          try:
+            await never_finish.wait()
+          finally:
+            p0_done.set()
+        if "traj_p1_" in route_key:
+          await p0_done.wait()
+          await asyncio.sleep(0.03)
+        return await super().sample(request)
+
+    mgr = manager_lib.RolloutManager(
+        sampler=_TimeoutFirstSampler(),
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=test_utils.MockEnvironment,
+        agent_factory=test_utils.MockAgent,
+        config=rollout_worker.RolloutConfig(episode_timeout=0.1),
+        max_concurrency=1,
+    )
+    reqs = [
+        datatypes.RolloutRequest(
+            prompt=f"p{i}", prompt_id=f"p{i}", group_index=0, max_turns=1
+        )
+        for i in range(2)
+    ]
+    results = await asyncio.wait_for(mgr.generate(reqs), timeout=5.0)
+    self.assertIsInstance(results[0], trajectory_types.TrajectoryError)
+    self.assertEqual(results[0].error_type, "TimeoutError")
+    self.assertIsInstance(results[1], datatypes.TrajectoryItem)
+
+  async def test_max_concurrency_non_positive_disables_limit(self):
+    for max_concurrency in (0, -1):
+      active = 0
+      all_entered = asyncio.Event()
+      release = asyncio.Event()
+
+      class _GatedSampler(test_utils.MockBaseSamplerImpl):
+
+        def __init__(self):
+          super().__init__(sampler_name="gated_sampler", default_delay=0.0)
+
+        async def sample(self, request):
+          nonlocal active
+          active += 1
+          if active == 4:
+            all_entered.set()
+          try:
+            await release.wait()
+            return await super().sample(request)
+          finally:
+            active -= 1
+
+      mgr = manager_lib.RolloutManager(
+          sampler=_GatedSampler(),
+          tokenizer=test_utils.MockTokenizer(),
+          chat_parser=test_utils.MockChatParser(),
+          env_factory=test_utils.MockEnvironment,
+          agent_factory=test_utils.MockAgent,
+          config=rollout_worker.RolloutConfig(),
+          max_concurrency=max_concurrency,
+      )
+      reqs = [
+          datatypes.RolloutRequest(
+              prompt=f"p{i}", prompt_id=f"p{i}", group_index=0, max_turns=1
+          )
+          for i in range(4)
+      ]
+      task = asyncio.create_task(mgr.generate(reqs))
+      await asyncio.wait_for(all_entered.wait(), timeout=5.0)
+      release.set()
+      results = await asyncio.wait_for(task, timeout=5.0)
+      self.assertEqual(len(results), 4)
+
+  def test_max_concurrency_rejects_bool_and_non_int(self):
+    for bad_value in (True, False, 1.5, "2"):
+      with self.assertRaises(TypeError):
+        manager_lib.RolloutManager(
+            sampler=test_utils.MockBaseSamplerImpl(),
+            tokenizer=test_utils.MockTokenizer(),
+            chat_parser=test_utils.MockChatParser(),
+            env_factory=test_utils.MockEnvironment,
+            agent_factory=test_utils.MockAgent,
+            config=rollout_worker.RolloutConfig(),
+            max_concurrency=bad_value,  # type: ignore[arg-type]
+        )
+
+  async def test_cancel_all_cancels_queued_concurrency_waiters(self):
+    first_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _GatedSampler(test_utils.MockBaseSamplerImpl):
+
+      def __init__(self):
+        super().__init__(sampler_name="gated_sampler", default_delay=0.0)
+
+      async def sample(self, request):
+        first_entered.set()
+        await release.wait()
+        return await super().sample(request)
+
+    env_factory = mock.Mock(side_effect=test_utils.MockEnvironment)
+    mgr = manager_lib.RolloutManager(
+        sampler=_GatedSampler(),
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=env_factory,
+        agent_factory=test_utils.MockAgent,
+        config=rollout_worker.RolloutConfig(),
+        max_concurrency=1,
+    )
+    req0 = datatypes.RolloutRequest(
+        prompt="p0", prompt_id="p0", group_index=0, max_turns=1
+    )
+    req1 = datatypes.RolloutRequest(
+        prompt="p1", prompt_id="p1", group_index=0, max_turns=1
+    )
+    t0 = asyncio.create_task(mgr.generate(req0))
+    await asyncio.wait_for(first_entered.wait(), timeout=5.0)
+    t1 = asyncio.create_task(mgr.generate(req1))
+    await asyncio.sleep(0.05)
+    self.assertEqual(env_factory.call_count, 1)
+
+    mgr.cancel_all()
+    res0, res1 = await asyncio.gather(t0, t1, return_exceptions=True)
+    self.assertIsInstance(res0, asyncio.CancelledError)
+    self.assertIsInstance(res1, asyncio.CancelledError)
+    self.assertEqual(env_factory.call_count, 1)
+
+  async def test_cancel_all_unblocks_admission_waiter_and_queued_waiters(self):
+    env_factory = mock.Mock(side_effect=test_utils.MockEnvironment)
+    mgr = manager_lib.RolloutManager(
+        sampler=test_utils.MockBaseSamplerImpl(default_delay=0.0),
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=env_factory,
+        agent_factory=test_utils.MockAgent,
+        config=rollout_worker.RolloutConfig(),
+        max_concurrency=1,
+    )
+    await mgr.pre_weight_sync(_sync_req(1))
+
+    req0 = datatypes.RolloutRequest(
+        prompt="p0", prompt_id="p0", group_index=0, max_turns=1
+    )
+    req1 = datatypes.RolloutRequest(
+        prompt="p1", prompt_id="p1", group_index=0, max_turns=1
+    )
+    req2 = datatypes.RolloutRequest(
+        prompt="p2", prompt_id="p2", group_index=0, max_turns=1
+    )
+    t0 = asyncio.create_task(mgr.generate(req0))
+    await asyncio.sleep(0.05)
+    t1 = asyncio.create_task(mgr.generate(req1))
+    await asyncio.sleep(0.05)
+
+    mgr.cancel_all()
+    res0, res1 = await asyncio.wait_for(
+        asyncio.gather(t0, t1, return_exceptions=True), timeout=5.0
+    )
+    self.assertIsInstance(res0, asyncio.CancelledError)
+    self.assertIsInstance(res1, asyncio.CancelledError)
+    self.assertEqual(env_factory.call_count, 0)
+
+    await mgr.post_weight_sync(_sync_req(1))
+    res2 = await asyncio.wait_for(mgr.generate(req2), timeout=5.0)
+    self.assertIsInstance(res2, datatypes.TrajectoryItem)
+    self.assertEqual(env_factory.call_count, 1)
+
+  async def test_cancel_all_unblocks_reserve_waiter_and_queued_waiters(self):
+    buf = sb_lib.RolloutStagingBuffer("rollout-0", "inst-0", max_bytes=1440)
+    # Fill the staging buffer so the next `reserve()` blocks.
+    blocker = await buf.reserve(1440)
+    cfg = rollout_worker.RolloutConfig(
+        max_prompt_length=128,
+        max_tokens_to_generate=16,
+        return_routed_experts=True,
+        routed_experts_encode_mode="uint10",
+        routed_experts_num_experts=384,
+    )
+    env_factory = mock.Mock(side_effect=test_utils.MockEnvironment)
+    mgr = manager_lib.RolloutManager(
+        sampler=test_utils.MockBaseSamplerImpl(
+            default_delay=0.0,
+            response_tokens_per_turn=8,
+            min_turns=0,
+            routed_experts_shape_spec=(2, 4),
+            num_experts=384,
+            config=cfg,
+        ),
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=env_factory,
+        agent_factory=test_utils.MockAgent,
+        config=cfg,
+        staging_buffer=buf,
+        max_concurrency=1,
+    )
+    req0 = datatypes.RolloutRequest(
+        prompt="p0",
+        prompt_id="p0",
+        group_index=0,
+        max_turns=1,
+        max_response_length=16,
+        stage_routed_experts=True,
+    )
+    req1 = datatypes.RolloutRequest(
+        prompt="p1",
+        prompt_id="p1",
+        group_index=0,
+        max_turns=1,
+        max_response_length=16,
+        stage_routed_experts=True,
+    )
+    t0 = asyncio.create_task(mgr.generate(req0))
+    await asyncio.sleep(0.05)
+    t1 = asyncio.create_task(mgr.generate(req1))
+    await asyncio.sleep(0.05)
+
+    mgr.cancel_all()
+    res0, res1 = await asyncio.wait_for(
+        asyncio.gather(t0, t1, return_exceptions=True), timeout=5.0
+    )
+    self.assertIsInstance(res0, asyncio.CancelledError)
+    self.assertIsInstance(res1, asyncio.CancelledError)
+    self.assertEqual(env_factory.call_count, 0)
+
+    blocker.cancel()
+    res2 = await asyncio.wait_for(mgr.generate(req0), timeout=5.0)
+    self.assertIsInstance(res2, datatypes.TrajectoryItem)
+    self.assertEqual(buf.reserved_bytes, 0)
+
+  async def test_outer_cancel_after_prespawn_child_completes_releases_resources(
+      self,
+  ):
+    buf = sb_lib.RolloutStagingBuffer("rollout-0", "inst-0", max_bytes=1440)
+    cfg = rollout_worker.RolloutConfig(
+        max_prompt_length=128,
+        max_tokens_to_generate=16,
+        return_routed_experts=True,
+        routed_experts_encode_mode="uint10",
+        routed_experts_num_experts=384,
+    )
+    mgr = manager_lib.RolloutManager(
+        sampler=test_utils.MockBaseSamplerImpl(
+            default_delay=0.0,
+            response_tokens_per_turn=8,
+            min_turns=0,
+            routed_experts_shape_spec=(2, 4),
+            num_experts=384,
+            config=cfg,
+        ),
+        tokenizer=test_utils.MockTokenizer(),
+        chat_parser=test_utils.MockChatParser(),
+        env_factory=test_utils.MockEnvironment,
+        agent_factory=test_utils.MockAgent,
+        config=cfg,
+        staging_buffer=buf,
+        max_concurrency=1,
+    )
+    # Acquire and hold the semaphore briefly so `generate` enters `_await_prespawn`.
+    await mgr._concurrency_sem.acquire()
+    req = datatypes.RolloutRequest(
+        prompt="p0",
+        prompt_id="p0",
+        group_index=0,
+        max_turns=1,
+        max_response_length=16,
+        stage_routed_experts=True,
+    )
+    gen_task = asyncio.create_task(mgr.generate(req))
+    await asyncio.sleep(0.02)
+    # Release the permit so the child acquire task completes, and cancel the
+    # outer task on the same tick before `gen_task` resumes.
+    mgr._concurrency_sem.release()
+    await asyncio.sleep(0)
+    gen_task.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await gen_task
+
+    self.assertEqual(buf.reserved_bytes, 0)
+    res = await asyncio.wait_for(mgr.generate(req), timeout=5.0)
+    self.assertIsInstance(res, datatypes.TrajectoryItem)
+    self.assertEqual(buf.reserved_bytes, 0)
 
 
 if __name__ == "__main__":
