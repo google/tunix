@@ -15,7 +15,9 @@
 """Tests for traffic_controller."""
 
 import asyncio
+import threading
 import unittest
+from unittest import mock
 
 from absl.testing import absltest
 from tunix.rl.common import datatypes
@@ -26,96 +28,266 @@ WorkerState = datatypes.WorkerState
 
 class TrafficControllerTest(unittest.IsolatedAsyncioTestCase):
 
-  def setUp(self):
-    super().setUp()
-
   async def asyncSetUp(self):
     self.controller = traffic_controller.TrafficController()
 
-  def test_initial_state(self):
-    self.assertEqual(self.controller.state, WorkerState.READY)
-    self.assertTrue(self.controller.is_admission_open())
-    self.assertEqual(len(self.controller.get_active_tasks()), 0)
+  def test_constructible_outside_event_loop_and_validates_state(self):
+    ctrl = traffic_controller.TrafficController(
+        initial_state=WorkerState.PENDING
+    )
+    self.assertEqual(ctrl.state, WorkerState.PENDING)
+    self.assertFalse(ctrl.is_admission_open())
+    self.assertFalse(ctrl.reopen())
+    self.assertEqual(ctrl.state, WorkerState.PENDING)
 
-  async def test_try_admit_success(self):
-    async def dummy_task():
-      await asyncio.sleep(0.01)
+    with self.assertRaisesRegex(
+        RuntimeError, "Invalid transition from PENDING to READY"
+    ):
+      ctrl.state = WorkerState.READY
+    ctrl.state = WorkerState.INITIALIZING
+    ctrl.state = WorkerState.READY
+    self.assertTrue(ctrl.is_admission_open())
 
-    task = asyncio.create_task(dummy_task())
-    self.assertTrue(self.controller.try_admit(task))
-    self.assertIn(task, self.controller.get_active_tasks())
+  def test_error_hierarchy(self):
+    closed = traffic_controller.AdmissionClosedError("stopped")
+    draining = traffic_controller.WorkerDrainingError("draining")
+    self.assertIsInstance(closed, RuntimeError)
+    self.assertNotIsInstance(closed, traffic_controller.WorkerDrainingError)
+    self.assertIsInstance(draining, traffic_controller.AdmissionClosedError)
 
-    await task
-
-    # Task should be removed automatically
-    self.assertEqual(len(self.controller.get_active_tasks()), 0)
-
-  async def test_try_admit_rejected_when_syncing(self):
+  async def test_transition_to_syncing_and_reopen(self):
     self.controller.transition_to_syncing()
     self.assertEqual(self.controller.state, WorkerState.SYNCING)
     self.assertFalse(self.controller.is_admission_open())
-
-    async def dummy_task():
-      pass
-
-    task = asyncio.create_task(dummy_task())
-    self.assertFalse(self.controller.try_admit(task))
-    await asyncio.sleep(0)
-    self.assertTrue(task.cancelled())
-    self.assertEqual(len(self.controller.get_active_tasks()), 0)
-
-  async def test_reopen(self):
+    # Idempotent while already SYNCING and not drain-requested.
     self.controller.transition_to_syncing()
     self.assertTrue(self.controller.reopen())
     self.assertEqual(self.controller.state, WorkerState.READY)
     self.assertTrue(self.controller.is_admission_open())
+    # Idempotent reopen while already READY.
+    self.assertTrue(self.controller.reopen())
 
-  async def test_stop_and_cancel_all(self):
-    async def dummy_task():
-      await asyncio.sleep(1.0)
-
-    task1 = asyncio.create_task(dummy_task())
-    task2 = asyncio.create_task(dummy_task())
-
-    self.controller.try_admit(task1)
-    self.controller.try_admit(task2)
-
-    cancelled_tasks = self.controller.stop_and_cancel_all()
-    self.assertCountEqual(cancelled_tasks, [task1, task2])
-    await asyncio.sleep(0)
-    self.assertTrue(task1.cancelled())
-    self.assertTrue(task2.cancelled())
-
-    self.assertEqual(self.controller.state, WorkerState.STOPPED)
+  async def test_request_drain_and_stop_error_separation(self):
+    self.assertTrue(self.controller.request_drain())
+    self.assertTrue(self.controller.request_drain())  # Idempotent.
+    self.assertEqual(self.controller.state, WorkerState.DRAINING)
+    self.assertTrue(self.controller.is_drain_requested)
     self.assertFalse(self.controller.is_admission_open())
-
-    # Cannot reopen after stop
     self.assertFalse(self.controller.reopen())
+    self.assertEqual(self.controller.state, WorkerState.DRAINING)
+
+    with self.assertRaisesRegex(
+        traffic_controller.WorkerDrainingError, "draining"
+    ):
+      self.controller.check_admission_open()
+    with self.assertRaisesRegex(
+        traffic_controller.WorkerDrainingError,
+        "Invalid transition from DRAINING to SYNCING",
+    ):
+      self.controller.transition_to_syncing()
+    with self.assertRaisesRegex(
+        traffic_controller.WorkerDrainingError,
+        "Invalid transition from DRAINING to SYNCING",
+    ):
+      self.controller.transition_to_syncing(allow_active_sync=True)
+
+    self.controller.stop()
     self.assertEqual(self.controller.state, WorkerState.STOPPED)
+    self.assertFalse(self.controller.reopen())
+    with self.assertRaisesRegex(
+        RuntimeError, "Invalid transition from STOPPED to DRAINING"
+    ):
+      self.controller.request_drain()
 
+    # Planned drain() followed by stop() still surfaces WorkerDrainingError so
+    # late RPCs during shutdown stay graceful.
+    with self.assertRaisesRegex(
+        traffic_controller.WorkerDrainingError, "draining"
+    ):
+      self.controller.check_admission_open()
+    with self.assertRaisesRegex(
+        traffic_controller.WorkerDrainingError,
+        r"Invalid transition from STOPPED to SYNCING \(drain requested\)",
+    ):
+      self.controller.transition_to_syncing()
 
-  async def test_track_and_drain(self):
-    done = asyncio.Event()
+    # Abrupt stop() without prior drain raises plain AdmissionClosedError, NOT
+    # WorkerDrainingError.
+    abrupt = traffic_controller.TrafficController()
+    abrupt.stop()
+    with self.assertRaisesRegex(
+        traffic_controller.AdmissionClosedError, "stopped"
+    ) as ctx:
+      abrupt.check_admission_open()
+    self.assertNotIsInstance(
+        ctx.exception, traffic_controller.WorkerDrainingError
+    )
+    with self.assertRaisesRegex(
+        traffic_controller.AdmissionClosedError,
+        "Invalid transition from STOPPED to SYNCING",
+    ) as ctx:
+      abrupt.transition_to_syncing()
+    self.assertNotIsInstance(
+        ctx.exception, traffic_controller.WorkerDrainingError
+    )
 
-    async def dummy_task():
-      await done.wait()
+  async def test_drain_during_syncing_latches_and_reopens_to_draining(self):
+    self.controller.transition_to_syncing()
+    waiter = asyncio.create_task(self.controller.wait_for_admission())
+    sync_exit = asyncio.create_task(
+        self.controller.wait_for_sync_exit(timeout_s=5.0)
+    )
+    await asyncio.sleep(0)
+    self.assertFalse(waiter.done())
+    self.assertFalse(sync_exit.done())
 
-    task = asyncio.create_task(dummy_task())
-    self.controller.track(task)
-    self.assertIn(task, self.controller.get_active_tasks())
+    # Draining during SYNCING latches without leaving SYNCING.
+    self.assertFalse(self.controller.request_drain())
+    self.assertEqual(self.controller.state, WorkerState.SYNCING)
+    self.assertTrue(self.controller.is_drain_requested)
+    self.assertFalse(await self.controller.wait_for_sync_exit(timeout_s=0.0))
+    self.assertFalse(await self.controller.wait_for_sync_exit(timeout_s=0.01))
+    with self.assertRaisesRegex(
+        traffic_controller.WorkerDrainingError,
+        r"SYNCING \(drain requested\)",
+    ):
+      self.controller.transition_to_syncing()
+    # Active-round H2D remains allowed while SYNCING.
+    self.controller.transition_to_syncing(allow_active_sync=True)
 
-    drain_future = asyncio.create_task(self.controller.drain(timeout_s=5.0))
-    await asyncio.sleep(0.01)
-    self.assertFalse(drain_future.done())
+    # reopen() transitions atomically SYNCING -> DRAINING and wakes waiters.
+    self.assertFalse(self.controller.reopen())
+    self.assertEqual(self.controller.state, WorkerState.DRAINING)
+    self.assertTrue(await asyncio.wait_for(sync_exit, timeout=1.0))
+    with self.assertRaisesRegex(
+        traffic_controller.WorkerDrainingError, "draining"
+    ):
+      await asyncio.wait_for(waiter, timeout=1.0)
 
-    done.set()
-    await task
-    await drain_future
-    self.assertEqual(len(self.controller.get_active_tasks()), 0)
+  async def test_stop_during_syncing_wakes_admission_and_sync_exit(self):
+    self.controller.transition_to_syncing()
+    waiter = asyncio.create_task(self.controller.wait_for_admission())
+    sync_exit = asyncio.create_task(
+        self.controller.wait_for_sync_exit(timeout_s=5.0)
+    )
+    await asyncio.sleep(0)
+    self.assertFalse(waiter.done())
+    self.assertFalse(sync_exit.done())
 
-  def test_admission_closed_error_inheritance(self):
-    err = traffic_controller.AdmissionClosedError("test message")
-    self.assertIsInstance(err, RuntimeError)
+    self.controller.stop()
+    self.assertTrue(await asyncio.wait_for(sync_exit, timeout=1.0))
+    with self.assertRaisesRegex(
+        traffic_controller.AdmissionClosedError, "stopped"
+    ) as ctx:
+      await asyncio.wait_for(waiter, timeout=1.0)
+    self.assertNotIsInstance(
+        ctx.exception, traffic_controller.WorkerDrainingError
+    )
+
+  def test_stop_and_wait_across_sequential_event_loops(self):
+    ctrl = traffic_controller.TrafficController()
+    asyncio.run(ctrl.wait_for_admission())
+    ctrl.transition_to_syncing()
+    self.assertFalse(asyncio.run(ctrl.wait_for_sync_exit(timeout_s=0.0)))
+    ctrl.stop()
+    self.assertEqual(ctrl.state, WorkerState.STOPPED)
+    self.assertTrue(asyncio.run(ctrl.wait_for_sync_exit(timeout_s=0.0)))
+
+  async def test_concurrent_second_running_loop_raises(self):
+    self.controller.transition_to_syncing()
+    waiter = asyncio.create_task(self.controller.wait_for_admission())
+    await asyncio.sleep(0)
+    errors: list[BaseException] = []
+
+    def _other_loop():
+      try:
+        asyncio.run(self.controller.wait_for_sync_exit(timeout_s=0.1))
+      except BaseException as exc:  # pylint: disable=broad-except
+        errors.append(exc)
+
+    thread = threading.Thread(target=_other_loop, daemon=True)
+    thread.start()
+    thread.join(timeout=2.0)
+    self.assertEqual(len(errors), 1)
+    self.assertIsInstance(errors[0], RuntimeError)
+    self.assertIn("running event loop", str(errors[0]))
+    self.controller.reopen()
+    await asyncio.wait_for(waiter, timeout=1.0)
+
+  async def test_state_setter_respects_drain_latch_and_syncing_to_draining(
+      self,
+  ):
+    self.controller.transition_to_syncing()
+    self.assertFalse(self.controller.request_drain())
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"Invalid transition from SYNCING to READY \(drain requested\)",
+    ):
+      self.controller.state = WorkerState.READY
+    self.assertEqual(self.controller.state, WorkerState.SYNCING)
+    # Direct SYNCING -> DRAINING transition is allowed and opens the sync gate.
+    self.controller.state = WorkerState.DRAINING
+    self.assertEqual(self.controller.state, WorkerState.DRAINING)
+    self.assertTrue(await self.controller.wait_for_sync_exit(timeout_s=0.0))
+
+  async def test_cross_thread_sync_gate_reconciles_stale_callbacks(self):
+    # Bind the sync gate to the running loop, then reopen to READY.
+    self.controller.transition_to_syncing()
+    self.assertFalse(await self.controller.wait_for_sync_exit(timeout_s=0.001))
+    self.assertTrue(self.controller.reopen())
+    loop = asyncio.get_running_loop()
+
+    # Defer off-loop call_soon_threadsafe callbacks to deterministically pin
+    # both the early-wait race and the stale-callback overwrite race.
+    deferred = []
+    with mock.patch.object(
+        loop,
+        "call_soon_threadsafe",
+        side_effect=lambda fn, *args: deferred.append((fn, args)),
+    ):
+      worker = threading.Thread(
+          target=self.controller.transition_to_syncing, daemon=True
+      )
+      worker.start()
+      worker.join(timeout=2.0)
+
+    self.assertEqual(len(deferred), 1)
+    # Before the queued callback runs, both wait_for_sync_exit and
+    # wait_for_admission must still observe SYNCING (never slip past stale set).
+    self.assertFalse(await self.controller.wait_for_sync_exit(timeout_s=0.0))
+    waiter = asyncio.create_task(self.controller.wait_for_admission())
+    await asyncio.sleep(0)
+    self.assertFalse(waiter.done())
+
+    # On-loop reopen() opens the gate synchronously; replaying the stale
+    # off-loop callback afterwards must NOT re-close the gate.
+    self.assertTrue(self.controller.reopen())
+    await asyncio.wait_for(waiter, timeout=1.0)
+    for fn, args in deferred:
+      fn(*args)
+    self.assertTrue(self.controller._sync_gate_open.is_set())  # pylint: disable=protected-access
+    await asyncio.wait_for(self.controller.wait_for_admission(), timeout=1.0)
+
+  def test_ready_wait_skips_loop_bind_and_stopped_unclosed_loop_rebinds(self):
+    ctrl = traffic_controller.TrafficController()
+    loop1 = asyncio.new_event_loop()
+    loop2 = asyncio.new_event_loop()
+    try:
+      loop1.run_until_complete(ctrl.wait_for_admission())
+      self.assertIsNone(ctrl._sync_gate_loop)  # pylint: disable=protected-access
+      ctrl.transition_to_syncing()
+      self.assertFalse(
+          loop1.run_until_complete(ctrl.wait_for_sync_exit(timeout_s=0.001))
+      )
+      self.assertIs(ctrl._sync_gate_loop, loop1)  # pylint: disable=protected-access
+      # loop1 is stopped (not closed); a second loop may rebind cleanly.
+      self.assertFalse(
+          loop2.run_until_complete(ctrl.wait_for_sync_exit(timeout_s=0.001))
+      )
+      self.assertIs(ctrl._sync_gate_loop, loop2)  # pylint: disable=protected-access
+    finally:
+      loop1.close()
+      loop2.close()
 
 
 if __name__ == "__main__":

@@ -256,6 +256,114 @@ def ft_session(actors, **kwargs) -> task_session.TaskSession:
   )
 
 
+class _QueueActorHandle(remote_lib.ActorHandle):
+  """Queue-backed `ActorHandle` test double for drain and failover tests."""
+
+  def __init__(
+      self,
+      *,
+      dispatch_started: asyncio.Event | None = None,
+      dispatch_release: asyncio.Event | None = None,
+      dispatch_error: BaseException | None = None,
+      poll_gate: asyncio.Event | None = None,
+      poll_error: BaseException | None = None,
+  ):
+    self.dispatched: list[str] = []
+    self.last_call: tuple[Any, Any] | None = None
+    self.polls: asyncio.Queue[Any] = asyncio.Queue()
+    self._dispatch_started, self._dispatch_release = (
+        dispatch_started,
+        dispatch_release,
+    )
+    self._dispatch_error = dispatch_error
+    self._poll_gate, self._poll_error = poll_gate, poll_error
+
+  def submit(self, method_name=None, *args, **kwargs):
+    raise NotImplementedError()
+
+  async def asubmit(self, method_name=None, *args, **kwargs):
+    raise NotImplementedError()
+
+  async def dispatch_task(
+      self, request_id=None, method_name=None, *args, **kwargs
+  ) -> str:
+    del method_name
+    self.dispatched.append(request_id)
+    self.last_call = (args, dict(kwargs))
+    if self._dispatch_started is not None:
+      self._dispatch_started.set()
+    if self._dispatch_release is not None:
+      await self._dispatch_release.wait()
+    if self._dispatch_error is not None:
+      raise self._dispatch_error
+    return request_id
+
+  async def poll_responses(self, timeout_s=50.0):
+    del timeout_s
+    if self._poll_gate is not None:
+      await self._poll_gate.wait()
+    if self._poll_error is not None:
+      raise self._poll_error
+    item = await self.polls.get()
+    if isinstance(item, BaseException):
+      raise item
+    return item
+
+  async def close(self) -> None:
+    pass
+
+  def sync_close(self) -> None:
+    pass
+
+
+def _worker_draining_resp(
+    request_id: str = "req_1",
+) -> remote_lib.ExecutionResponse:
+  return remote_lib.ExecutionResponse(
+      request_id=request_id,
+      error_message="rollout worker is draining",
+      error_type=remote_lib.WORKER_DRAINING_ERROR_TYPE,
+  )
+
+
+def _stopped_admission_closed_resp(
+    request_id: str = "req_1",
+) -> remote_lib.ExecutionResponse:
+  return remote_lib.ExecutionResponse(
+      request_id=request_id,
+      error_message="rollout worker is stopped",
+      error_type="AdmissionClosedError",
+  )
+
+
+def _draining_session(
+    routable: list[remote_lib.ActorHandle],
+    retained: list[remote_lib.ActorHandle],
+    unreachable: list[remote_lib.ActorHandle],
+    *,
+    max_task_retries: int = 1,
+    evict_from_retained: bool = False,
+    **kwargs,
+) -> task_session.TaskSession:
+  def _evict(actor, exc):
+    del exc
+    unreachable.append(actor)
+    if actor in routable:
+      routable.remove(actor)
+    if evict_from_retained and actor in retained:
+      retained.remove(actor)
+
+  return task_session.TaskSession(
+      lambda: list(routable),
+      retained_actors=lambda: list(retained),
+      fault_tolerance_config=task_session.TaskSessionFaultToleranceConfig(
+          max_task_retries=max_task_retries,
+          on_worker_unreachable=_evict if max_task_retries > 0 else None,
+      ),
+      **kwargs,
+  )
+
+
 class TaskSessionTest(parameterized.TestCase):
   """Tests verifying TaskSession and DefaultRouter."""
 
@@ -3074,6 +3182,429 @@ class TaskSessionTest(parameterized.TestCase):
         self.assertEqual(handle.poll_calls, 0)
 
     asyncio.run(_run())
+
+  def test_retained_draining_worker_finishes_inflight_and_stops_when_idle(self):
+    async def _run():
+      draining, active = _QueueActorHandle(), _QueueActorHandle()
+      routable, retained, unreachable = [draining], [draining], []
+      async with _draining_session(routable, retained, unreachable) as session:
+        await session.submit("req_1", "compute", "a")
+        routable[:], retained[:] = [active], [draining, active]
+        await session.submit("req_2", "compute", "b", preferred_actor=draining)
+        self.assertEqual(
+            (draining.dispatched, active.dispatched), (["req_1"], ["req_2"])
+        )
+        await draining.polls.put(None)
+        await draining.polls.put(
+            remote_lib.ExecutionResponse(request_id="req_1", result="ok-a")
+        )
+        results = []
+        while not results:
+          results = await session.poll_completed(timeout_s=0.1)
+        self.assertEqual(results, [("ok-a", None)])
+        await wait_until(lambda: draining not in session._poll_tasks)
+        self.assertEmpty(unreachable)
+        self.assertEqual(session.task_retries_total, 0)
+        # `_retry_settled` keeps a retained draining actor instead of raising.
+        fake_task = task_session._InFlightTask("req_r", "compute", (), {})
+        session._dispatched_tasks[draining] = {"req_r": fake_task}
+        session._poll_tasks[draining] = asyncio.create_task(asyncio.sleep(10.0))
+        try:
+          self.assertFalse(
+              session._retry_settled(
+                  draining,
+                  fake_task,
+                  remote_lib.TransientTransportError("blip"),
+              )
+          )
+        finally:
+          session._poll_tasks.pop(draining).cancel()
+          session._dispatched_tasks.pop(draining, None)
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
+
+  @parameterized.named_parameters(
+      ("non_transient_disconnect", ConnectionError("SIGKILL")),
+      (
+          "transient_disconnect",
+          remote_lib.TransientTransportError("UNAVAILABLE"),
+      ),
+  )
+  def test_retained_draining_worker_hard_kill_evicts_and_retries(self, error):
+    async def _run():
+      gate = asyncio.Event()
+      draining = _QueueActorHandle(poll_gate=gate, poll_error=error)
+      survivor = create_in_process_handle(
+          StubWorkerEngine("survivor", latency=0.002)
+      )
+      routable, retained, unreachable = [draining], [draining, survivor], []
+      async with _draining_session(
+          routable,
+          retained,
+          unreachable,
+          evict_from_retained=True,
+          poll_retry_budget_s=0.05,
+          poll_retry_initial_backoff_s=0.01,
+          poll_retry_max_backoff_s=0.01,
+      ) as session:
+        await session.submit("req_1", "compute_trajectory", "p1")
+        routable[:] = [survivor]
+        gate.set()
+        outcomes = [item async for item in session.as_completed()]
+        self.assertEqual(
+            outcomes, [("[survivor] Trajectory for prompt p1 (3 turns)", None)]
+        )
+        self.assertEqual(unreachable, [draining])
+        self.assertNotIn(draining, retained)
+        self.assertNotIn(draining, session._poll_tasks)
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
+
+  def test_draining_admission_closed_retries_without_evicting_and_blip_recovers(
+      self,
+  ):
+    async def _run():
+      draining = _QueueActorHandle()
+      survivor = create_in_process_handle(
+          StubWorkerEngine("survivor", latency=0.002)
+      )
+      routable, retained, unreachable = [draining], [draining, survivor], []
+      async with _draining_session(
+          routable,
+          retained,
+          unreachable,
+          poll_retry_budget_s=1.0,
+          poll_retry_initial_backoff_s=0.005,
+          poll_retry_max_backoff_s=0.005,
+      ) as session:
+        await session.submit("req_1", "compute_trajectory", "p1")
+        await session.submit("req_2", "compute_trajectory", "p2")
+        routable[:] = [survivor]
+        for item in (
+            _worker_draining_resp("req_1"),
+            remote_lib.TransientTransportError("transient blip"),
+            remote_lib.ExecutionResponse(request_id="req_2", result="ok-p2"),
+        ):
+          await draining.polls.put(item)
+        outcomes = [item async for item in session.as_completed()]
+        self.assertCountEqual(
+            outcomes,
+            [
+                ("[survivor] Trajectory for prompt p1 (3 turns)", None),
+                ("ok-p2", None),
+            ],
+        )
+        self.assertEmpty(unreachable)
+        self.assertEqual(session.task_retries_total, 1)
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
+
+  @parameterized.named_parameters(
+      ("ft_on", 1),
+      ("ft_off", 0),
+  )
+  def test_worker_first_draining_marks_and_redirects_without_prior_mark(
+      self, max_task_retries
+  ):
+    async def _run():
+      draining = _QueueActorHandle()
+      survivor = create_in_process_handle(
+          StubWorkerEngine("survivor", latency=0.002)
+      )
+      routable: list[remote_lib.ActorHandle] = [draining]
+      retained: list[remote_lib.ActorHandle] = [draining, survivor]
+      unreachable: list[remote_lib.ActorHandle] = []
+      marked_draining: list[remote_lib.ActorHandle] = []
+
+      def _on_draining(actor: remote_lib.ActorHandle) -> None:
+        marked_draining.append(actor)
+        if actor in routable:
+          routable.remove(actor)
+        if survivor not in routable:
+          routable.append(survivor)
+
+      async with _draining_session(
+          routable,
+          retained,
+          unreachable,
+          max_task_retries=max_task_retries,
+          on_actor_draining=_on_draining,
+      ) as session:
+        await session.submit("req_1", "compute_trajectory", "p1")
+        # Worker closes admission first while still in `routable`.
+        await draining.polls.put(_worker_draining_resp("req_1"))
+        outcomes = [item async for item in session.as_completed()]
+        self.assertEqual(
+            outcomes, [("[survivor] Trajectory for prompt p1 (3 turns)", None)]
+        )
+        self.assertEqual(marked_draining, [draining])
+        self.assertEmpty(unreachable)
+        self.assertEqual(session.task_retries_total, 1)
+
+      # N=1 last worker draining: on_actor_draining removes it -> fail fast.
+      solo = _QueueActorHandle()
+      solo_routable: list[remote_lib.ActorHandle] = [solo]
+      solo_marked: list[remote_lib.ActorHandle] = []
+
+      def _on_solo_draining(actor: remote_lib.ActorHandle) -> None:
+        solo_marked.append(actor)
+        if actor in solo_routable:
+          solo_routable.remove(actor)
+
+      async with _draining_session(
+          solo_routable,
+          [solo],
+          [],
+          max_task_retries=max_task_retries,
+          on_actor_draining=_on_solo_draining,
+      ) as session:
+        await session.submit("req_solo", "compute", "p1")
+        await solo.polls.put(_worker_draining_resp("req_solo"))
+        outcomes = [item async for item in session.as_completed()]
+        self.assertLen(outcomes, 1)
+        self.assertIsInstance(outcomes[0][1], remote_lib.RemoteCallError)
+        self.assertEqual(solo_marked, [solo])
+        self.assertEqual(session.task_retries_total, 0)
+
+      # Abrupt STOPPED (plain AdmissionClosedError) must NOT call
+      # on_actor_draining or redirect, even with a survivor present.
+      stopped = _QueueActorHandle()
+      stopped_routable: list[remote_lib.ActorHandle] = [stopped]
+      stopped_marked: list[remote_lib.ActorHandle] = []
+      async with _draining_session(
+          stopped_routable,
+          [stopped, survivor],
+          [],
+          max_task_retries=max_task_retries,
+          on_actor_draining=stopped_marked.append,
+      ) as session:
+        await session.submit("req_stop", "compute", "p1")
+        stopped_routable[:] = [survivor]
+        await stopped.polls.put(_stopped_admission_closed_resp("req_stop"))
+        outcomes = [item async for item in session.as_completed()]
+        self.assertLen(outcomes, 1)
+        self.assertIsInstance(outcomes[0][1], remote_lib.RemoteCallError)
+        self.assertEmpty(stopped_marked)
+        self.assertEqual(session.task_retries_total, 0)
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
+
+  @parameterized.named_parameters(
+      ("still_routable", True, True, 1, False),
+      ("still_routable_callback_raises", True, True, 0, True),
+      ("no_survivors", False, False, 1, False),
+      ("no_survivors_ft_off", False, False, 0, False),
+  )
+  def test_draining_admission_closed_surfaces_error_when_not_retryable(
+      self, keep_routable, add_survivor, max_task_retries, failing_cb
+  ):
+    async def _run():
+      worker = _QueueActorHandle()
+      routable, retained = [worker], [worker]
+      cb = (
+          (lambda _a: (_ for _ in ()).throw(RuntimeError("cb boom")))
+          if failing_cb
+          else None
+      )
+      async with _draining_session(
+          routable,
+          retained,
+          [],
+          max_task_retries=max_task_retries,
+          on_actor_draining=cb,
+      ) as session:
+        await session.submit("req_1", "compute", "p1")
+        if not keep_routable:
+          routable.clear()
+        if add_survivor:
+          routable.append(create_in_process_handle(StubWorkerEngine("s")))
+        await worker.polls.put(_worker_draining_resp("req_1"))
+        outcomes = [item async for item in session.as_completed()]
+        self.assertLen(outcomes, 1)
+        self.assertIsNone(outcomes[0][0])
+        self.assertIsInstance(outcomes[0][1], remote_lib.RemoteCallError)
+        self.assertEqual(session.task_retries_total, 0)
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
+
+  def test_drain_redirects_decoupled_from_crash_budget_and_bounded(self):
+    async def _run():
+      # 1. Two back-to-back draining workers redirect under max_task_retries=1
+      #    and preserve the crash retry budget for a subsequent worker crash.
+      d1, d2 = _QueueActorHandle(), _QueueActorHandle()
+      crash_gate = asyncio.Event()
+      crashing = _QueueActorHandle(
+          poll_gate=crash_gate, poll_error=ConnectionError("SIGKILL")
+      )
+      survivor = create_in_process_handle(
+          StubWorkerEngine("survivor", latency=0.002)
+      )
+      routable: list[remote_lib.ActorHandle] = [d1]
+      retained: list[remote_lib.ActorHandle] = [d1, d2, crashing, survivor]
+      unreachable: list[remote_lib.ActorHandle] = []
+      async with _draining_session(
+          routable,
+          retained,
+          unreachable,
+          max_task_retries=1,
+          evict_from_retained=True,
+      ) as session:
+        await session.submit("req_1", "compute_trajectory", "p1")
+        routable[:] = [d2]
+        await d1.polls.put(_worker_draining_resp("req_1"))
+        await wait_until(lambda: d2.dispatched == ["req_1"])
+        routable[:] = [crashing]
+        await d2.polls.put(_worker_draining_resp("req_1"))
+        await wait_until(lambda: crashing.dispatched == ["req_1"])
+        routable[:] = [crashing, survivor]
+        crash_gate.set()
+        outcomes = [item async for item in session.as_completed()]
+        self.assertEqual(
+            outcomes, [("[survivor] Trajectory for prompt p1 (3 turns)", None)]
+        )
+        self.assertEqual(unreachable, [crashing])
+        self.assertEqual(session.task_retries_total, 3)
+
+      # 2. Drain redirect works with FT disabled (max_task_retries=0) and keeps
+      #    args/kwargs intact; hitting MAX_DRAIN_REDIRECTS terminates cleanly.
+      with mock.patch.object(task_session, "MAX_DRAIN_REDIRECTS", 2):
+        w1, w2, w3 = (
+            _QueueActorHandle(),
+            _QueueActorHandle(),
+            _QueueActorHandle(),
+        )
+        routable2: list[remote_lib.ActorHandle] = [w1]
+        retained2: list[remote_lib.ActorHandle] = [w1, w2, w3]
+        async with _draining_session(
+            routable2, retained2, [], max_task_retries=0
+        ) as session:
+          await session.submit("req_ft0", "compute", "p0", kw="v")
+          routable2[:] = [w2]
+          await w1.polls.put(_worker_draining_resp("req_ft0"))
+          await wait_until(lambda: w2.dispatched == ["req_ft0"])
+          self.assertEqual(w2.last_call, (("p0",), {"kw": "v"}))
+          routable2[:] = [w3]
+          await w2.polls.put(_worker_draining_resp("req_ft0"))
+          await wait_until(lambda: w3.dispatched == ["req_ft0"])
+          # Third bounce hits MAX_DRAIN_REDIRECTS=2 even with another survivor.
+          routable2[:] = [_QueueActorHandle()]
+          await w3.polls.put(_worker_draining_resp("req_ft0"))
+          outcomes = [item async for item in session.as_completed()]
+          self.assertLen(outcomes, 1)
+          self.assertIsNone(outcomes[0][0])
+          self.assertIsInstance(outcomes[0][1], remote_lib.RemoteCallError)
+          self.assertEqual(session.task_retries_total, 2)
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
+
+  def test_draining_removed_from_retained_fails_over_immediately(self):
+    async def _run():
+      draining = _QueueActorHandle()
+      survivor = create_in_process_handle(
+          StubWorkerEngine("survivor", latency=0.002)
+      )
+      routable: list[remote_lib.ActorHandle] = [draining]
+      retained: list[remote_lib.ActorHandle] = [draining, survivor]
+      unreachable: list[remote_lib.ActorHandle] = []
+      # Long poll_retry_budget_s ensures immediate failover when `draining`
+      # leaves `retained` out of band (kills `return True` mutant).
+      async with _draining_session(
+          routable,
+          retained,
+          unreachable,
+          poll_retry_budget_s=60.0,
+          poll_retry_initial_backoff_s=1.0,
+          poll_retry_max_backoff_s=1.0,
+      ) as session:
+        await session.submit("req_1", "compute_trajectory", "p1")
+        routable[:] = [survivor]
+        retained[:] = [survivor]
+        await draining.polls.put(
+            remote_lib.TransientTransportError("exited after unregister")
+        )
+        outcomes = [item async for item in session.as_completed()]
+        self.assertEqual(
+            outcomes, [("[survivor] Trajectory for prompt p1 (3 turns)", None)]
+        )
+        self.assertEqual(unreachable, [draining])
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=3.0))
+
+  def test_admission_closed_before_dispatch_returns_retries_cloned_task(self):
+    async def _run():
+      dispatch_started, dispatch_release = asyncio.Event(), asyncio.Event()
+      draining = _QueueActorHandle(
+          dispatch_started=dispatch_started, dispatch_release=dispatch_release
+      )
+      survivor_engine = GatedEngine("survivor")
+      survivor_gate = asyncio.Event()
+      survivor_engine.gates["p1"] = survivor_gate
+      survivor = create_in_process_handle(survivor_engine)
+      routable, retained = [draining], [draining, survivor]
+      async with _draining_session(routable, retained, []) as session:
+        submit_task = asyncio.create_task(
+            session.submit("req_1", "compute", "p1")
+        )
+        try:
+          await dispatch_started.wait()
+          routable[:] = [survivor]
+          await draining.polls.put(_worker_draining_resp("req_1"))
+          await wait_until(
+              lambda: survivor_engine.calls == ["p1"]
+              and not session._retry_tasks
+          )
+          # Cancelling `submit_task` must not drop `_in_flight` to 0.
+          submit_task.cancel()
+          with self.assertRaises(asyncio.CancelledError):
+            await submit_task
+          self.assertEqual(session._in_flight, 1)
+          survivor_gate.set()
+          self.assertEqual(
+              [item async for item in session.as_completed()],
+              [("[survivor] p1", None)],
+          )
+          self.assertEqual(session.task_retries_total, 1)
+        finally:
+          dispatch_release.set()
+          survivor_gate.set()
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
+
+  def test_drain_redirect_transport_cancel_with_ft_disabled_does_not_leak(self):
+    async def _run():
+      draining = _QueueActorHandle()
+      closing_target = _QueueActorHandle(
+          dispatch_error=asyncio.CancelledError("channel closed")
+      )
+      routable: list[remote_lib.ActorHandle] = [draining]
+      retained: list[remote_lib.ActorHandle] = [draining, closing_target]
+      async with _draining_session(
+          routable, retained, [], max_task_retries=0
+      ) as session:
+        await session.submit("req_cancel", "compute", "p0")
+        routable[:] = [closing_target]
+        await draining.polls.put(_worker_draining_resp("req_cancel"))
+        outcomes = [item async for item in session.as_completed()]
+        self.assertLen(outcomes, 1)
+        self.assertIsNone(outcomes[0][0])
+        self.assertIsInstance(
+            outcomes[0][1], task_session.WorkerUnreachableError
+        )
+        self.assertIsInstance(outcomes[0][1].__cause__, asyncio.CancelledError)
+        self.assertEqual(session._in_flight, 0)
+
+      # Direct static-actor FT-off submit() also converts unexpected
+      # CancelledError to WorkerUnreachableError and releases `_in_flight`.
+      static_closing = _QueueActorHandle(
+          dispatch_error=asyncio.CancelledError("channel closed")
+      )
+      async with task_session.TaskSession([static_closing]) as static_session:
+        with self.assertRaises(task_session.WorkerUnreachableError) as ctx:
+          await static_session.submit("req_static", "compute", "p0")
+        self.assertIsInstance(ctx.exception.__cause__, asyncio.CancelledError)
+        self.assertEqual(static_session._in_flight, 0)
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=3.0))
 
 
 if __name__ == "__main__":

@@ -118,6 +118,24 @@ class ClosedActorError(RuntimeError):
 class RemoteCallError(RuntimeError):
   """Raised when a remote worker method raises an application exception."""
 
+  def __init__(self, *args: Any, error_type: Optional[str] = None) -> None:
+    super().__init__(*args)
+    self.error_type = error_type
+
+
+# Wire-level error_type name for `traffic_controller.WorkerDrainingError`
+# (kept here to avoid a dependency from `remote_execution` on
+# `traffic_controller`; pinned by unit tests).
+WORKER_DRAINING_ERROR_TYPE = "WorkerDrainingError"
+
+
+def is_worker_draining(err: BaseException) -> bool:
+  """Returns whether `err` represents a remote `WorkerDrainingError`."""
+  return (
+      isinstance(err, RemoteCallError)
+      and err.error_type == WORKER_DRAINING_ERROR_TYPE
+  )
+
 
 def _method_not_found_message(method_name: str) -> str:
   return f"Method '{method_name}' not found on bound instance."
@@ -151,8 +169,8 @@ def is_transport_error(
     exc: Exception caught while invoking a remote worker RPC.
     handle: Optional `ActorHandle` used for the call. Required to classify
       `asyncio.CancelledError` (when the current task is not itself being
-      cancelled) and `grpc.aio.UsageError` as closed-handle faults via
-      `handle.is_closed`.
+      cancelled), `concurrent.futures.CancelledError`, and `grpc.aio.UsageError`
+      as closed-handle faults via `handle.is_closed`.
 
   Returns:
     `True` if `exc` represents a retryable transport error or an operation
@@ -163,6 +181,8 @@ def is_transport_error(
     cur_task = asyncio.current_task()
     if cur_task is not None and cur_task.cancelling() > 0:
       return False
+    return handle is not None and handle.is_closed
+  if isinstance(exc, concurrent.futures.CancelledError):
     return handle is not None and handle.is_closed
   if _grpc_aio_lib is not None and isinstance(exc, _grpc_aio_lib.UsageError):
     return handle is not None and handle.is_closed
@@ -446,7 +466,7 @@ class ExecutionResponse:
       )
       if self.traceback:
         message = f"{message}\nRemote traceback:\n{self.traceback}"
-      raise RemoteCallError(message)
+      raise RemoteCallError(message, error_type=self.error_type)
     return self.result
 
 

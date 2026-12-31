@@ -72,6 +72,9 @@ class RolloutManager:
       trajectory_store: Optional[store.TrajectoryWriter] = None,
       staging_buffer: Optional[staging_buffer_lib.RolloutStagingBuffer] = None,
       event_logger: otel_events.OtelEventLogger | None = None,
+      traffic_controller: (
+          traffic_controller_lib.TrafficController | None
+      ) = None,
   ):
     """Initializes the RolloutManager.
 
@@ -95,6 +98,9 @@ class RolloutManager:
         and episode metadata.
       staging_buffer: Optional bounded staging buffer for MoE `routed_experts`.
       event_logger: Optional OtelEventLogger for emitting episode OTel logs.
+      traffic_controller: Optional shared `TrafficController` owning worker
+        lifecycle state and sync admission gating. Defaults to a standalone
+        `READY` controller when omitted.
     """
     self._drain_timeout_s = timeouts_lib.validate_positive_finite(
         drain_timeout_s, "drain_timeout_s"
@@ -127,7 +133,11 @@ class RolloutManager:
     self._collectors_lock = threading.Lock()
     self._active_collectors: Dict[str, episode_runner_lib.EpisodeRunner] = {}
     self._active_tasks: Dict[str, asyncio.Task[Any]] = {}
-    self._traffic_inst = None
+    self._traffic = (
+        traffic_controller
+        if traffic_controller is not None
+        else traffic_controller_lib.TrafficController()
+    )
 
   @property
   def drain_timeout_s(self) -> float:
@@ -155,15 +165,9 @@ class RolloutManager:
     counts: dict[otel_registry.RolloutInflightPhase, int] = {
         phase: 0 for phase in otel_registry.ROLLOUT_INFLIGHT_PHASES
     }
-    # Read `_traffic_inst` directly: `_traffic` lazily constructs a
-    # TrafficController (which requires a running event loop), whereas this runs
-    # on OpenTelemetry's background export thread. `None` means no request or
-    # weight sync has started yet, so the sampler is not frozen.
-    traffic = self._traffic_inst
     sampler_frozen = (
         self.config.partial_rollout
-        and traffic is not None
-        and traffic.state == datatypes.WorkerState.SYNCING
+        and self._traffic.state == datatypes.WorkerState.SYNCING
     )
     with self._collectors_lock:
       collectors = tuple(self._active_collectors.values())
@@ -173,12 +177,6 @@ class RolloutManager:
         phase = "paused"
       counts[phase] += 1
     return counts
-
-  @property
-  def _traffic(self) -> traffic_controller_lib.TrafficController:
-    if self._traffic_inst is None:
-      self._traffic_inst = traffic_controller_lib.TrafficController()
-    return self._traffic_inst
 
   def _release_item_ref(self, item: TrajectoryOrError) -> None:
     """Releases any staged `routed_experts_ref` held by an orphaned item."""
@@ -252,10 +250,19 @@ class RolloutManager:
     worst_case_bytes = (
         self.config.max_prompt_length + max_resp
     ) * self._staging_bytes_per_token
-    return await self._staging_buffer.reserve(
-        worst_case_bytes,
-        is_paused_fn=lambda: not self._traffic.is_admission_open(),
-    )
+    try:
+      return await self._staging_buffer.reserve(
+          worst_case_bytes,
+          is_paused_fn=(
+              lambda: self._traffic.state == datatypes.WorkerState.SYNCING
+          ),
+      )
+    except RuntimeError as exc:
+      try:
+        self._traffic.check_admission_open()
+      except traffic_controller_lib.AdmissionClosedError as closed_exc:
+        raise closed_exc from exc
+      raise
 
   def _stamp_target_policy_version(
       self, request: datatypes.RolloutRequest
@@ -307,17 +314,10 @@ class RolloutManager:
       on_complete: Optional[Callable[[TrajectoryOrError], None]] = None,
   ) -> TrajectoryOrError:
     """Spawns an async task running the multi-turn episode loop concurrently."""
-    if self._traffic.state == datatypes.WorkerState.STOPPED:
-      raise traffic_controller_lib.AdmissionClosedError(
-          "rollout worker is stopped"
-      )
+    self._traffic.check_admission_open()
     reservation = await self._reserve_for_request(request)
     try:
       await self._traffic.wait_for_admission()
-      if self._traffic.state == datatypes.WorkerState.STOPPED:
-        raise traffic_controller_lib.AdmissionClosedError(
-            "rollout worker is stopped"
-        )
       if reservation is not None and not reservation.attach_to_task():
         raise traffic_controller_lib.AdmissionClosedError(
             "rollout staging buffer is clearing or reservation was revoked"
@@ -373,7 +373,6 @@ class RolloutManager:
       with self._collectors_lock:
         self._active_collectors[slot_key] = collector
       self._active_tasks[slot_key] = task
-      self._traffic.track(task)
     except BaseException:
       if reservation is not None:
         reservation.cancel()
@@ -509,22 +508,66 @@ class RolloutManager:
       collector.resume()
 
   def cancel_all(self) -> None:
-    for collector in self._active_collectors.values():
+    with self._collectors_lock:
+      collectors = list(self._active_collectors.values())
+    for collector in collectors:
       collector.cancel()
-    for task in self._active_tasks.values():
-      task.cancel()
+    for task in list(self._active_tasks.values()):
+      traffic_controller_lib.run_threadsafe(
+          task.get_loop(), task.cancel, allow_closed=True
+      )
+
+  async def _wait_for_active_tasks(
+      self, timeout_s: float | None = None
+  ) -> None:
+    """Waits for active episode tasks to finish, up to `timeout_s`."""
+    tasks = list(self._active_tasks.values())
+    if tasks:
+      await asyncio.wait(tasks, timeout=timeout_s)
+
+  async def drain(self, timeout_s: float | None = None) -> int:
+    """Closes admission and waits up to `timeout_s` for in-flight tasks.
+
+    If a weight sync is active, latches drain, waits within the shared
+    `timeout_s` budget for the sync round to exit into `DRAINING`, and then
+    drains tracked episode tasks.
+
+    Args:
+      timeout_s: Maximum seconds to wait for sync exit and tracked tasks, or
+        `None` to wait until all of them finish.
+
+    Returns:
+      Number of active tasks still remaining (`0` if fully drained).
+    """
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
+    in_draining = self._traffic.request_drain()
+    if self._staging_buffer is not None:
+      self._staging_buffer.close_reservations()
+    if not in_draining and not await self._traffic.wait_for_sync_exit(
+        timeout_s
+    ):
+      return len(self._active_tasks)
+    if self._traffic.state == datatypes.WorkerState.STOPPED:
+      return len(self._active_tasks)
+    remaining_timeout = (
+        None if deadline is None else max(0.0, deadline - time.monotonic())
+    )
+    await self._wait_for_active_tasks(remaining_timeout)
+    return len(self._active_tasks)
 
   async def pre_weight_sync(
       self,
       sync_request: sampler_lib.WeightSyncRequest,
+      *,
+      allow_active_sync: bool = False,
       **kwargs,
   ) -> Any:
     """Phase 3 Barrier 1: Closes admission and drains or pauses in-flight work."""
     t0 = time.monotonic()
-    self._traffic.transition_to_syncing()
+    self._traffic.transition_to_syncing(allow_active_sync=allow_active_sync)
     in_flight_before = len(self._active_collectors)
     if not self.config.partial_rollout:
-      await self._traffic.drain(self._drain_timeout_s)
+      await self._wait_for_active_tasks(self._drain_timeout_s)
     self.pause_all()
     res = await self.sampler.pre_weight_sync(sync_request, **kwargs)
     elapsed_ms = (time.monotonic() - t0) * 1000.0

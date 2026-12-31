@@ -15,8 +15,9 @@
 """Traffic controller for rollout worker admission and state management."""
 
 import asyncio
+from collections.abc import Callable
+import functools
 import threading
-from typing import Any
 
 from tunix.rl.common import datatypes
 
@@ -24,34 +25,87 @@ WorkerState = datatypes.WorkerState
 
 
 class AdmissionClosedError(RuntimeError):
-  """A rollout request arrived while admission is closed for weight sync."""
+  """A request arrived while worker admission is closed (draining, stopped, or staging revoked)."""
+
+
+class WorkerDrainingError(AdmissionClosedError):
+  """A request arrived while the rollout worker is draining or drain-requested."""
+
+
+def run_threadsafe(
+    loop: asyncio.AbstractEventLoop,
+    callback: Callable[[], object],
+    *,
+    allow_closed: bool = False,
+) -> None:
+  """Runs `callback` on `loop`, optionally ignoring closed-loop teardown."""
+  try:
+    current_loop = asyncio.get_running_loop()
+  except RuntimeError:
+    current_loop = None
+  if current_loop is loop:
+    callback()
+    return
+  try:
+    loop.call_soon_threadsafe(callback)
+  except RuntimeError:
+    if not (allow_closed and loop.is_closed()):
+      raise
 
 
 class TrafficController:
-  """Encapsulates worker lifecycle state and task admission control.
+  """Single owner of rollout worker lifecycle state and sync admission gating.
 
-  Provides a single source of truth for the rollout worker's state and active
-  async tasks, avoiding distributed locks across the worker and manager.
+  Constructible without a running event loop so `RolloutWorker` and
+  `RolloutManager` share one authoritative `WorkerState` and sync gate from
+  initialization through shutdown.
   """
 
-  def __init__(self):
-    self._loop = asyncio.get_running_loop()
+  def __init__(self, *, initial_state: WorkerState = WorkerState.READY):
     self._lock = threading.RLock()
-    self._state = WorkerState.READY
-    self._admission_open = asyncio.Event()
-    self._run_threadsafe(self._loop, self._admission_open.set)
-    self._active_tasks: set[asyncio.Task[Any]] = set()
+    self._state = initial_state
+    self._drain_requested = initial_state == WorkerState.DRAINING
+    self._sync_gate_open: asyncio.Event | None = None
+    self._sync_gate_loop: asyncio.AbstractEventLoop | None = None
 
-  def _run_threadsafe(self, loop: asyncio.AbstractEventLoop, callback) -> None:
-    try:
-      current_loop = asyncio.get_running_loop()
-    except RuntimeError:
-      current_loop = None
-    if current_loop is loop:
-      callback()
-    else:
-      loop.call_soon_threadsafe(callback)
+  def _sync_gate_from_state(self, event: asyncio.Event) -> None:
+    """Reconciles `event` with `_state` on the gate's owning event loop."""
+    with self._lock:
+      if self._sync_gate_open is not event:
+        return
+      if self._state != WorkerState.SYNCING:
+        event.set()
+      else:
+        event.clear()
 
+  def _get_sync_gate_locked(self) -> asyncio.Event:
+    """Returns the sync gate bound to the running loop (must hold `_lock`)."""
+    loop = asyncio.get_running_loop()
+    if self._sync_gate_open is None or self._sync_gate_loop is not loop:
+      if self._sync_gate_loop is not None and self._sync_gate_loop.is_running():
+        raise RuntimeError(
+            "TrafficController sync gate is already bound to a running event"
+            " loop."
+        )
+      self._sync_gate_open = asyncio.Event()
+      self._sync_gate_loop = loop
+    self._sync_gate_from_state(self._sync_gate_open)
+    return self._sync_gate_open
+
+  def _set_sync_gate_locked(self) -> None:
+    event = self._sync_gate_open
+    loop = self._sync_gate_loop
+    if event is None or loop is None:
+      return
+    if loop.is_closed():
+      self._sync_gate_open = None
+      self._sync_gate_loop = None
+      return
+    run_threadsafe(
+        loop,
+        functools.partial(self._sync_gate_from_state, event),
+        allow_closed=True,
+    )
 
   @property
   def state(self) -> WorkerState:
@@ -59,95 +113,163 @@ class TrafficController:
     with self._lock:
       return self._state
 
+  @state.setter
+  def state(self, new_state: WorkerState) -> None:
+    """Validates and applies a lifecycle transition, keeping sync gate in sync."""
+    with self._lock:
+      if self._state == new_state:
+        return
+      if not self._state.can_transition_to(new_state):
+        raise RuntimeError(
+            f"Invalid transition from {self._state.name} to {new_state.name}"
+        )
+      if self._drain_requested and new_state not in (
+          WorkerState.DRAINING,
+          WorkerState.STOPPED,
+          WorkerState.ERROR,
+      ):
+        raise RuntimeError(
+            f"Invalid transition from {self._state.name} to {new_state.name}"
+            " (drain requested)"
+        )
+      self._state = new_state
+      if new_state == WorkerState.DRAINING:
+        self._drain_requested = True
+      self._set_sync_gate_locked()
+
+  @property
+  def is_drain_requested(self) -> bool:
+    """Returns whether draining has been requested (latched)."""
+    with self._lock:
+      return self._drain_requested
+
+  def check_admission_open(self) -> None:
+    """Raises `WorkerDrainingError` if draining/latched, else `AdmissionClosedError` if stopped."""
+    with self._lock:
+      if self._state == WorkerState.DRAINING or self._drain_requested:
+        raise WorkerDrainingError("rollout worker is draining")
+      if self._state == WorkerState.STOPPED:
+        raise AdmissionClosedError("rollout worker is stopped")
+
   async def wait_for_admission(self) -> None:
-    """Blocks until admission is open."""
-    await self._admission_open.wait()
+    """Blocks while paused for `SYNCING`, raising if admission is closed."""
+    with self._lock:
+      self.check_admission_open()
+      if self._state != WorkerState.SYNCING:
+        return
+      gate = self._get_sync_gate_locked()
+    await gate.wait()
+    self.check_admission_open()
 
   def is_admission_open(self) -> bool:
-    """Returns True if admission is currently open."""
+    """Returns True if admission is currently open (`READY`)."""
     with self._lock:
-      return self._admission_open.is_set()
+      return self._state == WorkerState.READY
 
-  def try_admit(self, task: asyncio.Task[Any]) -> bool:
-    """Attempts to admit a task if the gate is open.
+  def request_drain(self) -> bool:
+    """Requests draining, transitioning immediately when `READY` (idempotent).
 
-    If admission is open and the state is READY, the task is tracked.
-    If not, the task is immediately cancelled.
-
-    Args:
-      task: An asyncio.Task to admit.
+    When `SYNCING`, latches drain without perturbing the in-flight sync round
+    so `reopen()` transitions atomically from `SYNCING` to `DRAINING`.
 
     Returns:
-      True if admitted, False if rejected.
-    """
-    with self._lock:
-      if self._state != WorkerState.READY:
-        self._run_threadsafe(task.get_loop(), task.cancel)
-        return False
-      self.track(task)
-      return True
-
-  def track(self, task: asyncio.Task[Any]) -> None:
-    """Tracks an in-flight task; it removes itself on completion."""
-    with self._lock:
-      self._active_tasks.add(task)
-    task.add_done_callback(self._on_task_done)
-
-  def _on_task_done(self, task: asyncio.Task[Any]) -> None:
-    with self._lock:
-      self._active_tasks.discard(task)
-
-  def get_active_tasks(self) -> list[asyncio.Task[Any]]:
-    """Returns a snapshot of currently running tasks."""
-    with self._lock:
-      return list(self._active_tasks)
-
-  async def drain(self, timeout_s: float) -> None:
-    """Waits for tracked tasks to finish, up to the timeout."""
-    with self._lock:
-      tasks = list(self._active_tasks)
-    if tasks:
-      await asyncio.wait(tasks, timeout=timeout_s)
-
-  def transition_to_syncing(self) -> None:
-    """Transitions state to SYNCING and closes admission.
+      True if state is now `DRAINING`, False if still `SYNCING` awaiting
+      weight-sync exit.
 
     Raises:
-      RuntimeError: If transitioning from an invalid state.
+      RuntimeError: If transitioning from a state other than `READY`,
+        `SYNCING`, or `DRAINING`.
     """
     with self._lock:
-      if self._state not in (WorkerState.READY, WorkerState.SYNCING):
-        raise RuntimeError(
-            f"Cannot transition to SYNCING from {self._state.value}"
-        )
-      self._state = WorkerState.SYNCING
-      self._run_threadsafe(self._loop, self._admission_open.clear)
+      if self._state in (WorkerState.READY, WorkerState.DRAINING):
+        self._drain_requested = True
+        self._state = WorkerState.DRAINING
+        return True
+      if self._state == WorkerState.SYNCING:
+        self._drain_requested = True
+        return False
+      raise RuntimeError(
+          f"Invalid transition from {self._state.name} to DRAINING"
+      )
 
-  def reopen(self) -> bool:
-    """Reopens admission and sets state to READY.
+  async def wait_for_sync_exit(self, timeout_s: float | None = None) -> bool:
+    """Waits up to `timeout_s` for an active `SYNCING` phase to exit.
+
+    Args:
+      timeout_s: Maximum seconds to wait, or `None` to wait indefinitely.
 
     Returns:
-      True if successfully reopened, False if the worker was STOPPED.
+      True if the sync gate opened (sync finished or worker stopped), False on
+      timeout.
+    """
+    with self._lock:
+      if self._state != WorkerState.SYNCING:
+        return True
+      if timeout_s is not None and timeout_s <= 0.0:
+        return False
+      gate = self._get_sync_gate_locked()
+    try:
+      await asyncio.wait_for(gate.wait(), timeout=timeout_s)
+      return True
+    except TimeoutError:
+      return False
+
+  def transition_to_syncing(self, *, allow_active_sync: bool = False) -> None:
+    """Transitions state to `SYNCING` and closes the sync admission gate.
+
+    Args:
+      allow_active_sync: When True, permits a call belonging to an already
+        active `SYNCING` round (such as H2D `weight_sync`) even if drain was
+        latched mid-round.
+
+    Raises:
+      WorkerDrainingError: If `DRAINING`, or if drain is latched and
+        `allow_active_sync` is False.
+      AdmissionClosedError: If `STOPPED`.
+      RuntimeError: If transitioning from another invalid state.
     """
     with self._lock:
       if self._state == WorkerState.STOPPED:
-        return False
-      self._state = WorkerState.READY
-      self._run_threadsafe(self._loop, self._admission_open.set)
-      return True
+        if self._drain_requested:
+          raise WorkerDrainingError(
+              "Invalid transition from STOPPED to SYNCING (drain requested)"
+          )
+        raise AdmissionClosedError("Invalid transition from STOPPED to SYNCING")
+      if self._state == WorkerState.DRAINING:
+        raise WorkerDrainingError("Invalid transition from DRAINING to SYNCING")
+      if self._drain_requested and not allow_active_sync:
+        raise WorkerDrainingError(
+            f"Invalid transition from {self._state.name} to SYNCING"
+            " (drain requested)"
+        )
+      if self._state == WorkerState.SYNCING:
+        return
+      if not self._state.can_transition_to(WorkerState.SYNCING):
+        raise RuntimeError(
+            f"Invalid transition from {self._state.name} to SYNCING"
+        )
+      self._state = WorkerState.SYNCING
+      self._set_sync_gate_locked()
 
-  def stop_and_cancel_all(self) -> list[asyncio.Task[Any]]:
-    """Permanently sets state to STOPPED, closes admission, and cancels tasks.
+  def reopen(self) -> bool:
+    """Exits `SYNCING` to `READY`, or atomically to `DRAINING` if latched.
 
     Returns:
-      A list of the cancelled tasks.
+      True if admission is `READY`, False if `DRAINING`, `STOPPED`,
+      transitioned to `DRAINING` due to a latched drain request, or in another
+      non-`READY` state.
     """
     with self._lock:
-      self._state = WorkerState.STOPPED
-      self._run_threadsafe(self._loop, self._admission_open.clear)
-      tasks = list(self._active_tasks)
+      if self._state != WorkerState.SYNCING:
+        return self._state == WorkerState.READY
+      if self._drain_requested:
+        self._state = WorkerState.DRAINING
+        self._set_sync_gate_locked()
+        return False
+      self._state = WorkerState.READY
+      self._set_sync_gate_locked()
+      return True
 
-    # Cancel outside the lock to avoid reentrancy if callbacks are invoked immediately
-    for task in tasks:
-      self._run_threadsafe(task.get_loop(), task.cancel)
-    return tasks
+  def stop(self) -> None:
+    """Permanently transitions to `STOPPED` and wakes blocked waiters."""
+    self.state = WorkerState.STOPPED
