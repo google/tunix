@@ -59,6 +59,50 @@ def _is_same_instance(a: datatypes.WorkerInfo, b: datatypes.WorkerInfo) -> bool:
   )
 
 
+_TRAINER_ALLOWED_ROLES = frozenset({
+    datatypes.Role.ACTOR.value,
+    datatypes.Role.CRITIC.value,
+    datatypes.Role.REFERENCE.value,
+})
+_INFERENCE_ALLOWED_ROLES = frozenset({
+    datatypes.Role.REFERENCE.value,
+    datatypes.Role.REWARD.value,
+})
+
+
+def _validate_discovered_roles(
+    worker_id: str,
+    service_type: str,
+    roles: frozenset[str],
+) -> None:
+  """Validates discovered `roles` metadata against `service_type`."""
+  if service_type == "rollout":
+    if not datatypes.is_rollout_worker_roles(roles):
+      raise ValueError(
+          f"Rollout worker {worker_id!r} declared invalid roles"
+          f" {sorted(roles)}; expected at least one rollout role and no"
+          " trainer roles."
+      )
+    rollout_roles = [r for r in roles if datatypes.is_rollout_role(r)]
+    if len(rollout_roles) != 1 or len(roles) != 1:
+      raise ValueError(
+          f"Rollout worker {worker_id!r} declared invalid roles"
+          f" {sorted(roles)}; expected exactly one rollout role."
+      )
+    return
+  allowed = (
+      _TRAINER_ALLOWED_ROLES
+      if service_type == "trainer"
+      else _INFERENCE_ALLOWED_ROLES
+  )
+  invalid = sorted(roles - allowed)
+  if invalid:
+    raise ValueError(
+        f"{service_type.capitalize()} worker {worker_id!r} declared invalid"
+        f" roles {sorted(roles)}; allowed roles are {sorted(allowed)}."
+    )
+
+
 class WorkerRegistry:
   """Single source of truth owning all cluster ActorHandles and WorkerInfos."""
 
@@ -267,13 +311,43 @@ class WorkerRegistry:
 
     match service_type:
       case "trainer":
-        role = datatypes.Role.ACTOR
+        default_role = datatypes.Role.ACTOR.value
       case "rollout":
-        role = datatypes.Role.ROLLOUT
+        default_role = datatypes.Role.ROLLOUT.value
       case "inference":
-        role = datatypes.Role.REFERENCE
+        default_role = datatypes.Role.REFERENCE.value
       case _:
         raise RuntimeError(f"unknown service type {service_type}")
+
+    raw_roles = md.get("roles")
+    if raw_roles is not None:
+      if isinstance(raw_roles, (str, bytes)) or not isinstance(
+          raw_roles, Sequence
+      ):
+        raise ValueError(
+            f"Worker {worker_id!r} registration metadata 'roles' must be a"
+            f" sequence of role strings, got {type(raw_roles).__name__}."
+        )
+      parsed_roles: list[str] = []
+      for r in raw_roles:
+        if isinstance(r, datatypes.Role):
+          parsed_roles.append(r.value)
+        elif isinstance(r, str) and r:
+          parsed_roles.append(r)
+        else:
+          raise ValueError(
+              f"Worker {worker_id!r} has invalid role entry {r!r}."
+          )
+      if not parsed_roles:
+        raise ValueError(
+            f"Worker {worker_id!r} registration metadata 'roles' is empty."
+        )
+      roles = frozenset(parsed_roles)
+      _validate_discovered_roles(worker_id, service_type, roles)
+    else:
+      roles = frozenset({default_role})
+
+    is_rollout_worker = datatypes.is_rollout_worker_roles(roles)
 
     resources: dict[str, Any] = {"remote": True, "address": service_address}
     if "trajectory_store_config" in md:
@@ -287,7 +361,7 @@ class WorkerRegistry:
     info = datatypes.WorkerInfo(
         worker_id=worker_id,
         instance_id=instance_id,
-        roles=frozenset({role.value}),
+        roles=roles,
         resources=resources,
     )
     handle = remote_execution.ActorHandle.from_address(
@@ -314,11 +388,17 @@ class WorkerRegistry:
           # once trainer/reference worker fault tolerance is implemented.
           elif existing.info.roles != info.roles or (
               existing.status is not AdmissionStatus.REGISTERED
-              and role != datatypes.Role.ROLLOUT
+              and not is_rollout_worker
           ):
+            role_desc = (
+                f"role {next(iter(info.roles))!r}"
+                if len(info.roles) == 1
+                else f"roles {sorted(info.roles)!r}"
+            )
             raise ValueError(
-                f"duplicate worker_id {worker_id!r} for role {role.value!r}"
-                f" (existing roles {sorted(existing.info.roles)}, status"
+                f"duplicate worker_id {worker_id!r} for {role_desc}"
+                " (existing roles"
+                f" {sorted(existing.info.roles)}, status"
                 f" {existing.status.value!r}); only pre-bring_up (REGISTERED)"
                 " workers or rollout workers support re-registration"
             )
@@ -349,7 +429,7 @@ class WorkerRegistry:
               or current.info.roles != info.roles
               or (
                   current.status is not AdmissionStatus.REGISTERED
-                  and role != datatypes.Role.ROLLOUT
+                  and not is_rollout_worker
               )
           ):
             raise ValueError(
