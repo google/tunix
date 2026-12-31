@@ -61,6 +61,7 @@ class FeatureProjectionStrategyTest(parameterized.TestCase):
         feature_layer=nnx.Linear,
         dummy_input={"x": jnp.ones(3)},
         rngs=nnx.Rngs(0),
+        batch_axis=None,
     )
     self.assertIsInstance(strategy, FeatureProjectionStrategy)
     self.assertEqual(strategy.alpha, alpha)
@@ -79,6 +80,7 @@ class FeatureProjectionStrategyTest(parameterized.TestCase):
           feature_layer=nnx.Linear,
           dummy_input={"x": jnp.ones(3)},
           rngs=nnx.Rngs(0),
+          batch_axis=None,
       )
 
   def test_get_train_loss(self):
@@ -89,6 +91,7 @@ class FeatureProjectionStrategyTest(parameterized.TestCase):
         feature_layer=nnx.Linear,
         dummy_input={"x": jnp.ones(3)},
         rngs=nnx.Rngs(0),
+        batch_axis=None,
     )
     inputs = {
         "x": jnp.array([10.0, 11.0, 12.0]),
@@ -119,6 +122,7 @@ class FeatureProjectionStrategyTest(parameterized.TestCase):
         feature_layer=nnx.Linear,
         dummy_input={"x": jnp.ones(3)},
         rngs=nnx.Rngs(0),
+        batch_axis=None,
     )
     inputs = {
         "x": jnp.array([10.0, 11.0, 12.0]),

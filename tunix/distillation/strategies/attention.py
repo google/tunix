@@ -88,6 +88,7 @@ class AttentionProjectionStrategy(feature_projection.FeatureProjectionStrategy):
       attention_loss_fn: (
           Callable[[jax.Array, jax.Array], jax.Array] | None
       ) = None,
+      batch_axis: int | None = 0,
   ):
     """Initializes the AttentionProjection strategy.
 
@@ -102,6 +103,9 @@ class AttentionProjectionStrategy(feature_projection.FeatureProjectionStrategy):
         attention_loss_fn: A function that takes two jax. Arrays (student_map,
           teacher_map) and returns a scalar loss. Defaults to Mean Squared
           Error.
+        batch_axis: Batch axis of the captured attention outputs. Each example
+          is projected independently. Set to None if the captured outputs have
+          no batch axis.
     """
     super().__init__(
         student_forward_fn,
@@ -112,4 +116,5 @@ class AttentionProjectionStrategy(feature_projection.FeatureProjectionStrategy):
         feature_loss_fn=attention_loss_fn,
         dummy_input=dummy_input,
         rngs=rngs,
+        batch_axis=batch_axis,
     )
