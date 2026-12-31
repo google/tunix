@@ -220,6 +220,52 @@ class OtelDashboardTest(absltest.TestCase):
           denom_part,
       )
 
+  def test_vllm_latency_mean_ratio_charts(self):
+    for title, num_metric, denom_metric in (
+        (
+            "tunix.worker.vllm.ttft (mean)",
+            "tunix_worker_vllm_ttft_sum_sec",
+            "tunix_worker_vllm_ttft_count",
+        ),
+        (
+            "tunix.worker.vllm.itl (mean)",
+            "tunix_worker_vllm_itl_sum_sec",
+            "tunix_worker_vllm_itl_count",
+        ),
+    ):
+      for run_id, num_prefix, denom_prefix in (
+          (None, "sum by (tunix_run_id) (", ") / (sum by (tunix_run_id) ("),
+          ("run_lat", "sum (", ") / (sum ("),
+      ):
+        with self.subTest(title=title, run_id=run_id):
+          dashboard = otel_dashboard.render_dashboard(
+              display_name="d", run_id=run_id
+          )
+          by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+          widget = by_title[title]
+          self.assertEqual(widget["xyChart"]["yAxis"]["label"], "seconds")
+          ds = widget["xyChart"]["dataSets"][0]
+          self.assertEqual(ds["plotType"], "LINE")
+          promql = ds["timeSeriesQuery"]["prometheusQuery"]
+          self.assertTrue(promql.startswith(num_prefix), msg=promql)
+          self.assertIn(denom_prefix, promql)
+          self.assertTrue(promql.endswith(") > 0)"), msg=promql)
+          num_part, denom_part = (
+              self._assert_promql_ratio_run_and_interval_bindings(
+                  ds, run_id=run_id, split_sep=") / ("
+              )
+          )
+          self.assertIn(
+              f"rate(workload_googleapis_com:{num_metric}"
+              '{monitored_resource="gce_instance"',
+              num_part,
+          )
+          self.assertIn(
+              f"rate(workload_googleapis_com:{denom_metric}"
+              '{monitored_resource="gce_instance"',
+              denom_part,
+          )
+
   def test_trainer_padding_ratio_chart(self):
     for run_id, num_prefix, denom_prefix in (
         (None, "sum by (tunix_run_id) (", ") / (sum by (tunix_run_id) ("),
@@ -374,6 +420,34 @@ class OtelDashboardTest(absltest.TestCase):
             "ALIGN_RATE",
             "REDUCE_MEAN",
             ["metric.label.direction"],
+        ),
+        (
+            "tunix.worker.vllm.ttft.sum_sec",
+            "LINE",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            None,
+        ),
+        (
+            "tunix.worker.vllm.ttft.count",
+            "LINE",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            None,
+        ),
+        (
+            "tunix.worker.vllm.itl.sum_sec",
+            "LINE",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            None,
+        ),
+        (
+            "tunix.worker.vllm.itl.count",
+            "LINE",
+            "ALIGN_RATE",
+            "REDUCE_SUM",
+            None,
         ),
     ):
       with self.subTest(title=title):

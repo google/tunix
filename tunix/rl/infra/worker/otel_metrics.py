@@ -470,6 +470,10 @@ _VLLM_PROM_READ_BYTES_PER_GPU_SAMPLE = "vllm:estimated_read_bytes_per_gpu_total"
 _VLLM_PROM_WRITE_BYTES_PER_GPU_SAMPLE = (
     "vllm:estimated_write_bytes_per_gpu_total"
 )
+_VLLM_PROM_TTFT_SUM_SAMPLE = "vllm:time_to_first_token_seconds_sum"
+_VLLM_PROM_TTFT_COUNT_SAMPLE = "vllm:time_to_first_token_seconds_count"
+_VLLM_PROM_ITL_SUM_SAMPLE = "vllm:inter_token_latency_seconds_sum"
+_VLLM_PROM_ITL_COUNT_SAMPLE = "vllm:inter_token_latency_seconds_count"
 
 
 class _MonotonicOffset(Generic[_NumT]):
@@ -484,6 +488,32 @@ class _MonotonicOffset(Generic[_NumT]):
       self._offset = self._offset + self._last_raw
     self._last_raw = raw
     return self._offset + raw
+
+
+class _HistogramTotals:
+  """Keeps paired histogram `(sum, count)` monotonic across restarts.
+
+  Uses `raw_count < _last_count` as the sole restart signal and tracks a
+  high-water mark for `sum` otherwise, so a backward wall-clock step on TTFT
+  (which can decrement `vllm:time_to_first_token_seconds_sum` while
+  incrementing `_count`) never triggers a spurious restart jump.
+  """
+
+  def __init__(self) -> None:
+    self._sum_offset = 0.0
+    self._sum_hwm = 0.0
+    self._count_offset = 0
+    self._last_count = 0
+
+  def update(self, raw_sum: float, raw_count: int) -> tuple[float, int]:
+    if raw_count < self._last_count:
+      self._sum_offset += self._sum_hwm
+      self._count_offset += self._last_count
+      self._sum_hwm = raw_sum
+    else:
+      self._sum_hwm = max(self._sum_hwm, raw_sum)
+    self._last_count = raw_count
+    return self._sum_offset + self._sum_hwm, self._count_offset + raw_count
 
 
 def _default_prometheus_registry() -> (
@@ -560,6 +590,8 @@ class VllmPrometheusStatsReader:
     self._flops_per_chip: _MonotonicOffset[float] = _MonotonicOffset(0.0)
     self._read_bytes_per_chip: _MonotonicOffset[float] = _MonotonicOffset(0.0)
     self._write_bytes_per_chip: _MonotonicOffset[float] = _MonotonicOffset(0.0)
+    self._ttft = _HistogramTotals()
+    self._itl = _HistogramTotals()
 
   def _collect_samples(
       self, sample_names: tuple[str, ...]
@@ -589,6 +621,25 @@ class VllmPrometheusStatsReader:
       if raw is None:
         return None
       return offset.update(int(raw))
+
+  def _read_histogram_totals(
+      self,
+      totals: _HistogramTotals,
+      sum_sample_name: str,
+      count_sample_name: str,
+  ) -> tuple[float, int] | None:
+    """Reads paired histogram `(sum, count)` under `_counter_lock`, or None."""
+    with self._counter_lock:
+      samples = self._collect_samples((sum_sample_name, count_sample_name))
+      raw_sum = _aggregate_prometheus_samples(
+          samples, sample_name=sum_sample_name, agg="sum"
+      )
+      raw_count = _aggregate_prometheus_samples(
+          samples, sample_name=count_sample_name, agg="sum"
+      )
+      if raw_sum is None or raw_count is None:
+        return None
+      return totals.update(raw_sum, int(raw_count))
 
   def read_requests(
       self,
@@ -627,6 +678,18 @@ class VllmPrometheusStatsReader:
     """Returns monotonic DP-summed cumulative KV-cache preemptions, or None."""
     return self._read_monotonic_counter(
         self._preemptions, _VLLM_PROM_PREEMPTIONS_SAMPLE
+    )
+
+  def read_ttft_totals(self) -> tuple[float, int] | None:
+    """Returns monotonic DP-summed TTFT `(sum_sec, count)`, or None."""
+    return self._read_histogram_totals(
+        self._ttft, _VLLM_PROM_TTFT_SUM_SAMPLE, _VLLM_PROM_TTFT_COUNT_SAMPLE
+    )
+
+  def read_itl_totals(self) -> tuple[float, int] | None:
+    """Returns monotonic DP-summed ITL `(sum_sec, count)`, or None."""
+    return self._read_histogram_totals(
+        self._itl, _VLLM_PROM_ITL_SUM_SAMPLE, _VLLM_PROM_ITL_COUNT_SAMPLE
     )
 
   def read_prefill_tokens(
@@ -810,6 +873,22 @@ class RolloutWorkerOtelMetrics:
                 otel_registry.ROLLOUT_VLLM_MEMORY_BYTES_PER_CHIP_TOTAL_SPEC,
                 RolloutWorkerOtelMetrics._emit_vllm_memory_bytes_per_chip,
             ),
+            (
+                otel_registry.ROLLOUT_VLLM_TTFT_SUM_SEC_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_ttft_sum_sec,
+            ),
+            (
+                otel_registry.ROLLOUT_VLLM_TTFT_COUNT_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_ttft_count,
+            ),
+            (
+                otel_registry.ROLLOUT_VLLM_ITL_SUM_SEC_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_itl_sum_sec,
+            ),
+            (
+                otel_registry.ROLLOUT_VLLM_ITL_COUNT_SPEC,
+                RolloutWorkerOtelMetrics._emit_vllm_itl_count,
+            ),
         ),
     )
 
@@ -912,6 +991,42 @@ class RolloutWorkerOtelMetrics:
         "direction",
         otel_registry.VLLM_MEMORY_DIRECTIONS,
         self._vllm_stats_reader.read_memory_bytes_per_chip(),
+    )
+
+  def _emit_vllm_ttft_sum_sec(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative vLLM TTFT latency seconds when vLLM stats are active."""
+    totals = self._vllm_stats_reader.read_ttft_totals()
+    return self._emit_scalar(
+        observation_cls, None if totals is None else totals[0]
+    )
+
+  def _emit_vllm_ttft_count(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative vLLM TTFT observation count when stats are active."""
+    totals = self._vllm_stats_reader.read_ttft_totals()
+    return self._emit_scalar(
+        observation_cls, None if totals is None else totals[1]
+    )
+
+  def _emit_vllm_itl_sum_sec(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative vLLM inter-token latency seconds when active."""
+    totals = self._vllm_stats_reader.read_itl_totals()
+    return self._emit_scalar(
+        observation_cls, None if totals is None else totals[0]
+    )
+
+  def _emit_vllm_itl_count(
+      self, observation_cls: type[otel_api_types.Observation]
+  ) -> Iterable[otel_api_types.Observation]:
+    """Emits cumulative vLLM inter-token latency count when active."""
+    totals = self._vllm_stats_reader.read_itl_totals()
+    return self._emit_scalar(
+        observation_cls, None if totals is None else totals[1]
     )
 
   def unregister_inflight(self) -> None:

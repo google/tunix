@@ -184,6 +184,22 @@ _DERIVED_RATIO_CHARTS_BY_ROLE: Mapping[
             keep_group_by=True,
         ),
         _per_chip_chart(otel_registry.ROLLOUT_DECODE_TOKENS_TOTAL_SPEC),
+        RatioChart(
+            title="tunix.worker.vllm.ttft (mean)",
+            metric=otel_registry.ROLLOUT_VLLM_TTFT_SUM_SEC_SPEC.name,
+            denominator_metric=otel_registry.ROLLOUT_VLLM_TTFT_COUNT_SPEC.name,
+            y_label="seconds",
+            denominator_fn="rate",
+            denominator_agg="sum",
+        ),
+        RatioChart(
+            title="tunix.worker.vllm.itl (mean)",
+            metric=otel_registry.ROLLOUT_VLLM_ITL_SUM_SEC_SPEC.name,
+            denominator_metric=otel_registry.ROLLOUT_VLLM_ITL_COUNT_SPEC.name,
+            y_label="seconds",
+            denominator_fn="rate",
+            denominator_agg="sum",
+        ),
     ),
     "trainer": (
         _per_chip_chart(

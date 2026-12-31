@@ -646,6 +646,74 @@ ROLLOUT_VLLM_MEMORY_BYTES_PER_CHIP_TOTAL_SPEC = register(
         aggregations=(("ALIGN_RATE", "REDUCE_MEAN"),),
     )
 )
+ROLLOUT_VLLM_TTFT_SUM_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.vllm.ttft.sum_sec",
+        kind="counter",
+        role="rollout",
+        unit="s",
+        description=(
+            "Cumulative vLLM time-to-first-token (TTFT) latency seconds summed"
+            " across DP ranks (from vllm:time_to_first_token_seconds_sum,"
+            " recorded live on each request's first generated token; includes"
+            " queueing, preemption, and pause(mode='keep') weight-sync wait)."
+            " Divide rate by tunix.worker.vllm.ttft.count rate for weighted"
+            " mean TTFT. Absent when vLLM stats are unavailable or the worker"
+            " is stopped."
+        ),
+        y_label="s/s",
+    )
+)
+ROLLOUT_VLLM_TTFT_COUNT_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.vllm.ttft.count",
+        kind="counter",
+        role="rollout",
+        unit="{request}",
+        description=(
+            "Cumulative vLLM time-to-first-token (TTFT) observation count"
+            " summed across DP ranks (from"
+            " vllm:time_to_first_token_seconds_count). Pair with"
+            " tunix.worker.vllm.ttft.sum_sec for weighted mean TTFT. Absent"
+            " when vLLM stats are unavailable or the worker is stopped."
+        ),
+        y_label="requests/s",
+    )
+)
+ROLLOUT_VLLM_ITL_SUM_SEC_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.vllm.itl.sum_sec",
+        kind="counter",
+        role="rollout",
+        unit="s",
+        description=(
+            "Cumulative vLLM inter-token latency (ITL) seconds summed across DP"
+            " ranks (from vllm:inter_token_latency_seconds_sum, recorded live"
+            " on each non-prefill decode step; includes preemption and"
+            " pause(mode='keep') weight-sync pauses; equals TPOT without"
+            " speculative decoding, or seconds per decode step with it). Divide"
+            " rate by tunix.worker.vllm.itl.count rate for weighted mean ITL."
+            " Absent when vLLM stats are unavailable or the worker is stopped."
+        ),
+        y_label="s/s",
+    )
+)
+ROLLOUT_VLLM_ITL_COUNT_SPEC = register(
+    InstrumentSpec(
+        name="tunix.worker.vllm.itl.count",
+        kind="counter",
+        role="rollout",
+        unit="{step}",
+        description=(
+            "Cumulative vLLM inter-token latency (ITL) observation count summed"
+            " across DP ranks (from vllm:inter_token_latency_seconds_count, one"
+            " observation per non-prefill decode step per request). Pair with"
+            " tunix.worker.vllm.itl.sum_sec for weighted mean ITL. Absent when"
+            " vLLM stats are unavailable or the worker is stopped."
+        ),
+        y_label="steps/s",
+    )
+)
 FT_FLEET_WORKERS_SPEC = register(
     InstrumentSpec(
         name="tunix.ft.fleet.workers",
