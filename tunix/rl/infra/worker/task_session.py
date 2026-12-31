@@ -45,6 +45,7 @@ DEFAULT_POLL_RETRY_BUDGET_S: float = 300.0
 DEFAULT_POLL_RETRY_INITIAL_BACKOFF_S: float = 0.5
 DEFAULT_POLL_RETRY_MAX_BACKOFF_S: float = 10.0
 MAX_IN_PLACE_DISPATCH_ATTEMPTS: int = 3
+MAX_DRAIN_REDIRECTS: int = 32
 
 _monotonic: Callable[[], float] = time.monotonic
 
@@ -102,6 +103,7 @@ class _InFlightTask:
   route_key: Optional[Any] = None
   preferred_actor: Optional[ActorHandle] = None
   retries: int = 0
+  drain_redirects: int = 0
   dispatching: bool = False
 
 
@@ -187,6 +189,7 @@ class TaskSession:
       poll_retry_initial_backoff_s: float = DEFAULT_POLL_RETRY_INITIAL_BACKOFF_S,
       poll_retry_max_backoff_s: float = DEFAULT_POLL_RETRY_MAX_BACKOFF_S,
       fault_tolerance_config: Optional[TaskSessionFaultToleranceConfig] = None,
+      retained_actors: Optional[Callable[[], Sequence[ActorHandle]]] = None,
   ):
     """Initializes the task execution session.
 
@@ -209,6 +212,12 @@ class TaskSession:
         eviction notification (`on_worker_unreachable`). Defaults to
         `TaskSessionFaultToleranceConfig()` (`max_task_retries=0`,
         `on_worker_unreachable=None`).
+      retained_actors: Optional zero-arg callable returning handles still
+        retained by the caller (e.g. `ACTIVE` plus `DRAINING` workers). Handles
+        present here but absent from `actors` receive no new dispatches and are
+        not watched while idle, yet keep polling while they have in-flight tasks
+        instead of being treated as evicted. Defaults to `None` (same as
+        `actors`).
 
     Raises:
       TypeError: If any item in a static `actors` sequence is not an
@@ -244,12 +253,17 @@ class TaskSession:
       )
     if callable(actors):
       self._actors_fn: Callable[[], Sequence[ActorHandle]] = actors
+      self._retain_payload = True
     else:
       for actor in actors:
         if not isinstance(actor, ActorHandle):
           raise TypeError(f"Expected ActorHandle, got {type(actor)}")
       static_actors = tuple(actors)
       self._actors_fn = lambda: static_actors
+      self._retain_payload = False
+    self._retained_actors_fn: Optional[Callable[[], Sequence[ActorHandle]]] = (
+        retained_actors
+    )
 
     self._route_fn: RouteFn = (
         route_fn if route_fn is not None else DefaultRouter()
@@ -284,6 +298,10 @@ class TaskSession:
   @property
   def task_retries_total(self) -> int:
     """Number of times a task was re-dispatched (in place or across workers).
+
+    Intentionally counts both fault-tolerance retries (in-place probes and
+    crash failovers) and draining `AdmissionClosedError` redirects (exported as
+    `ft/rollout/task_retries_total`).
 
     Written only on the asyncio event-loop thread; read concurrently by live
     OTel scrapes via atomic `int` attribute reads under CPython's GIL.
@@ -379,7 +397,7 @@ class TaskSession:
         request_id=request_id,
         method_name=method_name,
         args=args,
-        kwargs=dict(kwargs) if self._max_task_retries > 0 else kwargs,
+        kwargs=dict(kwargs) if self._retain_payload else kwargs,
         route_key=route_key,
         preferred_actor=preferred_actor,
     )
@@ -412,11 +430,16 @@ class TaskSession:
     self._in_flight = max(0, self._in_flight - 1)
     self._notify_if_zero_flight()
 
-  def _can_retry(self, task: _InFlightTask, failed_actor: ActorHandle) -> bool:
-    if self._closed or task.retries >= self._max_task_retries:
+  def _has_surviving_actors(self, excluded_actor: ActorHandle) -> bool:
+    if self._closed:
       return False
     actors = self._actors_fn()
-    return bool(actors) and failed_actor not in actors
+    return bool(actors) and excluded_actor not in actors
+
+  def _can_retry(self, task: _InFlightTask, failed_actor: ActorHandle) -> bool:
+    return task.retries < self._max_task_retries and self._has_surviving_actors(
+        failed_actor
+    )
 
   def _compute_retry_backoff_s(self, attempt: int, elapsed_s: float) -> float:
     remaining_budget_s = self._poll_retry_budget_s - elapsed_s
@@ -617,14 +640,14 @@ class TaskSession:
 
     Raises:
       RuntimeError: If the session is closed.
-      WorkerUnreachableError: If `actor` was evicted or removed from the live
-        actors.
+      WorkerUnreachableError: If `actor` is no longer retained by the session
+        (evicted or replaced).
     """
     if self._dispatched_tasks.get(actor, {}).get(task.request_id) is not task:
       return True
     if self._closed:
       raise RuntimeError("TaskSession is closed.")
-    if actor not in self._poll_tasks or actor not in self._actors_fn():
+    if actor not in self._poll_tasks or not self._is_actor_retained(actor):
       raise WorkerUnreachableError(
           f"Worker {actor!r} failed while retrying"
           f" request_id={task.request_id!r}: {last_error}"
@@ -643,8 +666,9 @@ class TaskSession:
 
     Raises:
       RuntimeError: If no `ActorHandle`s are registered in the session.
-      WorkerUnreachableError: If the target worker fails while dispatching with
-        fault tolerance enabled and no retry succeeds.
+      WorkerUnreachableError: If the target worker raises an unexpected
+        transport-level `asyncio.CancelledError`, or fails while dispatching
+        with fault tolerance enabled and no retry succeeds.
     """
     while True:
       live_actors = self._actors_fn()
@@ -663,7 +687,7 @@ class TaskSession:
       self._ensure_worker_polling(actor)
       dedup_eviction = False
       try:
-        if task.retries > 0:
+        if task.retries + task.drain_redirects > 0:
           self._task_retries_total += 1
         try:
           await actor.dispatch_task(
@@ -694,16 +718,16 @@ class TaskSession:
         current = asyncio.current_task()
         if (
             isinstance(exc, asyncio.CancelledError)
-            and self._fault_tolerance_enabled
             and not self._closed
             and current is not None
             and current.cancelling() == 0
         ):
           # Not a cancellation of this coroutine: the transport cancelled the
           # in-flight call, e.g. because the worker's channel was closed after
-          # the worker was evicted by a concurrent failure. Treat it as a
-          # worker-level transport fault so the task is re-dispatched instead
-          # of surfacing a spurious cancellation to the caller.
+          # eviction or concurrent unregistration. Treat it as a worker-level
+          # transport fault so FT-enabled sessions re-dispatch and FT-disabled
+          # drain redirects fail fast via `_fail_task_to_queue` instead of
+          # leaking `_in_flight` or surfacing a spurious cancellation.
           cancel_err = WorkerUnreachableError(
               f"Worker {actor!r} dispatch_task raised unexpected"
               f" CancelledError for request_id={task.request_id!r}."
@@ -739,7 +763,7 @@ class TaskSession:
         raise exc
       else:
         task.dispatching = False
-        if self._max_task_retries == 0:
+        if not self._retain_payload:
           task.args = ()
           task.kwargs = {}
         return
@@ -834,6 +858,47 @@ class TaskSession:
       return True
     return self._watches_idle_workers and actor in self._actors_fn()
 
+  def _is_actor_retained(self, actor: ActorHandle) -> bool:
+    """Returns whether `actor` is still retained (routable or draining)."""
+    actors_fn = (
+        self._retained_actors_fn
+        if self._retained_actors_fn is not None
+        else self._actors_fn
+    )
+    return actor in actors_fn()
+
+  def _deliver_or_retry_response(
+      self,
+      actor: ActorHandle,
+      task: _InFlightTask,
+      response: ExecutionResponse,
+  ) -> None:
+    """Enqueues a response, or re-dispatches a draining AdmissionClosedError."""
+    try:
+      item: Tuple[Any, Optional[Exception]] = (response.unwrap(), None)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if (
+          remote_execution.is_admission_closed(exc)
+          and task.drain_redirects < MAX_DRAIN_REDIRECTS
+          and self._has_surviving_actors(actor)
+      ):
+        redirect_copy = dataclasses.replace(
+            task,
+            drain_redirects=task.drain_redirects + 1,
+            dispatching=False,
+            preferred_actor=None,
+        )
+        retry_task = asyncio.create_task(
+            self._retry_or_fail_task(redirect_copy, exc)
+        )
+        self._retry_tasks.add(retry_task)
+        retry_task.add_done_callback(self._retry_tasks.discard)
+        return
+      item = (None, exc)
+    self._in_flight = max(0, self._in_flight - 1)
+    self._response_queue.put_nowait(item)
+    self._notify_if_zero_flight()
+
   async def _poll_worker_loop(self, actor: ActorHandle) -> None:
     """Long-polls a single worker while it has in-flight tasks.
 
@@ -856,13 +921,13 @@ class TaskSession:
         if (
             dispatched_map
             and (self._fault_tolerance_enabled or outage_start is not None)
-            and actor not in self._actors_fn()
+            and not self._is_actor_retained(actor)
         ):
           self._handle_worker_failure(
               actor,
               WorkerUnreachableError(
-                  f"Worker {actor!r} was removed from active actors while"
-                  " tasks remained in flight."
+                  f"Worker {actor!r} is no longer retained by the session"
+                  " (evicted or replaced) while tasks remained in flight."
               ),
           )
           break
@@ -895,19 +960,13 @@ class TaskSession:
                   self._stale_responses_total,
               )
               continue
-            dispatched_map.pop(response.request_id)
+            task = dispatched_map.pop(response.request_id)
             # Wake retry waiters on this worker so a delivered task stops
             # waiting.
             state = self._retry_states.get(actor)
             if state is not None:
               state.wake_waiters()
-            self._in_flight = max(0, self._in_flight - 1)
-            try:
-              res = response.unwrap()
-              self._response_queue.put_nowait((res, None))
-            except Exception as exc:  # pylint: disable=broad-exception-caught
-              self._response_queue.put_nowait((None, exc))
-            self._notify_if_zero_flight()
+            self._deliver_or_retry_response(actor, task, response)
         except asyncio.CancelledError as exc:
           if self._closed or not self._keeps_polling(actor, dispatched_map):
             break
@@ -924,10 +983,10 @@ class TaskSession:
         except TransientTransportError as exc:
           if self._closed or not self._keeps_polling(actor, dispatched_map):
             break
-          if dispatched_map and actor not in self._actors_fn():
+          if dispatched_map and not self._is_actor_retained(actor):
             evicted_err = WorkerUnreachableError(
-                f"Worker {actor!r} was removed from the session's active"
-                f" actors during a transient poll error: {exc}"
+                f"Worker {actor!r} is no longer retained by the session"
+                f" (evicted or replaced) during a transient poll error: {exc}"
             )
             evicted_err.__cause__ = exc
             self._handle_worker_failure(actor, evicted_err)

@@ -104,7 +104,9 @@ class TrafficControllerTest(unittest.IsolatedAsyncioTestCase):
     self.controller.track(task)
     self.assertIn(task, self.controller.get_active_tasks())
 
-    drain_future = asyncio.create_task(self.controller.drain(timeout_s=5.0))
+    drain_future = asyncio.create_task(
+        self.controller.wait_for_active_tasks(timeout_s=5.0)
+    )
     await asyncio.sleep(0.01)
     self.assertFalse(drain_future.done())
 
@@ -116,6 +118,117 @@ class TrafficControllerTest(unittest.IsolatedAsyncioTestCase):
   def test_admission_closed_error_inheritance(self):
     err = traffic_controller.AdmissionClosedError("test message")
     self.assertIsInstance(err, RuntimeError)
+
+  async def test_request_drain_closes_admission_and_blocks_reopen(
+      self,
+  ):
+    self.assertTrue(self.controller.request_drain())
+    self.assertTrue(self.controller.request_drain())  # Idempotent.
+    self.assertEqual(self.controller.state, WorkerState.DRAINING)
+    self.assertTrue(self.controller.is_drain_requested)
+    self.assertFalse(self.controller.is_admission_open())
+    self.assertFalse(self.controller.reopen())
+    self.assertEqual(self.controller.state, WorkerState.DRAINING)
+    with self.assertRaisesRegex(
+        traffic_controller.AdmissionClosedError, "draining"
+    ):
+      self.controller.check_admission_open()
+    with self.assertRaisesRegex(
+        traffic_controller.AdmissionClosedError, "DRAINING"
+    ):
+      self.controller.transition_to_syncing()
+
+    async def dummy_task():
+      pass
+
+    task = asyncio.create_task(dummy_task())
+    self.assertFalse(self.controller.try_admit(task))
+    await asyncio.sleep(0)
+    self.assertTrue(task.cancelled())
+
+    self.controller.stop_and_cancel_all()
+    with self.assertRaisesRegex(RuntimeError, "STOPPED"):
+      self.controller.request_drain()
+    with self.assertRaisesRegex(
+        traffic_controller.AdmissionClosedError, "stopped"
+    ):
+      self.controller.check_admission_open()
+    with self.assertRaisesRegex(
+        traffic_controller.AdmissionClosedError, "STOPPED"
+    ):
+      self.controller.transition_to_syncing()
+
+  async def test_drain_during_syncing_latches_and_reopens_to_draining(self):
+    done = asyncio.Event()
+
+    async def dummy_task():
+      await done.wait()
+
+    task = asyncio.create_task(dummy_task())
+    self.controller.track(task)
+    drain_task = asyncio.create_task(
+        self.controller.wait_for_active_tasks(timeout_s=None)
+    )
+    await asyncio.sleep(0.01)
+    self.assertFalse(drain_task.done())
+    done.set()
+    await asyncio.wait_for(drain_task, timeout=1.0)
+    await task
+
+    self.controller.transition_to_syncing()
+    waiter = asyncio.create_task(self.controller.wait_for_admission())
+    sync_exit = asyncio.create_task(
+        self.controller.wait_for_sync_exit(timeout_s=5.0)
+    )
+    await asyncio.sleep(0)
+    self.assertFalse(waiter.done())
+    self.assertFalse(sync_exit.done())
+
+    # Draining during SYNCING latches without leaving SYNCING.
+    self.assertFalse(self.controller.request_drain())
+    self.assertEqual(self.controller.state, WorkerState.SYNCING)
+    self.assertTrue(self.controller.is_drain_requested)
+    self.assertFalse(await self.controller.wait_for_sync_exit(timeout_s=0.0))
+    self.assertFalse(await self.controller.wait_for_sync_exit(timeout_s=0.01))
+    with self.assertRaisesRegex(
+        traffic_controller.AdmissionClosedError,
+        r"SYNCING \(drain requested\)",
+    ):
+      self.controller.transition_to_syncing()
+
+    # reopen() transitions atomically SYNCING -> DRAINING and wakes waiters.
+    self.assertFalse(self.controller.reopen())
+    self.assertEqual(self.controller.state, WorkerState.DRAINING)
+    self.assertTrue(await asyncio.wait_for(sync_exit, timeout=1.0))
+    with self.assertRaisesRegex(
+        traffic_controller.AdmissionClosedError, "draining"
+    ):
+      await asyncio.wait_for(waiter, timeout=1.0)
+
+  async def test_stop_during_syncing_wakes_admission_and_sync_exit(self):
+    self.controller.transition_to_syncing()
+    waiter = asyncio.create_task(self.controller.wait_for_admission())
+    sync_exit = asyncio.create_task(
+        self.controller.wait_for_sync_exit(timeout_s=5.0)
+    )
+    await asyncio.sleep(0)
+    self.assertFalse(waiter.done())
+    self.assertFalse(sync_exit.done())
+
+    self.controller.stop_and_cancel_all()
+    self.assertTrue(await asyncio.wait_for(sync_exit, timeout=1.0))
+    with self.assertRaisesRegex(
+        traffic_controller.AdmissionClosedError, "stopped"
+    ):
+      await asyncio.wait_for(waiter, timeout=1.0)
+
+  def test_stop_after_loop_closed_succeeds(self):
+    async def _create():
+      return traffic_controller.TrafficController()
+
+    ctrl = asyncio.run(_create())
+    self.assertEqual(ctrl.stop_and_cancel_all(), [])
+    self.assertEqual(ctrl.state, WorkerState.STOPPED)
 
 
 if __name__ == "__main__":

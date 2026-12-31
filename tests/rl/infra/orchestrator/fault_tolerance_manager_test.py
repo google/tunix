@@ -138,6 +138,7 @@ class FaultToleranceManagerTest(absltest.TestCase):
             "ft/fleet/rollout_registered": 1.0,
             "ft/fleet/rollout_pending_weight_sync": 2.0,
             "ft/fleet/rollout_active": 3.0,
+            "ft/fleet/rollout_draining": 0.0,
             "ft/fleet/rollout_active_ratio": 1.0,
             "ft/fleet/degraded_sec/min_workers": 0.0,
             "ft/fleet/degraded_sec/staging_slots": 0.0,
@@ -159,6 +160,7 @@ class FaultToleranceManagerTest(absltest.TestCase):
             "ft/fleet/rollout_registered": 0.0,
             "ft/fleet/rollout_pending_weight_sync": 0.0,
             "ft/fleet/rollout_active": 0.0,
+            "ft/fleet/rollout_draining": 0.0,
             "ft/fleet/rollout_active_ratio": 1.0,
             "ft/fleet/degraded_sec/min_workers": 0.0,
             "ft/fleet/degraded_sec/staging_slots": 0.0,
@@ -718,6 +720,78 @@ class FaultToleranceManagerTest(absltest.TestCase):
       now[0] = 15.0
       with self.assertRaises(fault_tolerance_manager.RolloutCapacityError):
         enabled_ftm.check_rollout_capacity()
+
+  def test_on_worker_draining_arms_grace_timer_without_eviction_counters(self):
+    registry = worker_registry.WorkerRegistry()
+    h0 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    h1 = mock.MagicMock(spec=remote_execution.ActorHandle)
+    registry.register_handle(
+        "r-0", [datatypes.Role.ROLLOUT], h0, instance_id="inst-0"
+    )
+    registry.register_handle(
+        "r-1", [datatypes.Role.ROLLOUT], h1, instance_id="inst-1"
+    )
+    worker_registry_testing.set_status(
+        registry, "r-0", worker_registry.AdmissionStatus.ACTIVE
+    )
+    worker_registry_testing.set_status(
+        registry, "r-1", worker_registry.AdmissionStatus.ACTIVE
+    )
+    now = [100.0]
+    ftm = fault_tolerance_manager.FaultToleranceManager(
+        registry,
+        config=datatypes.FaultToleranceConfig(
+            enabled=True,
+            min_active_rollout_workers=2,
+            min_active_rollout_grace_s=10.0,
+        ),
+    )
+    with mock.patch.object(
+        fault_tolerance_manager, "_monotonic", side_effect=lambda: now[0]
+    ):
+      ftm.check_rollout_capacity()
+      self.assertTrue(registry.mark_draining("r-0", "inst-0"))
+      # Does not raise, evict, or increment crash-eviction counters.
+      ftm.on_worker_draining()
+      self.assertIn("r-0", registry)
+      h0.sync_close.assert_not_called()
+      metrics = ftm.metrics()
+      self.assertEqual(metrics["ft/fleet/rollout_active"], 1.0)
+      self.assertEqual(metrics["ft/fleet/rollout_draining"], 1.0)
+      # Peak active watermark stays at 2 after a planned 2->1 scale-in.
+      self.assertEqual(metrics["ft/fleet/rollout_active_ratio"], 0.5)
+      self.assertEqual(metrics["ft/evictions_total/task_session"], 0.0)
+      self.assertEqual(ftm.weight_sync_evictions_total, 0)
+      # Non-transport failures (allow_active=False) on a DRAINING rollout worker
+      # return False without evicting it (WeightSyncCoordinator handles typed
+      # AdmissionClosedError drops directly in _run_pre_phase).
+      self.assertFalse(
+          ftm.on_weight_sync_destination_failed(
+              h0,
+              "pre_weight_sync: RuntimeError('post-pause failure')",
+              allow_active=False,
+          )
+      )
+      self.assertIn("r-0", registry)
+      h0.sync_close.assert_not_called()
+      self.assertEqual(ftm.weight_sync_evictions_total, 0)
+      # Transport fault (allow_active=True) on a dead DRAINING worker evicts it
+      # like ACTIVE so the coordinator is not poisoned during rollback.
+      self.assertTrue(
+          ftm.on_weight_sync_destination_failed(
+              h0,
+              "pre_weight_sync: ConnectionError('pod killed')",
+              allow_active=True,
+          )
+      )
+      self.assertNotIn("r-0", registry)
+      self.assertEqual(ftm.weight_sync_evictions_total, 1)
+
+      now[0] = 109.9
+      ftm.check_rollout_capacity()
+      now[0] = 110.0
+      with self.assertRaises(fault_tolerance_manager.RolloutCapacityError):
+        ftm.check_rollout_capacity()
 
 
 if __name__ == "__main__":

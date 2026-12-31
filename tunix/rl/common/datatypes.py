@@ -168,6 +168,7 @@ _ALLOWED_TRANSITIONS: dict[WorkerState, set[WorkerState]] = {
     },
     WorkerState.SYNCING: {
         WorkerState.READY,
+        WorkerState.DRAINING,
         WorkerState.STOPPED,
         WorkerState.ERROR,
     },
@@ -190,11 +191,14 @@ class AdmissionStatus(enum.Enum):
     PENDING_WEIGHT_SYNC: Brought up and awaiting its first committed weight
       sync; a weight sync destination but not routable.
     ACTIVE: Routable by the data plane.
+    DRAINING: Gracefully scaling in; excluded from new task dispatch and weight
+      sync rounds while already-dispatched in-flight tasks may finish.
   """
 
   REGISTERED = "registered"
   PENDING_WEIGHT_SYNC = "pending_weight_sync"
   ACTIVE = "active"
+  DRAINING = "draining"
 
 
 class GroupOrder(enum.Enum):
@@ -309,9 +313,11 @@ class FaultToleranceConfig:
         within a short per-destination elapsed budget (timeouts, slow failures,
         and closed handles are not retried) before evicting an unreachable
         replica (see `live_evicted_workers`). Failures at or after
-        `handler.transfer()` stay fail-closed and abort the program.
-        TODO(b/577214994): Extend recovery to mid-transfer failures once
-        transport drain / fencing is available.
+        `handler.transfer()` stay fail-closed and abort the program, except that
+        a `DRAINING` destination rejecting `pre_weight_sync` with
+        `AdmissionClosedError` is dropped cleanly even after an `auto_h2d=False`
+        transfer. TODO(b/577214994): Extend recovery to mid-transfer failures
+        once transport drain / fencing is available.
       sampler_errors: Detects worker failures only via transport errors (e.g.
         process exit or unreachability). If the worker process stays up, a hung
         generation is cut off once `episode_timeout` is spent (the rollout ends
