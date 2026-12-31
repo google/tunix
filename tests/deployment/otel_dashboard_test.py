@@ -68,8 +68,12 @@ class OtelDashboardTest(absltest.TestCase):
     for role, specs in by_role.items():
       charts = sections[otel_registry.role_title(role)]
       self.assertEqual(
-          {chart.metric for chart in charts},
-          {spec.name for spec in specs},
+          {
+              chart.metric
+              for chart in charts
+              if isinstance(chart, otel_dashboard.Chart)
+          },
+          {spec.name for spec in specs if spec.show_on_dashboard},
       )
       for chart in charts:
         if (
@@ -299,6 +303,39 @@ class OtelDashboardTest(absltest.TestCase):
             "tunix.worker.decode_tokens.total (tok/s/chip)",
         ],
     )
+
+  def test_trainer_mfu_ratio_charts_render_wall_and_active(self):
+    for run_id, prefix in (
+        (None, "sum by (tunix_run_id) ("),
+        ("run_mfu", "sum ("),
+    ):
+      dashboard = otel_dashboard.render_dashboard(
+          display_name="d", run_id=run_id
+      )
+      by_title = {w["title"]: w for w in _xy_widgets(dashboard)}
+      self.assertNotIn("tunix.trainer.peak_tflops_sec", by_title)
+      self.assertIn("tunix.trainer.flops.total", by_title)
+      for scope in ("wall", "active"):
+        widget = by_title[f"tunix.trainer.mfu ({scope})"]
+        self.assertEqual(widget["xyChart"]["yAxis"]["label"], "MFU (ratio)")
+        ds = widget["xyChart"]["dataSets"][0]
+        promql = ds["timeSeriesQuery"]["prometheusQuery"]
+        self.assertTrue(promql.startswith(prefix), msg=promql)
+        self.assertIn(f") / ({prefix}", promql)
+        self.assertTrue(promql.endswith(") > 0)"), msg=promql)
+        num_part, denom_part = (
+            self._assert_promql_ratio_run_and_interval_bindings(
+                ds, run_id=run_id, split_sep=") / ("
+            )
+        )
+        self.assertIn(
+            "rate(workload_googleapis_com:tunix_trainer_flops_total{", num_part
+        )
+        self.assertIn(
+            "rate(workload_googleapis_com:tunix_trainer_peak_tflops_sec{",
+            denom_part,
+        )
+        self.assertIn(f'scope="{scope}"', denom_part)
 
   def test_rollout_requests_inflight_chart_stacks_by_phase(self):
     for run_id, expected_group_by in (

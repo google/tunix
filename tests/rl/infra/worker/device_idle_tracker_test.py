@@ -826,6 +826,79 @@ class DeviceIdleTrackerTest(absltest.TestCase):
         closed_events, [("closed_start", 4.0), ("closed_done", True, False)]
     )
 
+  def test_elapsed_sec_monotonic_across_busy_idle_phase_and_close(
+      self,
+  ) -> None:
+    self.clock.set(10.0)
+    tracker = device_idle_tracker.DeviceIdleTracker(
+        clock=self.clock, armed=False, initial_phase="warmup"
+    )
+    self.addCleanup(lambda: tracker.close(wait=False))
+    self.assertIsNone(tracker.elapsed_sec())
+
+    self.clock.set(20.0)
+    tracker.reset()
+    self.clock.set(25.0)
+    self.assertEqual(tracker.elapsed_sec(), (5.0, 0.0))
+    with tracker.busy_scope():
+      self.clock.set(30.0)
+      self.assertEqual(tracker.elapsed_sec(), (10.0, 5.0))
+      self.clock.set(35.0)
+    self.clock.set(38.0)
+    tracker.flush(next_phase="steady")
+    self.assertEqual(tracker.elapsed_sec(), (18.0, 10.0))
+    with tracker.busy_scope():
+      self.clock.set(42.0)
+    self.clock.set(45.0)
+    tracker.close(wait=True)
+    self.clock.set(100.0)
+    self.assertEqual(tracker.elapsed_sec(), (25.0, 14.0))
+
+  def test_elapsed_sec_stays_monotonic_during_on_done_and_short_circuit(
+      self,
+  ) -> None:
+    self.clock.set(10.0)
+    self.tracker.reset()
+    tok = _ControlledToken(12.0, self.clock, block=False)
+    during_cb: list[tuple[float, float] | None] = []
+
+    def _scrape_in_on_done(_: device_idle_tracker.DeviceWindow) -> None:
+      self.clock.advance_to(14.0)
+      during_cb.append(self.tracker.elapsed_sec())
+
+    with self.tracker.busy_scope() as set_wait:
+      set_wait(tok.block_until_ready, on_done=_scrape_in_on_done)
+    self.tracker.flush()
+    after_normal = self.tracker.elapsed_sec()
+    self.assertLen(during_cb, 1)
+    assert during_cb[0] is not None and after_normal is not None
+    self.assertEqual(during_cb[0][1], 2.0)
+    self.assertEqual(after_normal[1], 2.0)
+
+    self.clock.set(15.0)
+    tok_fail = _ControlledToken(
+        17.0, self.clock, block=True, error=RuntimeError("boom")
+    )
+    tok_queued = _ControlledToken(18.0, self.clock, block=False)
+    short_circuit_cb: list[tuple[float, float] | None] = []
+
+    def _scrape_short_circuit(_: device_idle_tracker.DeviceWindow) -> None:
+      self.clock.advance_to(20.0)
+      short_circuit_cb.append(self.tracker.elapsed_sec())
+
+    self._dispatch(tok_fail.block_until_ready)
+    self.assertTrue(tok_fail.entered_wait.wait(timeout=5.0))
+    self.clock.set(16.0)
+    with self.tracker.busy_scope() as set_wait:
+      set_wait(tok_queued.block_until_ready, on_done=_scrape_short_circuit)
+    tok_fail.release.set()
+    with self.assertRaisesRegex(RuntimeError, "boom"):
+      self.tracker.flush()
+    after_short = self.tracker.elapsed_sec()
+    self.assertLen(short_circuit_cb, 1)
+    assert short_circuit_cb[0] is not None and after_short is not None
+    self.assertEqual(short_circuit_cb[0][1], after_short[1])
+
 
 if __name__ == "__main__":
   absltest.main()

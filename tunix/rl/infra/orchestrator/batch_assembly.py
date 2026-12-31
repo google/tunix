@@ -104,6 +104,11 @@ class PaddingStats:
     return self.num_rows * self.row_capacity
 
   @property
+  def num_sequences(self) -> int:
+    """Total number of real trajectories across all rows."""
+    return int(self.row_num_sequences.sum())
+
+  @property
   def padding_ratio(self) -> float:
     """Fraction of the `[B, row_capacity]` microbatch that is padding."""
     return 1.0 - self.valid_tokens / self.capacity_tokens
@@ -119,10 +124,11 @@ class PaddingStats:
     return float(self.row_valid_tokens.max() / self.row_valid_tokens.mean())
 
   def telemetry_metadata(self) -> dict[str, int]:
-    """Returns token counts for TrainerWorker OTel."""
+    """Returns token and sequence counts for TrainerWorker OTel."""
     return {
         datatypes.VALID_TOKENS_METADATA_KEY: self.valid_tokens,
         datatypes.CAPACITY_TOKENS_METADATA_KEY: self.capacity_tokens,
+        datatypes.NUM_SEQUENCES_METADATA_KEY: self.num_sequences,
     }
 
 

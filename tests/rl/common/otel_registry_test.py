@@ -512,6 +512,20 @@ class OtelRegistryTest(absltest.TestCase):
         "STACKED_BAR",
     )
 
+  def test_trainer_mfu_specs(self):
+    self.assertEqual(
+        otel_registry.TRAINER_FLOPS_OPS, ("fwd_bwd", "per_token_logps")
+    )
+    flops = otel_registry.TRAINER_FLOPS_TOTAL_SPEC
+    self.assertEqual(flops.name, "tunix.trainer.flops.total")
+    self.assertEqual(flops.kind, "counter")
+    self.assertEqual(flops.unit, "TFLOP")
+    self.assertTrue(flops.show_on_dashboard)
+
+    peak = otel_registry.TRAINER_PEAK_TFLOPS_SEC_SPEC
+    self.assertEqual(peak.name, "tunix.trainer.peak_tflops_sec")
+    self.assertEqual(peak.kind, "counter")
+    self.assertFalse(peak.show_on_dashboard)
 
 if __name__ == "__main__":
   absltest.main()
