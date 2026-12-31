@@ -773,6 +773,44 @@ class VllmSamplerConfigTest(parameterized.TestCase):
     self.assertEqual(logprobs, [[[], []]])
     self.assertEqual(sampler.tokenizer.decode.call_count, 2)
 
+  def test_generate_server_mode_sets_final_only_without_stream_callback(self):
+    config = vllm_sampler.VllmConfig(
+        init_with_random_weights=False, overlap_postprocessing=False
+    )
+    sampler = self._make_sampler(config)
+    future = concurrent.futures.Future()
+    out = mock.MagicMock(spec=vllm_sampler.RequestOutput)
+    out.request_id = "0"
+    future.set_result(out)
+    sampler._driver = mock.MagicMock()
+    sampler._driver.stream_callback = None
+    sampler._driver.submit_requests.return_value = [future]
+
+    params = vllm_sampler.SamplingParams(
+        output_kind=vllm_sampler.RequestOutputKind.DELTA
+    )
+    sampler._generate_server_mode([{"prompt_token_ids": [1]}], params)
+    submitted = sampler._driver.submit_requests.call_args.args[0]
+    self.assertEqual(
+        submitted[0]["params"].output_kind,
+        vllm_sampler.RequestOutputKind.FINAL_ONLY,
+    )
+
+    # Preserves caller's output_kind when a streaming callback is attached.
+    sampler._driver.stream_callback = mock.Mock()
+    future_stream = concurrent.futures.Future()
+    future_stream.set_result(out)
+    sampler._driver.submit_requests.return_value = [future_stream]
+    stream_params = vllm_sampler.SamplingParams(
+        output_kind=vllm_sampler.RequestOutputKind.DELTA
+    )
+    sampler._generate_server_mode([{"prompt_token_ids": [1]}], stream_params)
+    submitted_stream = sampler._driver.submit_requests.call_args.args[0]
+    self.assertEqual(
+        submitted_stream[0]["params"].output_kind,
+        vllm_sampler.RequestOutputKind.DELTA,
+    )
+
   def test_postprocessing_threads_must_be_positive(self):
     with self.assertRaisesRegex(ValueError, "postprocessing_threads"):
       vllm_sampler.VllmConfig(postprocessing_threads=0)
