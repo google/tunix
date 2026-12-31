@@ -98,10 +98,38 @@ class ModelConfig:
   rope_theta: int
   norm_eps: float
   shd_config: ShardingConfig = ShardingConfig.get_default_sharding()
+  # Llama 3.1/3.2 "llama3" RoPE frequency scaling (`rope_scaling` in the HF
+  # config). `None` disables it (Llama 3.0).
+  rope_scaling_factor: float | None = None
+  rope_low_freq_factor: float = 1.0
+  rope_high_freq_factor: float = 4.0
+  rope_original_max_position_embeddings: int = 8192
   weight_tying: bool = False  # Llama3.2 features
   remat_config: RematConfig = RematConfig.NONE
   use_flash_attention: bool = False
 
+  def __post_init__(self):
+    # `apply_rope` divides by `rope_scaling_factor`, the frequency factors and
+    # their difference, so reject values that would yield inf/NaN.
+    if self.rope_scaling_factor is None:
+      return
+    if self.rope_scaling_factor <= 0:
+      raise ValueError(
+          'rope_scaling_factor must be positive; got'
+          f' {self.rope_scaling_factor}.'
+      )
+    if self.rope_low_freq_factor <= 0 or self.rope_high_freq_factor <= 0:
+      raise ValueError(
+          'rope_low_freq_factor and rope_high_freq_factor must be positive;'
+          f' got {self.rope_low_freq_factor} and'
+          f' {self.rope_high_freq_factor}.'
+      )
+    if self.rope_high_freq_factor <= self.rope_low_freq_factor:
+      raise ValueError(
+          'rope_high_freq_factor must be greater than rope_low_freq_factor;'
+          f' got {self.rope_high_freq_factor} <='
+          f' {self.rope_low_freq_factor}.'
+      )
 
   @classmethod
   def llama3p2_1b(cls):
@@ -116,6 +144,7 @@ class ModelConfig:
         norm_eps=1e-05,
         rope_theta=500_000,
         weight_tying=True,
+        rope_scaling_factor=32.0,
     )
 
   @classmethod
@@ -136,6 +165,7 @@ class ModelConfig:
         norm_eps=1e-05,  # ← from rms_norm_eps
         rope_theta=500_000,  # ← from rope_theta
         weight_tying=True,
+        rope_scaling_factor=32.0,  # ← from rope_scaling.factor
     )
 
   @classmethod
@@ -155,6 +185,7 @@ class ModelConfig:
         norm_eps=1e-05,
         rope_theta=500_000,
         weight_tying=False,
+        rope_scaling_factor=8.0,
     )
 
   @classmethod
@@ -173,7 +204,7 @@ class ModelConfig:
 
   @classmethod
   def llama3p1_70b(cls):
-    return cls.llama3_70b()
+    return dataclasses.replace(cls.llama3_70b(), rope_scaling_factor=8.0)
 
   @classmethod
   def llama3p1_405b(cls):
@@ -187,6 +218,7 @@ class ModelConfig:
         num_kv_heads=8,
         norm_eps=1e-05,
         rope_theta=500_000,
+        rope_scaling_factor=8.0,
     )
 
 
@@ -253,11 +285,33 @@ def apply_rope(
     inputs: jaxtyping.Array,  # [B, L]
     positions: jaxtyping.Array,  # [B, L]
     head_dim: int,
-    rope_theta: int = 1_000_000,
+    rope_theta: int = 500_000,
+    scaling_factor: float | None = None,
+    low_freq_factor: float = 1.0,
+    high_freq_factor: float = 4.0,
+    original_max_position_embeddings: int = 8192,
 ) -> jaxtyping.Array:
-  """Applies RoPE."""
+  """Applies RoPE, with optional Llama 3.1 ("llama3") frequency scaling."""
   fraction = 2 * jnp.arange(0, head_dim // 2, dtype=jnp.float32) / head_dim
   timescale = rope_theta**fraction
+  if scaling_factor is not None:
+    # Long wavelengths are divided by `scaling_factor`, short ones are kept and
+    # the band in between is interpolated smoothly, as in the reference
+    # Llama 3.1 implementation.
+    wavelen = 2 * jnp.pi * timescale
+    low_freq_wavelen = original_max_position_embeddings / low_freq_factor
+    high_freq_wavelen = original_max_position_embeddings / high_freq_factor
+    smooth = (original_max_position_embeddings / wavelen - low_freq_factor) / (
+        high_freq_factor - low_freq_factor
+    )
+    inv_freq = 1.0 / timescale
+    smoothed = (1 - smooth) * inv_freq / scaling_factor + smooth * inv_freq
+    inv_freq = jnp.where(
+        wavelen > low_freq_wavelen,
+        inv_freq / scaling_factor,
+        jnp.where(wavelen < high_freq_wavelen, inv_freq, smoothed),
+    )
+    timescale = 1.0 / inv_freq
 
   sinusoid_inp = (
       positions[..., jnp.newaxis] / timescale[jnp.newaxis, jnp.newaxis, :]
@@ -356,16 +410,18 @@ class Attention(nnx.Module):
     key_proj = shard(key_proj, self.shd_config.act_btnh)  # pyrefly: ignore[bad-argument-type]
     value_proj = shard(value_proj, self.shd_config.act_btnh)  # pyrefly: ignore[bad-argument-type]
 
-    query_proj = apply_rope(
-        query_proj,
-        segment_pos,
+    rope_kwargs = dict(
         head_dim=self.head_dim,
+        rope_theta=self.config.rope_theta,
+        scaling_factor=self.config.rope_scaling_factor,
+        low_freq_factor=self.config.rope_low_freq_factor,
+        high_freq_factor=self.config.rope_high_freq_factor,
+        original_max_position_embeddings=(
+            self.config.rope_original_max_position_embeddings
+        ),
     )
-    key_proj = apply_rope(
-        key_proj,
-        segment_pos,
-        head_dim=self.head_dim,
-    )
+    query_proj = apply_rope(query_proj, segment_pos, **rope_kwargs)
+    key_proj = apply_rope(key_proj, segment_pos, **rope_kwargs)
 
     if cache is not None:
       end_index = cache['end_index'][0]
