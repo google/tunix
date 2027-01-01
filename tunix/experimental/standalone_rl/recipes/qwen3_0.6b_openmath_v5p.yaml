@@ -1,0 +1,112 @@
+# Small-model E2E recipe for the standalone disaggregated RL driver:
+# Qwen3-0.6B on 8 TPU v5p chips (1x 2x2x1 Pathways trainer + 1x 2x2x1 vLLM
+# rollout) on OpenMathInstruct-2 with off-policy + partial rollouts + Raiden.
+
+run_name: "standalone-qwen3-06b"
+log_dir: "/tmp/standalone_rl_logs"
+wandb_project: ""
+
+model:
+  model_name: "Qwen3-0.6B"
+  model_id: "Qwen/Qwen3-0.6B"
+  maxtext_model_name: "qwen3-0.6b"
+  # Override per-run with `--set=model.model_path=gs://...`.
+  model_path: "gs://YOUR_BUCKET/models/qwen3-0.6b/0/items"
+  tokenizer_path: "Qwen/Qwen3-0.6B"
+  dtype: "float32"
+  load_dtype: "float32"
+  chat_parser_type: "raw"
+  enable_thinking: false
+
+trainer:
+  mesh_fsdp: 4
+  mesh_tp: 1
+  mesh_expert: 1
+  mesh_context: 1
+  attention: "flash"
+  learning_rate: 1.0e-6
+  warmup_steps_fraction: 0.0
+  max_grad_norm: 1.0
+  train_micro_batch_size: 4
+  compute_logps_chunk_size: 512
+  max_seq_tokens_per_device: 4096
+  max_segments_per_packed_row: 8
+  segment_alignment_boundary: 1
+  pack_pad_position: "end"
+  precompile_trainer: true
+  maxtext_output_dir: "/tmp/maxtext_standalone/qwen3-06b"
+  maxtext_extra_config:
+    packing: true
+    remat_policy: "full"
+    checkpoint_storage_use_ocdbt: false
+    checkpoint_storage_use_zarr3: false
+    mu_dtype: "float32"
+    grad_dtype: "float32"
+
+rollout:
+  replicas: 1
+  port: 20001
+  tensor_parallel_size: 4
+  data_parallel_size: 1
+  expert_parallel_size: 1
+  max_prompt_length: 1024
+  max_response_length: 2048
+  max_model_len: 3072
+  max_num_seqs: 16
+  max_num_batched_tokens: 2048
+  hbm_utilization: 0.8
+  temperature: 1.0
+  top_p: 1.0
+  top_k: -1
+  eos_tokens: [151645, 151643]
+  dtype: "bfloat16"
+  async_scheduling: true
+  enable_prefix_caching: true
+  return_routed_experts: false
+  init_with_random_weights: true
+  episode_timeout: 300.0
+  max_concurrency: 32
+  engine_kwargs:
+    kv_cache_dtype: "bfloat16"
+    enable_chunked_prefill: true
+
+algo:
+  batch_size: 4
+  num_generations: 4
+  max_steps: 5
+  beta: 0.0
+  epsilon: 0.2
+  loss_algo: "grpo"
+  loss_agg_mode: "token-mean"
+  advantage_estimator: "grpo"
+  use_rollout_logps: true
+  off_policy_steps: 1
+  max_version_span: 2
+  overlong_filter: false
+  reward_mode: "env"
+
+weight_sync:
+  mode: "raiden"
+  use_weight_converter: true
+  in_flight_weight_updates: true
+  auto_h2d: true
+  raiden_parallelism: 16
+  raiden_group_size: 128
+
+task:
+  data_module: "tunix.examples.rl.openmath.openmath"
+  registry_module: "tunix.examples.rl.openmath.openmath"
+  env_name: "openmathenv"
+  agent_name: "openmathagent"
+  data_kwargs:
+    # Override per-run with `--set=task.data_kwargs.data_files=gs://...`.
+    data_files: "gs://YOUR_BUCKET/datasets/openmathinstruct2/train.parquet"
+    split: "train_1M"
+    shuffle: true
+    seed: 42
+    max_prompt_length: 1024
+    tokenizer_path: "Qwen/Qwen3-0.6B"
+    max_examples: 256
+  env_kwargs:
+    max_steps: 1
+  agent_kwargs: {}
