@@ -26,6 +26,7 @@ import pickle
 import signal
 import sys
 import threading
+import time
 import types
 from unittest import mock
 
@@ -1517,6 +1518,41 @@ class ClusterTest(parameterized.TestCase):
     )
     with self.assertRaisesRegex(ValueError, "resolved a different config"):
       discovery.announce("rollout", config_sha256="0" * 64)
+
+  def test_wait_for_workers_grace_window_captures_late_rollout(self):
+    hp = _config(
+        "cluster_config.target=k8s",
+        "agentic_grpo_config.beta=0.0",
+        "cluster_config.rollout_replicas=2",
+        "cluster_config.startup_min_rollout_replicas=1",
+        "cluster_config.startup_registration_grace_s=2.0",
+        "cluster_config.init_timeout_s=5.0",
+    )
+    sha = resolve_config.config_fingerprint(hp)
+    cluster = self._cluster(hp)
+    discovery = _FakeDiscovery(["trainer", "rollout"], config_sha256=sha)
+
+    def _announce_second():
+      time.sleep(0.1)
+      discovery.announce("rollout")
+
+    t = threading.Thread(target=_announce_second)
+    t.start()
+    t0 = time.monotonic()
+    orchestrator.wait_for_workers(
+        hp,
+        cluster,
+        discovery,
+        rpc_timeout_s=1.0,
+        config_sha256=sha,
+    )
+    elapsed = time.monotonic() - t0
+    t.join()
+    self.assertLen(
+        cluster.registry.handles(datatypes.Role.ROLLOUT, statuses=None), 2
+    )
+    # Returned early as soon as all `rollout_replicas` registered.
+    self.assertLess(elapsed, 1.5)
 
   def test_wait_for_workers_rejects_a_worker_with_another_config(self):
     hp = _config(

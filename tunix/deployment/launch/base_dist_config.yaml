@@ -598,6 +598,11 @@ cluster_config:
   # bring-up; slower initial replicas join in the background and promote to
   # `ACTIVE` on weight sync. Null waits for all `rollout_replicas`.
   startup_min_rollout_replicas: null
+  # Optional grace window (seconds) to wait after `startup_min_rollout_replicas`
+  # is met so replicas arriving a few seconds later join initial bring-up
+  # instead of missing step 0 and triggering a late-joiner weight sync. Returns
+  # immediately once all `rollout_replicas` register.
+  startup_registration_grace_s: 0.0
   # One block per process. The keys mean the same on every target; a launcher
   # that does not apply one says so below.
   # - `main`: the process's entry point. The orchestrator main is shared by

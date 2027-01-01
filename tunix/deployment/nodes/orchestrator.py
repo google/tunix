@@ -732,6 +732,39 @@ def wait_for_workers(
         ) from e
   if rejected:
     raise rejected[0]
+  cluster_cfg = hp.config_mapping("cluster_config")
+  grace_s = float(cluster_cfg["startup_registration_grace_s"])
+  target_rollouts = int(cluster_cfg["rollout_replicas"])
+  if (
+      grace_s > 0.0
+      and datatypes.Role.ROLLOUT in min_workers
+      and len(cluster.registry.infos(datatypes.Role.ROLLOUT)) < target_rollouts
+  ):
+    full_workers = {**min_workers, datatypes.Role.ROLLOUT: target_rollouts}
+    grace_deadline = time.monotonic() + grace_s
+    if deadline is not None:
+      grace_deadline = min(grace_deadline, deadline)
+    logging.info(
+        "Minimum rollout quorum reached (%d/%d); waiting up to %.1fs grace"
+        " window for remaining rollout replicas.",
+        len(cluster.registry.infos(datatypes.Role.ROLLOUT)),
+        target_rollouts,
+        max(0.0, grace_deadline - time.monotonic()),
+    )
+    while not rejected:
+      remaining = grace_deadline - time.monotonic()
+      if remaining <= 0.0:
+        break
+      try:
+        cluster.registry.wait_for_workers(
+            min_workers=full_workers,
+            timeout=min(_REGISTRATION_POLL_S, remaining),
+        )
+        break
+      except TimeoutError:
+        continue
+    if rejected:
+      raise rejected[0]
   logging.info("Registered workers: %s", cluster.registry.infos())
 
 
