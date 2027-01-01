@@ -1086,7 +1086,23 @@ class LaunchScriptsTest(absltest.TestCase):
         self.assertEqual(spec["failurePolicy"]["maxRestarts"], 5)
         self.assertIn("forcing exit code 1", json.dumps(spec))
     rollout_job = jobsets["testuser-roll"]["spec"]["replicatedJobs"][0]
-    self.assertEqual(rollout_job["template"]["spec"]["backoffLimit"], 0)
+    rollout_job_spec = rollout_job["template"]["spec"]
+    self.assertNotIn("backoffLimit", rollout_job_spec)
+    self.assertEqual(rollout_job_spec["backoffLimitPerIndex"], 3)
+    self.assertEqual(rollout_job_spec["maxFailedIndexes"], 0)
+    self.assertEqual(
+        rollout_job_spec["podFailurePolicy"],
+        {
+            "rules": [{
+                "action": "FailJob",
+                "onExitCodes": {
+                    "containerName": "main",
+                    "operator": "NotIn",
+                    "values": [0],
+                },
+            }]
+        },
+    )
     (rollout_pod,) = _pod_specs(jobsets["testuser-roll"])
     self.assertEqual(rollout_pod["restartPolicy"], "Never")
     # The orchestrator runs in the CPU node pool and, when it exits, deletes

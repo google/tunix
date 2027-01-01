@@ -32,7 +32,7 @@ spec:
         annotations:
           cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
       spec:
-        backoffLimit: ${BACKOFF_LIMIT}
+        ${JOB_BACKOFF_SPEC}
         completionMode: Indexed
         completions: ${COMPLETIONS}
         parallelism: ${PARALLELISM}
