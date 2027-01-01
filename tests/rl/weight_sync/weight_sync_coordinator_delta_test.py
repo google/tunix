@@ -1485,8 +1485,14 @@ class DeltaCoordinatorTest(parameterized.TestCase):
         logs.output,
     )
 
-  def test_delta_pre_transfer_eviction_commits_delta_then_rebases_cleanly(self):
-    self.make(interval=100, accepts_superset=True, auto_h2d=True)
+  @parameterized.named_parameters(
+      ("auto_h2d_true", True),
+      ("auto_h2d_false", False),
+  )
+  def test_delta_pre_transfer_eviction_commits_delta_then_rebases_cleanly(
+      self, auto_h2d: bool
+  ):
+    self.make(interval=100, accepts_superset=True, auto_h2d=auto_h2d)
     ftm = fault_tolerance_manager.FaultToleranceManager(
         self.registry,
         config=datatypes.FaultToleranceConfig(enabled=True),
@@ -1495,7 +1501,7 @@ class DeltaCoordinatorTest(parameterized.TestCase):
         registry=self.registry,
         handler=self.handler,
         timeouts=_TIMEOUTS,
-        auto_h2d=True,
+        auto_h2d=auto_h2d,
         first_uuid=1,
         delta_full_round_interval=100,
         on_destination_failed=ftm.on_weight_sync_destination_failed,
@@ -1508,10 +1514,11 @@ class DeltaCoordinatorTest(parameterized.TestCase):
     self.assertEqual(r1.delta_decision.kind, delta_round_policy.RoundKind.FULL)
 
     # Round 2: replica-b passes cached status probe, then fails pre_weight_sync
-    # with a transport error (before handler.transfer under auto_h2d=True).
-    # Coordinator evicts replica-b in-place and completes the DELTA round on
-    # replica-a in the same (req_id, uuid) without rolling back replica-a or
-    # re-preparing source.
+    # with a transport error (before handler.transfer under auto_h2d=True, or
+    # after handler.transfer and before H2D under auto_h2d=False). Coordinator
+    # evicts replica-b in-place and completes the DELTA round on replica-a in
+    # the same (req_id, uuid) without rolling back replica-a or re-preparing
+    # source.
     rep_b_handle = self.registry.handle("replica-b")
     orig_asubmit = rep_b_handle.asubmit
 

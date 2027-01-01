@@ -3450,7 +3450,7 @@ class RolloutMeshShapesAlignmentTest(CoordinatorTestBase):
 class PreTransferDestinationEvictionTest(
     CoordinatorTestBase, parameterized.TestCase
 ):
-  """Tests in-place pre-transfer eviction and post-transfer fail-closed rules."""
+  """Tests in-place eviction before H2D and transfer/H2D/post fail-closed rules."""
 
   def _make_evicting(
       self,
@@ -3520,18 +3520,20 @@ class PreTransferDestinationEvictionTest(
     return count
 
   @parameterized.named_parameters(
-      ("bind_ft_disabled", "bind_weight_sync", False),
-      ("bind_ft_enabled", "bind_weight_sync", True),
-      ("metadata_ft_disabled", "get_weight_sync_metadata", False),
-      ("metadata_ft_enabled", "get_weight_sync_metadata", True),
-      ("pre_ft_disabled", "pre_weight_sync", False),
-      ("pre_ft_enabled", "pre_weight_sync", True),
+      ("bind_ft_disabled", "bind_weight_sync", False, True),
+      ("bind_ft_enabled", "bind_weight_sync", True, True),
+      ("metadata_ft_disabled", "get_weight_sync_metadata", False, True),
+      ("metadata_ft_enabled", "get_weight_sync_metadata", True, True),
+      ("pre_ft_disabled", "pre_weight_sync", False, True),
+      ("pre_ft_enabled", "pre_weight_sync", True, True),
+      ("pre_auto_h2d_false_ft_disabled", "pre_weight_sync", False, False),
+      ("pre_auto_h2d_false_ft_enabled", "pre_weight_sync", True, False),
   )
   def test_pending_newcomer_evicted_in_place_regardless_of_ft_enabled(
-      self, method_name: str, ft_enabled: bool
+      self, method_name: str, ft_enabled: bool, auto_h2d: bool
   ):
-    good = FakeDestination("s-good", [])
-    bad = FakeDestination("s-pending", [])
+    good = FakeDestination("s-good", [], auto_h2d=auto_h2d)
+    bad = FakeDestination("s-pending", [], auto_h2d=auto_h2d)
 
     async def _fail(*args, **kwargs):
       del args, kwargs
@@ -3539,7 +3541,11 @@ class PreTransferDestinationEvictionTest(
 
     setattr(bad, method_name, _fail)
     self._make_evicting(
-        good, bad, pending_ids={"s-pending"}, ft_enabled=ft_enabled
+        good,
+        bad,
+        pending_ids={"s-pending"},
+        ft_enabled=ft_enabled,
+        auto_h2d=auto_h2d,
     )
     prepared = asyncio.Event()
 
@@ -3627,27 +3633,29 @@ class PreTransferDestinationEvictionTest(
     self.assertEqual([u.job_name for u in result.destination_units], ["s-good"])
 
   @parameterized.named_parameters(
-      ("cached_status_ft_enabled", "status", True),
-      ("cached_status_ft_disabled", "status", False),
-      ("pre_weight_sync_ft_enabled", "pre", True),
-      ("pre_weight_sync_ft_disabled", "pre", False),
+      ("cached_status_ft_enabled", "status", True, True),
+      ("cached_status_ft_disabled", "status", False, True),
+      ("pre_weight_sync_ft_enabled", "pre", True, True),
+      ("pre_weight_sync_ft_disabled", "pre", False, True),
+      ("pre_weight_sync_auto_h2d_false_ft_enabled", "pre", True, False),
+      ("pre_weight_sync_auto_h2d_false_ft_disabled", "pre", False, False),
   )
   def test_active_pre_transfer_failure_evicts_only_when_ft_enabled(
-      self, phase: str, ft_enabled: bool
+      self, phase: str, ft_enabled: bool, auto_h2d: bool
   ):
-    good = FakeDestination("s-good", [])
+    good = FakeDestination("s-good", [], auto_h2d=auto_h2d)
     good._info = datatypes.WorkerInfo(  # pylint: disable=protected-access
         worker_id="s-good",
         instance_id="s-good-1",
         roles=frozenset({datatypes.Role.ROLLOUT.value}),
     )
-    dying = FakeDestination("s-dying", [])
+    dying = FakeDestination("s-dying", [], auto_h2d=auto_h2d)
     dying._info = datatypes.WorkerInfo(  # pylint: disable=protected-access
         worker_id="s-dying",
         instance_id="s-dying-1",
         roles=frozenset({datatypes.Role.ROLLOUT.value}),
     )
-    self._make_evicting(good, dying, ft_enabled=ft_enabled, auto_h2d=True)
+    self._make_evicting(good, dying, ft_enabled=ft_enabled, auto_h2d=auto_h2d)
 
     # Round 1 warms _ControlPlaneCache for both ACTIVE destinations.
     r1 = self.sync(policy_version=1)
@@ -3671,8 +3679,13 @@ class PreTransferDestinationEvictionTest(
       self.assertNotIn("s-dying", self.coordinator._cache.dst_metadata)  # pylint: disable=protected-access
       self.assertEqual([w.worker_id for w in r2.workers], ["s-good"])
     else:
-      with self.assertRaises(weight_sync_coordinator.WeightSyncError):
+      with self.assertRaises(weight_sync_coordinator.WeightSyncError) as ctx:
         self.sync(policy_version=2)
+      expected_state = (
+          RoundState.PREPARING if phase == "status" else RoundState.ABORTED
+      )
+      self.assertIs(ctx.exception.result.state, expected_state)
+      self.assertIsNone(self.coordinator.poisoned)
       self.assertIn("s-dying", self.registry.worker_ids())
       self.assertEqual(good.serving, expected_pattern(1))
 
@@ -3708,27 +3721,35 @@ class PreTransferDestinationEvictionTest(
     self.assertIn("s-good", self.registry.worker_ids())
     self.assertEqual(good.serving, [0.0, 0.0, 0.0, 0.0])
 
-  def test_all_destinations_failing_raises_without_evicting_fleet(self):
-    d0 = FakeDestination("s0", [])
-    d1 = FakeDestination("s1", [])
-    self._make_evicting(d0, d1, ft_enabled=True)
+  @parameterized.named_parameters(
+      ("bind", "bind_weight_sync", True),
+      ("post_transfer_pre", "pre_weight_sync", False),
+  )
+  def test_all_destinations_failing_raises_without_evicting_fleet(
+      self, method_name: str, auto_h2d: bool
+  ):
+    d0 = FakeDestination("s0", [], auto_h2d=auto_h2d)
+    d1 = FakeDestination("s1", [], auto_h2d=auto_h2d)
+    self._make_evicting(d0, d1, ft_enabled=True, auto_h2d=auto_h2d)
     self._inject_transport_error(
-        "s0", "bind_weight_sync", ConnectionResetError("all dead")
+        "s0", method_name, ConnectionResetError("all dead")
     )
     self._inject_transport_error(
-        "s1", "bind_weight_sync", ConnectionResetError("all dead")
+        "s1", method_name, ConnectionResetError("all dead")
     )
 
-    with self.assertRaises(weight_sync_coordinator.WeightSyncError):
+    with self.assertRaises(weight_sync_coordinator.WeightSyncError) as ctx:
       self.sync(policy_version=1)
 
+    if method_name == "pre_weight_sync":
+      self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+      self.assertIsNone(self.coordinator.poisoned)
     self.assertIn("s0", self.registry.worker_ids())
     self.assertIn("s1", self.registry.worker_ids())
 
   @parameterized.named_parameters(
       ("transfer_failed", "transfer_failed", True),
       ("transfer_outcome_unknown", "transfer_unknown", False),
-      ("post_transfer_pre_auto_h2d_false", "post_transfer_pre", False),
       ("weight_sync_h2d", "weight_sync", True),
       ("post_weight_sync", "post_weight_sync", True),
   )
@@ -3750,12 +3771,6 @@ class PreTransferDestinationEvictionTest(
         raise weight_sync.TransferOutcomeUnknownError("STATUS_FAILED")
 
       self.handler.transfer = _raise_unknown
-    elif failure_point == "post_transfer_pre":
-      self._inject_transport_error(
-          "s-bad",
-          "pre_weight_sync",
-          ConnectionResetError(f"failed at {failure_point}"),
-      )
     elif failure_point == "weight_sync":
       self._inject_transport_error(
           "s-bad",
@@ -3787,6 +3802,60 @@ class PreTransferDestinationEvictionTest(
     elif failure_point == "post_weight_sync":
       self.assertIs(ctx.exception.result.state, RoundState.FAILED_NEEDS_RESTART)
       self.assertIsNotNone(self.coordinator.poisoned)
+
+  def test_post_transfer_pre_drops_worker_evicted_mid_transfer_aba_safe(self):
+    good = FakeDestination("s-good", [], auto_h2d=False)
+    old_dying = FakeDestination("s-dying", [], auto_h2d=False)
+    self._make_evicting(good, old_dying, ft_enabled=True, auto_h2d=False)
+    old_handle = self.registry.handle("s-dying")
+    orig_old_asubmit = old_handle.asubmit
+
+    async def _closed_after_swap(name, *args, **kwargs):
+      if old_handle.is_closed and name == "pre_weight_sync":
+        raise remote_execution.ClosedActorError("old s-dying handle closed")
+      return await orig_old_asubmit(name, *args, **kwargs)
+
+    old_handle.asubmit = _closed_after_swap
+    replacement = FakeDestination("s-dying", [], auto_h2d=False)
+    orig_transfer = self.handler.transfer
+    swapped = False
+
+    def _swap_after_transfer(*args, **kwargs):
+      nonlocal swapped
+      res = orig_transfer(*args, **kwargs)
+      if not swapped:
+        swapped = True
+        self.registry.unregister_handle(
+            old_handle, allowed_roles=(datatypes.Role.ROLLOUT,)
+        )
+        old_handle.sync_close()
+        self.registry.register(replacement)
+        worker_registry_testing.set_status(
+            self.registry,
+            "s-dying",
+            worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+        )
+      return res
+
+    self.handler.transfer = _swap_after_transfer
+    sleep_mock = mock.AsyncMock()
+    with mock.patch.object(
+        weight_sync_coordinator.asyncio, "sleep", sleep_mock
+    ):
+      result = self.sync(policy_version=1)
+
+    self.assertTrue(result.success)
+    sleep_mock.assert_not_called()
+    self.assertEqual(good.serving, expected_pattern(1))
+    self.assertNotIn("s-good:abort", self.log)
+    self.assertEqual([w.worker_id for w in result.workers], ["s-good"])
+    self.assertIn("s-dying", self.registry.worker_ids())
+    self.assertIsNot(self.registry.handle("s-dying"), old_handle)
+    self.assertIs(
+        self.registry.status("s-dying"),
+        worker_registry.AdmissionStatus.PENDING_WEIGHT_SYNC,
+    )
+    self.assertEqual(replacement.serving, [0.0] * 4)
 
   def test_releases_source_after_transfer_overlap_preserved_with_eviction(self):
     good = FakeDestination("s-good", [])
@@ -4255,17 +4324,22 @@ class PreTransferDestinationEvictionTest(
     )
 
   @parameterized.named_parameters(
-      ("mesh_shapes", "get_weight_mesh_shapes", False, True),
-      ("cached_status", "get_weight_sync_status", True, False),
-      ("bind", "bind_weight_sync", False, False),
-      ("metadata", "get_weight_sync_metadata", False, False),
-      ("pre_auto_h2d", "pre_weight_sync", False, False),
+      ("mesh_shapes", "get_weight_mesh_shapes", False, True, True),
+      ("cached_status", "get_weight_sync_status", True, False, True),
+      ("bind", "bind_weight_sync", False, False, True),
+      ("metadata", "get_weight_sync_metadata", False, False, True),
+      ("pre_auto_h2d", "pre_weight_sync", False, False, True),
+      ("pre_auto_h2d_false", "pre_weight_sync", False, False, False),
   )
   def test_transient_blip_recovers_without_eviction_on_pre_transfer_rpcs(
-      self, method_name: str, warm_cache: bool, align_sharding: bool
+      self,
+      method_name: str,
+      warm_cache: bool,
+      align_sharding: bool,
+      auto_h2d: bool = True,
   ):
-    good = FakeDestination("s-good", [])
-    flaky = FakeDestination("s-flaky", [])
+    good = FakeDestination("s-good", [], auto_h2d=auto_h2d)
+    flaky = FakeDestination("s-flaky", [], auto_h2d=auto_h2d)
     if warm_cache:
       good._info = datatypes.WorkerInfo(  # pylint: disable=protected-access
           worker_id="s-good",
@@ -4288,7 +4362,7 @@ class PreTransferDestinationEvictionTest(
         good,
         flaky,
         ft_enabled=True,
-        auto_h2d=True,
+        auto_h2d=auto_h2d,
         align_trainer_sharding_to_rollout=align_sharding,
     )
     if warm_cache:
@@ -4353,6 +4427,16 @@ class PreTransferDestinationEvictionTest(
           False,
           True,
           False,
+          True,
+      ),
+      (
+          "remote_call_error_post_transfer_pre",
+          "pre_weight_sync",
+          remote_execution.RemoteCallError("app bug"),
+          False,
+          True,
+          False,
+          False,
       ),
       (
           "timeout_error",
@@ -4361,6 +4445,16 @@ class PreTransferDestinationEvictionTest(
           False,
           False,
           True,
+          True,
+      ),
+      (
+          "timeout_error_post_transfer_pre",
+          "pre_weight_sync",
+          TimeoutError("phase deadline"),
+          False,
+          False,
+          True,
+          False,
       ),
       (
           "grpc_deadline_exceeded",
@@ -4368,6 +4462,7 @@ class PreTransferDestinationEvictionTest(
           None,
           False,
           False,
+          True,
           True,
       ),
       (
@@ -4377,6 +4472,7 @@ class PreTransferDestinationEvictionTest(
           False,
           False,
           True,
+          True,
       ),
       (
           "closed_handle",
@@ -4384,6 +4480,7 @@ class PreTransferDestinationEvictionTest(
           ConnectionResetError("reset"),
           True,
           False,
+          True,
           True,
       ),
   )
@@ -4394,6 +4491,7 @@ class PreTransferDestinationEvictionTest(
       close_handle: bool,
       expect_error: bool,
       expect_evicted: bool,
+      auto_h2d: bool = True,
   ):
     if exc is None:
       grpc_lib = remote_execution._grpc_lib  # pylint: disable=protected-access
@@ -4406,9 +4504,9 @@ class PreTransferDestinationEvictionTest(
           trailing_metadata=grpc_aio.Metadata(),
           details="deadline exceeded",
       )
-    good = FakeDestination("s-good", [])
-    bad = FakeDestination("s-bad", [])
-    self._make_evicting(good, bad, ft_enabled=True)
+    good = FakeDestination("s-good", [], auto_h2d=auto_h2d)
+    bad = FakeDestination("s-bad", [], auto_h2d=auto_h2d)
+    self._make_evicting(good, bad, ft_enabled=True, auto_h2d=auto_h2d)
     bad_handle = self.registry.handle("s-bad")
     bad_calls = self._inject_transport_error(
         "s-bad", method_name, exc, fail_times=1
@@ -4420,8 +4518,12 @@ class PreTransferDestinationEvictionTest(
         weight_sync_coordinator.asyncio, "sleep", sleep_mock
     ):
       if expect_error:
-        with self.assertRaises(WeightSyncError):
+        with self.assertRaises(WeightSyncError) as ctx:
           self.sync(policy_version=1)
+        self.assertIsNone(self.coordinator.poisoned)
+        if method_name == "pre_weight_sync":
+          self.assertIs(ctx.exception.result.state, RoundState.ABORTED)
+          self.assertIn("s-good:abort", self.log)
       else:
         self.assertTrue(self.sync(policy_version=1).success)
 
@@ -4432,11 +4534,7 @@ class PreTransferDestinationEvictionTest(
     else:
       self.assertIn("s-bad", self.registry.worker_ids())
 
-  @parameterized.named_parameters(
-      ("pre_weight_sync", "pre_weight_sync"),
-      ("weight_sync_h2d", "weight_sync"),
-  )
-  def test_post_transfer_rpc_is_not_retried(self, method_name: str):
+  def test_post_transfer_rpc_is_not_retried(self):
     good = FakeDestination("s-good", [], auto_h2d=False)
     bad = FakeDestination(
         "s-bad", [], auto_h2d=False, status_unreachable=True
@@ -4444,7 +4542,7 @@ class PreTransferDestinationEvictionTest(
     self._make_evicting(good, bad, ft_enabled=True, auto_h2d=False)
     bad_calls = self._inject_transport_error(
         "s-bad",
-        method_name,
+        "weight_sync",
         ConnectionResetError("post-transfer blip"),
         fail_times=1,
     )

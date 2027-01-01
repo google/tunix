@@ -299,17 +299,19 @@ class FaultToleranceConfig:
         including idle ones, so a worker that dies between weight-sync rounds is
         evicted once its poll fails past `effective_poll_retry_budget_s`. For a
         worker that fails during a round before its poll is noticed (or while
-        still `PENDING_WEIGHT_SYNC`), pre-transfer rollout destination failures
-        evict only the failing destination(s) in-place and continue the round on
-        surviving workers (`ACTIVE` eviction is scoped to transport errors and
-        delta-stale resets, keeping application and local validation errors
-        fail-fast, while `PENDING_WEIGHT_SYNC` newcomers evict on any
-        pre-transfer failure). Pre-transfer destination RPCs retry fast
+        still `PENDING_WEIGHT_SYNC`), rollout destination failures before H2D
+        (`weight_sync`) — including post-transfer `pre_weight_sync` under
+        `auto_h2d=False` — evict only the failing destination(s) in-place and
+        continue the round on surviving workers (`ACTIVE` eviction is scoped to
+        transport errors and delta-stale resets, keeping application and local
+        validation errors fail-fast, while `PENDING_WEIGHT_SYNC` newcomers evict
+        on any pre-H2D failure). Destination RPCs before H2D retry fast
         transient transport errors in place with bounded exponential backoff
         within a short per-destination elapsed budget (timeouts, slow failures,
         and closed handles are not retried) before evicting an unreachable
-        replica (see `live_evicted_workers`). Failures at or after
-        `handler.transfer()` stay fail-closed and abort the program.
+        replica (see `live_evicted_workers`). Failures in `handler.transfer()`,
+        `weight_sync()` (H2D), and `post_weight_sync()` stay fail-closed and
+        abort the program.
         TODO(b/577214994): Extend recovery to mid-transfer failures once
         transport drain / fencing is available.
       sampler_errors: Detects worker failures only via transport errors (e.g.

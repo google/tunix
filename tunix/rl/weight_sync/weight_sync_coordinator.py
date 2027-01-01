@@ -167,10 +167,11 @@ if TYPE_CHECKING:
 
 _SOURCE_RELEASE_MAX_ATTEMPTS = 3
 _SOURCE_RELEASE_RETRY_BACKOFF_S = 0.05
-# Bounded retries for fast transient transport blips on idempotent pre-transfer
-# destination RPCs (1 initial + 2 retries, 0.5s then 1.0s backoff, within a
-# 5.0s per-destination elapsed budget so slow keepalive/connect failures on a
-# dead peer are not multiplied) before evicting an active replica.
+# Bounded retries for fast transient transport blips on idempotent destination
+# RPCs before H2D (`weight_sync`) -- including post-transfer `pre_weight_sync`
+# under `auto_h2d=False` (1 initial + 2 retries, 0.5s then 1.0s backoff, within
+# a 5.0s per-destination elapsed budget so slow keepalive/connect failures on a
+# dead peer are not multiplied) -- before evicting an active replica.
 _PRE_TRANSFER_MAX_RETRIES = 2
 _PRE_TRANSFER_RETRY_BACKOFF_S = 0.5
 _PRE_TRANSFER_RETRY_BUDGET_S = 5.0
@@ -1528,14 +1529,16 @@ class WeightSyncCoordinator:
         override forwarded on `set_rollout_mesh_shapes`. When None (default),
         omitted so the trainer backend keeps its own default threshold.
       on_destination_failed: Optional `(handle, reason, allow_active) -> bool`
-        callback to evict failing pre-transfer destinations in-place (continues
-        iff all failures are accepted and >= 1 survivor remains). `allow_active`
-        is True only for transport errors and delta-stale resets. Fast transient
-        transport errors on pre-transfer destination RPCs are retried up to
-        `_PRE_TRANSFER_MAX_RETRIES` times with exponential backoff within
-        `_PRE_TRANSFER_RETRY_BUDGET_S` before invoking this callback (timeouts,
-        slow failures exceeding the budget, closed handles, caller
-        cancellations, application errors, and post-transfer RPCs are never
+        callback to evict failing destinations in-place before H2D
+        (`weight_sync`), including post-transfer `pre_weight_sync` under
+        `auto_h2d=False` (continues iff all failures are accepted and >= 1
+        survivor remains). `allow_active` is True only for transport errors and
+        delta-stale resets. Fast transient transport errors on destination RPCs
+        before H2D are retried up to `_PRE_TRANSFER_MAX_RETRIES` times with
+        exponential backoff within `_PRE_TRANSFER_RETRY_BUDGET_S` before
+        invoking this callback (timeouts, slow failures exceeding the budget,
+        closed handles, caller cancellations, application errors,
+        `handler.transfer`, H2D `weight_sync`, and `post_weight_sync` are never
         retried).
     """
     if not isinstance(auto_h2d, bool):
@@ -2000,7 +2003,7 @@ class WeightSyncCoordinator:
       request: datatypes.WeightSyncRequest,
       timeout: float,
   ) -> tuple[Any, Optional[BaseException], Optional[str]]:
-    """Runs one pre-transfer phase RPC with bounded retries after reconcile."""
+    """Runs one pre-H2D phase RPC with bounded retries after reconcile."""
     wid, handle = destination
     started_s = asyncio.get_running_loop().time()
     attempt = 0
@@ -2535,10 +2538,8 @@ class WeightSyncCoordinator:
       self,
       ctx: _RoundState,
       prepared_request: datatypes.WeightSyncRequest,
-      *,
-      allow_eviction: bool,
   ) -> None:
-    """Quiesces destinations; evicts pre-transfer failures or rolls back."""
+    """Quiesces destinations; retries/evicts failures before H2D or rolls back."""
     # --- downtime starts here ---
     ctx.quiesce_attempted = True
     targets = list(ctx.destination_targets)
@@ -2548,7 +2549,7 @@ class WeightSyncCoordinator:
           "pre_weight_sync",
           prepared_request,
           self._timeouts.pre,
-          retry_transient=allow_eviction,
+          retry_transient=True,
       )
     failed = [
         (t, err)
@@ -2556,15 +2557,23 @@ class WeightSyncCoordinator:
         if err is not None
     ]
     if failed:
-      if allow_eviction and self._try_evict_destinations(
+      if self._try_evict_destinations(
           targets, failed, phase="pre_weight_sync", ctx=ctx
       ):
         ctx.state = RoundState.PREPARED
         return
       rollback_dests = ctx.destinations
-      ctx.failures += [
+      pre_failures = [
           f"{i.worker_id}: pre_weight_sync: {e!r}" for (i, _), e in failed
       ]
+      ctx.failures += pre_failures
+      logging.error(
+          "round %d: pre_weight_sync failed on %d destination(s); rolling"
+          " back: %s",
+          ctx.round_index,
+          len(failed),
+          pre_failures[:10],
+      )
       ctx.state = await self._rollback(
           rollback_dests, prepared_request, ctx.failures
       )
@@ -3086,12 +3095,15 @@ class WeightSyncCoordinator:
       )
 
       if self._auto_h2d:
-        await self._run_pre_phase(ctx, prepared_request, allow_eviction=True)
+        await self._run_pre_phase(ctx, prepared_request)
       await self._run_transfer_phase(ctx, sources, prepared_request, loop)
       if not self._auto_h2d:
-        # Destinations confirmed auto_h2d=False above, so H2H transfer landed in
-        # host staging DRAM while rollouts kept serving; downtime starts here.
-        await self._run_pre_phase(ctx, prepared_request, allow_eviction=False)
+        # Destinations confirmed auto_h2d=False above, so handler.transfer has
+        # already completed (STATUS_COMPLETED) into host staging DRAM while live
+        # serving weights remain untouched. Failing/dead destinations can still
+        # be evicted in-place here before H2D (`weight_sync`) starts, letting
+        # surviving replicas install and commit cleanly.
+        await self._run_pre_phase(ctx, prepared_request)
 
       destinations = ctx.destinations
       ctx.state = RoundState.H2D_IN_PROGRESS
