@@ -1335,14 +1335,8 @@ class WeightSyncE2ETest(absltest.TestCase):
         registry, trainer_worker_proxy, rollout_worker_proxy
     )
 
-  @absltest.skipIf(
-      raiden_synchronizer._ws_lib is None,
-      "Requires TPU Raiden C++ extension (_ws_lib)",
-  )
-  def test_raiden_host_staged_sigkill_pre_quiesce_recovers_and_mid_transfer_fails_closed(
-      self,
-  ):
-    """Real Raiden multiprocess SIGKILL: pre-quiesce recovers; mid-transfer fails closed."""
+  def _start_two_rollout_host_staged_raiden_cluster(self):
+    """Starts 2 host-staged Raiden rollouts + 1 trainer and commits round 1."""
     model_config_dict = dataclasses.asdict(self.model_config)
     adapter_config_dict = dataclasses.asdict(
         RolloutConfig(kv_cache_size=64, weight_sync_mode=WeightSyncMode.RAIDEN)
@@ -1432,6 +1426,33 @@ class WeightSyncE2ETest(absltest.TestCase):
     np.testing.assert_array_equal(
         rollout_1.request("get_embedding"), expected_v1
     )
+    return (
+        rollout_0,
+        rollout_1,
+        trainer_proc,
+        trainer_proxy,
+        registry,
+        handler,
+        coordinator,
+    )
+
+  @absltest.skipIf(
+      raiden_synchronizer._ws_lib is None,
+      "Requires TPU Raiden C++ extension (_ws_lib)",
+  )
+  def test_raiden_host_staged_sigkill_pre_quiesce_recovers_and_mid_transfer_fails_closed(
+      self,
+  ):
+    """Real Raiden multiprocess SIGKILL: pre-quiesce recovers; mid-transfer fails closed."""
+    (
+        rollout_0,
+        rollout_1,
+        trainer_proc,
+        trainer_proxy,
+        registry,
+        handler,
+        coordinator,
+    ) = self._start_two_rollout_host_staged_raiden_cluster()
 
     # Round 2: SIGKILL rollout_1 before sync (cached _ControlPlaneCache path).
     # get_weight_sync_status fails on rollout_1 before transfer; coordinator
@@ -1480,6 +1501,64 @@ class WeightSyncE2ETest(absltest.TestCase):
     self.assertIsNotNone(coordinator.poisoned)
     self.assertEqual(trainer_proxy.prepare_calls, 3)
     self.assertEqual(trainer_proxy.release_calls, 2)
+
+  @absltest.skipIf(
+      raiden_synchronizer._ws_lib is None,
+      "Requires TPU Raiden C++ extension (_ws_lib)",
+  )
+  def test_raiden_host_staged_sigkill_post_transfer_pre_evicts_and_commits(
+      self,
+  ):
+    """Real Raiden multiprocess SIGKILL after transfer evicts in pre_weight_sync."""
+    (
+        rollout_0,
+        rollout_1,
+        trainer_proc,
+        trainer_proxy,
+        registry,
+        handler,
+        coordinator,
+    ) = self._start_two_rollout_host_staged_raiden_cluster()
+
+    # Round 2: transfer completes cleanly into host staging DRAM on both
+    # workers, then rollout_1 is SIGKILLed before post-transfer pre_weight_sync.
+    # Coordinator evicts rollout_1 in-place and commits round 2 on rollout_0.
+    expected_v2 = trainer_proc.request("set_embedding_fill", 42.25)
+    orig_transfer = handler.transfer
+    killed = False
+
+    def _transfer_then_kill(*args: Any, **kwargs: Any) -> Any:
+      nonlocal killed
+      res = orig_transfer(*args, **kwargs)
+      if not killed:
+        killed = True
+        self.assertTrue(res.success)
+        rollout_1.process.kill()
+        rollout_1.process.join(timeout=10)
+      return res
+
+    handler.transfer = _transfer_then_kill
+
+    r2 = asyncio.run(coordinator.sync(policy_version=2))
+
+    self.assertTrue(r2.success)
+    self.assertIsNone(coordinator.poisoned)
+    self.assertNotIn("rollout_proc_1", registry.worker_ids())
+    self.assertIn("rollout_proc_0", registry.worker_ids())
+    self.assertEqual(trainer_proxy.prepare_calls, 2)
+    self.assertEqual(trainer_proxy.release_calls, 2)
+    np.testing.assert_array_equal(
+        rollout_0.request("get_embedding"), expected_v2
+    )
+
+    # Round 3 continues cleanly on the surviving worker.
+    expected_v3 = trainer_proc.request("set_embedding_fill", 99.0)
+    r3 = asyncio.run(coordinator.sync(policy_version=3))
+    self.assertTrue(r3.success)
+    self.assertIsNone(coordinator.poisoned)
+    np.testing.assert_array_equal(
+        rollout_0.request("get_embedding"), expected_v3
+    )
 
 
 if __name__ == "__main__":
