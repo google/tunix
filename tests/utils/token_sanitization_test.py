@@ -92,6 +92,42 @@ class TokenSanitizationTest(parameterized.TestCase):
         expected,
     )
 
+  def test_sanitize_control_tokens_caches_compiled_regex(self):
+    token_sanitization._compile_control_tokens_regex.cache_clear()
+    content = '[A]hello[B]'
+    self.assertEqual(
+        token_sanitization.sanitize_control_tokens(
+            content, extra_tokens=['[A]', '[B]'], include_default=False
+        ),
+        'hello',
+    )
+    self.assertEqual(
+        token_sanitization.sanitize_control_tokens(
+            content, extra_tokens=('[B]', '[A]'), include_default=False
+        ),
+        'hello',
+    )
+    info = token_sanitization._compile_control_tokens_regex.cache_info()
+    self.assertEqual(info.misses, 1)
+    self.assertEqual(info.hits, 1)
+
+  def test_sanitize_control_tokens_with_generator_extra(self):
+    content = '<bos>[X]hi[Y]<eos>'
+    gen = (t for t in ['[X]', '', '[Y]'])
+    self.assertEqual(
+        token_sanitization.sanitize_control_tokens(
+            content, extra_tokens=gen, include_default=False
+        ),
+        '<bos>hi<eos>',
+    )
+    empty_gen = (t for t in [])
+    self.assertEqual(
+        token_sanitization.sanitize_control_tokens(
+            content, extra_tokens=empty_gen, include_default=False
+        ),
+        content,
+    )
+
 
 if __name__ == '__main__':
   absltest.main()
