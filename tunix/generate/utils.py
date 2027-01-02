@@ -1853,12 +1853,21 @@ def _delete_target_buffers(
 
     # Check for aliasing using physical buffer pointers when supported, or fall
     # back to recorded reshard origins when unsafe_buffer_pointer() is
-    # unavailable (e.g. Pathways).
-    if src_buffer_ids is not None and hasattr(tgt_arr, 'addressable_shards'):
-      aliases_source = any(
-          shard.data.unsafe_buffer_pointer() in src_buffer_ids
-          for shard in tgt_arr.addressable_shards
-      )
+    # unavailable (e.g. Pathways/Cerebro). Skip probing target buffer pointers
+    # when src_buffer_ids is empty (e.g. src_state=None).
+    if src_buffer_ids and hasattr(tgt_arr, 'addressable_shards'):
+      try:
+        aliases_source = any(
+            shard.data.unsafe_buffer_pointer() in src_buffer_ids
+            for shard in tgt_arr.addressable_shards
+        )
+      except jax.errors.JaxRuntimeError as e:
+        if 'PjRt-compatible backend only' in str(e):
+          aliases_source = _RESHARD_ORIGINS.aliases_live_source(
+              tgt_arr, src_live_by_id
+          )
+        else:
+          raise
       if aliases_source:
         continue
     elif src_buffer_ids is None and _RESHARD_ORIGINS.aliases_live_source(

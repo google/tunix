@@ -3422,6 +3422,36 @@ class TokenIdsTest(parameterized.TestCase):
     self.assertTrue(out_w0.is_deleted())
     self.assertFalse(src_w0.is_deleted())
 
+  def test_delete_state_buffers_no_src_skips_unsafe_buffer_pointer(self):
+    """delete_state_buffers(src_state=None) must work on non-PjRt IFRT backends."""
+
+    class _FakeShardData:
+
+      def unsafe_buffer_pointer(self):
+        raise jax.errors.JaxRuntimeError(
+            "This operation is implemented for a PjRt-compatible backend only."
+        )
+
+    class _FakeShard:
+      data = _FakeShardData()
+
+    class _FakeArray:
+
+      def __init__(self):
+        self.addressable_shards = [_FakeShard()]
+        self._deleted = False
+
+      def is_deleted(self):
+        return self._deleted
+
+      def delete(self):
+        self._deleted = True
+
+    arr = _FakeArray()
+    dst_state = {"decoder": {"weight": arr}}
+    utils.delete_state_buffers(dst_state, src_state=None)
+    self.assertTrue(arr.is_deleted())
+
   def test_reshard_origin_tracker_reentrant_lock_and_dead_weakref_pruning(self):
     """Tracker handles same-thread finalizer re-entry and prunes stale refs."""
     tracker = utils._ReshardOriginTracker()
